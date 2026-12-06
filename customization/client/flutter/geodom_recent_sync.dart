@@ -250,11 +250,13 @@ class GeodomRecentSync with WidgetsBindingObserver {
       Map<String, String> headers, bool Function() current) async {
     final prefix = base.path.replaceFirst(RegExp(r'/$'), '');
     final fetched = <Peer>[];
-    for (var page = 1; page <= 100; page++) {
+    const pageSize = 100;
+    var maxPages = 100;
+    for (var page = 1; page <= maxPages; page++) {
       if (!current()) return null;
       final uri = base.replace(
         path: '$prefix/api/recent/peers',
-        queryParameters: {'current': '$page', 'pageSize': '100'},
+        queryParameters: {'current': '$page', 'pageSize': '$pageSize', 'history': '1'},
       );
       final response = await service.sendRequest(uri, http.HttpMethod.post,
           headers: headers, body: '{}');
@@ -267,17 +269,23 @@ class GeodomRecentSync with WidgetsBindingObserver {
         return null;
       }
       final rows = decoded['data'] as List;
+      if (rows.length > pageSize) return null;
+      final total = decoded['total'];
+      if (page == 1 && total is int && total > 0) {
+        maxPages = (total + pageSize - 1) ~/ pageSize;
+        if (maxPages > 100000) return null;
+      }
       for (final item in rows) {
         if (item is Map<String, dynamic>) {
           fetched.add(Peer.fromJson(item));
         }
       }
-      final total = decoded['total'];
-      if (rows.length < 100 || (total is int && page * 100 >= total)) {
+      if (rows.length < pageSize ||
+          (total is int && total >= 0 && page * pageSize >= total)) {
         return fetched;
       }
     }
-    return fetched;
+    return null;
   }
 
   Future<void> _sync() async {

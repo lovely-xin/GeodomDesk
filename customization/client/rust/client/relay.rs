@@ -103,10 +103,13 @@ impl Client {
                 Ok(Some(()))
             };
             let prepare = Self::connect_relay_socket(&relay_server, ipv4, false);
-            let Some(((), prepared)) =
-                transport_race::prepare_while_authorizing(approval, prepare, RELAY_PRECONNECT_IDLE)
-                    .await?
-            else {
+            let Some(((), prepared)) = transport_race::prepare_while_authorizing(
+                approval,
+                prepare,
+                RELAY_PRECONNECT_IDLE,
+                || Self::report_relay_socket_failure(&relay_server),
+            )
+            .await? else {
                 continue;
             };
             // A failed or expired preconnection leaves the original dial path available.
@@ -175,16 +178,18 @@ impl Client {
         match connect_tcp(ipv4_to_ipv6(server, ipv4 || use_ws_proxy), CONNECT_TIMEOUT).await {
             Ok(stream) => Ok(stream),
             Err(err) => {
-                #[cfg(not(target_os = "ios"))]
-                if report_failure
-                    && !Config::is_proxy()
-                    && !use_ws()
-                    && !raw_server.contains(".nip.io")
-                {
-                    crate::geodomdesk_relay_probe::report_relay_failure(raw_server);
+                if report_failure {
+                    Self::report_relay_socket_failure(raw_server);
                 }
                 Err(err).context("Failed to connect to relay server")
             }
+        }
+    }
+
+    fn report_relay_socket_failure(_server: &str) {
+        #[cfg(not(target_os = "ios"))]
+        if !Config::is_proxy() && !use_ws() && !_server.contains(".nip.io") {
+            crate::geodomdesk_relay_probe::report_relay_failure(_server);
         }
     }
 

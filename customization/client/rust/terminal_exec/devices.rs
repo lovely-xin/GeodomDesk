@@ -5,7 +5,7 @@ use serde_json::json;
 use std::{collections::HashSet, time::Duration};
 
 const PAGE_SIZE: usize = 100;
-const MAX_PAGES: usize = 100;
+const MAX_PAGES: usize = 100_000;
 
 #[derive(Deserialize)]
 struct RecentPage {
@@ -33,8 +33,10 @@ fn recent_status(status: u16) -> RecentResponse {
 async fn cloud_recent(token: &str) -> ResultType<Option<Vec<AbPeer>>> {
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
-    for page in 1..=MAX_PAGES {
-        let action = format!("recent/peers?current={page}&pageSize={PAGE_SIZE}");
+    let mut page = 1;
+    let mut pages = 1;
+    while page <= pages {
+        let action = format!("recent/peers?current={page}&pageSize={PAGE_SIZE}&history=1");
         let (status, body) =
             crate::common::post_terminal_account(&action, "{}".to_owned(), Some(token)).await?;
         match recent_status(status) {
@@ -54,12 +56,16 @@ async fn cloud_recent(token: &str) -> ResultType<Option<Vec<AbPeer>>> {
         if count > PAGE_SIZE || response.total > PAGE_SIZE * MAX_PAGES {
             bail!("Recent device service exceeded its pagination limit");
         }
+        if page == 1 {
+            pages = response.total.div_ceil(PAGE_SIZE);
+        }
         rows.extend(response.data.into_iter().filter(|peer| seen.insert(peer.id.clone())));
         if count < PAGE_SIZE || page * PAGE_SIZE >= response.total {
             return Ok(Some(rows));
         }
+        page += 1;
     }
-    Ok(Some(rows))
+    bail!("Recent device list changed while it was being read")
 }
 
 async fn recent_devices(token: &str) -> ResultType<Vec<std::collections::HashMap<&'static str, String>>> {

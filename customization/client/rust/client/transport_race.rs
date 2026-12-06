@@ -186,18 +186,23 @@ pub(super) async fn prepare_during<D, T>(
 }
 
 /// Prepare a socket while waiting for approval. Only the caller can join the
-/// approved pairing. A refusal returns immediately even if dialing is blocked.
+/// approved pairing. Report failures only once a dial has been authorized and
+/// its error prevents joining. A refusal returns even if dialing is blocked.
 pub(super) async fn prepare_while_authorizing<A, T>(
     approval: impl Future<Output = ResultType<Option<A>>>,
     prepare: impl Future<Output = ResultType<T>>,
     max_idle: Duration,
+    on_authorized_failure: impl FnOnce(),
 ) -> ResultType<Option<(A, Option<T>)>> {
     tokio::pin!(approval, prepare);
     let prepared = tokio::select! {
         biased;
         decision = &mut approval => {
             return match decision? {
-                Some(approved) => Ok(Some((approved, Some(prepare.await?)))),
+                Some(approved) => {
+                    let socket = prepare.await.inspect_err(|_| on_authorized_failure())?;
+                    Ok(Some((approved, Some(socket))))
+                }
                 None => Ok(None),
             };
         }
@@ -403,7 +408,9 @@ mod tests {
         };
         let (decision, socket) = tokio::time::timeout(
             Duration::from_secs(1),
-            prepare_while_authorizing(approval, prepare, Duration::from_secs(1)),
+            prepare_while_authorizing(approval, prepare, Duration::from_secs(1), || {
+                panic!("successful preconnection was reported as failed")
+            }),
         )
         .await
         .unwrap()
@@ -421,6 +428,7 @@ mod tests {
                 async { Err::<Option<()>, _>(anyhow!("Account sign-in required")) },
                 std::future::pending::<ResultType<()>>(),
                 Duration::from_secs(1),
+                || panic!("refused preconnection was reported as failed"),
             ),
         )
         .await
@@ -429,14 +437,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dial_failure_after_approval_is_returned_without_another_dial() {
+    async fn dial_failure_after_approval_is_reported_without_another_dial() {
+        let mut reports = 0;
         let result = prepare_while_authorizing(
             async { Ok(Some(())) },
             async { Err::<(), _>(anyhow!("Relay unreachable")) },
             Duration::from_secs(1),
+            || reports += 1,
         )
         .await;
         assert_eq!(result.unwrap_err().to_string(), "Relay unreachable");
+        assert_eq!(reports, 1);
     }
 
     #[tokio::test]
@@ -452,6 +463,7 @@ mod tests {
                 Err::<(), _>(anyhow!("Relay unreachable"))
             },
             Duration::from_secs(1),
+            || panic!("speculative dial failure was reported before authorization"),
         )
         .await
         .unwrap();
@@ -476,7 +488,9 @@ mod tests {
         let prepare = async { Ok(Socket(Some(socket_dropped))) };
         let (decision, socket) = tokio::time::timeout(
             Duration::from_secs(1),
-            prepare_while_authorizing(approval, prepare, Duration::from_millis(20)),
+            prepare_while_authorizing(approval, prepare, Duration::from_millis(20), || {
+                panic!("idle preconnection was reported as failed")
+            }),
         )
         .await
         .unwrap()
