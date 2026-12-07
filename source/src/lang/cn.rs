@@ -895,5 +895,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Unknown", "未知"),
         ("Connection manager", "连接管理"),
         ("No active connections", "暂无活动连接"),
+        ("Delay", "延迟"),
+        ("Target Bitrate", "目标码率"),
+        ("Chroma", "色彩采样"),
+        ("Invalid address book name", "无效的地址簿名称"),
+        ("Closing this window hides it to the background; active tunnels keep running.", "关闭此窗口后仅隐藏到后台，活动隧道会继续运行。"),
     ].iter().cloned().collect();
 }

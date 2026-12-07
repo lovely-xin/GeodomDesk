@@ -161,21 +161,30 @@ class _PortForwardPageState extends State<PortForwardPage>
     return Obx(() => Offstage(
           offstage: pfs.isEmpty && !_hasLiveCliTunnels && !widget.isRDP,
           child: Container(
-              height: cliTunnels.isEmpty && _cliError.value == null ? 45 : null,
-              constraints: const BoxConstraints(minHeight: 45),
-              color: const Color(0xFF007F00),
+              width: double.infinity,
+              constraints: const BoxConstraints(minHeight: 48),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              color: const Color(0xFF1B7F4B),
               child: Column(
                   mainAxisSize: MainAxisSize.min,
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Text(
                       translate('Listening ...'),
-                      style: const TextStyle(fontSize: 16, color: Colors.white),
-                    ),
-                    Text(
-                      translate(pfs.isEmpty && _hasLiveCliTunnels ? 'CLI tunnel lifetime' : 'not_close_tcp_tip'),
                       style: const TextStyle(
-                          fontSize: 10, color: Color(0xFFDDDDDD), height: 1.2),
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      translate(pfs.isEmpty && _hasLiveCliTunnels
+                          ? 'CLI tunnel lifetime'
+                          : 'not_close_tcp_tip'),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                          fontSize: 12, color: Color(0xFFE2F5EA), height: 1.3),
                     )
                   ])).marginOnly(bottom: 8),
         ));
@@ -194,9 +203,53 @@ class _PortForwardPageState extends State<PortForwardPage>
           itemCount: pfs.length + cliTunnels.length + 2 + (_cliError.value == null ? 0 : 1),
           itemBuilder: ((context, index) {
             if (_cliError.value != null && index == pfs.length + cliTunnels.length + 2) {
-              return ListTile(title: Text(translate('CLI tunnel status unavailable')),
-                subtitle: Text(_cliError.value!, maxLines: 2, overflow: TextOverflow.ellipsis),
-                trailing: IconButton(tooltip: translate('Refresh tunnel status'), icon: const Icon(Icons.refresh), onPressed: () => refreshCliTunnels(force: true)));
+              final theme = Theme.of(context);
+              final isDark = theme.brightness == Brightness.dark;
+              final errorColor = theme.colorScheme.error;
+              return Container(
+                margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: errorColor.withOpacity(isDark ? 0.14 : 0.08),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                      color: errorColor.withOpacity(isDark ? 0.30 : 0.22)),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.error_outline_rounded,
+                            size: 18, color: errorColor)
+                        .marginOnly(right: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            translate('CLI tunnel status unavailable'),
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              fontWeight: FontWeight.w500,
+                              color: errorColor,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _cliError.value!,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: translate('Refresh tunnel status'),
+                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                      onPressed: () => refreshCliTunnels(force: true),
+                    ),
+                  ],
+                ),
+              );
             }
             if (index == 0) {
               return Container(
@@ -217,7 +270,8 @@ class _PortForwardPageState extends State<PortForwardPage>
               if (index - 2 < pfs.length) {
                 return buildTunnelDataRow(context, pfs[index - 2], index - 2);
               }
-              return buildCliTunnelRow(context, cliTunnels[index - 2 - pfs.length]);
+              return buildCliTunnelRow(
+                  context, cliTunnels[index - 2 - pfs.length], index - 2);
             }
           }))),
     );
@@ -294,13 +348,12 @@ class _PortForwardPageState extends State<PortForwardPage>
         child: Text(label, style: const TextStyle(fontSize: 20))
             .marginOnly(left: _kTextLeftMargin));
 
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Container(
       height: _kRowHeight,
       decoration: BoxDecoration(
           color: index % 2 == 0
-              ? MyTheme.currentThemeMode() == ThemeMode.dark
-                  ? const Color(0xFF202020)
-                  : const Color(0xFFF4F5F6)
+              ? (isDark ? const Color(0xFF202020) : const Color(0xFFF4F5F6))
               : Theme.of(context).colorScheme.background),
       child: Row(children: [
         text(pf.localPort.toString()),
@@ -358,15 +411,30 @@ class _PortForwardPageState extends State<PortForwardPage>
     }
   }
 
-  Widget buildCliTunnelRow(BuildContext context, Map<String, dynamic> tunnel) {
+  Widget buildCliTunnelRow(
+      BuildContext context, Map<String, dynamic> tunnel, int rowIndex) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
     Widget cell(String value) => Expanded(
-        child: Tooltip(message: value, child: Text(value, style: const TextStyle(fontSize: 20), maxLines: 1, overflow: TextOverflow.ellipsis)).marginOnly(left: _kTextLeftMargin));
+        child: Tooltip(
+            message: value,
+            child: Text(value,
+                style: const TextStyle(fontSize: 20),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis)).marginOnly(left: _kTextLeftMargin));
     final id = tunnel['tunnel_id'] as String;
     final localPort = tunnel['local_port'] is int
         ? tunnel['local_port'] as int
         : int.tryParse('${tunnel['local_port']}') ?? 0;
     final endpointLabel = localPort > 0 ? '$localPort' : 'SSH';
-    final state = tunnel['state'] == 'active' ? translate('Active') : tunnel['state'] == 'listening' ? translate('Listening ...') : translate('Status unavailable');
+    final rawState = tunnel['state'];
+    final isActive = rawState == 'active';
+    final isListening = rawState == 'listening';
+    final state = isActive
+        ? translate('Active')
+        : isListening
+            ? translate('Listening ...')
+            : translate('Status unavailable');
     final transportRaw = (tunnel['transport'] ?? '').toString();
     final transport = transportRaw.isNotEmpty
         ? transportRaw
@@ -378,47 +446,109 @@ class _PortForwardPageState extends State<PortForwardPage>
     final lastError = (tunnel['last_error'] ?? '').toString().trim();
     final tooltipParts = <String>[
       '${translate('CLI tunnel')} · $id · PID ${tunnel['owner_pid']}',
+      state,
       routeTag,
       if (purpose.isNotEmpty) purpose,
       if (lastError.isNotEmpty) lastError,
     ];
-    final subtitle = lastError.isNotEmpty
-        ? '${translate('CLI tunnel')} · $state · $routeTag$connSuffix · $lastError'
+    final Color badgeColor = lastError.isNotEmpty
+        ? theme.colorScheme.error
+        : isActive
+            ? (isDark ? const Color(0xFF4ADE80) : const Color(0xFF15803D))
+            : isListening
+                ? (isDark ? const Color(0xFF58A6FF) : MyTheme.accent)
+                : (theme.textTheme.bodySmall?.color ?? Colors.grey);
+    final metaDetail = lastError.isNotEmpty
+        ? '$routeTag$connSuffix · $lastError'
         : purpose.isNotEmpty
-            ? '${translate('CLI tunnel')} · $state · $routeTag$connSuffix · $purpose'
-            : '${translate('CLI tunnel')} · $state · $routeTag$connSuffix';
-    final subtitleStyle = lastError.isNotEmpty
-        ? Theme.of(context)
-            .textTheme
-            .bodySmall
-            ?.copyWith(color: Theme.of(context).colorScheme.error)
-        : Theme.of(context).textTheme.bodySmall;
+            ? '$routeTag$connSuffix · $purpose'
+            : '$routeTag$connSuffix';
+    final metaStyle = theme.textTheme.bodySmall?.copyWith(
+      fontSize: 11.5,
+      color: lastError.isNotEmpty
+          ? theme.colorScheme.error
+          : theme.textTheme.bodySmall?.color?.withOpacity(0.8),
+    );
     return Container(
       constraints: const BoxConstraints(minHeight: _kRowHeight),
-      padding: const EdgeInsets.symmetric(vertical: 6),
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      decoration: BoxDecoration(
+        color: rowIndex % 2 == 0
+            ? (isDark ? const Color(0xFF202020) : const Color(0xFFF4F5F6))
+            : theme.colorScheme.background,
+      ),
       child: Row(children: [
         Expanded(child: Tooltip(
           message: tooltipParts.join(' · '),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(mainAxisSize: MainAxisSize.min, children: [
-              Flexible(child: Text(endpointLabel, style: const TextStyle(fontSize: 20), maxLines: 1, overflow: TextOverflow.ellipsis)),
-              if (localPort > 0)
-                IconButton(
-                  tooltip: translate('Copy local address'),
-                  icon: Icon(Icons.content_copy, size: 15, color: Theme.of(context).textTheme.bodySmall?.color),
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: '127.0.0.1:$localPort'));
-                    showToast(translate('Copied'));
-                  },
+          child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  Flexible(
+                      child: Text(endpointLabel,
+                          style: const TextStyle(fontSize: 20),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis)),
+                  if (localPort > 0)
+                    IconButton(
+                      tooltip: translate('Copy local address'),
+                      icon: Icon(Icons.content_copy_rounded,
+                          size: 14,
+                          color: theme.textTheme.bodySmall?.color
+                              ?.withOpacity(0.75)),
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 26, minHeight: 26),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () {
+                        Clipboard.setData(
+                            ClipboardData(text: '127.0.0.1:$localPort'));
+                        showToast(translate('Copied'));
+                      },
+                    ).marginOnly(left: 2),
+                ]),
+                const SizedBox(height: 2),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 1.5),
+                      decoration: BoxDecoration(
+                        color: badgeColor.withOpacity(isDark ? 0.18 : 0.11),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        'CLI · $state',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                          color: badgeColor,
+                          height: 1.2,
+                        ),
+                      ),
+                    ),
+                    Text(metaDetail,
+                        style: metaStyle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                  ],
                 ),
-            ]),
-            Text(subtitle, style: subtitleStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
-          ]).marginOnly(left: _kTextLeftMargin),
+              ]).marginOnly(left: _kTextLeftMargin),
         )),
-        const SizedBox(width: _kColumn1Width, child: Icon(Icons.arrow_forward_sharp)),
+        SizedBox(
+          width: _kColumn1Width,
+          child: Icon(
+            Icons.arrow_forward_rounded,
+            size: 16,
+            color: theme.textTheme.bodySmall?.color?.withOpacity(0.5),
+          ),
+        ),
         cell('${tunnel['remote_host']}'),
         cell('${tunnel['remote_port']}'),
         SizedBox(width: _kColumn4Width, child: Obx(() {

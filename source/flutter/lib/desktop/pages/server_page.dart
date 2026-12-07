@@ -384,6 +384,46 @@ Widget buildConnectionCard(Client client) {
       key: ValueKey(client.id),
       children: [
         _CmHeader(client: client),
+        if (value.hasOnlyAuthorizedTunnels &&
+            client.authorized &&
+            !client.disconnected &&
+            client.type_() == ClientType.portForward)
+          Builder(builder: (context) {
+            final theme = Theme.of(context);
+            final isDark = theme.brightness == Brightness.dark;
+            final tint = isDark ? const Color(0xFF58A6FF) : MyTheme.accent;
+            return Container(
+              margin:
+                  const EdgeInsets.symmetric(horizontal: 5.0, vertical: 2.0),
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 10.0, vertical: 7.0),
+              decoration: BoxDecoration(
+                color: tint.withOpacity(isDark ? 0.14 : 0.08),
+                borderRadius: BorderRadius.circular(8.0),
+                border:
+                    Border.all(color: tint.withOpacity(isDark ? 0.28 : 0.20)),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.info_outline_rounded, size: 14, color: tint)
+                      .marginOnly(right: 6, top: 1.5),
+                  Expanded(
+                    child: Text(
+                      translate(
+                          'Closing this window hides it to the background; active tunnels keep running.'),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontSize: 11.5,
+                        height: 1.35,
+                        color: theme.textTheme.bodyMedium?.color
+                            ?.withOpacity(0.85),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
         client.type_() == ClientType.file ||
                 client.type_() == ClientType.portForward ||
                 client.type_() == ClientType.terminal ||
@@ -540,7 +580,7 @@ class _CmHeaderState extends State<_CmHeader>
                 if (client.portForward.isNotEmpty)
                   FittedBox(
                     child: Text(
-                      "Port Forward: ${client.portForward}",
+                      '${translate("TCP tunneling")}: ${client.portForward}',
                       style: TextStyle(color: Colors.white70, fontSize: 12),
                     ),
                   ),

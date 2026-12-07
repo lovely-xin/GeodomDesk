@@ -180,7 +180,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     final model = gFFI.serverModel;
     return Container(
       margin: const EdgeInsets.only(left: 20, right: 11),
-      height: 57,
+      height: 58,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.baseline,
         textBaseline: TextBaseline.alphabetic,
@@ -195,11 +195,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    height: 25,
+                  SizedBox(
+                    height: 26,
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         Text(
                           translate("ID"),
@@ -210,22 +210,22 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                                   .titleLarge
                                   ?.color
                                   ?.withOpacity(0.5)),
-                        ).marginOnly(top: 5),
+                        ),
                         Row(
                           mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.center,
                           children: [
-                            IconButton(
+                            _IdBoardActionButton(
                               tooltip: translate('Connection manager'),
-                              icon: const Icon(Icons.link, size: 19),
-                              constraints: const BoxConstraints.tightFor(
-                                  width: 28, height: 25),
-                              padding: EdgeInsets.zero,
-                              onPressed: () async {
+                              icon: Icons.swap_horiz_rounded,
+                              iconSize: 18,
+                              onTap: () async {
                                 if (!await bind.mainShowConnectionManager()) {
                                   showToast(translate('No active connections'));
                                 }
                               },
                             ),
+                            const SizedBox(width: 2),
                             buildPopupMenu(context),
                           ],
                         ),
@@ -244,7 +244,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                         readOnly: true,
                         decoration: InputDecoration(
                           border: InputBorder.none,
-                          contentPadding: EdgeInsets.only(top: 10, bottom: 10),
+                          contentPadding: EdgeInsets.only(top: 8, bottom: 8),
                         ),
                         style: TextStyle(
                           fontSize: 22,
@@ -262,27 +262,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   }
 
   Widget buildPopupMenu(BuildContext context) {
-    final textColor = Theme.of(context).textTheme.titleLarge?.color;
-    RxBool hover = false.obs;
-    return InkWell(
+    return _IdBoardActionButton(
+      tooltip: translate('Settings'),
+      icon: Icons.more_vert_outlined,
+      iconSize: 19,
       onTap: DesktopTabPage.onAddSetting,
-      child: Tooltip(
-        message: translate('Settings'),
-        child: Obx(
-          () => CircleAvatar(
-            radius: 15,
-            backgroundColor: hover.value
-                ? Theme.of(context).scaffoldBackgroundColor
-                : Theme.of(context).colorScheme.background,
-            child: Icon(
-              Icons.more_vert_outlined,
-              size: 20,
-              color: hover.value ? textColor : textColor?.withOpacity(0.5),
-            ),
-          ),
-        ),
-      ),
-      onHover: (value) => hover.value = value,
     );
   }
 
@@ -1124,4 +1108,34 @@ void setPasswordDialog({VoidCallback? notEmptyCallback}) async {
       onCancel: close,
     );
   });
+}
+
+class _IdBoardActionButton extends StatelessWidget {
+  final String tooltip;
+  final IconData icon;
+  final double iconSize;
+  final VoidCallback onTap;
+
+  const _IdBoardActionButton({
+    required this.tooltip,
+    required this.icon,
+    required this.iconSize,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return IconButton(
+      tooltip: tooltip,
+      icon: Icon(icon),
+      iconSize: iconSize,
+      color: theme.textTheme.titleLarge?.color?.withOpacity(0.72),
+      hoverColor: theme.colorScheme.onSurface.withOpacity(0.10),
+      focusColor: theme.colorScheme.primary.withOpacity(0.20),
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints.tightFor(width: 26, height: 26),
+      onPressed: onTap,
+    );
+  }
 }

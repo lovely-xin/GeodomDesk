@@ -169,8 +169,9 @@ jobs:
           python3 -c 'import build; build.ffi_bindgen_function_refactor()'
           cd flutter
           flutter pub get
-          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/common.dart lib/desktop/pages/connection_page.dart lib/desktop/pages/install_page.dart lib/desktop/pages/desktop_home_page.dart lib/desktop/pages/port_forward_page.dart lib/models/model.dart lib/common/widgets/dialog.dart lib/common/widgets/login.dart lib/common/widgets/geodom_update_dialog.dart lib/common/widgets/peer_tab_page.dart lib/desktop/pages/desktop_setting_page.dart lib/mobile/pages/connection_page.dart lib/mobile/pages/settings_page.dart lib/mobile/widgets/dialog.dart lib/web/bridge.dart
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/common.dart lib/main.dart lib/utils/platform_channel.dart lib/desktop/pages/connection_page.dart lib/desktop/pages/install_page.dart lib/desktop/pages/desktop_home_page.dart lib/desktop/pages/port_forward_page.dart lib/desktop/pages/server_page.dart lib/desktop/widgets/tabbar_widget.dart lib/models/model.dart lib/models/server_model.dart lib/models/cm_attention.dart lib/common/widgets/dialog.dart lib/common/widgets/login.dart lib/common/widgets/overlay.dart lib/common/widgets/geodom_update_dialog.dart lib/common/widgets/peer_tab_page.dart lib/desktop/pages/desktop_setting_page.dart lib/mobile/pages/connection_page.dart lib/mobile/pages/settings_page.dart lib/mobile/widgets/dialog.dart lib/web/bridge.dart
           flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/models/ab_model.dart lib/models/geodom_recent_sync.dart lib/models/peer_model.dart lib/common/widgets/address_book.dart lib/common/widgets/peer_card.dart lib/utils/http_service.dart
+          flutter test test/cm_attention_test.dart test/quality_monitor_transport_test.dart
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: geodomdesk-bridge
@@ -532,8 +533,6 @@ jobs:
         run: python3 ../distribution/packaging/android_release.py prepare --source . --file "$RUNNER_TEMP/geodomdesk-signing.p12"
       - name: Build and verify signed Android APK
         run: |
-          sed -i 's/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/' flutter/android/gradle.properties
-          printf '\norg.gradle.parallel=true\norg.gradle.caching=true\n' >> flutter/android/gradle.properties
           cd flutter
           flutter pub get
           dart run flutter_launcher_icons -f ../../distribution/config/android-icons.yaml

@@ -1,6 +1,8 @@
 __pycache__/
 *.pyc
-/client/
+*.pyo
+.venv/
+.DS_Store
 /target/
 *.log
 *.p12

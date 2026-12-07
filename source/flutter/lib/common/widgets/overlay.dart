@@ -1,4 +1,4 @@
-import 'package:auto_size_text/auto_size_text.dart';
+import 'dart:ui' show FontFeature;
 import 'package:debounce_throttle/debounce_throttle.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
@@ -562,22 +562,58 @@ class QualityMonitor extends StatelessWidget {
   final QualityMonitorModel qualityMonitorModel;
   QualityMonitor(this.qualityMonitorModel);
 
-  Widget _row(String info, String? value, {Color? rightColor}) {
-    return Row(
-      children: [
-        Expanded(
+  static const TextStyle _labelStyle = TextStyle(
+    color: Color(0xB8FFFFFF),
+    fontSize: 11.5,
+    height: 1.35,
+  );
+
+  Widget _row(
+    String info,
+    String? value, {
+    Color? rightColor,
+    int maxLines = 1,
+    bool tabular = false,
+  }) {
+    final display = value ?? '';
+    final valueText = Text(
+      display,
+      style: TextStyle(
+        color: rightColor ?? Colors.white,
+        fontSize: 11.5,
+        height: 1.35,
+        fontWeight: rightColor != null ? FontWeight.w500 : FontWeight.normal,
+        fontFeatures: tabular ? const [FontFeature.tabularFigures()] : null,
+      ),
+      textAlign: TextAlign.right,
+      maxLines: maxLines,
+      overflow: TextOverflow.ellipsis,
+      softWrap: maxLines > 1,
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 1.5),
+      child: Row(
+        crossAxisAlignment:
+            maxLines > 1 ? CrossAxisAlignment.start : CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            flex: 5,
+            child: Text(
+              info,
+              style: _labelStyle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
             flex: 8,
-            child: AutoSizeText(info,
-                style: TextStyle(color: Color.fromARGB(255, 210, 210, 210)),
-                textAlign: TextAlign.right,
-                maxLines: 1)),
-        Spacer(flex: 1),
-        Expanded(
-            flex: 8,
-            child: AutoSizeText(value ?? '',
-                style: TextStyle(color: rightColor ?? Colors.white),
-                maxLines: 1)),
-      ],
+            child: display.length > 18
+                ? Tooltip(message: display, child: valueText)
+                : valueText,
+          ),
+        ],
+      ),
     );
   }
 
@@ -585,50 +621,116 @@ class QualityMonitor extends StatelessWidget {
   Widget build(BuildContext context) => ChangeNotifierProvider.value(
       value: qualityMonitorModel,
       child: Consumer<QualityMonitorModel>(
-          builder: (context, qualityMonitorModel, child) => qualityMonitorModel
-                  .show
-              ? Container(
-                  constraints: BoxConstraints(
-                      maxWidth:
-                          qualityMonitorModel.transport == null ? 200 : 280),
-                  padding: const EdgeInsets.all(8),
-                  color: MyTheme.canvasColor.withAlpha(150),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
-                      // let delay be 0 if fps is 0
-                      _row(
-                          "Delay",
-                          "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
-                          rightColor: Colors.green),
-                      _row("Target Bitrate",
-                          "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
-                      _row(
-                          "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
-                      _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
-                      if (qualityMonitorModel.transport case final transport?) ...[
-                        _row(
-                            translate("Connection route"),
-                            '${translate(qualityMonitorModel.direct ? "Direct" : "Relay")} · $transport'),
-                        _row(
-                            translate("Egress interface"),
-                            qualityMonitorModel.egressInterface?.isNotEmpty ==
-                                    true
-                                ? qualityMonitorModel.egressInterface
-                                : translate("Unknown")),
-                        if (qualityMonitorModel.relayReason?.isNotEmpty == true)
-                          _row(translate("Fallback reason"),
-                              translate(qualityMonitorModel.relayReason!)),
-                        if (qualityMonitorModel.firstFrameMs case final elapsed?)
-                          _row(translate("First decoded frame"), '$elapsed ms'),
-                      ] else if (qualityMonitorModel.webrtcTransport != null)
-                        _row("Transport", qualityMonitorModel.webrtcTransport!),
-                    ],
+          builder: (context, qualityMonitorModel, child) {
+        if (!qualityMonitorModel.show) {
+          return const SizedBox.shrink();
+        }
+        final transport = qualityMonitorModel.transport;
+        final hasRouteSection =
+            transport != null || qualityMonitorModel.webrtcTransport != null;
+        final fpsRaw = qualityMonitorModel.data.fps ?? '';
+        final delayText = qualityMonitorModel.data.delay == null
+            ? '-'
+            : '${fpsRaw.replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay} ms';
+        final bitrateText = qualityMonitorModel.data.targetBitrate == null
+            ? '-'
+            : '${qualityMonitorModel.data.targetBitrate} kb';
+        final routeColor = qualityMonitorModel.direct
+            ? const Color(0xFF4ADE80)
+            : const Color(0xFFFBBF24);
+        return Container(
+          constraints: BoxConstraints(maxWidth: transport == null ? 212 : 296),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: const Color(0xCC16181D),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: Colors.white.withOpacity(0.12),
+              width: 1,
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withOpacity(0.24),
+                blurRadius: 10,
+                offset: const Offset(0, 3),
+              ),
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _row(
+                translate("Speed"),
+                qualityMonitorModel.data.speed ?? '-',
+                tabular: true,
+              ),
+              _row(
+                translate("FPS"),
+                qualityMonitorModel.data.fps ?? '-',
+                tabular: true,
+              ),
+              // let delay be 0 if fps is 0
+              _row(
+                translate("Delay"),
+                delayText,
+                rightColor: const Color(0xFF4ADE80),
+                tabular: true,
+              ),
+              _row(
+                translate("Target Bitrate"),
+                bitrateText,
+                tabular: true,
+              ),
+              _row(
+                translate("Codec"),
+                qualityMonitorModel.data.codecFormat ?? '-',
+              ),
+              _row(
+                translate("Chroma"),
+                qualityMonitorModel.data.chroma ?? '-',
+              ),
+              if (hasRouteSection)
+                Container(
+                  height: 1,
+                  margin: const EdgeInsets.symmetric(vertical: 5),
+                  color: Colors.white.withOpacity(0.12),
+                ),
+              if (transport != null) ...[
+                _row(
+                  translate("Connection route"),
+                  '${translate(qualityMonitorModel.direct ? "Direct" : "Relay")} · $transport',
+                  rightColor: routeColor,
+                ),
+                _row(
+                  translate("Egress interface"),
+                  qualityMonitorModel.egressInterface?.isNotEmpty == true
+                      ? qualityMonitorModel.egressInterface
+                      : translate("Unknown"),
+                  maxLines: 2,
+                ),
+                if (qualityMonitorModel.relayReason?.isNotEmpty == true)
+                  _row(
+                    translate("Fallback reason"),
+                    translate(qualityMonitorModel.relayReason!),
+                    rightColor: const Color(0xFFFDE68A),
+                    maxLines: 2,
                   ),
-                )
-              : const SizedBox.shrink()));
+                if (qualityMonitorModel.firstFrameMs case final elapsed?)
+                  _row(
+                    translate("First decoded frame"),
+                    '$elapsed ms',
+                    tabular: true,
+                  ),
+              ] else if (qualityMonitorModel.webrtcTransport != null)
+                _row(
+                  translate("Connection route"),
+                  qualityMonitorModel.webrtcTransport!,
+                ),
+            ],
+          ),
+        );
+      }));
 }
 
 class BlockableOverlayState extends OverlayKeyState {

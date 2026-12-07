@@ -2528,7 +2528,8 @@ void addPeersToAbDialog(
       }
       if (controller.text != gFFI.abModel.translatedName(currentName.value)) {
         BotToast.showText(
-            text: 'illegal address book name: ${controller.text}',
+            text:
+                '${translate('Invalid address book name')}: ${controller.text}',
             contentColor: Colors.red);
         return;
       }
@@ -2543,10 +2544,18 @@ void addPeersToAbDialog(
     }
 
     cancel() {
+      if (isInProgress.value) {
+        return;
+      }
       close();
     }
 
+    final borderColor = Theme.of(context).dividerColor.withOpacity(0.5);
     return CustomAlertDialog(
+      contentBoxConstraints: BoxConstraints(
+        minWidth: isDesktop ? 320 : 260,
+        maxWidth: isDesktop ? 380 : 320,
+      ),
       title: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
@@ -2555,7 +2564,8 @@ void addPeersToAbDialog(
         ],
       ),
       content: Obx(() => Column(
-            crossAxisAlignment: CrossAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               DropdownMenu<String>(
                 initialSelection: currentName.value,
@@ -2566,29 +2576,61 @@ void addPeersToAbDialog(
                 },
                 dropdownMenuEntries: entries,
                 enabled: !isInProgress.value,
+                expandedInsets: EdgeInsets.zero,
+                menuHeight: 240,
                 requestFocusOnTap: true,
                 enableFilter: true,
-                inputDecorationTheme: InputDecorationTheme(
-                    isDense: true, border: UnderlineInputBorder()),
                 enableSearch: true,
+                menuStyle: MenuStyle(
+                  shape: MaterialStateProperty.all<OutlinedBorder>(
+                    RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                ),
+                inputDecorationTheme: InputDecorationTheme(
+                  isDense: true,
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: borderColor),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: borderColor),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide:
+                        const BorderSide(color: MyTheme.accent, width: 1.5),
+                  ),
+                ),
                 controller: controller,
               ),
               // NOT use Offstage to wrap LinearProgressIndicator
-              isInProgress.value ? const LinearProgressIndicator() : Offstage()
+              if (isInProgress.value)
+                const Padding(
+                  padding: EdgeInsets.only(top: 12),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.all(Radius.circular(2)),
+                    child: LinearProgressIndicator(minHeight: 3),
+                  ),
+                ),
             ],
           )),
       actions: [
-        dialogButton(
-          "Cancel",
-          icon: Icon(Icons.close_rounded),
-          onPressed: cancel,
-          isOutline: true,
-        ),
-        dialogButton(
-          "OK",
-          icon: Icon(Icons.done_rounded),
-          onPressed: submit,
-        ),
+        Obx(() => dialogButton(
+              "Cancel",
+              icon: const Icon(Icons.close_rounded),
+              onPressed: isInProgress.value ? null : cancel,
+              isOutline: true,
+            )),
+        Obx(() => dialogButton(
+              "OK",
+              icon: const Icon(Icons.done_rounded),
+              onPressed: isInProgress.value ? null : submit,
+            )),
       ],
       onSubmit: submit,
       onCancel: cancel,

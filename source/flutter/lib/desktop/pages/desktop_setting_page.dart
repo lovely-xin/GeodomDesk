@@ -440,38 +440,53 @@ class _GeneralState extends State<_General> {
   Widget recentSessionsSync() {
     final recent = gFFI.abModel.recentDevices;
     final value = recent.enabled.obs;
+    Future<void> toggle(bool next) async {
+      value.value = next;
+      await recent.setEnabled(next);
+      value.value = recent.enabled;
+    }
+
     return _Card(title: 'Recent sessions', children: [
-      Obx(() => GestureDetector(
-            onTap: () async {
-              final next = !value.value;
-              value.value = next;
-              await recent.setEnabled(next);
-              value.value = recent.enabled;
-            },
-            child: Row(
-              children: [
-                Checkbox(
-                  value: value.value,
-                  onChanged: (next) async {
-                    if (next == null) return;
-                    value.value = next;
-                    await recent.setEnabled(next);
-                    value.value = recent.enabled;
-                  },
-                ).marginOnly(right: 5),
-                Expanded(
-                  child: Text(translate('Sync recent devices and credentials')),
+      Obx(() => MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(6),
+                canRequestFocus: false,
+                excludeFromSemantics: true,
+                onTap: () => toggle(!value.value),
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: Row(
+                    children: [
+                      Checkbox(
+                        value: value.value,
+                        onChanged: (next) {
+                          if (next != null) {
+                            toggle(next);
+                          }
+                        },
+                      ).marginOnly(right: 5),
+                      Expanded(
+                        child: Text(
+                            translate('Sync recent devices and credentials')),
+                      ),
+                    ],
+                  ),
                 ),
-              ],
-            ).marginOnly(left: _kCheckBoxLeftMargin),
-          )),
+              ),
+            ),
+          ).marginOnly(left: _kCheckBoxLeftMargin, right: _kContentHMargin)),
       Align(
         alignment: Alignment.centerLeft,
         child: Text(
-          translate('Share recent sessions, connection preferences, and remembered credentials across signed-in devices.'),
-          style: Theme.of(context).textTheme.bodySmall,
+          translate(
+              'Share recent sessions, connection preferences, and remembered credentials across signed-in devices.'),
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(height: 1.4),
         ),
-      ).marginOnly(left: _kContentHMargin, top: 4, bottom: 4),
+      ).marginOnly(
+          left: _kContentHSubMargin, right: _kContentHMargin, top: 2, bottom: 6),
     ]);
   }
 
