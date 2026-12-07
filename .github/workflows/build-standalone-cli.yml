@@ -11,15 +11,15 @@ on:
     branches: [main]
     paths: &cli-paths
       - '.github/workflows/build-standalone-cli.yml'
-      - 'customization/client/standalone/**'
-      - 'customization/packaging/prepare_client.py'
-      - 'customization/patches/**'
-      - 'customization/client/rust/terminal_exec*'
-      - 'customization/client/rust/terminal_exec/**'
-      - 'customization/client/rust/geodomdesk_relay_probe*'
-      - 'customization/client/rust/geodomdesk_relay_probe/**'
-      - 'customization/client/rust/client/**'
-      - 'customization/config/client-channel.json'
+      - 'source/src/**'
+      - 'source/libs/**'
+      - 'source/build.rs'
+      - 'source/Cargo.*'
+      - 'source/vcpkg.json'
+      - 'source/res/vcpkg/**'
+      - 'source/AGENTS.md'
+      - 'distribution/config/client-channel.json'
+      - 'distribution/release/build_inputs.py'
       - 'docs/standalone-cli.md'
       - 'docs/standalone-cli-changelog.md'
       - 'skills/INSTALL.md'
@@ -39,30 +39,14 @@ env:
   CLI_RUST_VERSION: '1.89.0'
   VCPKG_COMMIT: 9e593bb18ea69cc5095e012465dcd675a822ed0d
   BUILD_NUMBER: ${{ inputs.build_number || github.run_number }}
+  GEODOMDESK_BUILD_NUMBER: ${{ inputs.build_number || github.run_number }}
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_RELEASE_LTO: thin
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
 
 jobs:
-  source:
-    name: Resolve reviewed upstream
-    runs-on: ubuntu-22.04
-    outputs:
-      revision: ${{ steps.revision.outputs.commit }}
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          persist-credentials: false
-      - id: revision
-        shell: bash
-        run: |
-          commit=$(python3 -c 'import json; print(json.load(open("customization/config/client-channel.json"))["upstream_commit"])')
-          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
-          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
-
   build:
     name: CLI · ${{ matrix.platform }}
-    needs: source
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
@@ -87,17 +71,10 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: client
+        working-directory: source
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          persist-credentials: false
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          repository: rustdesk/rustdesk
-          ref: ${{ needs.source.outputs.revision }}
-          submodules: recursive
-          path: client
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
@@ -112,20 +89,19 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends build-essential clang cmake curl git lld libayatana-appindicator3-dev libasound2-dev libclang-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev libpulse-dev libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libxfixes-dev libxtst-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev wayland-protocols libdbus-1-dev libpam0g-dev nasm ninja-build pkg-config unzip xz-utils libssl-dev autoconf automake libtool
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-      - name: Prepare standalone CLI sources
+      - name: Record CLI build inputs
         run: |
-          python -m pip install cmake==4.3.0 -r ../customization/requirements.txt
+          python -m pip install cmake==4.3.0
           python -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> "$GITHUB_PATH"
-          version=$(python -c 'import re; print(re.search(r"(?m)^version\s*=\s*\x22([^\x22]+)\x22", open("Cargo.toml").read()).group(1))')
-          python ../customization/packaging/prepare_client.py --source . --version "$version" --build-number "$BUILD_NUMBER" --standalone-cli
+          PYTHONPATH=../distribution python -m release.build_inputs stamp --source . --build-number "$BUILD_NUMBER"
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
-          workspaces: client
+          workspaces: source
           prefix-key: geodomdesk-standalone-cli-thin
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/vcpkg-binary-cache
-          key: geodomdesk-vcpkg-${{ matrix.native_cache }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('client/vcpkg.json', 'client/res/vcpkg/**') }}
+          key: geodomdesk-vcpkg-${{ matrix.native_cache }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('source/vcpkg.json', 'source/res/vcpkg/**') }}
       - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
         with:
           vcpkgDirectory: ${{ matrix.vcpkg }}

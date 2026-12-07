@@ -1,0 +1,521 @@
+import 'dart:convert';
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:get/get.dart';
+
+const double _kColumn1Width = 30;
+const double _kColumn4Width = 100;
+const double _kRowHeight = 60;
+const double _kTextLeftMargin = 20;
+
+class _PortForward {
+  int localPort;
+  String remoteHost;
+  int remotePort;
+
+  _PortForward.fromJson(List<dynamic> json)
+      : localPort = json[0] as int,
+        remoteHost = json[1] as String,
+        remotePort = json[2] as int;
+}
+
+class PortForwardPage extends StatefulWidget {
+  PortForwardPage({
+    Key? key,
+    required this.id,
+    required this.password,
+    this.loginMethod = '',
+    required this.tabController,
+    required this.isRDP,
+    required this.isSharedPassword,
+    this.forceRelay,
+    this.connToken,
+  }) : super(key: key);
+  final String id;
+  final String? password;
+  final String loginMethod;
+  final DesktopTabController tabController;
+  final bool isRDP;
+  final bool? forceRelay;
+  final bool? isSharedPassword;
+  final String? connToken;
+  final SimpleWrapper<State<PortForwardPage>?> _lastState = SimpleWrapper(null);
+
+  FFI get ffi => (_lastState.value! as _PortForwardPageState)._ffi;
+
+  @override
+  State<PortForwardPage> createState() {
+    final state = _PortForwardPageState();
+    _lastState.value = state;
+    return state;
+  }
+}
+
+class _PortForwardPageState extends State<PortForwardPage>
+    with AutomaticKeepAliveClientMixin {
+  final TextEditingController localPortController = TextEditingController();
+  final TextEditingController remoteHostController = TextEditingController();
+  final TextEditingController remotePortController = TextEditingController();
+  RxList<_PortForward> pfs = RxList.empty(growable: true);
+  late FFI _ffi;
+  final ScrollController _scrollController = ScrollController();
+  final RxList<Map<String, dynamic>> cliTunnels = <Map<String, dynamic>>[].obs;
+  Timer? _cliTimer;
+  bool _refreshingCli = false;
+  bool _refreshPending = false;
+  String _lastCliJson = '[]';
+  final RxnString _cliError = RxnString();
+  final RxSet<String> _closingIds = <String>{}.obs;
+
+  bool get _hasLiveCliTunnels =>
+      cliTunnels.any((t) => t['state'] == 'listening' || t['state'] == 'active');
+
+  void _scheduleCliRefresh() {
+    _cliTimer?.cancel();
+    if (!mounted || widget.isRDP) return;
+    _cliTimer = Timer(
+      Duration(seconds: _hasLiveCliTunnels ? 2 : 5),
+      refreshCliTunnels,
+    );
+  }
+
+
+  @override
+  void initState() {
+    super.initState();
+    _ffi = FFI(null);
+    _ffi.start(widget.id,
+        isPortForward: true,
+        password: widget.password,
+        loginMethod: widget.loginMethod,
+        isSharedPassword: widget.isSharedPassword,
+        forceRelay: widget.forceRelay,
+        connToken: widget.connToken,
+        isRdp: widget.isRDP);
+    if (!widget.isRDP) {
+      refreshCliTunnels();
+    }
+    Get.put<FFI>(_ffi, tag: 'pf_${widget.id}');
+    debugPrint("Port forward page init success with id ${widget.id}");
+    // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      widget.tabController.onSelected?.call(widget.id);
+    });
+  }
+
+  @override
+  void dispose() {
+    _cliTimer?.cancel();
+    _scrollController.dispose();
+    _ffi.close();
+    _ffi.dialogManager.dismissAll();
+    Get.delete<FFI>(tag: 'pf_${widget.id}');
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return Scaffold(
+      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+      body: FutureBuilder(future: () async {
+        if (!widget.isRDP) {
+          refreshTunnelConfig();
+        }
+      }(), builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.done) {
+          return Container(
+            decoration: BoxDecoration(
+                border: Border.all(
+                    width: 20,
+                    color: Theme.of(context).scaffoldBackgroundColor)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                buildPrompt(context),
+                Flexible(
+                  child: Container(
+                    decoration: BoxDecoration(
+                        color: Theme.of(context).colorScheme.background,
+                        border: Border.all(width: 1, color: MyTheme.border)),
+                    child:
+                        widget.isRDP ? buildRdp(context) : buildTunnel(context),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+        return const Offstage();
+      }),
+    );
+  }
+
+  buildPrompt(BuildContext context) {
+    return Obx(() => Offstage(
+          offstage: pfs.isEmpty && !_hasLiveCliTunnels && !widget.isRDP,
+          child: Container(
+              height: cliTunnels.isEmpty && _cliError.value == null ? 45 : null,
+              constraints: const BoxConstraints(minHeight: 45),
+              color: const Color(0xFF007F00),
+              child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      translate('Listening ...'),
+                      style: const TextStyle(fontSize: 16, color: Colors.white),
+                    ),
+                    Text(
+                      translate(pfs.isEmpty && _hasLiveCliTunnels ? 'CLI tunnel lifetime' : 'not_close_tcp_tip'),
+                      style: const TextStyle(
+                          fontSize: 10, color: Color(0xFFDDDDDD), height: 1.2),
+                    )
+                  ])).marginOnly(bottom: 8),
+        ));
+  }
+
+  buildTunnel(BuildContext context) {
+    text(String label) => Expanded(
+        child: Text(translate(label)).marginOnly(left: _kTextLeftMargin));
+
+    return Theme(
+      data: Theme.of(context).copyWith(
+        colorScheme: Theme.of(context).colorScheme,
+      ),
+      child: Obx(() => ListView.builder(
+          controller: _scrollController,
+          itemCount: pfs.length + cliTunnels.length + 2 + (_cliError.value == null ? 0 : 1),
+          itemBuilder: ((context, index) {
+            if (_cliError.value != null && index == pfs.length + cliTunnels.length + 2) {
+              return ListTile(title: Text(translate('CLI tunnel status unavailable')),
+                subtitle: Text(_cliError.value!, maxLines: 2, overflow: TextOverflow.ellipsis),
+                trailing: IconButton(tooltip: translate('Refresh tunnel status'), icon: const Icon(Icons.refresh), onPressed: () => refreshCliTunnels(force: true)));
+            }
+            if (index == 0) {
+              return Container(
+                constraints: const BoxConstraints(minHeight: 25),
+                color: Theme.of(context).scaffoldBackgroundColor,
+                child: Row(children: [
+                  text('Local Port'),
+                  const SizedBox(width: _kColumn1Width),
+                  text('Remote Host'),
+                  text('Remote Port'),
+                  SizedBox(
+                      width: _kColumn4Width, child: Text(translate('Action')))
+                ]),
+              );
+            } else if (index == 1) {
+              return buildTunnelAddRow(context);
+            } else {
+              if (index - 2 < pfs.length) {
+                return buildTunnelDataRow(context, pfs[index - 2], index - 2);
+              }
+              return buildCliTunnelRow(context, cliTunnels[index - 2 - pfs.length]);
+            }
+          }))),
+    );
+  }
+
+  buildTunnelAddRow(BuildContext context) {
+    var portInputFormatter = [
+      FilteringTextInputFormatter.allow(RegExp(
+          r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$'))
+    ];
+
+    return Container(
+      height: _kRowHeight,
+      decoration:
+          BoxDecoration(color: Theme.of(context).colorScheme.background),
+      child: Row(children: [
+        buildTunnelInputCell(context,
+            controller: localPortController,
+            inputFormatters: portInputFormatter),
+        const SizedBox(
+            width: _kColumn1Width, child: Icon(Icons.arrow_forward_sharp)),
+        buildTunnelInputCell(context,
+            controller: remoteHostController, hint: 'localhost'),
+        buildTunnelInputCell(context,
+            controller: remotePortController,
+            inputFormatters: portInputFormatter),
+        ElevatedButton(
+          onPressed: () async {
+            int? localPort = int.tryParse(localPortController.text);
+            int? remotePort = int.tryParse(remotePortController.text);
+            if (localPort != null &&
+                remotePort != null &&
+                (remoteHostController.text.isEmpty ||
+                    remoteHostController.text.trim().isNotEmpty)) {
+              await bind.sessionAddPortForward(
+                  sessionId: _ffi.sessionId,
+                  localPort: localPort,
+                  remoteHost: remoteHostController.text.trim().isEmpty
+                      ? 'localhost'
+                      : remoteHostController.text.trim(),
+                  remotePort: remotePort);
+              localPortController.clear();
+              remoteHostController.clear();
+              remotePortController.clear();
+              refreshTunnelConfig();
+            }
+          },
+          child: Text(
+            translate('Add'),
+          ),
+        ).marginSymmetric(horizontal: 10),
+      ]),
+    );
+  }
+
+  buildTunnelInputCell(BuildContext context,
+      {required TextEditingController controller,
+      List<TextInputFormatter>? inputFormatters,
+      String? hint}) {
+    return Expanded(
+      child: Padding(
+          padding: const EdgeInsets.all(10.0),
+          child: TextField(
+              controller: controller,
+              inputFormatters: inputFormatters,
+              decoration: InputDecoration(
+                hintText: hint,
+              )).workaroundFreezeLinuxMint()),
+    );
+  }
+
+  Widget buildTunnelDataRow(BuildContext context, _PortForward pf, int index) {
+    text(String label) => Expanded(
+        child: Text(label, style: const TextStyle(fontSize: 20))
+            .marginOnly(left: _kTextLeftMargin));
+
+    return Container(
+      height: _kRowHeight,
+      decoration: BoxDecoration(
+          color: index % 2 == 0
+              ? MyTheme.currentThemeMode() == ThemeMode.dark
+                  ? const Color(0xFF202020)
+                  : const Color(0xFFF4F5F6)
+              : Theme.of(context).colorScheme.background),
+      child: Row(children: [
+        text(pf.localPort.toString()),
+        const SizedBox(width: _kColumn1Width),
+        text(pf.remoteHost),
+        text(pf.remotePort.toString()),
+        SizedBox(
+          width: _kColumn4Width,
+          child: IconButton(
+            icon: const Icon(Icons.close),
+            onPressed: () async {
+              await bind.sessionRemovePortForward(
+                  sessionId: _ffi.sessionId, localPort: pf.localPort);
+              refreshTunnelConfig();
+            },
+          ),
+        ),
+      ]),
+    );
+  }
+
+  Future<void> refreshCliTunnels({bool force = false}) async {
+    if (!mounted) return;
+    if (_refreshingCli) {
+      _refreshPending = true;
+      return;
+    }
+    _refreshingCli = true;
+    try {
+      final raw = await bind.mainListCliTunnels(id: widget.id);
+      if (!mounted) return;
+      if (!force && raw == _lastCliJson && _cliError.value == null && raw.startsWith('[')) {
+        return;
+      }
+      final value = jsonDecode(raw);
+      if (value is! List) throw Exception(value['error'] ?? 'Cannot list CLI tunnels');
+      _lastCliJson = raw;
+      cliTunnels.assignAll(value.cast<Map<String, dynamic>>());
+      _cliError.value = null;
+    } catch (error) {
+      // Keep the last observed rows; a failed refresh does not prove that a mapping closed.
+      if (mounted && _cliError.value != error.toString()) {
+        _cliError.value = error.toString();
+        debugPrint('CLI tunnel refresh: $error');
+      }
+    } finally {
+      _refreshingCli = false;
+      if (_refreshPending && mounted) {
+        _refreshPending = false;
+        _cliTimer?.cancel();
+        _cliTimer = Timer(Duration.zero, refreshCliTunnels);
+      } else {
+        _scheduleCliRefresh();
+      }
+    }
+  }
+
+  Widget buildCliTunnelRow(BuildContext context, Map<String, dynamic> tunnel) {
+    Widget cell(String value) => Expanded(
+        child: Tooltip(message: value, child: Text(value, style: const TextStyle(fontSize: 20), maxLines: 1, overflow: TextOverflow.ellipsis)).marginOnly(left: _kTextLeftMargin));
+    final id = tunnel['tunnel_id'] as String;
+    final localPort = tunnel['local_port'] is int
+        ? tunnel['local_port'] as int
+        : int.tryParse('${tunnel['local_port']}') ?? 0;
+    final endpointLabel = localPort > 0 ? '$localPort' : 'SSH';
+    final state = tunnel['state'] == 'active' ? translate('Active') : tunnel['state'] == 'listening' ? translate('Listening ...') : translate('Status unavailable');
+    final transportRaw = (tunnel['transport'] ?? '').toString();
+    final transport = transportRaw.isNotEmpty
+        ? transportRaw
+        : translate(tunnel['direct'] == true ? 'Direct' : 'Relay');
+    final routeTag = tunnel['multiplexed'] == true ? '$transport · mux' : transport;
+    final activeCount = tunnel['active_connections'];
+    final connSuffix = activeCount is int && activeCount > 0 ? ' · $activeCount' : '';
+    final purpose = (tunnel['purpose'] ?? '').toString().trim();
+    final lastError = (tunnel['last_error'] ?? '').toString().trim();
+    final tooltipParts = <String>[
+      '${translate('CLI tunnel')} · $id · PID ${tunnel['owner_pid']}',
+      routeTag,
+      if (purpose.isNotEmpty) purpose,
+      if (lastError.isNotEmpty) lastError,
+    ];
+    final subtitle = lastError.isNotEmpty
+        ? '${translate('CLI tunnel')} · $state · $routeTag$connSuffix · $lastError'
+        : purpose.isNotEmpty
+            ? '${translate('CLI tunnel')} · $state · $routeTag$connSuffix · $purpose'
+            : '${translate('CLI tunnel')} · $state · $routeTag$connSuffix';
+    final subtitleStyle = lastError.isNotEmpty
+        ? Theme.of(context)
+            .textTheme
+            .bodySmall
+            ?.copyWith(color: Theme.of(context).colorScheme.error)
+        : Theme.of(context).textTheme.bodySmall;
+    return Container(
+      constraints: const BoxConstraints(minHeight: _kRowHeight),
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(children: [
+        Expanded(child: Tooltip(
+          message: tooltipParts.join(' · '),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(mainAxisSize: MainAxisSize.min, children: [
+              Flexible(child: Text(endpointLabel, style: const TextStyle(fontSize: 20), maxLines: 1, overflow: TextOverflow.ellipsis)),
+              if (localPort > 0)
+                IconButton(
+                  tooltip: translate('Copy local address'),
+                  icon: Icon(Icons.content_copy, size: 15, color: Theme.of(context).textTheme.bodySmall?.color),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () {
+                    Clipboard.setData(ClipboardData(text: '127.0.0.1:$localPort'));
+                    showToast(translate('Copied'));
+                  },
+                ),
+            ]),
+            Text(subtitle, style: subtitleStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
+          ]).marginOnly(left: _kTextLeftMargin),
+        )),
+        const SizedBox(width: _kColumn1Width, child: Icon(Icons.arrow_forward_sharp)),
+        cell('${tunnel['remote_host']}'),
+        cell('${tunnel['remote_port']}'),
+        SizedBox(width: _kColumn4Width, child: Obx(() {
+          final closing = _closingIds.contains(id);
+          return IconButton(
+            tooltip: translate('Close CLI tunnel'),
+            icon: const Icon(Icons.close),
+            onPressed: closing ? null : () async {
+              _closingIds.add(id);
+              try {
+                final value = jsonDecode(await bind.mainCloseCliTunnel(id: widget.id, tunnelId: id));
+                if (value['error'] != null) throw Exception(value['error']);
+                cliTunnels.removeWhere((item) => item['tunnel_id'] == id);
+                _lastCliJson = '';
+                await refreshCliTunnels(force: true);
+              } catch (error) {
+                if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error.toString())));
+              } finally {
+                if (mounted) _closingIds.remove(id);
+              }
+            },
+          );
+        })),
+      ]),
+    );
+  }
+
+  void refreshTunnelConfig() async {
+    String peer = bind.mainGetPeerSync(id: widget.id);
+    Map<String, dynamic> config = jsonDecode(peer);
+    List<dynamic> infos = config['port_forwards'] as List;
+    List<_PortForward> result = List.empty(growable: true);
+    for (var e in infos) {
+      result.add(_PortForward.fromJson(e));
+    }
+    pfs.value = result;
+  }
+
+  buildRdp(BuildContext context) {
+    text1(String label) => Expanded(
+        child: Text(translate(label)).marginOnly(left: _kTextLeftMargin));
+    text2(String label) => Expanded(
+            child: Text(
+          label,
+          style: const TextStyle(fontSize: 20),
+        ).marginOnly(left: _kTextLeftMargin));
+    return Theme(
+      data: Theme.of(context)
+          .copyWith(colorScheme: Theme.of(context).colorScheme),
+      child: ListView.builder(
+          controller: ScrollController(),
+          itemCount: 2,
+          itemBuilder: ((context, index) {
+            if (index == 0) {
+              return Container(
+                height: 25,
+                color: Theme.of(context).scaffoldBackgroundColor,
+                child: Row(children: [
+                  text1('Local Port'),
+                  const SizedBox(width: _kColumn1Width),
+                  text1('Remote Host'),
+                  text1('Remote Port'),
+                ]),
+              );
+            } else {
+              return Container(
+                height: _kRowHeight,
+                decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.background),
+                child: Row(children: [
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: SizedBox(
+                        width: 120,
+                        child: ElevatedButton(
+                          onPressed: () =>
+                              bind.sessionNewRdp(sessionId: _ffi.sessionId),
+                          child: Text(
+                            translate('New RDP'),
+                          ),
+                        ).marginSymmetric(vertical: 10),
+                      ).marginOnly(left: 20),
+                    ),
+                  ),
+                  const SizedBox(
+                      width: _kColumn1Width,
+                      child: Icon(Icons.arrow_forward_sharp)),
+                  text2('localhost'),
+                  text2('RDP'),
+                ]),
+              );
+            }
+          })),
+    );
+  }
+
+  @override
+  bool get wantKeepAlive => true;
+}
