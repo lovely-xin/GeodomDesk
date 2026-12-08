@@ -1,5 +1,6 @@
 use crate::{
     common::release_id_from_update_url,
+    geodomdesk_update::{UPDATE_METADATA_SIDECAR_MAX_BYTES, UPDATE_SIDECAR_HTTP_REQUEST_TIMEOUT},
     hbbs_http::create_http_client_with_url_strict,
     update_metadata::{UpdateArtifactQuery, UpdateMetadataRequirements, VerifiedUpdateArtifact},
 };
@@ -8,11 +9,7 @@ use std::{
     io::Read,
     path::{Component, Path, PathBuf},
     sync::Mutex,
-    time::Duration,
 };
-
-const UPDATE_SIDECAR_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const UPDATE_METADATA_SIDECAR_MAX_BYTES: u64 = 1024 * 1024;
 
 lazy_static::lazy_static! {
     static ref VERIFIED_UPDATE_ARTIFACT: Mutex<Option<VerifiedUpdateArtifact>> = Mutex::new(None);
@@ -123,33 +120,6 @@ pub(super) fn verified_update_artifact_from_release_page_url(
         artifact: *query,
     };
     crate::update_metadata::verify_update_metadata(&metadata_bytes, &signature_bytes, requirements)
-}
-
-pub(crate) async fn verified_release_notes(release_id: &str) -> ResultType<(String, String)> {
-    let version = crate::geodomdesk_update::display_version(release_id)?;
-    let base = crate::geodomdesk_update::BASE_URL;
-    let metadata_url = format!("{base}/releases/{release_id}/geodomdesk-update.json");
-    let signature_url = format!("{metadata_url}.sig");
-    let client = crate::hbbs_http::create_http_client_async_with_url_strict(&metadata_url).await?;
-    let (metadata, signature) = hbb_common::tokio::try_join!(
-        fetch_sidecar_async(&client, &metadata_url),
-        fetch_sidecar_async(&client, &signature_url),
-    )?;
-    crate::update_metadata::verify_release_notes(&metadata, &signature, &version, release_id)
-}
-
-async fn fetch_sidecar_async(client: &reqwest::Client, url: &str) -> ResultType<Vec<u8>> {
-    let mut response = client.get(url).timeout(UPDATE_SIDECAR_HTTP_REQUEST_TIMEOUT)
-        .send().await?.error_for_status()?;
-    let mut bytes = Vec::new();
-    let limit = UPDATE_METADATA_SIDECAR_MAX_BYTES as usize;
-    while let Some(chunk) = response.chunk().await? {
-        if chunk.len() > limit.saturating_sub(bytes.len()) {
-            bail!("Update metadata sidecar exceeds size limit");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 fn fetch_update_sidecar_bytes(url: &str) -> ResultType<Vec<u8>> {

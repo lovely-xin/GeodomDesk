@@ -1127,7 +1127,8 @@ async fn process_software_update_check_response_inner(
     }
 
     if crate::geodomdesk_update::is_newer_release(&release_id, crate::VERSION, crate::geodomdesk_update::BUILD_NUMBER)? {
-        let (changelog, published_at) = crate::updater::verified_release_notes(&release_id).await?;
+        let (changelog, published_at) =
+            crate::geodomdesk_update::verified_release_notes(&release_id).await?;
         let info = crate::geodomdesk_update::verified_update_info(
             &response_url, &release_id, &changelog, &published_at,
         );

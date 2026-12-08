@@ -1,5 +1,6 @@
 //! The GeodomDesk update channel is separate from the public RustDesk channel.
 use hbb_common::{bail, ResultType};
+use std::time::Duration;
 
 pub(crate) const BASE_URL: &str = "https://www.qcjcpt.com/downloads/geodomdesk";
 pub(crate) const LATEST_URL: &str = "https://www.qcjcpt.com/downloads/geodomdesk/latest.json";
@@ -18,6 +19,10 @@ pub(crate) const BUILD_NUMBER: u64 =
 pub(crate) const MAX_POINTER_BYTES: usize = 65_536;
 pub(crate) const MAX_CHANGELOG_BYTES: usize = 8_192;
 pub(crate) const MAX_CHANGELOG_LINES: usize = 120;
+
+pub(crate) const UPDATE_SIDECAR_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const UPDATE_METADATA_SIDECAR_MAX_BYTES: u64 = 1024 * 1024;
+
 
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, serde_derive::Serialize, serde_derive::Deserialize,
@@ -183,6 +188,37 @@ pub(crate) fn artifact_file(raw: &str) -> Option<&str> {
         return None;
     }
     Some(name)
+}
+
+pub(crate) async fn verified_release_notes(release_id: &str) -> ResultType<(String, String)> {
+    let version = display_version(release_id)?;
+    let metadata_url = format!("{BASE_URL}/releases/{release_id}/geodomdesk-update.json");
+    let signature_url = format!("{metadata_url}.sig");
+    let client = crate::hbbs_http::create_http_client_async_with_url_strict(&metadata_url)
+        .await?;
+    let (metadata, signature) = hbb_common::tokio::try_join!(
+        fetch_sidecar_async(&client, &metadata_url),
+        fetch_sidecar_async(&client, &signature_url),
+    )?;
+    crate::update_metadata::verify_release_notes(&metadata, &signature, &version, release_id)
+}
+
+async fn fetch_sidecar_async(client: &reqwest::Client, url: &str) -> ResultType<Vec<u8>> {
+    let mut response = client
+        .get(url)
+        .timeout(UPDATE_SIDECAR_HTTP_REQUEST_TIMEOUT)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut bytes = Vec::new();
+    let limit = UPDATE_METADATA_SIDECAR_MAX_BYTES as usize;
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            bail!("Update metadata sidecar exceeds size limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
