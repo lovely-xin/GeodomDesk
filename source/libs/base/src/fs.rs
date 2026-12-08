@@ -20,7 +20,7 @@ use crate::message_proto::*;
 use hbb_common::{
     anyhow::anyhow,
     bail,
-    compress::{compress, decompress},
+    compress::{compress, decompress_checked},
     config::Config,
     get_version_number, ResultType, Stream,
 };
@@ -602,6 +602,22 @@ fn validate_no_symlink_components(base: &PathBuf, name: &str) -> ResultType<()> 
     Ok(())
 }
 
+async fn remove_previous_transfer_file(path: &Path) -> ResultType<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            #[cfg(windows)]
+            if metadata.file_attributes() & 0x400 != 0 {
+                bail!("Transfer staging path is a reparse point: {}", path.display());
+            }
+            tokio::fs::remove_file(path).await?;
+            Ok(())
+        }
+        Ok(_) => bail!("Transfer staging path is not a regular file: {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Validate an untrusted relative file name and existing path components before joining it.
 pub fn join_validated_path(base: &PathBuf, name: &str) -> ResultType<PathBuf> {
     validate_file_name_no_traversal(name)?;
@@ -868,32 +884,30 @@ impl TransferJob {
                     }
                     self.file_num = block.file_num;
                     let entry = &self.files[file_num];
-                    let (path, digest_path) = if self.r#type == JobType::Printer {
-                        (p.to_string_lossy().to_string(), None)
+                    let file = if self.r#type == JobType::Printer {
+                        remove_previous_transfer_file(p).await?;
+                        OpenOptions::new().write(true).create_new(true).open(p).await?
                     } else {
                         let path = join_validated_path(p, &entry.name)?;
-                        // NOTE: We intentionally keep path-based validation + regular file open here.
-                        // This still has a known TOCTOU window for symlink races, but avoids a large
-                        // cross-platform rewrite for now.
-                        // Revisit with descriptor/handle-based no-follow open in future hardening.
-                        if let Some(pp) = path.parent() {
-                            std::fs::create_dir_all(pp).ok();
+                        if let Some(parent) = path.parent() {
+                            tokio::fs::create_dir_all(parent).await?;
                         }
-                        let file_path = get_string(&path);
-                        (
-                            format!("{}.download", &file_path),
-                            Some(format!("{}.digest", &file_path)),
-                        )
+                        let mut download_path = path.as_os_str().to_os_string();
+                        download_path.push(".download");
+                        let mut digest_path = path.as_os_str().to_os_string();
+                        digest_path.push(".digest");
+                        let download_path = Path::new(&download_path);
+                        let digest_path = Path::new(&digest_path);
+                        remove_previous_transfer_file(digest_path).await?;
+                        remove_previous_transfer_file(download_path).await?;
+                        let file = OpenOptions::new().write(true).create_new(true)
+                            .open(download_path).await?;
+                        let mut digest = OpenOptions::new().write(true).create_new(true)
+                            .open(digest_path).await?;
+                        digest.write_all(&serde_json::to_vec(&self.digest)?).await?;
+                        file
                     };
-                    if let Some(dp) = digest_path.as_ref() {
-                        if Path::new(dp).exists() {
-                            std::fs::remove_file(dp)?;
-                        }
-                    }
-                    self.data_stream = Some(DataStream::FileStream(File::create(&path).await?));
-                    if let Some(dp) = digest_path.as_ref() {
-                        std::fs::write(dp, json!(self.digest).to_string()).ok();
-                    }
+                    self.data_stream = Some(DataStream::FileStream(file));
                 }
             }
             DataSource::MemoryCursor(c) => {
@@ -903,7 +917,7 @@ impl TransferJob {
             }
         }
         if block.compressed {
-            let tmp = decompress(&block.data);
+            let tmp = decompress_checked(&block.data)?;
             self.data_stream
                 .as_mut()
                 .ok_or(anyhow!("data stream is None"))?

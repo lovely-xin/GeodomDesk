@@ -35,7 +35,11 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn decompress(data: &[u8]) -> Vec<u8> {
-    decompress_with_limit(data, MAX_DECOMPRESSED_SIZE).unwrap_or_default()
+    decompress_checked(data).unwrap_or_default()
+}
+
+pub fn decompress_checked(data: &[u8]) -> io::Result<Vec<u8>> {
+    decompress_with_limit(data, MAX_DECOMPRESSED_SIZE)
 }
 
 fn decompress_with_limit(data: &[u8], limit: usize) -> io::Result<Vec<u8>> {

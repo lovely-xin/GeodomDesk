@@ -14,6 +14,7 @@ pub(super) enum RelayReason {
     NoDirectCandidate,
     DirectTransportFailed,
     DirectWindowElapsed,
+    DirectSignalTimedOut,
     HandshakeFailed,
     IceRelay,
 }
@@ -40,6 +41,7 @@ impl RelayReason {
             Self::NoDirectCandidate => "No usable direct endpoint",
             Self::DirectTransportFailed => "Direct connection failed",
             Self::DirectWindowElapsed => "Direct connection exceeded its wait time",
+            Self::DirectSignalTimedOut => "Direct signaling did not receive a response",
             Self::HandshakeFailed => "Direct handshake failed",
             Self::IceRelay => "ICE selected a relayed route",
         }
@@ -78,6 +80,7 @@ impl ConnectionDiagnostics {
             transport: match (stream, stream_type) {
                 (Stream::WebRTC(_), _) => stream_type,
                 (Stream::WebSocket(_), _) => "WebSocket",
+                (_, "LAN") => "LAN/TCP",
                 (_, "UDP") => "UDP/KCP",
                 (_, "IPv6") => "UDP/KCP (IPv6)",
                 _ => "TCP",
@@ -89,7 +92,7 @@ impl ConnectionDiagnostics {
     }
 }
 
-fn socket_interface(
+pub(crate) fn socket_interface(
     addr: SocketAddr,
     interfaces: impl IntoIterator<Item = if_addrs::Interface>,
 ) -> Option<String> {

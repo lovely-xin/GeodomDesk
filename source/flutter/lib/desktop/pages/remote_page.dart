@@ -1046,6 +1046,14 @@ class _ViewStyleUpdaterState extends State<_ViewStyleUpdater> {
   bool _callbackScheduled = false;
 
   @override
+  void didUpdateWidget(covariant _ViewStyleUpdater oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.canvasModel != widget.canvasModel) {
+      _lastSize = null;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     return LayoutBuilder(
@@ -1068,9 +1076,11 @@ class _ViewStyleUpdaterState extends State<_ViewStyleUpdater> {
             SchedulerBinding.instance.addPostFrameCallback((_) {
               _callbackScheduled = false;
               final currentSize = _lastSize;
-              if (mounted && currentSize != null) {
-                widget.canvasModel.updateViewStyle();
+              final currentDpr = _lastDevicePixelRatio;
+              if (mounted && currentSize != null && currentDpr != null) {
+                widget.canvasModel.setDesktopViewport(currentSize, currentDpr);
                 widget.inputModel.updateImageWidgetSize(currentSize);
+                widget.canvasModel.updateViewStyle();
               }
             });
           }
@@ -1121,18 +1131,17 @@ class _ImagePaintState extends State<ImagePaint> {
     final m = Provider.of<ImageModel>(context);
     var c = Provider.of<CanvasModel>(context);
     final s = c.scale;
-    // Read the live DPR while the canvas's post-frame update is pending.
-    final dpr = MediaQuery.devicePixelRatioOf(context);
-
-    bool isViewOriginal() => c.viewStyle.style == kRemoteViewStyleOriginal;
+    final dpr = c.devicePixelRatio;
+    final cursorDpr = MediaQuery.devicePixelRatioOf(context);
+    final isViewOriginal = c.viewStyle.style == kRemoteViewStyleOriginal;
 
     mouseRegion({child}) => Obx(() {
           double getCursorScale() {
             var c = Provider.of<CanvasModel>(context);
             if (isDesktop) {
-              return _getDesktopCursorScale(c, dpr);
+              return _getDesktopCursorScale(c, cursorDpr);
             } else {
-              return zoomCursor.value || isViewOriginal() ? s : 1.0;
+              return zoomCursor.value || isViewOriginal ? s : 1.0;
             }
           }
 
@@ -1169,8 +1178,9 @@ class _ImagePaintState extends State<ImagePaint> {
       final paintWidget =
           m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
               ? _BuildPaintTextureRender(
-                  c, s, Offset.zero, paintSize, isViewOriginal())
-              : _buildScrollbarNonTextureRender(m, paintSize, s);
+                  c, s, Offset.zero, paintSize, isViewOriginal)
+              : _buildScrollbarNonTextureRender(
+                  m, paintSize, s, isViewOriginal ? dpr : null);
       return NotificationListener<ScrollNotification>(
           onNotification: (notification) {
             c.updateScrollPercent();
@@ -1194,12 +1204,13 @@ class _ImagePaintState extends State<ImagePaint> {
                     c,
                     s,
                     Offset(
-                      isLinux ? c.x.toInt().toDouble() : c.x,
-                      isLinux ? c.y.toInt().toDouble() : c.y,
+                      isLinux && !isViewOriginal ? c.x.toInt().toDouble() : c.x,
+                      isLinux && !isViewOriginal ? c.y.toInt().toDouble() : c.y,
                     ),
                     c.size,
-                    isViewOriginal())
-                : _buildScrollAutoNonTextureRender(m, c, s);
+                    isViewOriginal)
+                : _buildScrollAutoNonTextureRender(
+                    m, c, s, isViewOriginal ? dpr : null);
         return mouseRegion(child: _buildListener(paintWidget));
       } else {
         return Container();
@@ -1260,7 +1271,7 @@ class _ImagePaintState extends State<ImagePaint> {
   }
 
   Widget _buildScrollbarNonTextureRender(
-      ImageModel m, Size imageSize, double s) {
+      ImageModel m, Size imageSize, double s, double? devicePixelRatio) {
     double sizeScale = s;
     if (widget.ffi.ffiModel.isPeerLinux) {
       final displays = widget.ffi.ffiModel.pi.getCurDisplays();
@@ -1270,12 +1281,17 @@ class _ImagePaintState extends State<ImagePaint> {
     }
     return CustomPaint(
       size: imageSize,
-      painter: ImagePainter(image: m.image, x: 0, y: 0, scale: sizeScale),
+      painter: ImagePainter(
+          image: m.image,
+          x: 0,
+          y: 0,
+          scale: sizeScale,
+          devicePixelRatio: devicePixelRatio),
     );
   }
 
   Widget _buildScrollAutoNonTextureRender(
-      ImageModel m, CanvasModel c, double s) {
+      ImageModel m, CanvasModel c, double s, double? devicePixelRatio) {
     double sizeScale = s;
     if (widget.ffi.ffiModel.isPeerLinux) {
       final displays = widget.ffi.ffiModel.pi.getCurDisplays();
@@ -1289,7 +1305,8 @@ class _ImagePaintState extends State<ImagePaint> {
           image: m.image,
           x: c.x / sizeScale,
           y: c.y / sizeScale,
-          scale: sizeScale),
+          scale: sizeScale,
+          devicePixelRatio: devicePixelRatio),
     );
   }
 
@@ -1310,6 +1327,8 @@ class _ImagePaintState extends State<ImagePaint> {
       if (true) {
         // both "textureId.value != -1" and "true" seems ok
         final sizeScale = isPeerLinux ? s / displays[i].scale : s;
+        final pixelPerfect =
+            isViewOriginal && (sizeScale * c.devicePixelRatio - 1.0).abs() < 0.001;
         children.add(Positioned(
           left: (displays[i].x - rect.left) * s + offset.dx,
           top: (displays[i].y - rect.top) * s + offset.dy,
@@ -1319,7 +1338,7 @@ class _ImagePaintState extends State<ImagePaint> {
             Obx(() => Texture(
                   textureId: textureId.value,
                   filterQuality:
-                      isViewOriginal ? FilterQuality.none : FilterQuality.low,
+                      pixelPerfect ? FilterQuality.none : FilterQuality.low,
                 )),
             displays[i],
           ),

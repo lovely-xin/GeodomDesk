@@ -98,24 +98,14 @@ pub(crate) fn sanitize_published_at(raw: &str) -> String {
         .collect()
 }
 
-pub(crate) fn parse_pointer_info(
-    bytes: &[u8],
+pub(crate) fn verified_update_info(
     response_url: &str,
     release_id: &str,
+    changelog: &str,
+    published_at: &str,
 ) -> SoftwareUpdateInfo {
-    let pointer = serde_json::from_slice::<serde_json::Value>(bytes).ok();
-    let changelog = pointer
-        .as_ref()
-        .and_then(|value| value.get("changelog"))
-        .and_then(|value| value.as_str())
-        .map(sanitize_changelog)
-        .unwrap_or_default();
-    let published_at = pointer
-        .as_ref()
-        .and_then(|value| value.get("published_at"))
-        .and_then(|value| value.as_str())
-        .map(sanitize_published_at)
-        .unwrap_or_default();
+    let changelog = sanitize_changelog(changelog);
+    let published_at = sanitize_published_at(published_at);
     let version = display_version(release_id).unwrap_or_else(|_| release_id.to_owned());
     SoftwareUpdateInfo {
         url: response_url.to_owned(),
@@ -261,30 +251,25 @@ mod tests {
     }
 
     #[test]
-    fn parses_pointer_info_with_and_without_changelog() {
-        let with_changelog = serde_json::json!({
-            "url": format!("{BASE_URL}/releases/1.5.3-r12/"),
-            "changelog": "- 修复连接问题\r\n- 提升传输速度",
-            "published_at": "2026-11-26T08:00:00Z",
-        });
-        let info = parse_pointer_info(
-            with_changelog.to_string().as_bytes(),
+    fn displays_verified_metadata_and_supports_legacy_release_notes() {
+        let info = verified_update_info(
             &format!("{BASE_URL}/releases/1.5.3-r12/"),
             "1.5.3-r12",
+            "- 修复连接问题\r\n- 提升传输速度",
+            "2026-11-26T08:00:00Z",
         );
         assert_eq!(info.version, "1.5.3");
         assert_eq!(info.release_id, "1.5.3-r12");
         assert_eq!(info.changelog, "- 修复连接问题\n- 提升传输速度");
         assert_eq!(info.published_at, "2026-11-26T08:00:00Z");
 
-        let legacy = br#"{"url":"https://www.qcjcpt.com/downloads/geodomdesk/releases/1.5.2/"}"#;
-        let legacy_info = parse_pointer_info(
-            legacy,
+        let legacy = verified_update_info(
             "https://www.qcjcpt.com/downloads/geodomdesk/releases/1.5.2/",
             "1.5.2",
+            "",
+            "",
         );
-        assert_eq!(legacy_info.version, "1.5.2");
-        assert_eq!(legacy_info.changelog, "");
-        assert_eq!(legacy_info.published_at, "");
+        assert_eq!(legacy.version, "1.5.2");
+        assert_eq!(legacy.changelog, "");
     }
 }

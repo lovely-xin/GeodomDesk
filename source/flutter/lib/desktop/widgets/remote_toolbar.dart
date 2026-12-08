@@ -1973,14 +1973,29 @@ class _DisplayMenuState extends State<_DisplayMenu> {
           return _SubmenuButton(
             ffi: widget.ffi,
             child: Text(translate('Image Quality')),
-            menuChildren: v
-                .map((e) => RdoMenuButton<String>(
-                    value: e.value,
-                    groupValue: e.groupValue,
-                    onChanged: e.onChanged,
-                    child: e.child,
-                    ffi: ffi))
-                .toList(),
+            menuChildren: [
+              ...v.map((e) => RdoMenuButton<String>(
+                  value: e.value,
+                  groupValue: e.groupValue,
+                  onChanged: e.onChanged,
+                  child: e.child,
+                  ffi: ffi)),
+              const Divider(height: 1),
+              MenuButton(
+                ffi: ffi,
+                child: Text(translate('Text clarity')),
+                onPressed: () async {
+                  final session = ffi;
+                  await bind.sessionSetViewStyle(
+                      sessionId: session.sessionId,
+                      value: kRemoteViewStyleOriginal);
+                  await bind.sessionSetImageQuality(
+                      sessionId: session.sessionId,
+                      value: kRemoteImageQualityBest);
+                  await session.canvasModel.updateViewStyle();
+                },
+              ),
+            ],
           );
         });
   }

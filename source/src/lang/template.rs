@@ -895,5 +895,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Unknown", ""),
         ("Connection manager", ""),
         ("No active connections", ""),
+        ("Text clarity", ""),
+        ("Direct signaling did not receive a response", ""),
     ].iter().cloned().collect();
 }

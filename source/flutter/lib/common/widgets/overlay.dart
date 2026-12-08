@@ -686,6 +686,13 @@ class QualityMonitor extends StatelessWidget {
                 translate("Codec"),
                 qualityMonitorModel.data.codecFormat ?? '-',
               ),
+              if (qualityMonitorModel.videoResolution case final resolution?)
+                _row(
+                  translate("Resolution"),
+                  resolution,
+                  maxLines: 2,
+                  tabular: true,
+                ),
               _row(
                 translate("Chroma"),
                 qualityMonitorModel.data.chroma ?? '-',

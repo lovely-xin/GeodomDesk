@@ -49,14 +49,14 @@ use winapi::{
             OpenProcessToken, ProcessIdToSessionId, PROCESS_INFORMATION, STARTUPINFOW,
         },
         securitybaseapi::{
-            AllocateAndInitializeSid, DuplicateToken, EqualSid, FreeSid, GetTokenInformation,
+            AllocateAndInitializeSid, DuplicateTokenEx, EqualSid, FreeSid, GetTokenInformation,
         },
         shellapi::ShellExecuteW,
         sysinfoapi::{GetNativeSystemInfo, SYSTEM_INFO},
         winbase::*,
         wingdi::*,
         winnt::{
-            SecurityImpersonation, TokenElevation, TokenGroups, TokenImpersonation, TokenType,
+            SecurityImpersonation, TokenElevation, TokenGroups, TokenImpersonation, TokenPrimary, TokenType,
             DOMAIN_ALIAS_RID_ADMINS, ES_AWAYMODE_REQUIRED, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
             ES_SYSTEM_REQUIRED, HANDLE, PROCESS_ALL_ACCESS, PROCESS_QUERY_LIMITED_INFORMATION,
             PSID, SECURITY_BUILTIN_DOMAIN_RID, SECURITY_NT_AUTHORITY, SID_IDENTIFIER_AUTHORITY,
@@ -2823,14 +2823,21 @@ pub fn ensure_primary_token(user_token: HANDLE) -> ResultType<HANDLE> {
 
         if token_type == TokenImpersonation {
             let mut duplicate_token: HANDLE = std::ptr::null_mut();
-            let dup_res = DuplicateToken(user_token, SecurityImpersonation, &mut duplicate_token);
-            CloseHandle(user_token);
+            let dup_res = DuplicateTokenEx(
+                user_token,
+                0,
+                std::ptr::null_mut(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut duplicate_token,
+            );
             if dup_res == FALSE {
                 bail!(
                     "Failed to duplicate token, error {}",
                     io::Error::last_os_error()
                 );
             }
+            CloseHandle(user_token);
             Ok(duplicate_token)
         } else {
             Ok(user_token)

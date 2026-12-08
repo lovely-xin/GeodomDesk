@@ -14,7 +14,6 @@ use hbb_common::whoami;
 use hbb_common::{
     allow_err,
     anyhow::{anyhow, Context},
-    async_recursion::async_recursion,
     bail, base64,
     bytes::Bytes,
     config::{self, use_ws, Config, LocalConfig, CONNECT_TIMEOUT, READ_TIMEOUT, RENDEZVOUS_PORT},
@@ -26,7 +25,7 @@ use hbb_common::{
     socket_client,
     sodiumoxide::crypto::{box_, secretbox, sign},
     timeout,
-    tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type, upsert_tls_cache, TlsType},
+    tls::{get_cached_tls_type, upsert_tls_cache, TlsType},
     tokio::{
         self,
         net::UdpSocket,
@@ -36,7 +35,10 @@ use hbb_common::{
 };
 
 use crate::{
-    hbbs_http::{create_http_client_async, get_url_for_tls},
+    hbbs_http::{
+        alternate_tls_backend, create_http_client_async, get_url_for_tls, send_verified_http,
+        tls_backend_retry,
+    },
     ui_interface::{get_api_server as ui_get_api_server, get_option, set_option},
 };
 
@@ -698,10 +700,9 @@ pub fn test_nat_type() {
     use std::sync::atomic::{AtomicBool, Ordering};
     std::thread::spawn(move || {
         static IS_RUNNING: AtomicBool = AtomicBool::new(false);
-        if IS_RUNNING.load(Ordering::SeqCst) {
+        if IS_RUNNING.swap(true, Ordering::SeqCst) {
             return;
         }
-        IS_RUNNING.store(true, Ordering::SeqCst);
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         crate::ipc::get_socks_ws();
@@ -1108,11 +1109,7 @@ pub fn get_software_update_info_json() -> String {
     serde_json::to_string(&*SOFTWARE_UPDATE_INFO.lock().unwrap()).unwrap_or_default()
 }
 
-fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
-    process_software_update_check_response_inner(bytes, true).map(|_| ())
-}
-
-fn process_software_update_check_response_inner(
+async fn process_software_update_check_response_inner(
     bytes: Bytes,
     emit_event: bool,
 ) -> ResultType<Option<crate::geodomdesk_update::SoftwareUpdateInfo>> {
@@ -1130,7 +1127,10 @@ fn process_software_update_check_response_inner(
     }
 
     if crate::geodomdesk_update::is_newer_release(&release_id, crate::VERSION, crate::geodomdesk_update::BUILD_NUMBER)? {
-        let info = crate::geodomdesk_update::parse_pointer_info(&bytes, &response_url, &release_id);
+        let (changelog, published_at) = crate::updater::verified_release_notes(&release_id).await?;
+        let info = crate::geodomdesk_update::verified_update_info(
+            &response_url, &release_id, &changelog, &published_at,
+        );
         *SOFTWARE_UPDATE_URL.lock().unwrap() = response_url.clone();
         *SOFTWARE_UPDATE_INFO.lock().unwrap() = info.clone();
         #[cfg(feature = "flutter")]
@@ -1160,9 +1160,8 @@ async fn fetch_software_update_pointer() -> hbb_common::ResultType<Bytes> {
     let url = crate::geodomdesk_update::LATEST_URL;
     let proxy_conf = Config::get_socks();
     let tls_url = get_url_for_tls(url, &proxy_conf);
-    let cached = get_cached_tls_type(tls_url);
-    let tls_type = cached.unwrap_or(TlsType::Rustls);
-    let client = create_http_client_async(tls_type, false);
+    let tls_type = get_cached_tls_type(tls_url).unwrap_or(TlsType::Rustls);
+    let client = create_http_client_async(tls_type)?;
     let request = tokio::time::timeout(
         std::time::Duration::from_secs(8),
         client
@@ -1176,28 +1175,31 @@ async fn fetch_software_update_pointer() -> hbb_common::ResultType<Bytes> {
     let (used_tls, response) = match request {
         Ok(Ok(response)) => (tls_type, response),
         Ok(Err(error)) if error.is_timeout() => bail!("GeodomDesk update check timed out"),
-        Ok(Err(error)) if cached.is_none() && error.is_request() => {
-            let client = create_http_client_async(TlsType::NativeTls, false);
-            let retry = tokio::time::timeout(
-                std::time::Duration::from_secs(8),
-                client
-                    .get(url)
-                    .header("Cache-Control", "no-cache")
-                    .header("Pragma", "no-cache")
-                    .timeout(std::time::Duration::from_secs(15))
-                    .send(),
-            )
-            .await
-            .map_err(|_| anyhow!("GeodomDesk update check timed out"))?
-            .map_err(|e| {
-                if e.is_timeout() {
-                    anyhow!("GeodomDesk update check timed out")
-                } else {
-                    e.into()
-                }
-            })?;
-            (TlsType::NativeTls, retry)
-        }
+        Ok(Err(error)) if tls_backend_retry(&error) => match alternate_tls_backend(tls_type) {
+            Some(fallback) => {
+                let client = create_http_client_async(fallback)?;
+                let retry = tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    client
+                        .get(url)
+                        .header("Cache-Control", "no-cache")
+                        .header("Pragma", "no-cache")
+                        .timeout(std::time::Duration::from_secs(15))
+                        .send(),
+                )
+                .await
+                .map_err(|_| anyhow!("GeodomDesk update check timed out"))?
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        anyhow!("GeodomDesk update check timed out")
+                    } else {
+                        e.into()
+                    }
+                })?;
+                (fallback, retry)
+            }
+            None => return Err(error.into()),
+        },
         Ok(Err(error)) => return Err(error.into()),
         Err(_) => bail!("GeodomDesk update check timed out"),
     };
@@ -1226,13 +1228,13 @@ async fn fetch_software_update_pointer() -> hbb_common::ResultType<Bytes> {
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
     let bytes = fetch_software_update_pointer().await?;
-    process_software_update_check_response_inner(bytes, true).map(|_| ())
+    process_software_update_check_response_inner(bytes, true).await.map(|_| ())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn run_manual_software_update_check() -> hbb_common::ResultType<Option<crate::geodomdesk_update::SoftwareUpdateInfo>> {
     let bytes = fetch_software_update_pointer().await?;
-    process_software_update_check_response_inner(bytes, false)
+    process_software_update_check_response_inner(bytes, false).await
 }
 
 pub fn check_software_update_manual() -> String {
@@ -1506,7 +1508,7 @@ fn get_tcp_proxy_addr() -> String {
 }
 
 /// Send an HTTP request via the rendezvous server's TCP proxy using protobuf.
-/// Connects with `connect_tcp` + `secure_tcp`, sends `HttpProxyRequest`,
+/// Authenticates the rendezvous link before sending `HttpProxyRequest`,
 /// receives `HttpProxyResponse`.
 ///
 /// The entire operation (connect + handshake + send + receive) is wrapped in
@@ -1517,7 +1519,6 @@ async fn tcp_proxy_request(
     url: &str,
     body: &[u8],
     headers: Vec<HeaderEntry>,
-    require_encryption: bool,
 ) -> ResultType<HttpProxyResponse> {
     let tcp_addr = get_tcp_proxy_addr();
     if tcp_addr.is_empty() {
@@ -1545,13 +1546,7 @@ async fn tcp_proxy_request(
     timeout(overall_timeout, async {
         let mut conn = socket_client::connect_tcp(&*tcp_addr, CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
-        if require_encryption {
-            if !key_exchange(&mut conn, &key, false).await? {
-                bail!("The sign-in server did not establish encryption");
-            }
-        } else {
-            secure_tcp_silent(&mut conn, &key).await?;
-        }
+        secure_tcp_required(&mut conn, &key).await?;
 
         let mut req = HttpProxyRequest::new();
         req.method = method.to_uppercase();
@@ -1612,7 +1607,7 @@ fn parse_simple_header(header: &str) -> Vec<HeaderEntry> {
 /// POST request via TCP proxy.
 async fn post_request_via_tcp_proxy(url: &str, body: &str, header: &str) -> ResultType<String> {
     let headers = parse_simple_header(header);
-    let resp = tcp_proxy_request("POST", url, body.as_bytes(), headers, false).await?;
+    let resp = tcp_proxy_request("POST", url, body.as_bytes(), headers).await?;
     if !resp.error.is_empty() {
         bail!("TCP proxy error: {}", resp.error);
     }
@@ -1658,20 +1653,13 @@ fn parse_json_header_entries(header: &str) -> ResultType<Vec<HeaderEntry>> {
 
 /// Returns (status_code, body_text). Separating status so the wrapper can decide on fallback.
 async fn post_request_http(url: &str, body: &str, header: &str) -> ResultType<(u16, String)> {
-    let proxy_conf = Config::get_socks();
-    let tls_url = get_url_for_tls(url, &proxy_conf);
-    let tls_type = get_cached_tls_type(tls_url);
-    let danger_accept_invalid_cert = get_cached_tls_accept_invalid_cert(tls_url);
-    let response = post_request_(
-        url,
-        tls_url,
-        body.to_owned(),
-        header,
-        tls_type,
-        danger_accept_invalid_cert,
-        danger_accept_invalid_cert,
-    )
-    .await?;
+    let response = send_verified_http(url, |client| {
+        let mut request = client.post(url).timeout(std::time::Duration::from_secs(12));
+        for entry in parse_simple_header(header) {
+            request = request.header(entry.name, entry.value);
+        }
+        request.body(body.to_owned())
+    }).await?;
     let status = response.status().as_u16();
     let text = response.text().await?;
     Ok((status, text))
@@ -1771,6 +1759,8 @@ pub(crate) async fn post_terminal_account(
                 .use_rustls_tls()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(8))
+                .timeout(std::time::Duration::from_secs(20))
                 .build()?;
             CLIENT.get_or_init(|| built)
         };
@@ -1801,7 +1791,7 @@ pub(crate) async fn post_terminal_account(
             ..Default::default()
         });
     }
-    let response = tcp_proxy_request("POST", url.as_str(), body.as_bytes(), headers, true).await?;
+    let response = tcp_proxy_request("POST", url.as_str(), body.as_bytes(), headers).await?;
     if !response.error.is_empty() {
         bail!("Account API could not process the request");
     }
@@ -1818,7 +1808,7 @@ async fn post_request_via_tcp_proxy_status(
     header: &str,
 ) -> ResultType<(u16, String)> {
     let headers = parse_simple_header(header);
-    let resp = tcp_proxy_request("POST", url, body.as_bytes(), headers, false).await?;
+    let resp = tcp_proxy_request("POST", url, body.as_bytes(), headers).await?;
     if !resp.error.is_empty() {
         bail!("TCP proxy error: {}", resp.error);
     }
@@ -1872,207 +1862,9 @@ pub async fn post_request_with_status(
     http_result
 }
 
-#[async_recursion]
-async fn post_request_(
-    url: &str,
-    tls_url: &str,
-    body: String,
-    header: &str,
-    tls_type: Option<TlsType>,
-    danger_accept_invalid_cert: Option<bool>,
-    original_danger_accept_invalid_cert: Option<bool>,
-) -> ResultType<reqwest::Response> {
-    let mut req = create_http_client_async(
-        tls_type.unwrap_or(TlsType::Rustls),
-        danger_accept_invalid_cert.unwrap_or(false),
-    )
-    .post(url);
-    if !header.is_empty() {
-        let tmp: Vec<&str> = header.split(": ").collect();
-        if tmp.len() == 2 {
-            req = req.header(tmp[0], tmp[1]);
-        }
-    }
-    req = req.header("Content-Type", "application/json");
-    let to = std::time::Duration::from_secs(12);
-    if tls_type.is_some() && danger_accept_invalid_cert.is_some() {
-        // This branch is used to reduce a `clone()` when both `tls_type` and
-        // `danger_accept_invalid_cert` are cached.
-        match req.body(body.clone()).timeout(to).send().await {
-            Ok(resp) => {
-                upsert_tls_cache(
-                    tls_url,
-                    tls_type.unwrap_or(TlsType::Rustls),
-                    danger_accept_invalid_cert.unwrap_or(false),
-                );
-                Ok(resp)
-            }
-            Err(e) => Err(anyhow!("{:?}", e)),
-        }
-    } else {
-        match req.body(body.clone()).timeout(to).send().await {
-            Ok(resp) => {
-                upsert_tls_cache(
-                    tls_url,
-                    tls_type.unwrap_or(TlsType::Rustls),
-                    danger_accept_invalid_cert.unwrap_or(false),
-                );
-                Ok(resp)
-            }
-            Err(e) => {
-                if (tls_type.is_none() || danger_accept_invalid_cert.is_none()) && e.is_request() {
-                    if danger_accept_invalid_cert.is_none() {
-                        api_log!(
-                            warn,
-                            url,
-                            API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
-                        );
-                        post_request_(
-                            url,
-                            tls_url,
-                            body,
-                            header,
-                            tls_type,
-                            Some(true),
-                            original_danger_accept_invalid_cert,
-                        )
-                        .await
-                    } else {
-                        api_log!(
-                            warn,
-                            url,
-                            API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again with native-tls",
-                            e
-                        );
-                        post_request_(
-                            url,
-                            tls_url,
-                            body,
-                            header,
-                            Some(TlsType::NativeTls),
-                            original_danger_accept_invalid_cert,
-                            original_danger_accept_invalid_cert,
-                        )
-                        .await
-                    }
-                } else {
-                    Err(anyhow!("{:?}", e))
-                }
-            }
-        }
-    }
-}
-
 #[tokio::main(flavor = "current_thread")]
 pub async fn post_request_sync(url: String, body: String, header: &str) -> ResultType<String> {
     post_request(url, body, header).await
-}
-
-#[async_recursion]
-async fn get_http_response_async(
-    url: &str,
-    tls_url: &str,
-    method: &str,
-    body: Option<String>,
-    header: &str,
-    tls_type: Option<TlsType>,
-    danger_accept_invalid_cert: Option<bool>,
-    original_danger_accept_invalid_cert: Option<bool>,
-) -> ResultType<reqwest::Response> {
-    let http_client = create_http_client_async(
-        tls_type.unwrap_or(TlsType::Rustls),
-        danger_accept_invalid_cert.unwrap_or(false),
-    );
-    let normalized_method = method.to_ascii_lowercase();
-    let mut http_client = match normalized_method.as_str() {
-        "get" => http_client.get(url),
-        "post" => http_client.post(url),
-        "put" => http_client.put(url),
-        "delete" => http_client.delete(url),
-        _ => return Err(anyhow!("The HTTP request method is not supported!")),
-    };
-    for entry in parse_json_header_entries(header)? {
-        http_client = http_client.header(entry.name, entry.value);
-    }
-
-    if tls_type.is_some() && danger_accept_invalid_cert.is_some() {
-        if let Some(b) = body {
-            http_client = http_client.body(b);
-        }
-        match http_client
-            .timeout(std::time::Duration::from_secs(12))
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                upsert_tls_cache(
-                    tls_url,
-                    tls_type.unwrap_or(TlsType::Rustls),
-                    danger_accept_invalid_cert.unwrap_or(false),
-                );
-                Ok(resp)
-            }
-            Err(e) => Err(anyhow!("{:?}", e)),
-        }
-    } else {
-        if let Some(b) = body.clone() {
-            http_client = http_client.body(b);
-        }
-
-        match http_client
-            .timeout(std::time::Duration::from_secs(12))
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                upsert_tls_cache(
-                    tls_url,
-                    tls_type.unwrap_or(TlsType::Rustls),
-                    danger_accept_invalid_cert.unwrap_or(false),
-                );
-                Ok(resp)
-            }
-            Err(e) => {
-                if (tls_type.is_none() || danger_accept_invalid_cert.is_none()) && e.is_request() {
-                    if danger_accept_invalid_cert.is_none() {
-                        log::warn!(
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
-                        );
-                        get_http_response_async(
-                            url,
-                            tls_url,
-                            method,
-                            body,
-                            header,
-                            tls_type,
-                            Some(true),
-                            original_danger_accept_invalid_cert,
-                        )
-                        .await
-                    } else {
-                        log::warn!("HTTP request failed: {:?}, try again with native-tls", e);
-                        get_http_response_async(
-                            url,
-                            tls_url,
-                            method,
-                            body,
-                            header,
-                            Some(TlsType::NativeTls),
-                            original_danger_accept_invalid_cert,
-                            original_danger_accept_invalid_cert,
-                        )
-                        .await
-                    }
-                } else {
-                    Err(anyhow!("{:?}", e))
-                }
-            }
-        }
-    }
 }
 
 /// Returns (status_code, json_string) so the caller can inspect the status
@@ -2083,21 +1875,25 @@ async fn http_request_http(
     body: Option<String>,
     header: &str,
 ) -> ResultType<(u16, String)> {
-    let proxy_conf = Config::get_socks();
-    let tls_url = get_url_for_tls(url, &proxy_conf);
-    let tls_type = get_cached_tls_type(tls_url);
-    let danger_accept_invalid_cert = get_cached_tls_accept_invalid_cert(tls_url);
-    let response = get_http_response_async(
-        url,
-        tls_url,
-        method,
-        body,
-        header,
-        tls_type,
-        danger_accept_invalid_cert,
-        danger_accept_invalid_cert,
-    )
-    .await?;
+    let method = match method.to_ascii_lowercase().as_str() {
+        "get" => reqwest::Method::GET,
+        "post" => reqwest::Method::POST,
+        "put" => reqwest::Method::PUT,
+        "delete" => reqwest::Method::DELETE,
+        _ => bail!("The HTTP request method is not supported"),
+    };
+    let headers = parse_json_header_entries(header)?;
+    let response = send_verified_http(url, |client| {
+        let mut request = client.request(method.clone(), url)
+            .timeout(std::time::Duration::from_secs(12));
+        for header in &headers {
+            request = request.header(header.name.as_str(), header.value.as_str());
+        }
+        if let Some(body) = &body {
+            request = request.body(body.clone());
+        }
+        request
+    }).await?;
     // Serialize response headers
     let mut response_headers = Map::new();
     for (key, value) in response.headers() {
@@ -2147,7 +1943,7 @@ async fn http_request_via_tcp_proxy(
     let headers = parse_json_header_entries(header)?;
     let body_bytes = body.unwrap_or("").as_bytes();
 
-    let resp = tcp_proxy_request(method, url, body_bytes, headers, false).await?;
+    let resp = tcp_proxy_request(method, url, body_bytes, headers).await?;
     http_proxy_response_to_json(resp)
 }
 
@@ -2420,11 +2216,7 @@ pub fn check_process(arg: &str, mut same_uid: bool) -> bool {
 }
 
 async fn secure_tcp_impl(conn: &mut Stream, key: &str, log_on_success: bool) -> ResultType<()> {
-    // Skip additional encryption when using WebSocket connections (wss://)
-    // as WebSocket Secure (wss://) already provides transport layer encryption.
-    // This doesn't affect the end-to-end encryption between clients,
-    // it only avoids redundant encryption between client and server.
-    if use_ws() {
+    if matches!(conn, Stream::WebSocket(_)) {
         return Ok(());
     }
     key_exchange(conn, key, log_on_success).await.map(|_| ())
@@ -2506,23 +2298,29 @@ pub async fn secure_tcp(conn: &mut Stream, key: &str) -> ResultType<()> {
     secure_tcp_impl(conn, key, true).await
 }
 
-async fn secure_tcp_silent(conn: &mut Stream, key: &str) -> ResultType<()> {
-    secure_tcp_impl(conn, key, false).await
-}
-
 /// Like [`secure_tcp`], but returns only once the server's key exchange has actually encrypted
 /// the stream; a server that answers with anything else, or with nothing, is an error, so the
 /// caller can withhold what it was about to send instead of sending it in the clear.
 /// `secure_tcp` keeps tolerating such a server, which the paths from before the exchange depend
-/// on. WebSocket is treated as `secure_tcp` treats it, as a transport that is encrypted already.
+/// on. A WebSocket satisfies the requirement only with verified TLS.
 pub async fn secure_tcp_required(conn: &mut Stream, key: &str) -> ResultType<()> {
-    if use_ws() {
-        return Ok(());
-    }
-    if key_exchange(conn, key, true).await? {
+    if try_secure_tcp_reply(conn, key).await? {
         Ok(())
     } else {
         bail!("the rendezvous server did not complete the key exchange");
+    }
+}
+
+pub(crate) const RENDEZVOUS_KEY_EXCHANGE_TIMEOUT_MS: u64 = 2_500;
+
+pub(crate) async fn secure_tcp_with_exchange_timeout(conn: &mut Stream, key: &str) -> ResultType<()> {
+    timeout(RENDEZVOUS_KEY_EXCHANGE_TIMEOUT_MS, secure_tcp_required(conn, key)).await?
+}
+
+pub(crate) async fn try_secure_tcp_reply(conn: &mut Stream, key: &str) -> ResultType<bool> {
+    match conn {
+        Stream::WebSocket(socket) => Ok(socket.has_verified_tls()),
+        _ => key_exchange(conn, key, true).await,
     }
 }
 
@@ -2750,12 +2548,18 @@ async fn stun_ipv6_test(stun_server: String) -> ResultType<(SocketAddr, String)>
         );
     };
     let client = StunClient::new(stun_addr);
-    let addr = client.query_external_address_async(&socket).await?;
-    Ok(if addr.ip().is_ipv6() {
-        (addr, stun_server)
-    } else {
-        bail!("STUN server returned non-IPv6 address: {}", addr)
-    })
+    let mut addr = client.query_external_address_async(&socket).await?;
+    if !is_public_ipv6(addr) {
+        bail!("STUN did not return a public IPv6 address");
+    }
+    addr.set_port(0);
+    // A translated address cannot be advertised with a freshly bound UDP port.
+    UdpSocket::bind(addr).await?;
+    Ok((addr, stun_server))
+}
+
+fn is_public_ipv6(addr: SocketAddr) -> bool {
+    matches!(addr.ip(), std::net::IpAddr::V6(ip) if ip.segments()[0] & 0xe000 == 0x2000)
 }
 
 /// A global address to ask the kernel for a route to; libwebrtc's QueryDefaultLocalAddress asks
@@ -2796,56 +2600,19 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     }
 
     match test_bind_ipv6().await {
-        Ok(mut addr) => {
-            if let std::net::IpAddr::V6(ip) = addr.ip() {
-                if !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && (ip.segments()[0] & 0xe000) == 0x2000
-                {
-                    addr.set_port(0);
-                    PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
-                    log::debug!("Found public IPv6 address locally: {}", addr);
-                    return None;
-                }
-            }
-            PUBLIC_IPV6_ADDR.lock().unwrap().0 = None;
+        Ok(mut addr) if is_public_ipv6(addr) => {
+            addr.set_port(0);
+            PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
+            log::debug!("Found public IPv6 address locally: {}", addr);
+            return None;
         }
+        Ok(_) => PUBLIC_IPV6_ADDR.lock().unwrap().0 = None,
         Err(e) => {
             PUBLIC_IPV6_ADDR.lock().unwrap().0 = None;
             log::debug!("Failed to bind IPv6 socket: {}", e);
             return None;
         }
     }
-    // Interestingly, on my macOS, sometimes my ipv6 works, sometimes not (test with ping6 or https://test-ipv6.com/).
-    // I checked ifconfig, could not see any difference. Both secure ipv6 and temporary ipv6 are there.
-    // So we can not rely on the local ipv6 address queries with if_addrs.
-    // above test_bind_ipv6 is safer, because it can fail in this case.
-    /*
-    std::thread::spawn(|| {
-        if let Ok(ifaces) = if_addrs::get_if_addrs() {
-            for iface in ifaces {
-                if let if_addrs::IfAddr::V6(v6) = iface.addr {
-                    let ip = v6.ip;
-                    if !ip.is_loopback()
-                        && !ip.is_unspecified()
-                        && !ip.is_multicast()
-                        && !ip.is_unique_local()
-                        && !ip.is_unicast_link_local()
-                        && (ip.segments()[0] & 0xe000) == 0x2000
-                    {
-                        // only use the first one, on mac, the first one is the stable
-                        // one, the last one is the temporary one. The middle ones are deperecated.
-                        *PUBLIC_IPV6_ADDR.lock().unwrap() =
-                            Some((SocketAddr::from((ip, 0)), Instant::now()));
-                        log::debug!("Found public IPv6 address locally: {}", ip);
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    */
 
     Some(tokio::spawn(async {
         use hbb_common::futures::future::{select_ok, FutureExt};
@@ -2887,12 +2654,11 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
 
         match hbb_common::timeout(STUN_IPV6_TIMEOUT_MS, select_ok(tests)).await {
             Ok(Ok(res)) => {
-                let mut addr = res.0 .0;
-                addr.set_port(0); // Set port to 0 to avoid conflicts
+                let ((addr, server), _) = res;
                 PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
                 log::debug!(
                     "Found public IPv6 address via STUN server {}: {}",
-                    res.0 .1,
+                    server,
                     addr
                 );
             }
@@ -3046,7 +2812,13 @@ pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
 
     match UdpSocket::bind(addr).await {
         Err(err) => {
-            log::warn!("Failed to create UDP socket for IPv6: {err}");
+            if err.kind() == std::io::ErrorKind::AddrNotAvailable {
+                let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+                if cached.0 == Some(addr) {
+                    *cached = (None, None);
+                }
+            }
+            log::debug!("Failed to create UDP socket for IPv6: {err}");
         }
         Ok(socket) => {
             if let Ok(local_addr_v6) = socket.local_addr() {

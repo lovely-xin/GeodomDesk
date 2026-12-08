@@ -54,7 +54,7 @@ pub(super) const USAGE: &str =
   --ask-ssh-password      Prompt without echo; automation: GEODOMDESK_SSH_PASSWORD
   --ssh-known-hosts PATH  Dedicated host-key file (default: client configuration)
   --ssh-strict-host-key   Require a previously trusted host key; otherwise trust first key
-                          Changed keys always fail; no fallback or command replay
+                          A failed host-key check ends the connection
   --timeout SECONDS       Command timeout (1-300, default 15)
   --connect-timeout SEC    Connection and device authentication timeout (1-300, default 60)
   --json                  Machine-readable exec results, including failures
@@ -692,7 +692,7 @@ pub(super) async fn receive_terminal_response(stream: &mut Stream) -> ResultType
 fn print_usage() {
     println!("{USAGE}");
     #[cfg(feature = "embedded-ssh")]
-    println!("\nStandalone CLI:\n  account login [--user USER] [--non-interactive]\n  account status [--json] [--pretty]\n  account logout\n  --ssh-host-fingerprint SHA256:HASH  Verify the destination host key\n  --ssh-host requires --ssh-user, --shell and a trusted host key\n  PowerShell uses embedded SSH over TCP with explicit SSH settings\n  GEODOMDESK_SSH_KEY_PASSPHRASE unlocks an encrypted SSH identity.");
+    println!("\nStandalone CLI:\n  account login [--user USER] [--non-interactive]\n  account status [--json] [--pretty]\n  account logout\n  --ssh-host-fingerprint SHA256:HASH  Pin the destination host key for this invocation\n  --ssh-host requires --ssh-user, --shell and a trusted host key\n  PowerShell uses embedded SSH over TCP with explicit SSH settings\n  GEODOMDESK_SSH_KEY_PASSPHRASE unlocks an encrypted SSH identity.");
 }
 
 pub(super) async fn run_cli(args: impl Iterator<Item = String>) -> ResultType<i32> {

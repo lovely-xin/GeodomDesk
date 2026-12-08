@@ -40,8 +40,7 @@ struct UpdateMetadata {
     package_id: String,
     version: String,
     release_id: String,
-    #[serde(rename = "published_at")]
-    _published_at: String,
+    published_at: String,
     signature_key_id: String,
     #[serde(default)]
     changelog: String,
@@ -119,21 +118,12 @@ fn verify_update_metadata_with_options(
     signature_bytes: &[u8],
     options: VerificationOptions<'_>,
 ) -> ResultType<VerifiedUpdateArtifact> {
-    let update_signature: UpdateSignature =
-        serde_json::from_slice(signature_bytes).context("invalid update signature JSON")?;
-    validate_signature_schema(&update_signature)?;
-    let signature = decode_signature(&update_signature.signature)?;
-    let trusted_key = options
-        .trusted_keys
-        .iter()
-        .find(|key| {
-            key.key_id == update_signature.key_id && key.algorithm == update_signature.algorithm
-        })
-        .ok_or_else(|| anyhow!("unsupported update signature key"))?;
-    verify_metadata_signature(metadata_bytes, &signature, trusted_key)?;
-    let metadata: UpdateMetadata =
-        serde_json::from_slice(metadata_bytes).context("invalid update metadata JSON")?;
-    validate_metadata(&metadata, &update_signature, &options)?;
+    let (metadata, signature) =
+        verify_signed_metadata(metadata_bytes, signature_bytes, options.trusted_keys)?;
+    validate_metadata(
+        &metadata, &signature, options.expected_package_id,
+        options.requirements.expected_version, options.requirements.expected_release_id,
+    )?;
     let artifact = select_artifact(&metadata, &options.requirements.artifact)?;
     validate_artifact(artifact, options.artifact_url_policy)?;
     Ok(VerifiedUpdateArtifact {
@@ -145,6 +135,38 @@ fn verify_update_metadata_with_options(
         size: artifact.size,
         sha256: artifact.sha256.clone(),
     })
+}
+
+fn verify_signed_metadata(
+    metadata_bytes: &[u8],
+    signature_bytes: &[u8],
+    trusted_keys: &[TrustedUpdateKey],
+) -> ResultType<(UpdateMetadata, UpdateSignature)> {
+    let update_signature: UpdateSignature =
+        serde_json::from_slice(signature_bytes).context("invalid update signature JSON")?;
+    validate_signature_schema(&update_signature)?;
+    let signature = decode_signature(&update_signature.signature)?;
+    let trusted_key = trusted_keys
+        .iter()
+        .find(|key| {
+            key.key_id == update_signature.key_id && key.algorithm == update_signature.algorithm
+        })
+        .ok_or_else(|| anyhow!("unsupported update signature key"))?;
+    verify_metadata_signature(metadata_bytes, &signature, trusted_key)?;
+    let metadata: UpdateMetadata =
+        serde_json::from_slice(metadata_bytes).context("invalid update metadata JSON")?;
+    Ok((metadata, update_signature))
+}
+
+pub(crate) fn verify_release_notes(
+    metadata_bytes: &[u8],
+    signature_bytes: &[u8],
+    version: &str,
+    release_id: &str,
+) -> ResultType<(String, String)> {
+    let (metadata, signature) = verify_signed_metadata(metadata_bytes, signature_bytes, TRUSTED_UPDATE_KEYS)?;
+    validate_metadata(&metadata, &signature, PUBLIC_UPDATE_PACKAGE_ID, version, release_id)?;
+    Ok((metadata.changelog, metadata.published_at))
 }
 
 pub(crate) fn verify_update_metadata(
@@ -223,7 +245,9 @@ fn init_sodiumoxide() -> ResultType<()> {
 fn validate_metadata(
     metadata: &UpdateMetadata,
     signature: &UpdateSignature,
-    options: &VerificationOptions<'_>,
+    package_id: &str,
+    version: &str,
+    release_id: &str,
 ) -> ResultType<()> {
     if metadata.schema_version != METADATA_SCHEMA_VERSION {
         return Err(anyhow!("unsupported update metadata schema version"));
@@ -234,13 +258,13 @@ fn validate_metadata(
     if metadata.app != UPDATE_APP {
         return Err(anyhow!("update metadata app mismatch"));
     }
-    if metadata.package_id != options.expected_package_id {
+    if metadata.package_id != package_id {
         return Err(anyhow!("update metadata package id is not allowed"));
     }
-    if options.requirements.expected_version != metadata.version {
+    if version != metadata.version {
         return Err(anyhow!("update metadata version mismatch"));
     }
-    if options.requirements.expected_release_id != metadata.release_id {
+    if release_id != metadata.release_id {
         return Err(anyhow!("update metadata release id mismatch"));
     }
     for artifact in &metadata.artifacts {

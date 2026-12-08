@@ -64,7 +64,6 @@ use hbb_common::{tokio::sync::Mutex as TokioMutex, ResultType};
 use scrap::CodecFormat;
 use std::{
     collections::{HashMap, HashSet},
-    ffi::c_void,
     num::NonZeroI64,
     path::PathBuf,
     sync::{
@@ -416,13 +415,17 @@ impl<T: InvokeUiSession> Remote<T> {
                             speed = speed * 1000 / elapsed as usize;
                             let speed = format!("{:.2}kB/s", speed as f32 / 1024 as f32);
 
-                            let fps = self.video_threads.iter().map(|(k, v)| {
-                                // Correcting the inaccuracy of status_timer
-                                (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
-                            }).collect::<HashMap<usize, i32>>();
-                            self.video_threads.iter().for_each(|(_, v)| {
-                                *v.frame_count.write().unwrap() = 0;
-                            });
+                            let mut fps = HashMap::with_capacity(self.video_threads.len());
+                            let mut frame_sizes = HashMap::new();
+                            for (&display, thread) in &self.video_threads {
+                                let mut stats = thread.frame_stats.write().unwrap();
+                                let count = std::mem::take(&mut stats.count) as i32;
+                                fps.insert(display, count * 1000 / elapsed as i32);
+                                let (width, height) = stats.size;
+                                if width > 0 && height > 0 {
+                                    frame_sizes.insert(display, (width, height));
+                                }
+                            }
                             self.fps_control(direct, fps.clone(), &mut peer).await;
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
@@ -439,6 +442,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
                                 fps,
+                                frame_sizes: Some(frame_sizes),
                                 chroma,
                                 codec_format,
                                 ..Default::default()
@@ -2181,16 +2185,25 @@ impl<T: InvokeUiSession> Remote<T> {
                         Some(file_response::Union::Block(block)) => {
                             let id = block.id;
                             let mut write_error = None;
+                            let mut job_type = fs::JobType::Generic;
                             if let Some(job) = fs::get_job(block.id, &mut self.write_jobs) {
+                                job_type = job.r#type;
                                 let result = job.write(block).await;
-                                if job.r#type == fs::JobType::Generic {
-                                    write_error = result.err().map(|err| err.to_string());
+                                write_error = result.err().map(|err| err.to_string());
+                                if job_type == fs::JobType::Generic {
                                     self.update_jobs_status();
                                 }
                             }
                             if let Some(err) = write_error {
                                 self.cancel_transfer_job(id, peer).await;
-                                self.handle_job_status(id, -1, Some(err));
+                                match job_type {
+                                    fs::JobType::Generic => {
+                                        self.handle_job_status(id, -1, Some(err));
+                                    }
+                                    fs::JobType::Printer => {
+                                        log::error!("Receive print job write failed, error {err}");
+                                    }
+                                }
                             }
                         }
                         Some(file_response::Union::Done(d)) => {
@@ -2911,13 +2924,13 @@ impl<T: InvokeUiSession> Remote<T> {
         let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
-        let frame_count = Arc::new(RwLock::new(0));
+        let frame_stats = Arc::new(RwLock::new(VideoFrameStats::default()));
         let discard_queue = Arc::new(RwLock::new(false));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
             decode_fps: decode_fps.clone(),
-            frame_count: frame_count.clone(),
+            frame_stats: frame_stats.clone(),
             fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
         };
@@ -2934,14 +2947,22 @@ impl<T: InvokeUiSession> Remote<T> {
             discard_queue,
             move |display: usize,
                   data: &mut scrap::ImageRgb,
-                  _texture: *mut c_void,
+                  texture: &scrap::ImageTexture,
                   pixelbuffer: bool| {
-                *frame_count.write().unwrap() += 1;
+                {
+                    let mut stats = frame_stats.write().unwrap();
+                    stats.count += 1;
+                    stats.size = if pixelbuffer {
+                        (data.w, data.h)
+                    } else {
+                        (texture.w, texture.h)
+                    };
+                }
                 if pixelbuffer {
                     handler.on_rgba(display, data);
                 } else {
                     #[cfg(all(feature = "vram", feature = "flutter"))]
-                    handler.on_texture(display, _texture);
+                    handler.on_texture(display, texture.texture);
                 }
                 if let Some((round, timer)) = &first_frame_timer {
                     if let Some(elapsed_ms) = timer.complete() {
@@ -3176,11 +3197,17 @@ struct FpsControl {
     inactive_counter: usize,
 }
 
+#[derive(Default)]
+struct VideoFrameStats {
+    count: usize,
+    size: (usize, usize),
+}
+
 struct VideoThread {
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
-    frame_count: Arc<RwLock<usize>>,
+    frame_stats: Arc<RwLock<VideoFrameStats>>,
     discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
 }
@@ -3270,7 +3297,7 @@ mod tests {
                 video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(23))),
-                frame_count: Default::default(),
+                frame_stats: Default::default(),
                 discard_queue: Default::default(),
                 fps_control: Default::default(),
             },

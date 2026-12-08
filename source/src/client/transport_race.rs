@@ -1,11 +1,18 @@
 use hbb_common::{
     anyhow::{anyhow, Error},
     futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt},
-    tokio,
-    tokio::time::{sleep, Duration, Instant},
+    tokio::{
+        self,
+        sync::{Semaphore, SemaphorePermit},
+        time::{sleep, Duration, Instant},
+    },
     ResultType,
 };
-use std::{future::Future, sync::OnceLock};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicBool, Ordering},
+    sync::OnceLock,
+};
 
 const CONNECTION_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const RELAY_FALLBACK_RESERVE: Duration = Duration::from_secs(6);
@@ -15,6 +22,8 @@ pub(super) struct ConnectionDeadline {
     end: Instant,
     window: Duration,
     until: OnceLock<Instant>,
+    unanswered_relay_slot: Semaphore,
+    unanswered_relay_completed: AtomicBool,
 }
 
 impl ConnectionDeadline {
@@ -23,11 +32,22 @@ impl ConnectionDeadline {
             end: Instant::now() + CONNECTION_SETUP_TIMEOUT,
             window: Duration::from_millis(window_ms),
             until: OnceLock::new(),
+            unanswered_relay_slot: Semaphore::new(1),
+            unanswered_relay_completed: AtomicBool::new(false),
         }
     }
 
     pub(super) fn window(&self) -> Duration {
         self.window
+    }
+
+    pub(super) async fn reserve_unanswered_relay(&self) -> Option<SemaphorePermit<'_>> {
+        let permit = self.unanswered_relay_slot.acquire().await.ok()?;
+        (!self.unanswered_relay_completed.load(Ordering::Acquire)).then_some(permit)
+    }
+
+    pub(super) fn complete_unanswered_relay(&self, _permit: SemaphorePermit<'_>) {
+        self.unanswered_relay_completed.store(true, Ordering::Release);
     }
 
     pub(super) async fn run<T>(
@@ -224,7 +244,7 @@ pub(super) fn can_retry_handshake(transport: &str, direct: bool, error: &Error) 
     }
     use std::io::{Error as IoError, ErrorKind};
     direct
-        && matches!(transport, "TCP" | "UDP" | "IPv6")
+        && matches!(transport, "TCP" | "LAN" | "UDP" | "IPv6")
         && (error.is::<tokio::time::error::Elapsed>()
             || error.downcast_ref::<IoError>().is_some_and(|error| {
                 matches!(
@@ -250,7 +270,39 @@ pub(super) fn fallback_failure(transport: &str, handshake: Error, relay: Error) 
 mod tests {
     use super::super::{sign, Client, IdPk, Message as PeerMessage, SignedId, Stream};
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_unanswered_relay_leaves_the_other_attempt_eligible() {
+        let deadline = ConnectionDeadline::new(2500);
+        let first = deadline.reserve_unanswered_relay().await.unwrap();
+        let second = deadline.reserve_unanswered_relay();
+        tokio::pin!(second);
+        assert!(hbb_common::futures::poll!(&mut second).is_pending());
+        drop(first);
+        deadline.complete_unanswered_relay(second.await.unwrap());
+        assert!(deadline.reserve_unanswered_relay().await.is_none());
+    }
+
     use hbb_common::{futures::FutureExt, protobuf::Message};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_legacy_broker_releases_the_optional_key_exchange() {
+        use crate::common::{secure_tcp_with_exchange_timeout, RENDEZVOUS_KEY_EXCHANGE_TIMEOUT_MS};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(endpoint), listener.accept());
+        let _peer = accepted.unwrap();
+        let mut stream = Stream::from(client.unwrap(), endpoint);
+        let (key, _) = sign::gen_keypair();
+        let key = crate::encode64(key.0);
+
+        let started = Instant::now();
+        let error = secure_tcp_with_exchange_timeout(&mut stream, &key).await.unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert!(started.elapsed() <= Duration::from_millis(RENDEZVOUS_KEY_EXCHANGE_TIMEOUT_MS + 1));
+    }
 
     #[tokio::test]
     async fn establishment_deadline_also_bounds_the_last_fallback() {

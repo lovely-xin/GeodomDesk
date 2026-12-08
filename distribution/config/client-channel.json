@@ -15,7 +15,7 @@
   "server": {
     "host": "www.qcjcpt.com",
     "key": "AKJROlsG4WAI103ADqoVrBs4Nb7+6dpbHYVO+MVd81Y=",
-    "websocket_port": "21114",
+    "websocket_port": "native",
     "api": "https://www.qcjcpt.com/rustdesk",
     "relay": ""
   },

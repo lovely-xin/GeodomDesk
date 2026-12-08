@@ -71,6 +71,8 @@ jobs:
         working-directory: source
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -96,8 +98,9 @@ jobs:
           import hashlib, os, pathlib, re
           h = hashlib.sha256()
           h.update(os.environ['RUST_VERSION'].encode() + b'\0')
+          h.update(os.environ['FLUTTER_VERSION'].encode() + b'\0')
           h.update(b'cargo-expand=1.0.95\0flutter_rust_bridge_codegen=1.80.1\0')
-          for p in ['src/flutter_ffi.rs', 'src/ui_interface.rs', 'Cargo.toml', 'Cargo.lock']:
+          for p in ['src/flutter_ffi.rs', 'src/ui_interface.rs', 'Cargo.toml', 'Cargo.lock', 'flutter/pubspec.lock']:
               h.update(p.encode() + b'\0')
               h.update(pathlib.Path(p).read_bytes())
           pubspec = pathlib.Path('flutter/pubspec.yaml').read_bytes()
@@ -122,18 +125,6 @@ jobs:
           workspaces: source
           prefix-key: geodomdesk-bridge
           cache-on-failure: true
-      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
-        if: steps.bridge-gen.outputs.cache-hit != 'true'
-        with:
-          flutter-version: '3.22.3'
-          cache: true
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        if: steps.bridge-gen.outputs.cache-hit != 'true'
-        with:
-          path: ~/.pub-cache
-          key: ${{ runner.os }}-pub-3.22.3-${{ hashFiles('source/flutter/pubspec.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pub-3.22.3-
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         if: steps.bridge-gen.outputs.cache-hit != 'true'
         with:
@@ -141,19 +132,6 @@ jobs:
             ~/.cargo/bin/cargo-expand
             ~/.cargo/bin/flutter_rust_bridge_codegen
           key: ${{ runner.os }}-cargo-bin-bridge-${{ env.RUST_VERSION }}-1.0.95-1.80.1
-      - name: Generate Flutter bridge
-        if: steps.bridge-gen.outputs.cache-hit != 'true'
-        run: |
-          if ! cargo-expand --version 2>/dev/null | grep -Fq '1.0.95'; then
-            cargo install cargo-expand --version 1.0.95 --locked
-          fi
-          if ! flutter_rust_bridge_codegen --version 2>/dev/null | grep -Fq '1.80.1'; then
-            cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
-          fi
-          sed -i 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
-          (cd flutter && flutter pub get)
-          flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
-          sed -i 's/extended_text: 13.0.0/extended_text: 14.0.0/g' flutter/pubspec.yaml
       - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -164,14 +142,25 @@ jobs:
           key: ${{ runner.os }}-pub-${{ env.FLUTTER_VERSION }}-${{ hashFiles('source/flutter/pubspec.yaml') }}
           restore-keys: |
             ${{ runner.os }}-pub-${{ env.FLUTTER_VERSION }}-
+      - name: Resolve locked Flutter dependencies
+        working-directory: source/flutter
+        run: flutter pub get --enforce-lockfile
+      - name: Generate Flutter bridge
+        if: steps.bridge-gen.outputs.cache-hit != 'true'
+        run: |
+          if ! cargo-expand --version 2>/dev/null | grep -Fq '1.0.95'; then
+            cargo install cargo-expand --version 1.0.95 --locked
+          fi
+          if ! flutter_rust_bridge_codegen --version 2>/dev/null | grep -Fq '1.80.1'; then
+            cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
+          fi
+          flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
       - name: Validate the customized UI before native compilation
         run: |
           python3 -c 'import build; build.ffi_bindgen_function_refactor()'
           cd flutter
-          flutter pub get
-          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/common.dart lib/main.dart lib/utils/platform_channel.dart lib/desktop/pages/connection_page.dart lib/desktop/pages/install_page.dart lib/desktop/pages/desktop_home_page.dart lib/desktop/pages/port_forward_page.dart lib/desktop/pages/server_page.dart lib/desktop/widgets/tabbar_widget.dart lib/models/model.dart lib/models/server_model.dart lib/models/cm_attention.dart lib/common/widgets/dialog.dart lib/common/widgets/login.dart lib/common/widgets/overlay.dart lib/common/widgets/geodom_update_dialog.dart lib/common/widgets/peer_tab_page.dart lib/desktop/pages/desktop_setting_page.dart lib/mobile/pages/connection_page.dart lib/mobile/pages/settings_page.dart lib/mobile/widgets/dialog.dart lib/web/bridge.dart
-          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/models/ab_model.dart lib/models/geodom_recent_sync.dart lib/models/peer_model.dart lib/common/widgets/address_book.dart lib/common/widgets/peer_card.dart lib/utils/http_service.dart
-          flutter test test/cm_attention_test.dart test/quality_monitor_transport_test.dart
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib
+          flutter test --no-pub
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: geodomdesk-bridge
@@ -197,6 +186,8 @@ jobs:
       VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -346,6 +337,8 @@ jobs:
       RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -430,6 +423,8 @@ jobs:
       GEODOMDESK_BUILD_NUMBER: ${{ needs.plan.outputs.build_number }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -575,6 +570,8 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: geodomdesk-windows

@@ -89,7 +89,8 @@ fon = "0.6"
 shutdown_hooks = "0.1"
 totp-rs = { version = "5.4", default-features = false, features = ["gen_secret", "otpauth"] }
 stunclient = "0.4"
-kcp-sys= { git = "https://github.com/rustdesk-org/kcp-sys", branch = "rustdesk-patches" }
+# Based on rustdesk-org/kcp-sys 938eda3 and KCP 32da082.
+kcp-sys = { path = "libs/kcp-sys" }
 reqwest = { version = "0.12", features = ["blocking", "socks", "json", "native-tls", "rustls-tls", "rustls-tls-native-roots", "gzip", "zstd"], default-features=false }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -127,6 +128,7 @@ winapi = { version = "0.3", features = [
     "cfgmgr32",
     "ioapiset",
     "winspool",
+    "winsock2",
 ] }
 windows = { version = "0.61", features = [
     "Wdk_Foundation",
@@ -262,7 +264,14 @@ tungstenite = { git = "https://github.com/rustdesk-org/tungstenite-rs", rev = "e
 # long the answerer keeps checking a pair that has not answered yet.
 webrtc = { git = "https://github.com/lovely-xin/GeodomDesk", rev = "f26df17dd85622ea3e5e167396d7e7a6bcf500f9" }
 webrtc-util = { git = "https://github.com/lovely-xin/GeodomDesk", rev = "f26df17dd85622ea3e5e167396d7e7a6bcf500f9" }
-webrtc-sctp = { git = "https://github.com/lovely-xin/GeodomDesk", rev = "f26df17dd85622ea3e5e167396d7e7a6bcf500f9" }
+webrtc-ice = { path = "libs/webrtc/ice" }
+webrtc-dtls = { path = "libs/webrtc/dtls" }
+webrtc-sctp = { path = "libs/webrtc/sctp" }
+
+[patch."https://github.com/lovely-xin/GeodomDesk"]
+webrtc-ice = { path = "libs/webrtc/ice" }
+webrtc-dtls = { path = "libs/webrtc/dtls" }
+webrtc-sctp = { path = "libs/webrtc/sctp" }
 
 [package.metadata.winres]
 LegalCopyright = "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved."

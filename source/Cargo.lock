@@ -4743,7 +4743,6 @@ dependencies = [
 [[package]]
 name = "kcp-sys"
 version = "0.1.0"
-source = "git+https://github.com/rustdesk-org/kcp-sys?branch=rustdesk-patches#938eda3e5e9757a612385503af7a6cb1189b2cdd"
 dependencies = [
  "anyhow",
  "auto_impl",
@@ -10730,7 +10729,6 @@ dependencies = [
 [[package]]
 name = "webrtc-dtls"
 version = "0.12.0"
-source = "git+https://github.com/lovely-xin/GeodomDesk?rev=f26df17dd85622ea3e5e167396d7e7a6bcf500f9#f26df17dd85622ea3e5e167396d7e7a6bcf500f9"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -10766,7 +10764,6 @@ dependencies = [
 [[package]]
 name = "webrtc-ice"
 version = "0.13.0"
-source = "git+https://github.com/lovely-xin/GeodomDesk?rev=f26df17dd85622ea3e5e167396d7e7a6bcf500f9#f26df17dd85622ea3e5e167396d7e7a6bcf500f9"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -10815,12 +10812,12 @@ dependencies = [
 [[package]]
 name = "webrtc-sctp"
 version = "0.12.0"
-source = "git+https://github.com/lovely-xin/GeodomDesk?rev=f26df17dd85622ea3e5e167396d7e7a6bcf500f9#f26df17dd85622ea3e5e167396d7e7a6bcf500f9"
 dependencies = [
  "arc-swap",
  "async-trait",
  "bytes",
  "crc",
+ "libc",
  "log",
  "portable-atomic",
  "rand 0.8.5",

@@ -108,7 +108,9 @@ fn check_host_key(
         if recorded.is_empty() {
             return Ok(None);
         }
-        if recorded.iter().any(|(_, key)| key == received) {
+        if expected_fingerprint.is_some() || recorded.iter().any(|(_, key)| key == received) {
+            // The supplied fingerprint authorizes this invocation. Preserve the
+            // recorded default until the operator updates the known-hosts file.
             return Ok(Some(true));
         }
         bail!(
@@ -439,7 +441,7 @@ pub(super) async fn open(
         ..Default::default()
     };
     let recorded = known_hosts::known_host_keys_path(&trust.alias, 22, &trust.file)?;
-    if !recorded.is_empty() {
+    if trust.fingerprint.is_none() && !recorded.is_empty() {
         let algorithms = config
             .preferred
             .key
@@ -740,6 +742,9 @@ mod tests {
         assert!(check_host_key(&file, &alias, &key, true, None).unwrap());
         assert!(check_host_key(&file, &alias, &changed, false, None).is_err());
         assert!(check_host_key(&file, &alias, &changed, true, Some(&fingerprint)).is_err());
+        let replacement = changed.fingerprint(keys::HashAlg::Sha256).to_string();
+        assert!(check_host_key(&file, &alias, &changed, true, Some(&replacement)).unwrap());
+        assert!(check_host_key(&file, &alias, &changed, true, None).is_err());
         assert!(check_host_key(&file, &alias, &key, true, None).unwrap());
         let lock_path = root.join("known_hosts.lock");
         fs::remove_file(&lock_path).unwrap();

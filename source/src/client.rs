@@ -31,7 +31,7 @@ use crate::{
     create_symmetric_key_msg, decode_id_pk, decode_id_pk_dtls, dtls_fingerprint_bound, get_rs_pk,
     is_keyboard_mode_supported,
     kcp_stream::KcpStream,
-    secure_tcp, secure_tcp_required,
+    secure_tcp_required,
     ui_interface::{get_builtin_option, resolve_avatar_url, use_texture_render},
     ui_session_interface::{InvokeUiSession, Session},
 };
@@ -55,7 +55,7 @@ use hbb_common::{
     rand,
     rendezvous_proto::*,
     sha2::{Digest, Sha256},
-    socket_client::{connect_tcp, connect_tcp_local, ipv4_to_ipv6, new_direct_udp_for_unverified},
+    socket_client::{connect_tcp, connect_tcp_local, connect_tcp_with_nat64, new_direct_udp_for_unverified},
     sodiumoxide::{base64, crypto::sign},
     timeout,
     tokio::{
@@ -68,7 +68,6 @@ use hbb_common::{
         time::{interval, Duration, Instant},
     },
     webrtc::WebRTCStream,
-    websocket::{check_ws, is_ws_endpoint},
     AddrMangle, ResultType, Stream,
 };
 use base::{
@@ -237,6 +236,26 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
     webrtc_sdp_offer.is_empty()
 }
 
+fn lan_candidate_on_local_subnet(address: SocketAddr) -> bool {
+    use if_addrs::IfAddr;
+    let ip = hbb_common::try_into_v4(address).ip();
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return false;
+    };
+    !interfaces.iter().any(|interface| interface.ip() == ip)
+        && interfaces.iter().any(|interface| match (ip, &interface.addr) {
+            (std::net::IpAddr::V4(ip), IfAddr::V4(local)) => {
+                let mask = u32::from(local.netmask);
+                mask != 0 && u32::from(ip) & mask == u32::from(local.ip) & mask
+            }
+            (std::net::IpAddr::V6(ip), IfAddr::V6(local)) => {
+                let mask = u128::from(local.netmask);
+                mask != 0 && u128::from(ip) & mask == u128::from(local.ip) & mask
+            }
+            _ => false,
+        })
+}
+
 /// TCP punch is a user option like the other direct transports, but it is also the backstop:
 /// with every direct transport switched off there would be nothing left to punch with, so it
 /// runs regardless. Only the switches decide that — a transport that is enabled but fails to
@@ -244,6 +263,7 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
 /// relay fallback already covers a round that ends up with no usable direct transport.
 fn tcp_punch_allowed() -> bool {
     crate::get_tcp_punch_enabled()
+        || crate::is_udp_disabled()
         || !(crate::get_udp_punch_enabled()
             || crate::get_ipv6_punch_enabled()
             || crate::get_webrtc_enabled())
@@ -327,8 +347,14 @@ impl Client {
         }
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
-            let stream =
-                connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT).await?;
+            let endpoint = check_port(peer, config::DIRECT_ACCESS_PORT);
+            #[cfg(target_os = "macos")]
+            let stream = match endpoint.parse::<SocketAddr>() {
+                Ok(addr) => crate::platform::connect_lan(addr, None, CONNECT_TIMEOUT).await?,
+                Err(_) => connect_tcp_local(endpoint, None, CONNECT_TIMEOUT).await?,
+            };
+            #[cfg(not(target_os = "macos"))]
+            let stream = connect_tcp_local(endpoint, None, CONNECT_TIMEOUT).await?;
             return Ok(ConnectionAttempt {
                 transport: (stream, true, None, None, "TCP"),
                 feedback: (0, String::new()),
@@ -369,8 +395,12 @@ impl Client {
             }
         };
 
-        let allow_p2p_v6 = crate::get_ipv6_punch_enabled() && !interface.is_force_relay();
-        let allow_udp_probe = crate::get_udp_punch_enabled() && !interface.is_force_relay();
+        let allow_p2p_v6 = crate::get_ipv6_punch_enabled()
+            && !crate::is_udp_disabled()
+            && !interface.is_force_relay();
+        let allow_udp_probe = crate::get_udp_punch_enabled()
+            && !crate::is_udp_disabled()
+            && !interface.is_force_relay();
         let allow_webrtc = Self::should_create_webrtc_offerer(&interface);
         let probe_started_at = tokio::time::Instant::now();
         let ((udp, udp_sent_at), ipv6, webrtc_res, primary_socket, my_nat_type) = tokio::join!(
@@ -392,7 +422,8 @@ impl Client {
             },
             async {
                 if allow_webrtc {
-                    Some(WebRTCStream::new("", interface.is_policy_relay(), CONNECT_TIMEOUT.min(3000)).await)
+                    // The transport race bounds establishment. Writes have the normal session budget.
+                    Some(WebRTCStream::new("", interface.is_policy_relay(), CONNECT_TIMEOUT).await)
                 } else {
                     None
                 }
@@ -479,7 +510,7 @@ impl Client {
     /// Relay-only ICE can then gather nothing. WebSocket does not: it tunnels only the signaling
     /// and relay legs, so the offer keeps full ICE and direct is exactly what it is there for.
     fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
-        if !crate::get_webrtc_enabled() {
+        if !crate::get_webrtc_enabled() || crate::is_udp_disabled() {
             return false;
         }
         if Config::is_proxy() {
@@ -712,6 +743,7 @@ impl Client {
         let mut peer_addr = Config::get_any_listen_addr(true);
         let mut peer_nat_type = NatType::UNKNOWN_NAT;
         let mut is_local = false;
+        let mut lan_peer = None;
         let mut peer_is_udp = false;
         let mut feedback = 0;
         use hbb_common::protobuf::Enum;
@@ -722,7 +754,8 @@ impl Client {
         };
 
         let switch_code = interface.get_switch_code();
-        let legacy_secure = !key.is_empty() && (!token.is_empty() || !switch_code.is_empty());
+        let can_request_relay = !interface.is_force_relay() && switch_code.is_empty();
+        let needs_secure_signaling = !token.is_empty() || !switch_code.is_empty();
         let carries_offer = webrtc_offerer.as_ref().and_then(|g| g.stream()).is_some();
         // Counted from before the key exchange, so the exchange spends the UDP NAT test's own
         // wait rather than replacing it: the test runs beside both.
@@ -735,8 +768,14 @@ impl Client {
             // exchange, the offer is dropped and this becomes a punch without WebRTC, on a fresh
             // socket since the failed exchange may have consumed a message on this one. Degrade
             // to no WebRTC, never to WebRTC signalling in the clear.
-            match secure_tcp_required(&mut socket, &key).await {
+            let exchange = if needs_secure_signaling {
+                secure_tcp_required(&mut socket, &key).await
+            } else {
+                crate::common::secure_tcp_with_exchange_timeout(&mut socket, &key).await
+            };
+            match exchange {
                 Ok(()) => exchanged = true,
+                Err(err) if needs_secure_signaling => return Err(err),
                 Err(err) => {
                     log::warn!(
                         "WebRTC signalling to {} cannot be encrypted, punching without WebRTC: {}",
@@ -749,12 +788,23 @@ impl Client {
                 }
             }
         }
-        if !exchanged && legacy_secure {
-            secure_tcp(&mut socket, &key)
+        if !exchanged && needs_secure_signaling {
+            secure_tcp_required(&mut socket, &key)
                 .await
                 .map_err(|e| anyhow!("Failed to secure tcp: {}", e))?;
         }
-        let udp_mapping = collect_udp_probe(udp.1.take(), udp_nat_deadline).await;
+        let mut udp_mapping = collect_udp_probe(udp.1.take(), udp_nat_deadline).await;
+        if !udp_mapping.proof.is_empty() && probe_started_at.elapsed() > Duration::from_secs(8) {
+            // A slow broker handshake can consume the proof's useful lifetime.
+            let (socket, probe, started) = start_udp_probe(&rendezvous_server).await;
+            let deadline = started.unwrap_or_else(tokio::time::Instant::now)
+                + Self::UDP_NAT_TEST_GRACE;
+            let refreshed = collect_udp_probe(probe, deadline).await;
+            if refreshed.port != 0 {
+                udp.0 = socket;
+                udp_mapping = refreshed;
+            }
+        }
         let udp_nat_port = udp_mapping.port;
         let mut msg_out = RendezvousMessage::new();
         let mut ipv6 = ipv6
@@ -767,6 +817,8 @@ impl Client {
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
         let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let combined_candidates = (exchanged || needs_secure_signaling)
+            && (udp_nat_port > 0 || !webrtc_sdp_offer.is_empty());
         // Every direct transport this round carries, not one of them: a round can carry several
         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
@@ -804,6 +856,7 @@ impl Client {
             // The offer's envelope itself declares its ICE policy (`ice_policy: "all"` under
             // pure ws), telling the controlled side its answer may gather every candidate
             // type despite force_relay instead of requiring TURN.
+            combined_candidates,
             webrtc_sdp_offer,
             ..Default::default()
         });
@@ -814,17 +867,58 @@ impl Client {
             .unwrap_or_default();
         let mut webrtc_sdp_answer = String::new();
         let mut pending_webrtc_ice = Vec::<String>::new();
+        let mut local_webrtc_ice = webrtc_offerer.as_ref()
+            .and_then(|guard| guard.stream())
+            .and_then(WebRTCStream::take_local_ice_rx);
+        let mut unanswered_relay = None;
         'punch_attempts: for i in 1..=3 {
+            if i == 3 && can_request_relay {
+                let Some(permit) = relay_deadline.reserve_unanswered_relay().await else {
+                    bail!("The parallel signaling path established a relay");
+                };
+                unanswered_relay = Some(permit);
+                // Request a fresh broker-selected relay after an unanswered punch.
+                // A new connection keeps late direct replies out of the relay round.
+                drop(socket);
+                socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await?;
+                if exchanged || needs_secure_signaling {
+                    secure_tcp_required(&mut socket, &key).await?;
+                }
+                my_addr = socket.local_addr();
+                let request = msg_out.mut_punch_hole_request();
+                request.force_relay = true;
+                request.nat_type = NatType::SYMMETRIC.into();
+                request.udp_port = 0;
+                request.udp_mapping.clear();
+                request.socket_addr_v6.clear();
+                request.webrtc_sdp_offer.clear();
+                request.combined_candidates = false;
+                local_webrtc_ice = None;
+                drop(webrtc_offerer.take());
+                udp.0 = None;
+                ipv6.0 = None;
+                log::info!("connection event=relay_fallback reason=direct_signal_timeout");
+            }
             log::info!(
                 "#{} {} punch attempt with {}, id: {}",
                 i,
-                punch_type,
+                if unanswered_relay.is_some() { "Relay" } else { &punch_type },
                 my_addr,
                 peer
             );
-            socket.send(&msg_out).await?;
-            // below timeout should not bigger than hbbs's connection timeout.
-            let attempt_deadline = Instant::now() + Duration::from_millis((i * 3000) as u64);
+            if let Err(err) = socket.send(&msg_out).await {
+                if can_request_relay && i < 3 {
+                    log::debug!("direct signaling send failed before relay retry: {err}");
+                    continue;
+                }
+                return Err(err);
+            }
+            let mut wait = Duration::from_millis((i * 3000) as u64);
+            if can_request_relay && unanswered_relay.is_none() {
+                // Share the configured direct window between two signaling attempts.
+                wait = wait.min(relay_deadline.window() / 2);
+            }
+            let attempt_deadline = Instant::now() + wait;
             loop {
                 let remaining = attempt_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -833,9 +927,43 @@ impl Client {
                 let timeout_ms = remaining
                     .as_millis()
                     .clamp(1, u64::MAX as u128) as u64;
-                let Some(msg_in) =
-                    crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout_ms)).await
-                else {
+                let read_answer = async {
+                    let response = crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout_ms));
+                    if can_request_relay && unanswered_relay.is_none() {
+                        relay_deadline.before_relay_reserve(response).await.ok().flatten()
+                    } else {
+                        response.await
+                    }
+                };
+                let response = tokio::select! {
+                    answer = read_answer => answer,
+                    candidate = async {
+                        match local_webrtc_ice.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let Some(candidate) = candidate else {
+                            local_webrtc_ice = None;
+                            continue;
+                        };
+                        if candidate.len() <= 4096 {
+                            let mut ice = RendezvousMessage::new();
+                            ice.set_ice_candidate(IceCandidate {
+                                id: peer.clone(),
+                                session_key: webrtc_session_key.clone(),
+                                candidate,
+                                ..Default::default()
+                            });
+                            if let Err(error) = socket.send(&ice).await {
+                                log::debug!("Early ICE signaling stopped: {error}");
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let Some(msg_in) = response else {
                     break;
                 };
                 match msg_in.union {
@@ -862,6 +990,9 @@ impl Client {
                         } else {
                             peer_nat_type = ph.nat_type();
                             is_local = ph.is_local();
+                            let candidate = AddrMangle::decode(&ph.lan_addr);
+                            lan_peer = hbb_common::direct_reply::is_lan_endpoint(candidate)
+                                .then_some(candidate);
                             peer_is_udp = ph.is_udp;
                             signed_id_pk = ph.pk.into();
                             relay_server = ph.relay_server;
@@ -894,6 +1025,9 @@ impl Client {
                         }
                     }
                     Some(rendezvous_message::Union::RelayResponse(rr)) => {
+                        if !rr.refuse_reason.is_empty() {
+                            bail!(rr.refuse_reason);
+                        }
                         log::info!(
                             "relay requested from peer, time used: {:?}, relay_server: {}",
                             start.elapsed(),
@@ -949,7 +1083,7 @@ impl Client {
                                 if let Some(webrtc) = setup_ok.then(|| guard.into_inner()).flatten()
                                 {
                                     let session_key = webrtc.session_key().to_owned();
-                                    let local_ice_rx = webrtc.take_local_ice_rx();
+                                    let local_ice_rx = local_webrtc_ice.take();
                                     webrtc_bridge_stop = Some(Self::spawn_webrtc_ice_bridge(
                                         socket,
                                         local_ice_rx,
@@ -989,15 +1123,16 @@ impl Client {
                             }
                             .boxed(),
                         );
-                        // Keep the adopted offerer in a guard that stays armed across the race AND
-                        // secure_connection, so cancellation of this future by the outer race (or a
-                        // secure-handshake failure) closes the pc instead of leaking it. It is
-                        // disarmed only once WebRTC is confirmed the winning, secured transport.
+                        let secured = |candidate| {
+                            Self::secure_candidate(candidate, &peer, &signed_id_pk, &key).boxed()
+                        };
+                        let mut connect_futures = connect_futures.into_iter().map(secured).collect::<Vec<_>>();
+                        // The guard closes losing and cancelled WebRTC attempts.
                         let mut webrtc_guard = None;
                         let race_result = if let Some(webrtc) = webrtc_for_connect {
                             webrtc_guard = Some(OffererGuard::new(webrtc.clone()));
                             let mut raced = webrtc;
-                            let webrtc_fut = async move {
+                            let webrtc_fut = secured(async move {
                                 raced.wait_connected(CONNECT_TIMEOUT).await?;
                                 // Resolve relayed-ness here, not from the label: WebRTC is only a
                                 // P2P path when ICE nominated a non-TURN pair, and the race has to
@@ -1007,7 +1142,7 @@ impl Client {
                                 let relayed = raced.is_relayed().await.unwrap_or(true);
                                 Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
                             }
-                            .boxed();
+                            .boxed());
                             if interface.is_policy_relay() {
                                 // Relay-only WebRTC can use only TURN, so it has no P2P advantage
                                 // over the RustDesk relay. Take the first successful relay instead
@@ -1015,15 +1150,15 @@ impl Client {
                                 // Policy, not force_relay: under ws the offer is full ICE and a
                                 // direct path is exactly what the preference window exists for.
                                 connect_futures.push(webrtc_fut);
-                                select_ok(connect_futures).await.map(|r| (r.0, None))
+                                select_ok(connect_futures).await.map(|r| r.0)
                             } else {
                                 // The peer answered WebRTC: prefer P2P. The relay result is held
                                 // for the preference window so WebRTC can win even though a relay
                                 // TCP connect completes much faster than ICE + DTLS setup.
-                                relay_deadline.race_with_standby(
+                                relay_deadline.race(
                                     webrtc_fut,
                                     connect_futures,
-                                    |result| result.3,
+                                    |result| result.1,
                                 )
                                 .await
                             }
@@ -1031,80 +1166,76 @@ impl Client {
                             // The IPv6 attempt was added before the relay. Give it the same
                             // direct-connection preference even when there is no WebRTC offer.
                             let ipv6 = connect_futures.remove(0);
-                            relay_deadline.race_with_standby(
+                            relay_deadline.race(
                                 ipv6,
                                 connect_futures,
-                                |result| result.3,
+                                |result| result.1,
                             )
                             .await
                         } else {
-                            select_ok(connect_futures).await.map(|r| (r.0, None))
+                            select_ok(connect_futures).await.map(|r| r.0)
                         };
                         if let Some(stop) = webrtc_bridge_stop {
                             let _ = stop.send(());
                         }
-                        // The ? / secure_connection failures below return early; webrtc_guard stays
-                        // in scope and closes the offerer on any such exit (loss, error, cancellation).
-                        let ((mut conn, mut kcp, mut typ, mut direct), standby) = race_result?;
                         feedback = rr.feedback;
-                        log::info!("{:?} used to establish {typ} connection", start.elapsed());
                         let mut relay_reason = RelayReason::PeerRequested;
-                        let pk = match Self::secure_connection(
-                            &peer,
-                            signed_id_pk.clone(),
-                            &key,
-                            &mut conn,
-                        )
-                        .await
-                        {
-                            Ok(pk) => pk,
-                            Err(e) if transport_race::can_retry_handshake(typ, direct, &e) => {
-                                relay_reason = RelayReason::HandshakeFailed;
-                                log::warn!("{typ} secure handshake failed ({e}), falling back to relay");
-                                if typ == "WebRTC" {
-                                    drop(webrtc_guard.take());
-                                }
-                                drop(conn);
-                                if let Some(((standby_conn, standby_kcp, standby_typ, _), pk)) =
-                                    Self::secure_relay_standby(&peer, &signed_id_pk, &key, standby).await
+                        let (conn, direct, pk, kcp, typ) = match race_result {
+                            Ok(connection) => connection,
+                            Err(error) => match error.downcast::<relay::DirectFailure>() {
+                                Ok(relay::DirectFailure::Handshake(error, transport, direct))
+                                    if transport_race::can_retry_handshake(transport, direct, &error) =>
                                 {
-                                    conn = standby_conn;
-                                    kcp = standby_kcp;
-                                    typ = standby_typ;
-                                    direct = false;
-                                    pk
-                                } else {
+                                    relay_reason = RelayReason::HandshakeFailed;
+                                    log::warn!(
+                                        "{transport} secure handshake failed ({error}), requesting a new relay"
+                                    );
                                     drop(webrtc_guard.take());
-                                    let mut relay_conn = Self::request_relay(
-                                        &peer, relay_server_rr, &rendezvous_server,
-                                        !signed_id_pk.is_empty(), &key, &token, conn_type,
-                                        &interface.get_switch_code(), None,
-                                    ).await.map_err(|relay_e| transport_race::fallback_failure(typ, e, relay_e))?;
+                                    let mut conn = Self::request_relay(
+                                        &peer,
+                                        relay_server_rr,
+                                        &rendezvous_server,
+                                        !signed_id_pk.is_empty(),
+                                        &key,
+                                        &token,
+                                        conn_type,
+                                        &interface.get_switch_code(),
+                                        None,
+                                    )
+                                    .await
+                                    .map_err(|relay_error| {
+                                        transport_race::fallback_failure(transport, error, relay_error)
+                                    })?;
                                     let pk = Self::secure_connection(
-                                        &peer, signed_id_pk, &key, &mut relay_conn,
+                                        &peer, signed_id_pk, &key, &mut conn,
                                     ).await?;
-                                    conn = relay_conn;
-                                    kcp = None;
-                                    typ = if use_ws() { "WebSocket" } else { "Relay" };
-                                    direct = false;
-                                    pk
+                                    (conn, false, pk, None, if use_ws() { "WebSocket" } else { "Relay" })
                                 }
-                            }
-                            Err(e) => return Err(e),
+                                Ok(error) => return Err(error.into_error()),
+                                Err(error) => return Err(error),
+                            },
                         };
-                        // `direct` came from the winning future, which resolved it while the pc was
-                        // definitely alive — the race needed it to pick a winner at all.
-                        // Secured and WebRTC won: disarm so the returned conn keeps the pc alive.
+                        log::info!("{:?} used to establish {typ} connection", start.elapsed());
                         if typ == "WebRTC" {
                             if let Some(guard) = webrtc_guard.take() {
                                 let _ = guard.into_inner();
                             }
                         }
+                        let direct_signal_timed_out = unanswered_relay.is_some();
+                        if let Some(permit) = unanswered_relay.take() {
+                            relay_deadline.complete_unanswered_relay(permit);
+                        }
                         return Ok(ConnectionAttempt {
                             transport: (conn, direct, pk, kcp, typ),
                             feedback: (feedback, rendezvous_server),
                             update_direct_failures: false,
-                            relay_reason: (!direct).then(|| relay_reason.for_peer(&interface)),
+                            relay_reason: (!direct).then(|| {
+                                if direct_signal_timed_out {
+                                    RelayReason::DirectSignalTimedOut
+                                } else {
+                                    relay_reason.for_peer(&interface)
+                                }
+                            }),
                         });
                     }
                     Some(rendezvous_message::Union::IceCandidate(ice)) => {
@@ -1162,7 +1293,7 @@ impl Client {
                 };
                 if let Some(webrtc) = setup_ok.then(|| guard.into_inner()).flatten() {
                     let session_key = webrtc.session_key().to_owned();
-                    let local_ice_rx = webrtc.take_local_ice_rx();
+                    let local_ice_rx = local_webrtc_ice.take();
                     webrtc_bridge_stop = Some(Self::spawn_webrtc_ice_bridge(
                         socket,
                         local_ice_rx,
@@ -1218,6 +1349,7 @@ impl Client {
             peer_nat_type,
             my_nat_type,
             is_local,
+            lan_peer,
             &key,
             &token,
             conn_type,
@@ -1226,11 +1358,14 @@ impl Client {
             ipv6.0,
             webrtc_for_connect,
             webrtc_bridge_stop,
-            allow_tcp_punch && !peer_is_udp,
+            allow_tcp_punch && (is_local || udp_nat_port == 0) && !peer_is_udp,
             &punch_type,
             relay_deadline,
         )
         .await?;
+        if let Some(permit) = unanswered_relay {
+            relay_deadline.complete_unanswered_relay(permit);
+        }
         Ok(ConnectionAttempt {
             transport,
             feedback: (feedback, rendezvous_server),
@@ -1251,6 +1386,7 @@ impl Client {
         peer_nat_type: NatType,
         my_nat_type: i32,
         is_local: bool,
+        lan_peer: Option<SocketAddr>,
         key: &str,
         token: &str,
         conn_type: ConnType,
@@ -1306,36 +1442,31 @@ impl Client {
         // always direct; WebRTC is direct only when ICE nominated a non-TURN pair.
         let mut direct_futures = Vec::new();
         // A server-provided LAN endpoint uses ordinary TCP, independent of WAN TCP punching.
-        if !interface.is_force_relay() && (is_local || allow_tcp_punch) {
+        let native_tcp = (is_local || allow_tcp_punch).then_some((peer, is_local));
+        let lan_tcp = lan_peer
+            .filter(|_| !signed_id_pk.is_empty())
+            .filter(|addr| (*addr != peer || !is_local) && lan_candidate_on_local_subnet(*addr))
+            .map(|addr| (addr, true));
+        for (peer, is_local) in lan_tcp.into_iter().chain(native_tcp) {
+            if interface.is_force_relay() {
+                break;
+            }
             // Only a WAN punch reuses the rendezvous port. A LAN dial needs the
             // peer's route, since the signaling source may belong to a tunnel.
             let source = (!is_local).then_some(local_addr);
             let fut = async move {
                 #[cfg(target_os = "macos")]
-                if is_local && !Config::is_proxy() && !use_ws() {
-                    if let Some(route) = crate::platform::lan_route_from_tunnel(
-                        local_addr.ip(),
-                        Some(peer.ip()),
-                    ) {
-                        let scoped_budget = connect_timeout.min(250);
-                        let start = Instant::now();
-                        match hbb_common::timeout(scoped_budget, route.connect(peer)).await {
-                            Ok(Ok(stream)) => return Ok(stream),
-                            Ok(Err(err)) => log::debug!("Scoped LAN dial failed: {err}"),
-                            Err(_) => log::debug!("Scoped LAN dial timed out"),
-                        }
-                        let remaining = connect_timeout
-                            .saturating_sub(start.elapsed().as_millis() as u64)
-                            .max(1);
-                        return connect_tcp_local(peer, None, remaining).await;
-                    }
+                if is_local && !use_ws() {
+                    return crate::platform::connect_lan(
+                        peer, Some(local_addr.ip()), connect_timeout,
+                    ).await;
                 }
                 connect_tcp_local(peer, source, connect_timeout).await
             };
             direct_futures.push(
                 async move {
                     let conn = fut.await?;
-                    Ok((conn, None, "TCP", true))
+                    Ok((conn, None, if is_local { "LAN" } else { "TCP" }, true))
                 }
                 .boxed(),
             );
@@ -1387,29 +1518,24 @@ impl Client {
                 }
                 .boxed()
             });
-        // Prefer P2P: a direct result wins outright, a relayed WebRTC (TURN) is held for the
-        // window so a direct punch can still land. Falls back to plain select_ok when only one
-        // kind is present.
         use relay::DirectFailure;
-        let force_relay = interface.is_force_relay();
         let has_direct_candidate = !direct_futures.is_empty() || webrtc_fut.is_some();
         let try_direct = async {
-            let result = match (webrtc_fut, direct_futures.is_empty()) {
+            let secured = |candidate| {
+                Self::secure_candidate(candidate, peer_id, &signed_id_pk, key).boxed()
+            };
+            let direct_futures: Vec<_> = direct_futures.into_iter().map(secured).collect();
+            let result = match (webrtc_fut.map(secured), direct_futures.is_empty()) {
                 (Some(webrtc_fut), false) => relay_deadline
-                    .race(webrtc_fut, direct_futures, |r| r.3)
+                    .race(webrtc_fut, direct_futures, |r| r.1)
                     .await,
                 (Some(webrtc_fut), true) => webrtc_fut.await,
                 (None, false) => select_ok(direct_futures).await.map(|c| c.0),
                 (None, true) => Err(anyhow!("No direct transport available")),
             };
-            let (mut conn, kcp, typ, direct) = result.map_err(DirectFailure::Transport)?;
-            if force_relay && typ != "WebRTC" {
-                return Err(DirectFailure::Transport(anyhow!("Relay required")));
-            }
-            let pk = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn)
-                .await
-                .map_err(|error| DirectFailure::Handshake(error, typ, direct))?;
-            Ok((conn, direct, pk, kcp, typ))
+            result.map_err(|error| {
+                error.downcast::<DirectFailure>().unwrap_or_else(DirectFailure::Transport)
+            })
         };
         let switch_code = interface.get_switch_code();
         let try_direct = async {
@@ -3801,7 +3927,7 @@ pub fn start_video_thread<F, T>(
     discard_queue: Arc<RwLock<bool>>,
     video_callback: F,
 ) where
-    F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
+    F: 'static + FnMut(usize, &mut scrap::ImageRgb, &scrap::ImageTexture, bool) + Send,
     T: InvokeUiSession,
 {
     let mut video_callback = video_callback;
@@ -3862,7 +3988,7 @@ pub fn start_video_thread<F, T>(
                                     video_callback(
                                         display,
                                         &mut handler.rgb,
-                                        handler.texture.texture,
+                                        &handler.texture,
                                         pixelbuffer,
                                     );
 
@@ -4742,6 +4868,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
         trust: &mut crate::trusted_devices::client::Session,
         peer: &mut Stream,
     );
+    fn on_test_delay(&self, _t: &TestDelay) {}
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream);
 
     fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>>;
@@ -5085,7 +5212,7 @@ async fn hc_connection_(
     let host = check_port(&rendezvous_server, RENDEZVOUS_PORT);
     let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
     let key = crate::get_key(true).await;
-    crate::secure_tcp(&mut conn, &key).await?;
+    crate::secure_tcp_required(&mut conn, &key).await?;
     let mut msg_out = RendezvousMessage::new();
     msg_out.set_hc(HealthCheck {
         token,
@@ -5277,9 +5404,9 @@ pub mod peer_online {
 }
 
 #[derive(Default)]
-struct UdpMapping {
-    port: u16,
-    proof: bytes::Bytes,
+pub(crate) struct UdpMapping {
+    pub(crate) port: u16,
+    pub(crate) proof: bytes::Bytes,
 }
 
 async fn start_udp_probe(
@@ -5296,7 +5423,7 @@ async fn start_udp_probe(
     let sent_at = tokio::time::Instant::now();
     let probe_socket = socket.clone();
     tokio::spawn(async move {
-        allow_err!(test_udp_uat(probe_socket, addr, port_tx).await);
+        allow_err!(test_udp_uat(probe_socket, addr, port_tx, false).await);
     });
     (Some(socket), Some(port_rx), Some(sent_at))
 }
@@ -5323,6 +5450,28 @@ mod native_udp_probe_tests {
     use super::*;
 
     #[tokio::test]
+    async fn prefers_verified_mapping_when_legacy_reply_arrives_first() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let answer = async {
+            let mut buf = [0; 256];
+            let (_, address) = server.recv_from(&mut buf).await.unwrap();
+            let mut message = RendezvousMessage::new();
+            message.set_test_nat_response(hbb_common::rendezvous_proto::TestNatResponse {
+                port: i32::from(address.port()),
+                ..Default::default()
+            });
+            server.send_to(&message.write_to_bytes().unwrap(), address).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            message.mut_test_nat_response().udp_mapping = bytes::Bytes::from_static(&[7; 20]);
+            server.send_to(&message.write_to_bytes().unwrap(), address).await.unwrap();
+        };
+        let (mapping, ()) = tokio::join!(probe_punch_mapping(client, server_addr), answer);
+        assert_eq!(mapping.proof.as_ref(), &[7; 20]);
+    }
+
+    #[tokio::test]
     async fn waits_for_the_native_udp_reply_from_the_selected_server_without_webrtc() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -5345,7 +5494,7 @@ mod native_udp_probe_tests {
         };
         let deadline = tokio::time::Instant::now() + Client::UDP_NAT_TEST_GRACE;
         let (result, _, port) = tokio::join!(
-            test_udp_uat(client.clone(), server_addr, send),
+            test_udp_uat(client.clone(), server_addr, send, false),
             responder,
             collect_udp_probe(Some(receive), deadline),
         );
@@ -5375,7 +5524,7 @@ mod native_udp_probe_tests {
         };
         let deadline = tokio::time::Instant::now() + Client::UDP_NAT_TEST_GRACE;
         let (result, _, mapping) = tokio::join!(
-            test_udp_uat(client.clone(), server_addr, send),
+            test_udp_uat(client.clone(), server_addr, send, false),
             responder,
             collect_udp_probe(Some(receive), deadline),
         );
@@ -5393,15 +5542,27 @@ mod native_udp_probe_tests {
     }
 }
 
+pub(crate) async fn probe_punch_mapping(socket: Arc<UdpSocket>, server_addr: SocketAddr) -> UdpMapping {
+    let (tx, rx) = oneshot::channel();
+    if let Err(err) = test_udp_uat(socket, server_addr, tx, true).await {
+        log::debug!("could not probe the punch socket: {err}");
+    }
+    rx.await.unwrap_or_default()
+}
+
 async fn test_udp_uat(
     udp_socket: Arc<UdpSocket>,
     server_addr: SocketAddr,
     mut result_tx: oneshot::Sender<UdpMapping>,
+    require_proof: bool,
 ) -> ResultType<()> {
     // This exact socket advertises the mapping and later talks to the peer.
     const FIRST_RETRY: Duration = Duration::from_millis(20);
     const MAX_INTERVAL: Duration = Duration::from_millis(200);
+    const PROOF_GRACE: Duration = Duration::from_millis(60);
     let started = tokio::time::Instant::now();
+    let mut finish_at = started + Client::UDP_NAT_TEST_GRACE;
+    let mut legacy_mapping = UdpMapping::default();
     let mut request = RendezvousMessage::new();
     request.set_test_nat_request(TestNatRequest::default());
     let legacy = request.write_to_bytes()?;
@@ -5417,10 +5578,11 @@ async fn test_udp_uat(
     let mapping = loop {
         tokio::select! {
             _ = result_tx.closed() => break UdpMapping::default(),
+            _ = tokio::time::sleep_until(finish_at) => break legacy_mapping,
             _ = tokio::time::sleep_until(next_send) => {
                 // Older servers accept only the short probe. A missed extended
                 // probe is retried on the same socket and shares the deadline.
-                let packet = if legacy_retry { &legacy } else { &extended };
+                let packet = if !require_proof && legacy_retry { &legacy } else { &extended };
                 if let Err(err) = udp_socket.send_to(packet, server_addr).await {
                     log::trace!("UDP NAT probe send failed: {err}");
                 } else {
@@ -5441,7 +5603,13 @@ async fn test_udp_uat(
                                             20 | 32 => response.udp_mapping,
                                             _ => bytes::Bytes::new(),
                                         };
-                                        break UdpMapping { port, proof };
+                                        if !proof.is_empty() {
+                                            break UdpMapping { port, proof };
+                                        }
+                                        if !require_proof && legacy_mapping.port == 0 {
+                                            legacy_mapping.port = port;
+                                            finish_at = finish_at.min(tokio::time::Instant::now() + PROOF_GRACE);
+                                        }
                                     }
                                 }
                             }

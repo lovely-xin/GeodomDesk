@@ -1,10 +1,18 @@
-use hbb_common::{libc, tcp::FramedStream, tokio::net::TcpSocket, ResultType, Stream};
+use hbb_common::{
+    config::Config,
+    libc, log,
+    socket_client::connect_tcp_local,
+    tcp::FramedStream,
+    tokio::net::{TcpSocket, UdpSocket},
+    ResultType, Stream,
+};
 use std::{
     ffi::CStr,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::fd::AsRawFd,
     ptr,
+    time::Instant,
 };
 
 struct Interfaces(*mut libc::ifaddrs);
@@ -47,6 +55,45 @@ impl LanRoute {
     }
 }
 
+pub(crate) async fn connect_lan(
+    peer: SocketAddr,
+    signaling: Option<IpAddr>,
+    timeout: u64,
+) -> ResultType<Stream> {
+    if !Config::is_proxy() && hbb_common::direct_reply::is_lan_endpoint(peer) {
+        let source = match signaling {
+            Some(ip) => Some(ip),
+            None => {
+                // A manually entered address has no signaling socket. Ask the kernel which
+                // source it would use, without sending a datagram.
+                async {
+                    let socket =
+                        UdpSocket::bind(Config::get_any_listen_addr(peer.is_ipv4())).await?;
+                    socket.connect(peer).await?;
+                    Ok::<_, io::Error>(socket.local_addr()?.ip())
+                }
+                .await
+                .ok()
+            }
+        };
+        if let Some(route) =
+            source.and_then(|source| lan_route_from_tunnel(source, Some(peer.ip())))
+        {
+            let start = Instant::now();
+            match hbb_common::timeout(timeout.min(250), route.connect(peer)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(err)) => log::debug!("Scoped LAN dial failed: {err}"),
+                Err(_) => log::debug!("Scoped LAN dial timed out"),
+            }
+            let remaining = timeout
+                .saturating_sub(start.elapsed().as_millis() as u64)
+                .max(1);
+            return connect_tcp_local(peer, None, remaining).await;
+        }
+    }
+    connect_tcp_local(peer, None, timeout).await
+}
+
 pub(crate) fn lan_route_from_tunnel(
     signaling: IpAddr,
     destination: Option<IpAddr>,
@@ -61,7 +108,7 @@ pub(crate) fn lan_route_from_tunnel(
         return None;
     }
     let mut via_tunnel = false;
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<(u32, LanRoute)> = Vec::new();
     let mut current = interfaces.0;
     // All pointers are borrowed while the getifaddrs snapshot is alive.
     while let Some(entry) = unsafe { current.as_ref() } {
@@ -92,24 +139,38 @@ pub(crate) fn lan_route_from_tunnel(
             continue;
         }
         if let Some(peer) = destination {
-            if u32::from(peer) & mask != u32::from(address) & mask {
+            if peer == address || u32::from(peer) & mask != u32::from(address) & mask {
                 continue;
             }
         }
         let index = unsafe { libc::if_nametoindex(entry.ifa_name) };
-        if index != 0
-            && !candidates
-                .iter()
-                .any(|route: &LanRoute| route.index == index)
-        {
-            candidates.push(LanRoute { address, index });
+        if index != 0 {
+            let prefix = destination.map_or(0, |_| mask.count_ones());
+            let route = LanRoute { address, index };
+            if let Some((current_prefix, current_route)) = candidates
+                .iter_mut()
+                .find(|(_, route)| route.index == index)
+            {
+                if prefix > *current_prefix {
+                    *current_prefix = prefix;
+                    *current_route = route;
+                }
+            } else {
+                candidates.push((prefix, route));
+            }
         }
     }
-    if via_tunnel && candidates.len() == 1 {
-        candidates.pop()
-    } else {
-        None
+    if !via_tunnel {
+        return None;
     }
+    // A known destination can disambiguate Wi-Fi and Ethernet by longest on-link prefix.
+    // With equally specific interfaces, leave source selection to the normal kernel route.
+    candidates.sort_unstable_by_key(|(prefix, _)| *prefix);
+    let (prefix, route) = candidates.pop()?;
+    if candidates.last().is_some_and(|(next, _)| *next == prefix) {
+        return None;
+    }
+    Some(route)
 }
 
 unsafe fn read_ip(address: *const libc::sockaddr) -> Option<IpAddr> {

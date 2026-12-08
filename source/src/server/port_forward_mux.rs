@@ -41,6 +41,10 @@ pub struct PortForwardMux {
 }
 
 impl PortForwardMux {
+    pub(super) fn send_control(&self, message: Message) -> hbb_common::ResultType<()> {
+        self.sink.send_control(message)
+    }
+
     pub fn with_sink(sink: FrameSink, login_target: String) -> Self {
         Self {
             channels: HashMap::new(),

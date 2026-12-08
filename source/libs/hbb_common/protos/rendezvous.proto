@@ -45,6 +45,7 @@ message PunchHoleRequest {
   // transport-forced (WebSocket — answer may use full ICE) or policy (Relay-only + TURN).
   string webrtc_sdp_offer = 12;
   bytes udp_mapping = 13;
+  bool combined_candidates = 14;
 }
 
 message ControlPermissions {
@@ -83,6 +84,9 @@ message PunchHole {
   ControlledContext controlled_context = 9;
   string webrtc_sdp_offer = 10;
   bytes udp_ip = 11; // Observed address in network byte order.
+  bytes reply_challenge = 12;
+  bool combined_candidates = 13;
+  bool request_lan = 14;
 }
 
 message TestNatRequest {
@@ -112,6 +116,9 @@ message PunchHoleSent {
   int32 upnp_port = 6;
   bytes socket_addr_v6 = 7;
   string webrtc_sdp_answer = 8;
+  int32 observed_udp_port = 9;
+  bytes observed_udp_mapping = 10;
+  bytes lan_addr = 11;
 }
 
 message RegisterPk {
@@ -158,6 +165,7 @@ message PunchHoleResponse {
   int32 upnp_port = 10;
   bytes socket_addr_v6 = 11;
   string webrtc_sdp_answer = 12;
+  bytes lan_addr = 13;
 }
 
 message ConfigUpdate {
@@ -177,6 +185,7 @@ message RequestRelay {
   ControlPermissions control_permissions = 9;
   ControlledContext controlled_context = 10;
   string switch_code = 11;
+  bytes reply_challenge = 12;
 }
 
 message RelayResponse {
@@ -207,6 +216,7 @@ message FetchLocalAddr {
   bytes socket_addr_v6 = 3;
   ControlPermissions control_permissions = 4;
   ControlledContext controlled_context = 5;
+  bytes reply_challenge = 6;
 }
 
 message LocalAddr {
@@ -284,6 +294,12 @@ message IceCandidate {
   string candidate = 4;
 }
 
+message DeviceReply {
+  // Original encoded RendezvousMessage, authenticated together with the broker challenge.
+  bytes payload = 1;
+  bytes signature = 2;
+}
+
 message RendezvousMessage {
   oneof union {
     RegisterPeer register_peer = 6;
@@ -310,5 +326,6 @@ message RendezvousMessage {
     HttpProxyRequest http_proxy_request = 27;
     HttpProxyResponse http_proxy_response = 28;
     IceCandidate ice_candidate = 29;
+    DeviceReply device_reply = 30;
   }
 }

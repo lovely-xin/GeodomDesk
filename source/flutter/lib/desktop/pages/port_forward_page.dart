@@ -99,6 +99,7 @@ class _PortForwardPageState extends State<PortForwardPage>
         connToken: widget.connToken,
         isRdp: widget.isRDP);
     if (!widget.isRDP) {
+      refreshTunnelConfig();
       refreshCliTunnels();
     }
     Get.put<FFI>(_ffi, tag: 'pf_${widget.id}');
@@ -112,6 +113,9 @@ class _PortForwardPageState extends State<PortForwardPage>
   @override
   void dispose() {
     _cliTimer?.cancel();
+    localPortController.dispose();
+    remoteHostController.dispose();
+    remotePortController.dispose();
     _scrollController.dispose();
     _ffi.close();
     _ffi.dialogManager.dismissAll();
@@ -124,36 +128,26 @@ class _PortForwardPageState extends State<PortForwardPage>
     super.build(context);
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-      body: FutureBuilder(future: () async {
-        if (!widget.isRDP) {
-          refreshTunnelConfig();
-        }
-      }(), builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.done) {
-          return Container(
-            decoration: BoxDecoration(
-                border: Border.all(
-                    width: 20,
-                    color: Theme.of(context).scaffoldBackgroundColor)),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                buildPrompt(context),
-                Flexible(
-                  child: Container(
-                    decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.background,
-                        border: Border.all(width: 1, color: MyTheme.border)),
-                    child:
-                        widget.isRDP ? buildRdp(context) : buildTunnel(context),
-                  ),
-                ),
-              ],
+      body: Container(
+        decoration: BoxDecoration(
+            border: Border.all(
+                width: 20,
+                color: Theme.of(context).scaffoldBackgroundColor)),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            buildPrompt(context),
+            Flexible(
+              child: Container(
+                decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.background,
+                    border: Border.all(width: 1, color: MyTheme.border)),
+                child: widget.isRDP ? buildRdp(context) : buildTunnel(context),
+              ),
             ),
-          );
-        }
-        return const Offstage();
-      }),
+          ],
+        ),
+      ),
     );
   }
 
@@ -277,6 +271,29 @@ class _PortForwardPageState extends State<PortForwardPage>
     );
   }
 
+  Future<void> _addPortForward() async {
+    final localPort = int.tryParse(localPortController.text.trim());
+    final remotePort = int.tryParse(remotePortController.text.trim());
+    final remoteHost = remoteHostController.text.trim();
+    if (localPort != null &&
+        localPort > 0 &&
+        localPort <= 65535 &&
+        remotePort != null &&
+        remotePort > 0 &&
+        remotePort <= 65535) {
+      await bind.sessionAddPortForward(
+          sessionId: _ffi.sessionId,
+          localPort: localPort,
+          remoteHost: remoteHost.isEmpty ? 'localhost' : remoteHost,
+          remotePort: remotePort);
+      if (!mounted) return;
+      localPortController.clear();
+      remoteHostController.clear();
+      remotePortController.clear();
+      refreshTunnelConfig();
+    }
+  }
+
   buildTunnelAddRow(BuildContext context) {
     var portInputFormatter = [
       FilteringTextInputFormatter.allow(RegExp(
@@ -290,35 +307,20 @@ class _PortForwardPageState extends State<PortForwardPage>
       child: Row(children: [
         buildTunnelInputCell(context,
             controller: localPortController,
-            inputFormatters: portInputFormatter),
+            inputFormatters: portInputFormatter,
+            onSubmitted: (_) => _addPortForward()),
         const SizedBox(
             width: _kColumn1Width, child: Icon(Icons.arrow_forward_sharp)),
         buildTunnelInputCell(context,
-            controller: remoteHostController, hint: 'localhost'),
+            controller: remoteHostController,
+            hint: 'localhost',
+            onSubmitted: (_) => _addPortForward()),
         buildTunnelInputCell(context,
             controller: remotePortController,
-            inputFormatters: portInputFormatter),
+            inputFormatters: portInputFormatter,
+            onSubmitted: (_) => _addPortForward()),
         ElevatedButton(
-          onPressed: () async {
-            int? localPort = int.tryParse(localPortController.text);
-            int? remotePort = int.tryParse(remotePortController.text);
-            if (localPort != null &&
-                remotePort != null &&
-                (remoteHostController.text.isEmpty ||
-                    remoteHostController.text.trim().isNotEmpty)) {
-              await bind.sessionAddPortForward(
-                  sessionId: _ffi.sessionId,
-                  localPort: localPort,
-                  remoteHost: remoteHostController.text.trim().isEmpty
-                      ? 'localhost'
-                      : remoteHostController.text.trim(),
-                  remotePort: remotePort);
-              localPortController.clear();
-              remoteHostController.clear();
-              remotePortController.clear();
-              refreshTunnelConfig();
-            }
-          },
+          onPressed: _addPortForward,
           child: Text(
             translate('Add'),
           ),
@@ -330,13 +332,15 @@ class _PortForwardPageState extends State<PortForwardPage>
   buildTunnelInputCell(BuildContext context,
       {required TextEditingController controller,
       List<TextInputFormatter>? inputFormatters,
-      String? hint}) {
+      String? hint,
+      ValueChanged<String>? onSubmitted}) {
     return Expanded(
       child: Padding(
           padding: const EdgeInsets.all(10.0),
           child: TextField(
               controller: controller,
               inputFormatters: inputFormatters,
+              onSubmitted: onSubmitted,
               decoration: InputDecoration(
                 hintText: hint,
               )).workaroundFreezeLinuxMint()),
@@ -344,19 +348,48 @@ class _PortForwardPageState extends State<PortForwardPage>
   }
 
   Widget buildTunnelDataRow(BuildContext context, _PortForward pf, int index) {
+    final theme = Theme.of(context);
     text(String label) => Expanded(
-        child: Text(label, style: const TextStyle(fontSize: 20))
-            .marginOnly(left: _kTextLeftMargin));
+        child: Tooltip(
+            message: label,
+            child: Text(label,
+                style: const TextStyle(fontSize: 20),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis)).marginOnly(left: _kTextLeftMargin));
 
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isDark = theme.brightness == Brightness.dark;
     return Container(
       height: _kRowHeight,
       decoration: BoxDecoration(
           color: index % 2 == 0
               ? (isDark ? const Color(0xFF202020) : const Color(0xFFF4F5F6))
-              : Theme.of(context).colorScheme.background),
+              : theme.colorScheme.background),
       child: Row(children: [
-        text(pf.localPort.toString()),
+        Expanded(
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Flexible(
+              child: Text(pf.localPort.toString(),
+                  style: const TextStyle(fontSize: 20),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis),
+            ),
+            if (pf.localPort > 0)
+              IconButton(
+                tooltip: translate('Copy local address'),
+                icon: Icon(Icons.content_copy_rounded,
+                    size: 14,
+                    color: theme.textTheme.bodySmall?.color?.withOpacity(0.75)),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                visualDensity: VisualDensity.compact,
+                onPressed: () {
+                  Clipboard.setData(
+                      ClipboardData(text: '127.0.0.1:${pf.localPort}'));
+                  showToast(translate('Copied'));
+                },
+              ).marginOnly(left: 2),
+          ]).marginOnly(left: _kTextLeftMargin),
+        ),
         const SizedBox(width: _kColumn1Width),
         text(pf.remoteHost),
         text(pf.remotePort.toString()),
@@ -576,15 +609,28 @@ class _PortForwardPageState extends State<PortForwardPage>
     );
   }
 
-  void refreshTunnelConfig() async {
-    String peer = bind.mainGetPeerSync(id: widget.id);
-    Map<String, dynamic> config = jsonDecode(peer);
-    List<dynamic> infos = config['port_forwards'] as List;
-    List<_PortForward> result = List.empty(growable: true);
-    for (var e in infos) {
-      result.add(_PortForward.fromJson(e));
+  void refreshTunnelConfig() {
+    if (!mounted) return;
+    try {
+      final peer = bind.mainGetPeerSync(id: widget.id);
+      if (peer.isEmpty) {
+        pfs.clear();
+        return;
+      }
+      final config = jsonDecode(peer);
+      final infos = config is Map<String, dynamic>
+          ? (config['port_forwards'] as List? ?? const [])
+          : const [];
+      final result = <_PortForward>[];
+      for (final e in infos) {
+        if (e is List && e.length >= 3) {
+          result.add(_PortForward.fromJson(e));
+        }
+      }
+      pfs.value = result;
+    } catch (error) {
+      debugPrint('Port forward config refresh: $error');
     }
-    pfs.value = result;
   }
 
   buildRdp(BuildContext context) {
@@ -599,7 +645,7 @@ class _PortForwardPageState extends State<PortForwardPage>
       data: Theme.of(context)
           .copyWith(colorScheme: Theme.of(context).colorScheme),
       child: ListView.builder(
-          controller: ScrollController(),
+          controller: _scrollController,
           itemCount: 2,
           itemBuilder: ((context, index) {
             if (index == 0) {

@@ -162,9 +162,9 @@ const MAX_RECV_MESSAGE: usize = crate::bytes_codec::MAX_FRAME_LENGTH;
 // millisecond, on a peer whose route to that one host was down. Two anycast, two unicast; the 443
 // entry is for networks that pass no other UDP port.
 static DEFAULT_ICE_SERVERS: [&str; 4] = [
+    "stun:stun.chat.bilibili.com:3478",
+    "stun:stun.miwifi.com:3478",
     "stun:stun.cloudflare.com:3478",
-    "stun:stun.l.google.com:19302",
-    "stun:stun.antisip.com:3478",
     "stun:stun.nextcloud.com:443",
 ];
 
@@ -401,18 +401,58 @@ impl WebRTCStream {
     #[inline]
     fn get_ice_server_from_url(url: &str) -> Option<RTCIceServer> {
         let u = Url::parse(url).ok()?;
-        if !matches!(u.scheme(), "turn" | "turns" | "stun" | "stuns") {
-            return None;
-        }
+        let default_port = match u.scheme() {
+            "stun" | "turn" => 3478,
+            "stuns" | "turns" => 5349,
+            _ => return None,
+        };
         // Two accepted spellings parse differently: `turn://user:pass@host:port` has an authority
         // and is the only form that can carry credentials, while the RFC 7065 `turn:host:port` is
         // cannot-be-a-base, so `host_str()` is None and the whole `host:port` lands in the path.
         let (host, port) = match u.host_str() {
-            Some(host) => (host.to_owned(), u.port().unwrap_or(3478)),
-            None => Self::split_host_port(u.path())?,
+            Some(host) => {
+                if !u.path().is_empty() && u.path() != "/" {
+                    log::warn!(
+                        "Ignoring ICE server {}:{}: unexpected path",
+                        u.scheme(),
+                        host
+                    );
+                    return None;
+                }
+                (host.to_owned(), u.port().unwrap_or(default_port))
+            }
+            None => Self::split_host_port(u.path(), default_port)?,
         };
         if host.is_empty() {
             return None;
+        }
+        if port == 0 {
+            log::warn!(
+                "Ignoring ICE server {}:{}:0: invalid port",
+                u.scheme(),
+                host
+            );
+            return None;
+        }
+        let mut transport: Option<&'static str> = None;
+        if matches!(u.scheme(), "turn" | "turns") {
+            for (key, value) in u.query_pairs() {
+                if key.eq_ignore_ascii_case("transport") {
+                    transport = match value.to_ascii_lowercase().as_str() {
+                        "udp" => Some("udp"),
+                        "tcp" => Some("tcp"),
+                        _ => {
+                            log::warn!(
+                                "Ignoring TURN server {}:{}:{}: unsupported transport",
+                                u.scheme(),
+                                host,
+                                port
+                            );
+                            return None;
+                        }
+                    };
+                }
+            }
         }
         // `Url` hands userinfo back percent-encoded; the TURN server expects the value,
         // so `p%40ss` must reach it as `p@ss` for the long-term credential to verify.
@@ -438,48 +478,103 @@ impl WebRTCStream {
             );
             return None;
         }
+        let formatted = match transport {
+            Some(proto) => format!("{}:{}:{}?transport={}", u.scheme(), host, port, proto),
+            None => format!("{}:{}:{}", u.scheme(), host, port),
+        };
+        if webrtc::ice::url::Url::parse_url(&formatted).is_err() {
+            log::warn!("Ignoring ICE server {formatted}: rejected by webrtc-ice");
+            return None;
+        }
         Some(RTCIceServer {
-            urls: vec![format!("{}:{}:{}", u.scheme(), host, port)],
+            urls: vec![formatted],
             username,
             credential,
             ..Default::default()
         })
     }
 
+    fn parse_ice_port(raw: &str) -> Option<u16> {
+        (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| raw.parse::<u16>().ok())
+            .flatten()
+            .filter(|&port| port != 0)
+    }
+
+    fn valid_ice_host(host: &str) -> bool {
+        !host.is_empty()
+            && !host.contains(['/', '@', '[', ']', '\\', '%'])
+            && !host
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    }
+
     /// Split `host[:port]` from an RFC 7065 URL path, defaulting the port. Bracketed IPv6
     /// literals keep their brackets, which is the form webrtc-rs re-parses.
-    fn split_host_port(path: &str) -> Option<(String, u16)> {
+    fn split_host_port(path: &str, default_port: u16) -> Option<(String, u16)> {
         let rest = path.split(['?', '#']).next().unwrap_or_default();
         if rest.is_empty() {
             return None;
         }
+        let safe_rest = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
+        if rest.contains('@') {
+            log::warn!("Ignoring ICE server {safe_rest}: userinfo requires scheme:// authority");
+            return None;
+        }
         if let Some(after_open) = rest.strip_prefix('[') {
             let (host, tail) = after_open.split_once(']')?;
-            let port = tail
-                .strip_prefix(':')
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(3478);
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                log::warn!("Ignoring ICE server {safe_rest}: invalid bracketed IPv6 literal");
+                return None;
+            }
+            let port = if tail.is_empty() {
+                default_port
+            } else {
+                match tail.strip_prefix(':').and_then(Self::parse_ice_port) {
+                    Some(port) => port,
+                    None => {
+                        log::warn!("Ignoring ICE server {safe_rest}: invalid port");
+                        return None;
+                    }
+                }
+            };
             return Some((format!("[{host}]"), port));
         }
         // An unbracketed IPv6 literal has no unambiguous split point — `2001:db8::1` would be cut
         // at its last colon into host `2001:db8:` port `1` — so require the bracketed form for
         // those rather than emit a host webrtc-ice cannot resolve.
         if rest.matches(':').count() > 1 {
-            log::warn!("Ignoring ICE server {rest}: bracket IPv6 literals as [addr]:port");
+            log::warn!("Ignoring ICE server {safe_rest}: bracket IPv6 literals as [addr]:port");
             return None;
         }
         match rest.rsplit_once(':') {
-            Some((host, port)) if !host.is_empty() => match port.parse() {
-                Ok(port) => Some((host.to_owned(), port)),
-                // A port that is present but unusable is a typo, not a host: folding it back in
-                // would produce `host:99999:3478`, which webrtc-ice rejects outright — taking
-                // every peer connection down with it, not just this server.
-                Err(_) => {
-                    log::warn!("Ignoring ICE server {rest}: invalid port");
-                    None
+            Some((host, port)) if !host.is_empty() => {
+                if !Self::valid_ice_host(host) {
+                    log::warn!("Ignoring ICE server {safe_rest}: invalid host");
+                    return None;
                 }
-            },
-            _ => Some((rest.to_owned(), 3478)),
+                match Self::parse_ice_port(port) {
+                    Some(port) => Some((host.to_owned(), port)),
+                    // A port that is present but unusable is a typo, not a host: folding it back in
+                    // would produce `host:99999:3478`, which webrtc-ice rejects outright — taking
+                    // every peer connection down with it, not just this server.
+                    None => {
+                        log::warn!("Ignoring ICE server {safe_rest}: invalid port");
+                        None
+                    }
+                }
+            }
+            Some(_) => {
+                log::warn!("Ignoring ICE server {safe_rest}: missing host");
+                None
+            }
+            None => {
+                if !Self::valid_ice_host(rest) {
+                    log::warn!("Ignoring ICE server {safe_rest}: invalid host");
+                    return None;
+                }
+                Some((rest.to_owned(), default_port))
+            }
         }
     }
 
@@ -632,14 +727,16 @@ impl WebRTCStream {
         // Create a SettingEngine and enable Detach
         let mut s = SettingEngine::default();
         s.detach_data_channels();
-        s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+        s.set_ice_multicast_dns_mode(MulticastDnsMode::QueryOnly);
         s.set_ice_max_binding_requests(Some(Self::ICE_MAX_BINDING_REQUESTS));
-        // fe80::/10 can only be bound together with a scope id, which `IpAddr` cannot carry, so
-        // gathering one never yields a candidate - only a failed bind and a warning per address.
-        // Spelled out because `is_unicast_link_local` is not stable on our MSRV.
+        // Link-local IPv6 needs a scope ID. The benchmark IPv4 range and unassigned fc00::/8
+        // are also used as fake addresses by tunnel proxies.
         s.set_ip_filter(Box::new(|ip: IpAddr| match ip {
-            IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
-            IpAddr::V4(_) => true,
+            IpAddr::V6(v6) => {
+                let prefix = v6.segments()[0];
+                prefix & 0xffc0 != 0xfe80 && prefix & 0xff00 != 0xfc00
+            }
+            IpAddr::V4(v4) => !matches!(v4.octets(), [198, 18 | 19, ..]),
         }));
 
         // KCP's nc=1 profile by default, with the same opt-in to a congestion window as
@@ -1624,19 +1721,33 @@ mod tests {
         for (input, expected) in [
             ("stun:example.com:19302", "stun:example.com:19302"),
             ("stun:example.com", "stun:example.com:3478"),
+            ("stuns:example.com", "stuns:example.com:5349"),
             ("stun:[2001:db8::1]:19302", "stun:[2001:db8::1]:19302"),
             ("stun:[2001:db8::1]", "stun:[2001:db8::1]:3478"),
+            ("stuns:[2001:db8::1]", "stuns:[2001:db8::1]:5349"),
             (
                 "stun:example.com:19302?transport=udp",
                 "stun:example.com:19302",
             ),
+            ("turns://u:p@example.com", "turns:example.com:5349"),
+            (
+                "turn://u:p@example.com:443?transport=TCP",
+                "turn:example.com:443?transport=tcp",
+            ),
+            (
+                "turns://u:p@example.com?transport=udp",
+                "turns:example.com:5349?transport=udp",
+            ),
         ] {
-            assert_eq!(
-                WebRTCStream::get_ice_server_from_url(input)
-                    .unwrap_or_default()
-                    .urls[0],
-                expected,
-                "parsing {input}"
+            let emitted = WebRTCStream::get_ice_server_from_url(input)
+                .unwrap_or_default()
+                .urls[0]
+                .clone();
+            assert_eq!(emitted, expected, "parsing {input}");
+            assert!(
+                webrtc::ice::url::Url::parse_url(&emitted).is_ok(),
+                "webrtc-ice rejected emitted URL {}",
+                emitted
             );
         }
 
@@ -1645,9 +1756,31 @@ mod tests {
         // colon fails peer-connection construction outright, taking every server down with it.
         for bad in [
             "stun:",
+            "stun::3478",
+            "stun:example.com:",
+            "stun:example.com:0",
+            "stun:example.com:+3478",
             "stun:example.com:99999",
             "stun:example.com:abc",
+            "stun:foo//bar:3478",
+            "stun:example.com/path:19302",
+            "stun:bad[host]:3478",
+            "stun:bad host:3478",
+            "stun:user@example.com:3478",
+            "turn:user:secret@example.com:3478",
             "stun:2001:db8::1",
+            "stun:[]:3478",
+            "stun:[not-ipv6]:3478",
+            "stun:[2001:db8::1]:0",
+            "stun:[2001:db8::1]:+3478",
+            "stun:[2001:db8::1]:99999",
+            "stun:[2001:db8::1]:abc",
+            "stun:[2001:db8::1]extra",
+            "stun://example.com:0",
+            "stun://example.com:3478/extra",
+            "stun://[2001:db8::1]:0",
+            "turn://u:p@example.com:0",
+            "turn://u:p@example.com:3478?transport=sctp",
         ] {
             assert_eq!(
                 WebRTCStream::get_ice_server_from_url(bad),

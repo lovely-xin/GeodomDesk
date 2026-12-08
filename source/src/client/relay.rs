@@ -5,12 +5,22 @@ type RelayCandidate = (Stream, Option<KcpStream>, &'static str, bool);
 const RELAY_PRECONNECT_IDLE: Duration = Duration::from_secs(5);
 const RELAY_PRECONNECT_DELAY: Duration = Duration::from_millis(200);
 const BROKER_PRECONNECT_IDLE: Duration = Duration::from_secs(6);
-const STANDBY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[derive(Debug)]
 pub(super) enum DirectFailure {
     Transport(hbb_common::anyhow::Error),
     Handshake(hbb_common::anyhow::Error, &'static str, bool),
 }
+
+impl std::fmt::Display for DirectFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(error) | Self::Handshake(error, _, _) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for DirectFailure {}
 
 impl DirectFailure {
     pub(super) fn into_error(self) -> hbb_common::anyhow::Error {
@@ -21,25 +31,24 @@ impl DirectFailure {
 }
 
 impl Client {
-    pub(super) async fn secure_relay_standby(
+    pub(super) async fn secure_candidate(
+        candidate: impl std::future::Future<Output = ResultType<RelayCandidate>>,
         peer: &str,
         signed_id: &[u8],
         key: &str,
-        standby: Option<RelayCandidate>,
-    ) -> Option<(RelayCandidate, Option<Vec<u8>>)> {
-        let mut standby = standby?;
-        let handshake = Self::secure_connection(peer, signed_id.to_vec(), key, &mut standby.0);
-        match tokio::time::timeout(STANDBY_HANDSHAKE_TIMEOUT, handshake).await {
-            Ok(Ok(peer_key)) => Some((standby, peer_key)),
-            Ok(Err(error)) => {
-                log::debug!("Ready relay handshake failed: {error}");
-                None
-            }
-            Err(_) => {
-                log::debug!("Ready relay did not finish its handshake");
-                None
-            }
-        }
+    ) -> ResultType<Transport> {
+        let (mut stream, kcp, transport, direct) =
+            candidate.await.map_err(DirectFailure::Transport)?;
+        let key = if transport == "LAN" && !signed_id.is_empty() && key.is_empty() {
+            // A broker-signed LAN candidate must complete the signed peer handshake.
+            config::RS_PUB_KEY
+        } else {
+            key
+        };
+        let peer_key = Self::secure_connection(peer, signed_id.to_vec(), key, &mut stream)
+            .await
+            .map_err(|error| DirectFailure::Handshake(error, transport, direct))?;
+        Ok((stream, direct, peer_key, kcp, transport))
     }
 
     pub(super) async fn request_relay(
@@ -147,8 +156,8 @@ impl Client {
         let mut socket = connect_tcp(server, CONNECT_TIMEOUT)
             .await
             .context("Failed to connect to rendezvous server")?;
-        if !key.is_empty() && needs_secure {
-            secure_tcp(&mut socket, key).await?;
+        if needs_secure {
+            secure_tcp_required(&mut socket, key).await?;
         }
         Ok(socket)
     }
@@ -173,9 +182,7 @@ impl Client {
     ) -> ResultType<Stream> {
         let raw_server = server;
         let server = check_port(server, RELAY_PORT);
-        // The proxy's address family does not constrain the relay target.
-        let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&server));
-        match connect_tcp(ipv4_to_ipv6(server, ipv4 || use_ws_proxy), CONNECT_TIMEOUT).await {
+        match connect_tcp_with_nat64(server, ipv4, CONNECT_TIMEOUT).await {
             Ok(stream) => Ok(stream),
             Err(err) => {
                 if report_failure {
@@ -188,7 +195,7 @@ impl Client {
 
     fn report_relay_socket_failure(_server: &str) {
         #[cfg(not(target_os = "ios"))]
-        if !Config::is_proxy() && !use_ws() && !_server.contains(".nip.io") {
+        if !Config::is_proxy() && !use_ws() {
             crate::geodomdesk_relay_probe::report_relay_failure(_server);
         }
     }

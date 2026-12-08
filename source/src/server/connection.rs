@@ -758,8 +758,19 @@ impl Connection {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
+        let mut mux_writer = None;
         loop {
+            if mux_writer.is_none() {
+                mux_writer = crate::port_forward_mux::webrtc_writer(
+                    &conn.stream, &mut conn.mux_ctrl_rx, &mut conn.mux_data_rx,
+                );
+            }
             tokio::select! {
+                result = crate::port_forward_mux::poll_mux_writer(&mut mux_writer) => {
+                    let reason = result.err().map_or_else(|| "port forward writer stopped".to_owned(), |err| err.to_string());
+                    conn.on_close(&reason, false).await;
+                    break;
+                }
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
                 // Both end an unauthorized connection at once, not on the next timer tick:
@@ -1274,7 +1285,11 @@ impl Connection {
                             target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
                             ..Default::default()
                         });
-                        conn.send(msg_out.into()).await;
+                        if let (Some(_), Some(mux)) = (&mux_writer, &conn.port_forward_mux) {
+                            allow_err!(mux.send_control(msg_out));
+                        } else {
+                            conn.send(msg_out.into()).await;
+                        }
                     }
                     if conn.is_authed_remote_conn() || conn.view_camera {
                         if let Some(last_test_delay) = conn.last_test_delay {
@@ -3202,7 +3217,11 @@ impl Connection {
             if t.from_client {
                 let mut msg_out = Message::new();
                 msg_out.set_test_delay(t);
-                self.inner.send(msg_out.into());
+                if let Some(mux) = &self.port_forward_mux {
+                    allow_err!(mux.send_control(msg_out));
+                } else {
+                    self.inner.send(msg_out.into());
+                }
             } else {
                 if let Some(tm) = self.last_test_delay {
                     self.last_test_delay = None;
@@ -4223,13 +4242,14 @@ impl Connection {
     // Note: Only local and domain users are supported, Microsoft account (online account) not supported for now.
     #[cfg(target_os = "windows")]
     fn fill_terminal_user_token(&mut self, username: &str, password: &str) -> Option<&'static str> {
+        self.terminal_user_token = None;
+        self.terminal_exec_token_guard = None;
         // No need to check if the password is empty.
         if !username.is_empty() {
             return self.handle_administrator_check(username, password);
         }
 
         if crate::platform::is_prelogin() {
-            self.terminal_user_token = None;
             return Some("No active console user logged on, please connect and logon first.");
         }
 
@@ -4285,15 +4305,16 @@ impl Connection {
         if !token.is_null() {
             match crate::platform::ensure_primary_token(token) {
                 Ok(t) => {
-                    self.terminal_user_token = Some(TerminalUserToken::CurrentLogonUser(
-                        crate::terminal_service::UserToken::new(t as usize),
-                    ));
+                    let token = crate::terminal_service::UserToken::new(t as usize);
+                    self.terminal_exec_token_guard = Some(Arc::new(OwnedWindowsToken(token)));
+                    self.terminal_user_token = Some(TerminalUserToken::CurrentLogonUser(token));
                 }
                 Err(e) => {
                     log::error!("Failed to ensure primary token: {}", e);
-                    self.terminal_user_token = Some(TerminalUserToken::CurrentLogonUser(
-                        crate::terminal_service::UserToken::new(token as usize),
-                    ));
+                    unsafe {
+                        hbb_common::allow_err!(CloseHandle(HANDLE(token as _)));
+                    }
+                    return Some("Failed to prepare current user token.");
                 }
             }
             None
@@ -6423,14 +6444,10 @@ impl Connection {
             ) = match &user_token {
                 TerminalUserToken::SelfUser => (None, None),
                 TerminalUserToken::CurrentLogonUser(raw_token) => {
-                    let guard = match self.terminal_exec_token_guard.as_ref() {
-                        Some(existing) if existing.0 == *raw_token => existing.clone(),
-                        _ => {
-                            let created = Arc::new(OwnedWindowsToken(*raw_token));
-                            self.terminal_exec_token_guard = Some(created.clone());
-                            created
-                        }
-                    };
+                    let guard = self.terminal_exec_token_guard.as_ref()
+                        .filter(|guard| guard.0 == *raw_token)
+                        .cloned()
+                        .ok_or_else(|| hbb_common::anyhow::anyhow!("Current user token is unavailable"))?;
                     (
                         Some(*raw_token),
                         Some(guard as Arc<dyn std::any::Any + Send + Sync>),
@@ -6904,17 +6921,6 @@ impl Drop for Connection {
             task.abort();
         }
 
-        #[cfg(target_os = "windows")]
-        {
-            let guarded = self.terminal_exec_token_guard.take();
-            if let Some(TerminalUserToken::CurrentLogonUser(token)) = self.terminal_user_token.take() {
-                if guarded.is_none() && token.as_raw() != 0 {
-                    unsafe {
-                        hbb_common::allow_err!(CloseHandle(HANDLE(token.as_raw() as _)));
-                    };
-                }
-            }
-        }
     }
 }
 

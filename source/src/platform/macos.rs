@@ -1,5 +1,5 @@
 mod lan_route;
-pub(crate) use lan_route::lan_route_from_tunnel;
+pub(crate) use lan_route::{connect_lan, lan_route_from_tunnel};
 
 // https://developer.apple.com/documentation/appkit/nscursor
 // https://github.com/servo/core-foundation-rs

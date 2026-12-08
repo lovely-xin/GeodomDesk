@@ -7,6 +7,7 @@ use std::collections::HashMap;
 pub struct QualityStatus {
     pub speed: Option<String>,
     pub fps: HashMap<usize, i32>,
+    pub frame_sizes: Option<HashMap<usize, (usize, usize)>>,
     pub delay: Option<i32>,
     pub target_bitrate: Option<i32>,
     pub codec_format: Option<CodecFormat>,

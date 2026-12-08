@@ -6,7 +6,7 @@ use crate::message_proto::{
     file_transfer_send_confirm_request, FileEntry, FileTransferBlock, FileTransferDigest,
     FileTransferSendConfirmRequest, FileType,
 };
-use hbb_common::{anyhow::anyhow, bail, compress::decompress, ResultType};
+use hbb_common::{anyhow::anyhow, bail, compress::decompress_checked, ResultType};
 use std::{
     borrow::Cow,
     io::ErrorKind,
@@ -290,7 +290,7 @@ impl TransferJob {
             self.start_download_file(block.file_num).await?;
         }
         let data = if block.compressed {
-            Cow::Owned(decompress(&block.data))
+            Cow::Owned(decompress_checked(&block.data)?)
         } else {
             Cow::Borrowed(block.data.as_ref())
         };

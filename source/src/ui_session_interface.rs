@@ -1937,15 +1937,19 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         }
     }
 
-    async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {
+    fn on_test_delay(&self, t: &TestDelay) {
         if !t.from_client {
             self.update_quality_status(QualityStatus {
                 delay: Some(t.last_delay as _),
                 target_bitrate: Some(t.target_bitrate as _),
                 ..Default::default()
             });
-            handle_test_delay(t, peer).await;
         }
+    }
+
+    async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {
+        self.on_test_delay(&t);
+        handle_test_delay(t, peer).await;
     }
 
     fn swap_modifier_mouse(&self, msg: &mut base::protos::message::MouseEvent) {

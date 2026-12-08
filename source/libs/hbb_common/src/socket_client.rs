@@ -8,7 +8,10 @@ use crate::{
     ResultType, Stream,
 };
 use anyhow::Context;
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    sync::Arc,
+};
 use tokio::net::{ToSocketAddrs, UdpSocket};
 use tokio_socks::{IntoTargetAddr, TargetAddr};
 
@@ -162,13 +165,17 @@ pub async fn connect_tcp_local<
     }
 
     if let Some(target_addr) = target.resolve() {
-        if let Some(local_addr) = local {
-            if local_addr.is_ipv6() && target_addr.is_ipv4() {
-                let resolved_target = query_nip_io(target_addr).await?;
-                return Ok(Stream::Tcp(
-                    FramedStream::new(resolved_target, Some(local_addr), ms_timeout).await?,
-                ));
-            }
+        if let (Some(local_addr @ SocketAddr::V6(_)), SocketAddr::V4(target_addr)) =
+            (local, target_addr)
+        {
+            return crate::timeout(ms_timeout, async {
+                let destinations = nat64_destinations(*target_addr).await?;
+                use crate::futures::future::{select_ok, FutureExt};
+                let attempts = destinations.into_iter().map(|address| {
+                    FramedStream::new(address, Some(local_addr), ms_timeout).boxed()
+                });
+                Ok(Stream::Tcp(select_ok(attempts).await?.0))
+            }).await?;
         }
     }
 
@@ -185,57 +192,105 @@ pub fn is_ipv4(target: &TargetAddr<'_>) -> bool {
     }
 }
 
-#[inline]
-pub async fn query_nip_io(addr: &SocketAddr) -> ResultType<SocketAddr> {
-    tokio::net::lookup_host(format!("{}.nip.io:{}", addr.ip(), addr.port()))
-        .await?
-        .find(|x| x.is_ipv6())
-        .context("Failed to get ipv6 from nip.io")
+const NAT64_PREFIX_BYTES: [usize; 6] = [12, 8, 7, 6, 5, 4];
+const NAT64_DISCOVERY_IPV4: [Ipv4Addr; 2] = [
+    Ipv4Addr::new(192, 0, 0, 170),
+    Ipv4Addr::new(192, 0, 0, 171),
+];
+
+fn embed_nat64_ipv4(prefix: Ipv6Addr, prefix_len: usize, addr: Ipv4Addr) -> Ipv6Addr {
+    let mut encoded = prefix.octets();
+    encoded[prefix_len..].fill(0);
+    let mut offset = prefix_len;
+    for octet in addr.octets() {
+        // Prefixes up to /64 reserve byte 8 (the u octet).
+        if offset == 8 {
+            offset += 1;
+        }
+        encoded[offset] = octet;
+        offset += 1;
+    }
+    Ipv6Addr::from(encoded)
 }
 
-#[inline]
-pub fn ipv4_to_ipv6(addr: String, ipv4: bool) -> String {
-    if !ipv4 && crate::is_ipv4_str(&addr) {
-        if let Some(ip) = addr.split(':').next() {
-            return addr.replace(ip, &format!("{ip}.nip.io"));
+fn nat64_destination(answer: Ipv6Addr, target: SocketAddrV4) -> Option<SocketAddr> {
+    if answer.to_ipv4_mapped().is_some() {
+        return None;
+    }
+    let prefix_len = NAT64_PREFIX_BYTES.iter().copied().find(|len| {
+        NAT64_DISCOVERY_IPV4
+            .iter()
+            .any(|probe| embed_nat64_ipv4(answer, *len, *probe) == answer)
+    })?;
+    Some(SocketAddr::new(
+        embed_nat64_ipv4(answer, prefix_len, *target.ip()).into(),
+        target.port(),
+    ))
+}
+
+async fn nat64_destinations(target: SocketAddrV4) -> ResultType<Vec<SocketAddr>> {
+    // Discover the local resolver's DNS64 prefixes without resolving the peer through a
+    // third-party domain (RFC 7050). Try every distinct destination for multi-prefix networks.
+    let answers = crate::timeout(1_000, tokio::net::lookup_host(("ipv4only.arpa.", 0))).await??;
+    let mut destinations = Vec::new();
+    for answer in answers {
+        let SocketAddr::V6(answer) = answer else {
+            continue;
+        };
+        if let Some(address) = nat64_destination(*answer.ip(), target) {
+            if !destinations.contains(&address) {
+                destinations.push(address);
+            }
         }
     }
-    addr
+    anyhow::ensure!(!destinations.is_empty(), "No DNS64 prefix advertised by the system resolver");
+    Ok(destinations)
 }
 
-/// The resolver's preferred address for `target`: first in getaddrinfo's RFC 6724 order, so NAT64's
-/// synthesized IPv6 leads on a v6-only host. Preferred, not proven reachable: what `test_target`
-/// falls back to, and what the controller's NAT test takes as is to spare itself the proof.
+pub async fn connect_tcp_with_nat64(
+    target: String,
+    signaling_ipv4: bool,
+    ms_timeout: u64,
+) -> ResultType<Stream> {
+    use crate::futures::future::{select_ok, FutureExt};
+    if signaling_ipv4 || Config::is_proxy() {
+        return connect_tcp(target, ms_timeout).await;
+    }
+    let Ok(v4) = target.parse::<SocketAddrV4>() else {
+        return connect_tcp(target, ms_timeout).await;
+    };
+    let translated = async move {
+        let addresses = nat64_destinations(v4).await?;
+        select_ok(addresses.into_iter().map(|address| connect_tcp(address, ms_timeout).boxed()))
+            .await
+            .map(|result| result.0)
+    };
+    crate::timeout(ms_timeout, select_ok(vec![
+        connect_tcp(target, ms_timeout).boxed(),
+        translated.boxed(),
+    ]))
+    .await?
+    .map(|result| result.0)
+}
+
 async fn resolve_target(target: &str) -> ResultType<SocketAddr> {
-    tokio::net::lookup_host(target)
-        .await?
+    crate::timeout(1000, tokio::net::lookup_host(target))
+        .await??
         .next()
         .context(format!("Failed to look up host for {target}"))
 }
 
-/// The address of `target` a TCP connection reaches, the resolver's candidates tried in order until
-/// one answers: an AAAA the server refuses is passed over for its A record, which the order alone
-/// would not do. For the rendezvous registration and the punch reply, which live on what it picks.
-async fn test_target(target: &str) -> ResultType<SocketAddr> {
-    if let Ok(Ok(s)) = super::timeout(1000, tokio::net::TcpStream::connect(target)).await {
-        if let Ok(addr) = s.peer_addr() {
-            return Ok(addr);
-        }
-    }
-    resolve_target(target).await
-}
-
+/// Open a UDP socket using DNS address preference. Registration validates the resulting path.
 #[inline]
 pub async fn new_direct_udp_for(target: &str) -> ResultType<(Arc<UdpSocket>, SocketAddr)> {
-    let peer_addr = test_target(target).await?;
+    let peer_addr = resolve_target(target).await?;
     let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
     let socket = UdpSocket::bind(local_addr).await?;
     Ok((Arc::new(socket), peer_addr))
 }
 
-/// `new_direct_udp_for` on the resolver's preferred address, with no handshake to prove it and a
-/// second at most for the lookup: for the controller's NAT test, once per connection, where the
-/// proof cost a round trip right before the connection it then opens to the same host.
+/// Prefer IPv4 for the controller's native mapping probe. The IPv6 peer path is negotiated
+/// separately. A mapping response is required before the controller advertises this port.
 async fn resolve_target_v4_first(target: &str) -> ResultType<SocketAddr> {
     let mut fallback = None;
     for addr in tokio::net::lookup_host(target).await? {
@@ -265,7 +320,7 @@ pub async fn new_udp_for(
     ms_timeout: u64,
 ) -> ResultType<(FramedSocket, TargetAddr<'static>)> {
     let (ipv4, target) = if NetworkType::Direct == Config::get_network_type() {
-        let addr = test_target(target).await?;
+        let addr = resolve_target(target).await?;
         (addr.is_ipv4(), addr.into_target_addr()?)
     } else {
         (true, target.into_target_addr()?)
@@ -299,7 +354,7 @@ pub async fn rebind_udp_for(
     if Config::get_network_type() != NetworkType::Direct {
         return Ok(None);
     }
-    let addr = test_target(target).await?;
+    let addr = resolve_target(target).await?;
     let v4 = addr.is_ipv4();
     Ok(Some((
         FramedSocket::new(Config::get_any_listen_addr(v4)).await?,
@@ -309,41 +364,28 @@ pub async fn rebind_udp_for(
 
 #[cfg(test)]
 mod tests {
-    use std::net::ToSocketAddrs;
-
     use super::*;
 
     #[test]
-    fn test_nat64() {
-        test_nat64_async();
-    }
-
-    #[tokio::main(flavor = "current_thread")]
-    async fn test_nat64_async() {
-        assert_eq!(ipv4_to_ipv6("1.1.1.1".to_owned(), true), "1.1.1.1");
-        assert_eq!(ipv4_to_ipv6("1.1.1.1".to_owned(), false), "1.1.1.1.nip.io");
-        assert_eq!(
-            ipv4_to_ipv6("1.1.1.1:8080".to_owned(), false),
-            "1.1.1.1.nip.io:8080"
-        );
-        assert_eq!(
-            ipv4_to_ipv6("rustdesk.com".to_owned(), false),
-            "rustdesk.com"
-        );
-        if ("rustdesk.com:80")
-            .to_socket_addrs()
-            .unwrap()
-            .next()
-            .unwrap()
-            .is_ipv6()
-        {
-            assert!(query_nip_io(&"1.1.1.1:80".parse().unwrap())
-                .await
-                .unwrap()
-                .is_ipv6());
-            return;
+    fn test_nat64_prefix_discovery_and_embedding() {
+        let peer = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 19), 21117);
+        let cases = [
+            ("2001:db8:c000:aa::",       "[2001:db8:cb00:7113::]:21117"),
+            ("2001:db8:abc0:0:aa::",     "[2001:db8:abcb:71:13::]:21117"),
+            ("2001:db8:abcd:c000:0:aa00::", "[2001:db8:abcd:cb00:71:1300::]:21117"),
+            ("2001:db8:abcd:12c0:0:aa::", "[2001:db8:abcd:12cb:0:7113::]:21117"),
+            ("2001:db8:abcd:1234:c0:0:aa00:0", "[2001:db8:abcd:1234:cb:71:1300:0]:21117"),
+            ("64:ff9b::c000:ab",         "[64:ff9b::cb00:7113]:21117"),
+        ];
+        for (answer, want) in cases {
+            assert_eq!(
+                nat64_destination(answer.parse().unwrap(), peer),
+                Some(want.parse().unwrap()),
+                "{answer}"
+            );
         }
-        assert!(query_nip_io(&"1.1.1.1:80".parse().unwrap()).await.is_err());
+        assert!(nat64_destination("::ffff:192.0.0.170".parse().unwrap(), peer).is_none());
+        assert!(nat64_destination("2001:db8::1".parse().unwrap(), peer).is_none());
     }
 
     #[test]

@@ -96,9 +96,11 @@ class ImagePainter extends CustomPainter {
     required this.x,
     required this.y,
     required this.scale,
+    this.devicePixelRatio,
   });
 
   ui.Image? image;
+  final double? devicePixelRatio;
   double x;
   double y;
   double scale;
@@ -111,9 +113,10 @@ class ImagePainter extends CustomPainter {
     // https://github.com/flutter/flutter/issues/76187#issuecomment-784628161
     // https://api.flutter-io.cn/flutter/dart-ui/FilterQuality.html
     var paint = Paint();
-    if ((scale - 1.0).abs() > 0.001) {
+    final pixelScale = scale * (devicePixelRatio ?? 1.0);
+    if ((pixelScale - 1.0).abs() > 0.001) {
       paint.filterQuality = FilterQuality.medium;
-      if (scale > 10.00000) {
+      if (pixelScale > 10.00000) {
         paint.filterQuality = FilterQuality.high;
       }
     }
@@ -122,8 +125,10 @@ class ImagePainter extends CustomPainter {
     if (isWeb) {
       paint.filterQuality = FilterQuality.high;
     }
-    canvas.drawImage(
-        image!, Offset(x.toInt().toDouble(), y.toInt().toDouble()), paint);
+    final offset = devicePixelRatio == null
+        ? Offset(x.toInt().toDouble(), y.toInt().toDouble())
+        : Offset(x, y);
+    canvas.drawImage(image!, offset, paint);
   }
 
   @override

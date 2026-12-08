@@ -43,6 +43,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Unable to read default ID", "无法读取默认 ID，请确认服务已启动。"),
         ("Failed to restore default ID", "恢复默认 ID 失败，请稍后重试。"),
         ("Failed to update local ID", "本机 ID 更新失败，请确认服务正常运行后重试。"),
+        ("Changing the device ID requires encrypted signaling", "修改设备 ID 需要使用加密信令连接。"),
         ("Device identity is not registered yet; wait for connection status Ready and retry", "设备身份尚未完成注册，请等待状态就绪后重试。"),
         ("Install printer", "安装打印机"),
         ("About GeodomDesk", "关于 GeodomDesk"),
@@ -900,5 +901,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Chroma", "色彩采样"),
         ("Invalid address book name", "无效的地址簿名称"),
         ("Closing this window hides it to the background; active tunnels keep running.", "关闭此窗口后仅隐藏到后台，活动隧道会继续运行。"),
+        ("Text clarity", "文字清晰"),
+        ("Direct signaling did not receive a response", "直连信令未收到应答"),
     ].iter().cloned().collect();
 }

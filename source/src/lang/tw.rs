@@ -895,5 +895,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Unknown", "未知"),
         ("Connection manager", "連線管理"),
         ("No active connections", "暫無進行中的連線"),
+        ("Text clarity", ""),
+        ("Direct signaling did not receive a response", "直連信令未收到回應"),
     ].iter().cloned().collect();
 }

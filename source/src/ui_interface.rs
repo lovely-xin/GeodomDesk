@@ -6,7 +6,7 @@ use hbb_common::{
     bytes::Bytes,
     config::{self, Config, LocalConfig, PeerConfig, CONNECT_TIMEOUT, RENDEZVOUS_PORT},
     directories_next,
-    futures::future::join_all,
+    futures::future::{join_all, try_join_all},
     log,
     rendezvous_proto::*,
     tokio,
@@ -1574,98 +1574,161 @@ pub(crate) async fn change_id_registered(id: String, old_id: String) -> &'static
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let rendezvous_servers = Config::get_rendezvous_servers();
 
-    let mut futs = Vec::new();
-    let err: Arc<Mutex<&str>> = Default::default();
-    for rendezvous_server in rendezvous_servers {
-        let err = err.clone();
-        let id = id.to_owned();
-        let uuid = uuid.clone();
-        let old_id = old_id.clone();
-        futs.push(tokio::spawn(async move {
-            let tmp = check_id(rendezvous_server, old_id, id, uuid).await;
-            if !tmp.is_empty() {
-                *err.lock().unwrap() = tmp;
-            }
-        }));
+    let key = crate::get_key(false).await;
+    let request = RegisterPk {
+        old_id,
+        id: id.clone(),
+        uuid,
+        ..Default::default()
+    };
+    if let Err(error) = change_id_on_servers(rendezvous_servers, &key, request).await {
+        return error;
     }
-    join_all(futs).await;
-    let err = *err.lock().unwrap();
-    if err.is_empty() {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if crate::ipc::set_id_verified(id.to_owned()).await.is_err() {
-            return "Failed to update local ID";
-        }
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            Config::set_key_confirmed(false);
-            Config::set_id(&id);
-        }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::ipc::set_id_verified(id.to_owned()).await.is_err() {
+        return "Failed to update local ID";
     }
-    err
-}
-
-async fn check_id(
-    rendezvous_server: String,
-    old_id: String,
-    id: String,
-    uuid: Bytes,
-) -> &'static str {
-    if let Ok(mut socket) = hbb_common::socket_client::connect_tcp(
-        crate::check_port(rendezvous_server, RENDEZVOUS_PORT),
-        CONNECT_TIMEOUT,
-    )
-    .await
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let mut msg_out = Message::new();
-        msg_out.set_register_pk(RegisterPk {
-            old_id,
-            id,
-            uuid,
-            ..Default::default()
-        });
-        let mut ok = false;
-        if socket.send(&msg_out).await.is_ok() {
-            if let Some(msg_in) =
-                crate::common::get_next_nonkeyexchange_msg(&mut socket, None).await
-            {
-                match msg_in.union {
-                    Some(rendezvous_message::Union::RegisterPkResponse(rpr)) => {
-                        match rpr.result.enum_value() {
-                            Ok(register_pk_response::Result::OK) => {
-                                ok = true;
-                            }
-                            Ok(register_pk_response::Result::ID_EXISTS) => {
-                                return "Not available";
-                            }
-                            Ok(register_pk_response::Result::TOO_FREQUENT) => {
-                                return "Too frequent";
-                            }
-                            Ok(register_pk_response::Result::NOT_SUPPORT) => {
-                                return "server_not_support";
-                            }
-                            Ok(register_pk_response::Result::SERVER_ERROR) => {
-                                return "Server error";
-                            }
-                            Ok(register_pk_response::Result::INVALID_ID_FORMAT) => {
-                                return INVALID_FORMAT;
-                            }
-                            Ok(register_pk_response::Result::UUID_MISMATCH) => {
-                                return "Device identity is not registered yet; wait for connection status Ready and retry";
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !ok {
-            return UNKNOWN_ERROR;
-        }
-    } else {
-        return "Failed to connect to rendezvous server";
+        Config::set_key_confirmed(false);
+        Config::set_id(&id);
     }
     ""
+}
+
+const ID_SERVER_CONNECT_ERROR: &str = "Failed to connect to rendezvous server";
+const ID_SERVER_ENCRYPTION_ERROR: &str = "Changing the device ID requires encrypted signaling";
+
+async fn change_id_on_servers(
+    servers: Vec<String>,
+    key: &str,
+    request: RegisterPk,
+) -> Result<(), &'static str> {
+    if servers.is_empty() {
+        return Err(ID_SERVER_CONNECT_ERROR);
+    }
+    // Establish every channel before sending the first change.
+    let sockets = try_join_all(servers.into_iter().map(|server| async move {
+        let mut socket = hbb_common::socket_client::connect_tcp(
+            crate::check_port(server, RENDEZVOUS_PORT),
+            CONNECT_TIMEOUT,
+        )
+        .await
+        .map_err(|_| ID_SERVER_CONNECT_ERROR)?;
+        crate::common::secure_tcp_with_exchange_timeout(&mut socket, key)
+            .await
+            .map_err(|err| {
+                log::debug!("Failed to secure device ID change: {err}");
+                ID_SERVER_ENCRYPTION_ERROR
+            })?;
+        Ok::<_, &'static str>(socket)
+    }))
+    .await?;
+    let mut message = Message::new();
+    message.set_register_pk(request);
+    let results = join_all(sockets.into_iter().map(|socket| send_id_change(socket, &message))).await;
+    results.into_iter().collect()
+}
+
+async fn send_id_change(mut socket: hbb_common::Stream, message: &Message) -> Result<(), &'static str> {
+    socket.send(message).await.map_err(|_| UNKNOWN_ERROR)?;
+    let response = crate::common::get_next_nonkeyexchange_msg(&mut socket, None)
+        .await
+        .ok_or(UNKNOWN_ERROR)?;
+    let Some(rendezvous_message::Union::RegisterPkResponse(response)) = response.union else {
+        return Err(UNKNOWN_ERROR);
+    };
+    match response.result.enum_value() {
+        Ok(register_pk_response::Result::OK) => Ok(()),
+        Ok(register_pk_response::Result::ID_EXISTS) => Err("Not available"),
+        Ok(register_pk_response::Result::TOO_FREQUENT) => Err("Too frequent"),
+        Ok(register_pk_response::Result::NOT_SUPPORT) => Err("server_not_support"),
+        Ok(register_pk_response::Result::SERVER_ERROR) => Err("Server error"),
+        Ok(register_pk_response::Result::INVALID_ID_FORMAT) => Err(INVALID_FORMAT),
+        Ok(register_pk_response::Result::UUID_MISMATCH) => Err(
+            "Device identity is not registered yet; wait for connection status Ready and retry",
+        ),
+        _ => Err(UNKNOWN_ERROR),
+    }
+}
+
+#[cfg(test)]
+mod id_change_tests {
+    use super::*;
+    use hbb_common::{
+        protobuf::Message as _,
+        sodiumoxide::{self, crypto::{box_, sign}},
+        tcp::{new_listener, Encrypt, FramedStream},
+    };
+
+    #[tokio::test]
+    async fn id_change_preflights_all_servers_before_sending_the_request() {
+        sodiumoxide::init().unwrap();
+        let (pk, sk) = sign::gen_keypair();
+        let key = crate::encode64(pk.0);
+        let change = RegisterPk {
+            old_id: "BeforeChange".into(),
+            id: "AfterChange".into(),
+            uuid: Bytes::from_static(b"test-device-id"),
+            ..Default::default()
+        };
+        for with_legacy_server in [false, true] {
+            let listener = new_listener("127.0.0.1:0", false).await.unwrap();
+            let mut servers = vec![listener.local_addr().unwrap().to_string()];
+            let (ready, wait_for_ready) = tokio::sync::oneshot::channel();
+            let sk = sk.clone();
+            let secure_server = tokio::spawn(async move {
+                let (stream, addr) = listener.accept().await.unwrap();
+                let mut socket = FramedStream::from(stream, addr);
+                let (pk, secret) = box_::gen_keypair();
+                let mut hello = Message::new();
+                hello.set_key_exchange(KeyExchange {
+                    keys: vec![sign::sign(&pk.0, &sk).into()],
+                    ..Default::default()
+                });
+                socket.send(&hello).await.unwrap();
+                let reply = socket.next_timeout(3_000).await.unwrap().unwrap();
+                let exchange = Message::parse_from_bytes(&reply).unwrap().take_key_exchange();
+                socket.set_key(Encrypt::decode(&exchange.keys[1], &exchange.keys[0], &secret).unwrap());
+                let _ = ready.send(());
+                let request = socket.next_timeout(3_000).await;
+                if with_legacy_server {
+                    assert!(request.is_none());
+                } else {
+                    assert!(Message::parse_from_bytes(&request.unwrap().unwrap())
+                        .unwrap()
+                        .has_register_pk());
+                    let mut response = Message::new();
+                    response.set_register_pk_response(RegisterPkResponse::default());
+                    socket.send(&response).await.unwrap();
+                }
+            });
+
+            let result = if with_legacy_server {
+                let listener = new_listener("127.0.0.1:0", false).await.unwrap();
+                servers.push(listener.local_addr().unwrap().to_string());
+                let legacy_server = tokio::spawn(async move {
+                    let (stream, addr) = listener.accept().await.unwrap();
+                    let mut socket = FramedStream::from(stream, addr);
+                    wait_for_ready.await.unwrap();
+                    let mut response = Message::new();
+                    response.set_register_peer_response(RegisterPeerResponse::default());
+                    socket.send(&response).await.unwrap();
+                    assert!(socket.next_timeout(3_000).await.is_none());
+                });
+                let result = change_id_on_servers(servers, &key, change.clone()).await;
+                legacy_server.await.unwrap();
+                result
+            } else {
+                change_id_on_servers(servers, &key, change.clone()).await
+            };
+            secure_server.await.unwrap();
+            assert_eq!(
+                result,
+                if with_legacy_server { Err(ID_SERVER_ENCRYPTION_ERROR) } else { Ok(()) }
+            );
+        }
+    }
 }
 
 // if it's relay id, return id processed, otherwise return original id

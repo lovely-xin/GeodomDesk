@@ -116,8 +116,10 @@ pub(crate) fn export_record(id: &str, modified: SystemTime, peer: &PeerConfig) -
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
 struct RecentCache {
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     access_token: String,
+    #[serde(default)]
+    token_digest: Option<[u8; 32]>,
     #[serde(default)]
     peers: Vec<AbPeer>,
 }
@@ -141,8 +143,14 @@ pub(crate) fn save_cache(raw: &str) {
         Ab::store_recent(String::new());
         return;
     }
-    if serde_json::from_str::<RecentCache>(trimmed).is_ok() {
-        Ab::store_recent(trimmed.to_owned());
+    if let Ok(mut cache) = serde_json::from_str::<RecentCache>(trimmed) {
+        if !cache.access_token.is_empty() {
+            let token = std::mem::take(&mut cache.access_token).into_bytes();
+            cache.token_digest = Some(hbb_common::sodiumoxide::crypto::hash::sha256::hash(&token).0);
+        }
+        if let Ok(encoded) = serde_json::to_string(&cache) {
+            Ab::store_recent(encoded);
+        }
     }
 }
 
@@ -179,7 +187,7 @@ pub(crate) fn account_peers() -> Vec<AbPeer> {
     }
     let raw = Ab::load_recent();
     let cache: RecentCache = serde_json::from_str(&raw).unwrap_or_default();
-    if cache.access_token != token {
+    if !cache.token_digest.map_or_else(|| cache.access_token == token, |digest| digest == token_digest) {
         return Vec::new();
     }
     let peers: Vec<AbPeer> = cache

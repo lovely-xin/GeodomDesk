@@ -52,7 +52,7 @@ geodomdesk-cli tunnel run --id DEVICE_ID --remote-port 22 --expect-hostname HOST
 geodomdesk-cli exec --id RELAY_DEVICE_ID --expect-hostname RELAY_HOSTNAME --transport ssh --ssh-host DESTINATION --ssh-port 22 --ssh-user OS_USER --ssh-host-fingerprint SHA256:TRUSTED_FINGERPRINT --ssh-identity KEY_FILE --shell bash --command 'hostname' --json
 ```
 
-首次使用下游设备时，从管理员取得主机指纹并传给 `--ssh-host-fingerprint`，或提供已经配置的 `--ssh-known-hosts`。后续会话复用按中转设备、目的地址和端口保存的主机密钥。已有匹配记录时可以使用只读信任文件。首次保存新密钥时使用可写的信任目录。发现密钥变化时先通过可信渠道核实，再更新信任记录。
+首次使用下游设备时，从管理员取得主机指纹并传给 `--ssh-host-fingerprint`，或提供已经配置的 `--ssh-known-hosts`。后续会话复用按中转设备、目的地址和端口保存的主机密钥。已有匹配记录时可以使用只读信任文件。首次保存新密钥时使用可写的信任目录。主机更换密钥时，先通过可信渠道核实新指纹。独立 CLI 可用 `--ssh-host-fingerprint` 验证本次连接。要让后续连接默认信任新密钥，更新信任记录。
 
 ## 常驻会话和回收
 

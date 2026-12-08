@@ -7,6 +7,7 @@ use hbb_common::{
         sync::{mpsc, watch, Notify},
         time::Instant,
     },
+    tokio_util::task::AbortOnDropHandle,
     ResultType,
 };
 use base::message_proto::*;
@@ -46,6 +47,50 @@ pub fn effective_window(advertised: u32) -> u32 {
 pub fn cap_packet_size(stream: &mut hbb_common::Stream) {
     if let hbb_common::Stream::Tcp(s) = stream {
         s.0.codec_mut().set_max_packet_length(MAX_PACKET);
+    }
+}
+
+pub(crate) type WebRtcMuxWriter = AbortOnDropHandle<ResultType<()>>;
+
+pub(crate) fn webrtc_writer(
+    stream: &hbb_common::Stream,
+    control: &mut Option<mpsc::UnboundedReceiver<Message>>,
+    data: &mut Option<mpsc::Receiver<Message>>,
+) -> Option<WebRtcMuxWriter> {
+    let hbb_common::Stream::WebRTC(webrtc) = stream else {
+        return None;
+    };
+    control.as_ref()?;
+    data.as_ref()?;
+    let mut control = control.take()?;
+    let mut data = data.take()?;
+    // Only the reader owns the session. Dropping a Stream closes the shared connection.
+    let mut writer = webrtc.clone();
+    // Use WebRTCStream's built-in timeout so timed-out writes pass send_permit to close_detached_with.
+    writer.set_send_timeout(10_000);
+    Some(AbortOnDropHandle::new(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(frame) = control.recv() => {
+                    writer.send(&frame).await?;
+                }
+                Some(frame) = data.recv() => {
+                    for _ in 0..16 {
+                        let Ok(control) = control.try_recv() else { break; };
+                        writer.send(&control).await?;
+                    }
+                    writer.send(&frame).await?;
+                }
+                else => return Ok(()),
+            }
+        }
+    })))
+}
+
+pub(crate) async fn poll_mux_writer(writer: &mut Option<WebRtcMuxWriter>) -> ResultType<()> {
+    match writer.as_mut() {
+        Some(writer) => writer.await?,
+        None => std::future::pending().await,
     }
 }
 
@@ -718,8 +763,8 @@ mod tunnel {
         // Drives a KCP stream's UDP I/O; dropping it kills the stream.
         kcp: Option<crate::kcp_stream::KcpStream>,
         handle: Arc<TunnelHandle>,
-        mut data_rx: mpsc::Receiver<Message>,
-        mut control_rx: mpsc::UnboundedReceiver<Message>,
+        data_rx: mpsc::Receiver<Message>,
+        control_rx: mpsc::UnboundedReceiver<Message>,
         interface: impl Interface,
         state: watch::Sender<TunnelState>,
         mut lifetime: watch::Receiver<()>,
@@ -734,9 +779,20 @@ mod tunnel {
             Duration::from_secs(1),
         );
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut data_rx = Some(data_rx);
+        let mut control_rx = Some(control_rx);
+        let mut writer = super::webrtc_writer(&stream, &mut control_rx, &mut data_rx);
         let err = loop {
             tokio::select! {
-                Some(msg) = control_rx.recv() => {
+                result = super::poll_mux_writer(&mut writer) => {
+                    break result.err().map_or_else(|| "tunnel writer stopped".to_owned(), |err| err.to_string());
+                }
+                Some(msg) = async {
+                    match control_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     match tokio::time::timeout(Duration::from_secs(10), stream.send(&msg)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => break format!("send failed: {}", e),
@@ -755,7 +811,18 @@ mod tunnel {
                                 }
                             }
                             Some(message::Union::TestDelay(t)) => {
-                                interface.handle_test_delay(t, &mut stream).await;
+                                if writer.is_some() {
+                                    interface.on_test_delay(&t);
+                                    if !t.from_client {
+                                        let mut reply = Message::new();
+                                        reply.set_test_delay(t);
+                                        if let Err(error) = handle.sink.send_control(reply) {
+                                            break error.to_string();
+                                        }
+                                    }
+                                } else {
+                                    interface.handle_test_delay(t, &mut stream).await;
+                                }
                             }
                             Some(message::Union::Misc(misc)) => {
                                 if let Some(misc::Union::CloseReason(r)) = misc.union {
@@ -788,10 +855,15 @@ mod tunnel {
                         break "timeout or reset by the peer".to_owned();
                     }
                 }
-                Some(msg) = data_rx.recv() => {
+                Some(msg) = async {
+                    match data_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     let mut send_err: Option<String> = None;
                     for _ in 0..16 {
-                        let Ok(ctrl) = control_rx.try_recv() else {
+                        let Some(ctrl) = control_rx.as_mut().and_then(|rx| rx.try_recv().ok()) else {
                             break;
                         };
                         match tokio::time::timeout(Duration::from_secs(10), stream.send(&ctrl)).await {
@@ -873,6 +945,99 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn webrtc_tunnel_writes_do_not_block_reads_in_either_direction() {
+        use hbb_common::{anyhow::Context, env_logger, protobuf::Message as _, webrtc::WebRTCStream, Stream};
+        use std::time::Duration;
+
+        let _ = env_logger::Builder::from_default_env().is_test(true).try_init();
+
+        async fn exchange(stream: &mut Stream, local: u8, remote: u8) -> ResultType<()> {
+            const FRAMES: usize = 24;
+            let (control_tx, control_rx) = mpsc::unbounded_channel();
+            let (data_tx, data_rx) = mpsc::channel(4);
+            let mut writer = webrtc_writer(stream, &mut Some(control_rx), &mut Some(data_rx));
+            let send = async move {
+                for index in 0..FRAMES {
+                    let bytes = Bytes::from(vec![local.wrapping_add(index as u8); MAX_FRAME]);
+                    data_tx.send(data_msg(1, bytes)).await?;
+                    if index == 4 {
+                        let mut probe = Message::new();
+                        probe.set_test_delay(TestDelay {
+                            last_delay: u32::from(local),
+                            ..Default::default()
+                        });
+                        control_tx.send(probe)?;
+                    }
+                }
+                drop(control_tx);
+                Ok::<_, hbb_common::anyhow::Error>(())
+            };
+            let receive = async {
+                let mut index = 0;
+                let mut saw_probe = false;
+                for _ in 0..=FRAMES {
+                    let bytes = stream.next().await.with_context(|| {
+                        format!("WebRTC ended before receiving frame {index} from {remote}")
+                    })??;
+                    let message = Message::parse_from_bytes(&bytes)?;
+                    if message.has_test_delay() {
+                        assert!(!saw_probe);
+                        assert_eq!(message.test_delay().last_delay, u32::from(remote));
+                        saw_probe = true;
+                    } else {
+                        let expected = Bytes::from(vec![remote.wrapping_add(index as u8); MAX_FRAME]);
+                        assert_eq!(message, data_msg(1, expected));
+                        index += 1;
+                    }
+                }
+                assert!(saw_probe);
+                assert_eq!(index, FRAMES);
+                Ok(())
+            };
+            tokio::try_join!(poll_mux_writer(&mut writer), send, receive)?;
+            Ok(())
+        }
+
+        async fn forward_candidates(
+            mut candidates: mpsc::UnboundedReceiver<String>,
+            peer: WebRTCStream,
+        ) -> ResultType<()> {
+            while let Some(candidate) = candidates.recv().await {
+                peer.add_remote_ice_candidate(&candidate).await?;
+            }
+            Ok(())
+        }
+
+        rt().block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let mut offerer = WebRTCStream::new("", false, 10_000).await?;
+                let mut answerer = WebRTCStream::new(offerer.local_endpoint(), false, 10_000).await?;
+                let mut left = Stream::WebRTC(offerer.clone());
+                let mut right = Stream::WebRTC(answerer.clone());
+                offerer.set_remote_endpoint(answerer.local_endpoint()).await?;
+                let offer_candidates = offerer.take_local_ice_rx().context("Offer ICE channel missing")?;
+                let answer_candidates = answerer.take_local_ice_rx().context("Answer ICE channel missing")?;
+
+                // Exercise the normal trickle path so the local pair can connect with host candidates.
+                let to_answerer = forward_candidates(offer_candidates, answerer.clone());
+                let to_offerer = forward_candidates(answer_candidates, offerer.clone());
+                let result = tokio::select! {
+                    Err(error) = to_answerer => Err(error),
+                    Err(error) = to_offerer => Err(error),
+                    result = async {
+                        tokio::try_join!(offerer.wait_connected(10_000), answerer.wait_connected(10_000))?;
+                        tokio::try_join!(exchange(&mut left, 1, 129), exchange(&mut right, 129, 1))?;
+                        Ok(())
+                    } => result,
+                };
+                left.close_webrtc();
+                right.close_webrtc();
+                result
+            }).await.expect("WebRTC tunnel did not drain both directions").unwrap();
+        });
     }
 
     #[test]
@@ -1509,6 +1674,148 @@ mod tests {
                         tokio::task::yield_now().await;
                     }
                 }
+            });
+        }
+
+        #[test]
+        fn webrtc_tunnel_loop_routes_test_delay_via_on_test_delay_and_control_sink() {
+            use hbb_common::{anyhow::Context, protobuf::Message as _, webrtc::WebRTCStream};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::time::Duration;
+
+            #[derive(Clone, Default)]
+            struct DelaySpy {
+                observed: Arc<Mutex<Vec<(bool, i64, u32, u32)>>>,
+                direct_called: Arc<AtomicBool>,
+            }
+
+            #[async_trait::async_trait]
+            impl crate::client::Interface for DelaySpy {
+                fn send(&self, _data: crate::client::Data) {}
+                fn msgbox(&self, _t: &str, _title: &str, _text: &str, _link: &str) {}
+                fn handle_login_error(&self, _err: &str) -> bool {
+                    false
+                }
+                fn handle_peer_info(&self, _pi: PeerInfo) {}
+                fn set_multiple_windows_session(&self, _sessions: Vec<WindowsSession>) {}
+                async fn handle_hash(
+                    &self,
+                    _pass: &str,
+                    _hash: Hash,
+                    _trust: &mut crate::trusted_devices::client::Session,
+                    _peer: &mut Stream,
+                ) -> bool {
+                    false
+                }
+                async fn handle_login_from_ui(
+                    &self,
+                    _os_username: String,
+                    _os_password: String,
+                    _password: String,
+                    _remember: bool,
+                    _trust: &mut crate::trusted_devices::client::Session,
+                    _peer: &mut Stream,
+                ) {
+                }
+                fn on_test_delay(&self, t: &TestDelay) {
+                    self.observed.lock().unwrap().push((
+                        t.from_client,
+                        t.time,
+                        t.last_delay,
+                        t.target_bitrate,
+                    ));
+                }
+                async fn handle_test_delay(&self, _t: TestDelay, _peer: &mut Stream) {
+                    self.direct_called.store(true, Ordering::SeqCst);
+                }
+                fn get_lch(&self) -> Arc<std::sync::RwLock<crate::client::LoginConfigHandler>> {
+                    Arc::new(std::sync::RwLock::new(Default::default()))
+                }
+            }
+
+            async fn forward_candidates(
+                mut rx: mpsc::UnboundedReceiver<String>,
+                peer: WebRTCStream,
+            ) -> ResultType<()> {
+                while let Some(candidate) = rx.recv().await {
+                    peer.add_remote_ice_candidate(&candidate).await?;
+                }
+                Ok(())
+            }
+
+            rt().block_on(async {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    let mut offerer = WebRTCStream::new("", false, 10_000).await?;
+                    let mut answerer =
+                        WebRTCStream::new(offerer.local_endpoint(), false, 10_000).await?;
+                    let client_stream = Stream::WebRTC(offerer.clone());
+                    let mut peer_stream = Stream::WebRTC(answerer.clone());
+                    offerer
+                        .set_remote_endpoint(answerer.local_endpoint())
+                        .await?;
+                    let c1 = offerer
+                        .take_local_ice_rx()
+                        .context("offer ICE channel missing")?;
+                    let c2 = answerer
+                        .take_local_ice_rx()
+                        .context("answer ICE channel missing")?;
+                    let fwd1 = tokio::spawn(forward_candidates(c1, answerer.clone()));
+                    let fwd2 = tokio::spawn(forward_candidates(c2, offerer.clone()));
+                    tokio::try_join!(
+                        offerer.wait_connected(10_000),
+                        answerer.wait_connected(10_000)
+                    )?;
+
+                    let spy = DelaySpy::default();
+                    let tunnel = Tunnel::new();
+                    tunnel.claim();
+                    let _handle = tunnel.set_muxed(client_stream, None, spy.clone());
+
+                    let mut from_client = Message::new();
+                    from_client.set_test_delay(TestDelay {
+                        time: 12345,
+                        from_client: true,
+                        ..Default::default()
+                    });
+                    peer_stream.send(&from_client).await?;
+
+                    let mut from_server = Message::new();
+                    from_server.set_test_delay(TestDelay {
+                        time: 67890,
+                        from_client: false,
+                        last_delay: 42,
+                        target_bitrate: 2500,
+                        ..Default::default()
+                    });
+                    peer_stream.send(&from_server).await?;
+
+                    // Only the server-originated probe (from_client == false) is echoed back.
+                    let raw = peer_stream
+                        .next()
+                        .await
+                        .context("peer stream closed")??;
+                    let echoed = Message::parse_from_bytes(&raw)?;
+                    let td = echoed.test_delay();
+                    assert!(!td.from_client);
+                    assert_eq!(td.time, 67890);
+                    assert_eq!(td.last_delay, 42);
+                    assert_eq!(td.target_bitrate, 2500);
+
+                    assert!(!spy.direct_called.load(Ordering::SeqCst));
+                    assert_eq!(
+                        *spy.observed.lock().unwrap(),
+                        vec![(true, 12345, 0, 0), (false, 67890, 42, 2500)]
+                    );
+
+                    drop(tunnel);
+                    peer_stream.close_webrtc();
+                    fwd1.abort();
+                    fwd2.abort();
+                    Ok::<_, hbb_common::anyhow::Error>(())
+                })
+                .await
+                .unwrap()
+                .unwrap();
             });
         }
     }

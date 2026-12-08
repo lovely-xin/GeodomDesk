@@ -8,7 +8,7 @@ use crate::{
     socket_client::split_host_port,
     sodiumoxide::crypto::secretbox::Key,
     tcp::{DynTcpStream, Encrypt, KxTranscript},
-    tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type, upsert_tls_cache, TlsType},
+    tls::{get_cached_tls_type, upsert_tls_cache, TlsType},
     ResultType,
 };
 use anyhow::bail;
@@ -16,6 +16,7 @@ use async_recursion::async_recursion;
 use bytes::{Bytes, BytesMut};
 use futures::{future::Either, SinkExt, StreamExt};
 use std::{
+    convert::TryFrom,
     io::{self, Error, ErrorKind},
     net::SocketAddr,
     pin::Pin,
@@ -140,21 +141,10 @@ impl WsFramedStream {
         proxy_conf: Option<&Socks5Server>,
         ms_timeout: u64,
     ) -> ResultType<(WsStream, SocketAddr)> {
-        let tls_type = get_cached_tls_type(url);
-        let is_tls_type_cached = tls_type.is_some();
-        let tls_type = tls_type.unwrap_or(TlsType::Rustls);
-        let danger_accept_invalid_cert = get_cached_tls_accept_invalid_cert(&url);
-        Self::try_connect(
-            url,
-            local_addr,
-            proxy_conf,
-            ms_timeout,
-            tls_type,
-            is_tls_type_cached,
-            danger_accept_invalid_cert,
-            danger_accept_invalid_cert,
-        )
-        .await
+        let tls_type = get_cached_tls_type(url)
+            .filter(|kind| !url.starts_with("wss://") || !matches!(kind, TlsType::Plain))
+            .unwrap_or(TlsType::Rustls);
+        Self::try_connect(url, local_addr, proxy_conf, ms_timeout, tls_type, true).await
     }
 
     #[async_recursion]
@@ -164,16 +154,13 @@ impl WsFramedStream {
         proxy_conf: Option<&Socks5Server>,
         ms_timeout: u64,
         tls_type: TlsType,
-        is_tls_type_cached: bool,
-        danger_accept_invalid_cert: Option<bool>,
-        original_danger_accept_invalid_certs: Option<bool>,
+        try_other_tls_backend: bool,
     ) -> ResultType<(WsStream, SocketAddr)> {
         let ws_config = None;
         let request = url
             .into_client_request()
             .map_err(|e| Error::new(ErrorKind::Other, e))?;
-        let connector =
-            Self::get_connector(&tls_type, danger_accept_invalid_cert.unwrap_or(false))?;
+        let connector = Self::get_connector(&tls_type, false)?;
         let result = if let Some(proxy_conf) = proxy_conf {
             let host = request.uri().host().ok_or_else(|| {
                 Error::new(ErrorKind::InvalidInput, "Invalid WebSocket URL: no host")
@@ -227,7 +214,7 @@ impl WsFramedStream {
         };
         match result {
             Ok(stream) => {
-                upsert_tls_cache(url, tls_type, danger_accept_invalid_cert.unwrap_or(false));
+                upsert_tls_cache(url, tls_type, false);
                 match stream {
                     Either::Left(stream) => {
                         // MaybeTlsStream::get_ref() handles Plain, NativeTls and Rustls,
@@ -238,79 +225,40 @@ impl WsFramedStream {
                     Either::Right((stream, addr)) => Ok((Either::Right(stream), addr)),
                 }
             }
-            Err(e) => match (tls_type, is_tls_type_cached, danger_accept_invalid_cert) {
-                (TlsType::Rustls, _, None) if url.starts_with("wss://") && is_tls_handshake_or_cert_error(&e) => {
-                    log::warn!(
-                            "WebSocket connection with rustls-tls failed, try accept invalid certs: {}, {:?}",
-                            url,
+            Err(error) if try_other_tls_backend && url.starts_with("wss://")
+                && is_tls_handshake_or_cert_error(&error) =>
+            {
+                let alternate = if matches!(tls_type, TlsType::NativeTls) {
+                    TlsType::Rustls
+                } else {
+                    TlsType::NativeTls
+                };
+                Self::try_connect(url, local_addr, proxy_conf, ms_timeout, alternate, false).await
+            }
+            Err(e) => {
+                log::error!(
+                    "WebSocket connection failed with tls_type {:?}: {}, {:?}",
+                    tls_type,
+                    url,
+                    e
+                );
+                if let tungstenite::Error::Http(response) = &e {
+                    if response.status().is_redirection() {
+                        bail!(
+                            "WebSocket connection failed ({}). The server may not support WebSocket.",
                             e
-                        );
-                    Self::try_connect(
-                        url,
-                        local_addr,
-                        proxy_conf,
-                        ms_timeout,
-                        tls_type,
-                        is_tls_type_cached,
-                        Some(true),
-                        original_danger_accept_invalid_certs,
-                    )
-                    .await
-                }
-                (TlsType::Rustls, false, Some(_)) if url.starts_with("wss://") && is_tls_handshake_or_cert_error(&e) => {
-                    log::warn!(
-                        "WebSocket connection with rustls-tls failed, try native-tls: {}, {:?}",
-                        url,
-                        e
-                    );
-                    Self::try_connect(
-                        url,
-                        local_addr,
-                        proxy_conf,
-                        ms_timeout,
-                        TlsType::NativeTls,
-                        is_tls_type_cached,
-                        original_danger_accept_invalid_certs,
-                        original_danger_accept_invalid_certs,
-                    )
-                    .await
-                }
-                (TlsType::NativeTls, _, None) if url.starts_with("wss://") && is_tls_handshake_or_cert_error(&e) => {
-                    log::warn!(
-                            "WebSocket connection with native-tls failed, try accept invalid certs: {}, {:?}",
-                            url,
-                            e
-                        );
-                    Self::try_connect(
-                        url,
-                        local_addr,
-                        proxy_conf,
-                        ms_timeout,
-                        tls_type,
-                        is_tls_type_cached,
-                        Some(true),
-                        original_danger_accept_invalid_certs,
-                    )
-                    .await
-                }
-                _ => {
-                    log::error!(
-                        "WebSocket connection failed with tls_type {:?}: {}, {:?}",
-                        tls_type,
-                        url,
-                        e
-                    );
-                    if let tungstenite::Error::Http(response) = &e {
-                        if response.status().is_redirection() {
-                            bail!(
-                                "WebSocket connection failed ({}). The server may not support WebSocket.",
-                                e
-                            )
-                        }
+                        )
                     }
-                    bail!("WebSocket error: {}", e)
                 }
-            },
+                bail!("WebSocket error: {}", e)
+            }
+        }
+    }
+
+    pub fn has_verified_tls(&self) -> bool {
+        match &self.stream {
+            Either::Left(stream) => !matches!(stream.get_ref(), MaybeTlsStream::Plain(_)),
+            Either::Right(stream) => !matches!(stream.get_ref(), MaybeTlsStream::Plain(_)),
         }
     }
 
@@ -533,8 +481,9 @@ pub fn check_ws(endpoint: &str) -> String {
         (format!("{}:{}", endpoint_host, dst_port), false)
     } else {
         let domain_path = if relay { "/ws/relay" } else { "/ws/id" };
-        let port = websocket_port(&endpoint_host, &relay_server)
-            .map(|port| format!(":{}", port))
+        let configured_port = Config::get_option(OPTION_WEBSOCKET_PORT);
+        let port = websocket_port(&endpoint_host, &relay_server, &configured_port, dst_port)
+            .map(|port| format!(":{port}"))
             .unwrap_or_default();
         (format!("{}{}{}", endpoint_host, port, domain_path), true)
     };
@@ -554,8 +503,7 @@ pub fn check_ws(endpoint: &str) -> String {
 /// Port of the reverse proxy serving `/ws/id` and `/ws/relay` on this client's own servers, for
 /// when it cannot listen on the scheme's default port. Any other host, such as a peer's server or
 /// a relay on another machine, keeps the default port. IP endpoints never get here.
-fn websocket_port(host: &str, relay_server: &str) -> Option<u16> {
-    let port = Config::get_option(OPTION_WEBSOCKET_PORT);
+fn websocket_port(host: &str, relay_server: &str, port: &str, native_port: i32) -> Option<u16> {
     if port.is_empty() {
         return None;
     }
@@ -574,6 +522,9 @@ fn websocket_port(host: &str, relay_server: &str) -> Option<u16> {
     });
     if !is_own {
         return None;
+    }
+    if port == "native" {
+        return u16::try_from(native_port).ok().filter(|port| *port != 0);
     }
     match port.parse::<u16>() {
         Ok(port) if port > 0 => Some(port),
@@ -596,9 +547,24 @@ mod proxy_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{keys, Config};
+    use crate::config::{keys, Config, OVERWRITE_SETTINGS};
     use tokio::{io::AsyncWriteExt, net::TcpListener};
     use tungstenite::protocol::Role;
+
+    #[test]
+    fn native_websocket_port_only_applies_to_the_configured_relay() {
+        let relay = "relay.configured.example:21117";
+        assert_eq!(
+            websocket_port("relay.configured.example", relay, "native", 21119),
+            Some(21119)
+        );
+        assert_eq!(
+            websocket_port("relay.configured.example", relay, "8443", 21119),
+            Some(8443)
+        );
+        assert_eq!(websocket_port("peer.other.example", relay, "native", 21119), None);
+        assert_eq!(websocket_port("relay.configured.example", relay, "native", 65536), None);
+    }
 
     async fn ws_from_tcp(stream: TcpStream, addr: SocketAddr) -> WsFramedStream {
         let ws_stream =
@@ -642,14 +608,23 @@ mod tests {
 
     #[test]
     fn test_check_ws() {
+        struct RestoreOverrides(std::collections::HashMap<String, String>);
+        impl Drop for RestoreOverrides {
+            fn drop(&mut self) {
+                *OVERWRITE_SETTINGS.write().unwrap() = std::mem::take(&mut self.0);
+            }
+        }
+
+        // The matrix sets its own servers and ports, including settings locked in the product.
+        let _overrides = RestoreOverrides(std::mem::take(&mut *OVERWRITE_SETTINGS.write().unwrap()));
         let options = Config::get_options();
         // enable websocket
         Config::set_option(keys::OPTION_ALLOW_WEBSOCKET.to_string(), "Y".to_string());
 
-        // not set custom-rendezvous-server
+        // Exercise the HTTP API path explicitly.
         Config::set_option("custom-rendezvous-server".to_string(), "".to_string());
         Config::set_option("relay-server".to_string(), "".to_string());
-        Config::set_option("api-server".to_string(), "".to_string());
+        Config::set_option("api-server".to_string(), "http://api.rustdesk.com".to_string());
         assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
         assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
         assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");

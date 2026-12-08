@@ -2232,6 +2232,16 @@ class ViewStyle {
     }
     return s;
   }
+
+  double scaleForDevicePixelRatio(double ratio, {double? customScale}) {
+    if (kIgnoreDpi && style == kRemoteViewStyleOriginal) {
+      return 1.0 / ratio;
+    }
+    if (kIgnoreDpi && style == kRemoteViewStyleCustom && customScale != null) {
+      return customScale / ratio;
+    }
+    return customScale ?? scale;
+  }
 }
 
 enum EdgeScrollState {
@@ -2297,6 +2307,7 @@ class CanvasModel with ChangeNotifier {
   double _scale = 1.0;
   bool _locked = false;
   double _devicePixelRatio = 1.0;
+  ({Size size, double devicePixelRatio})? _desktopViewport;
   Size _size = Size.zero;
   // the tabbar over the image
   // double tabBarHeight = 0.0;
@@ -2388,7 +2399,15 @@ class CanvasModel with ChangeNotifier {
   static double get bottomToEdge =>
       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
 
+  void setDesktopViewport(Size size, double devicePixelRatio) {
+    _desktopViewport = (size: size, devicePixelRatio: devicePixelRatio);
+  }
+
+  double get _viewportDevicePixelRatio =>
+      _desktopViewport?.devicePixelRatio ?? ui.window.devicePixelRatio;
+
   Size getSize() {
+    if (_desktopViewport case final viewport?) return viewport.size;
     final mediaData = MediaQueryData.fromView(ui.window);
     final size = mediaData.size;
     // If minimized, w or h may be negative here.
@@ -2440,7 +2459,19 @@ class CanvasModel with ChangeNotifier {
       return;
     }
 
+    double? customScale;
+    if (style == kRemoteViewStyleCustom) {
+      try {
+        customScale = await getSessionCustomScale(sessionId);
+      } catch (e, stack) {
+        debugPrint('Error in getSessionCustomScale: $e');
+        debugPrintStack(stackTrace: stack);
+        customScale = 1.0;
+      }
+    }
+
     updateSize();
+    final devicePixelRatio = _viewportDevicePixelRatio;
     final displayWidth = getDisplayWidth();
     final displayHeight = getDisplayHeight();
     final viewStyle = ViewStyle(
@@ -2457,7 +2488,7 @@ class CanvasModel with ChangeNotifier {
     // allow updates to proceed when style == kRemoteViewStyleCustom, even if the
     // rest of the ViewStyle fields are unchanged.
     if (_lastViewStyle == viewStyle &&
-        _devicePixelRatio == ui.window.devicePixelRatio &&
+        _devicePixelRatio == devicePixelRatio &&
         style != kRemoteViewStyleCustom) {
       return;
     }
@@ -2465,27 +2496,9 @@ class CanvasModel with ChangeNotifier {
       _resetScroll();
     }
     _lastViewStyle = viewStyle;
-    _scale = viewStyle.scale;
-
-    // Apply custom scale percent when in Custom mode
-    if (style == kRemoteViewStyleCustom) {
-      try {
-        _scale = await getSessionCustomScale(sessionId);
-      } catch (e, stack) {
-        debugPrint('Error in getSessionCustomScale: $e');
-        debugPrintStack(stackTrace: stack);
-        _scale = 1.0;
-      }
-    }
-
-    _devicePixelRatio = ui.window.devicePixelRatio;
-    if (kIgnoreDpi) {
-      if (style == kRemoteViewStyleOriginal) {
-        _scale = 1.0 / _devicePixelRatio;
-      } else if (_scale != 0 && style == kRemoteViewStyleCustom) {
-        _scale /= _devicePixelRatio;
-      }
-    }
+    _devicePixelRatio = devicePixelRatio;
+    _scale = viewStyle.scaleForDevicePixelRatio(devicePixelRatio,
+        customScale: customScale);
     _resetCanvasOffset(displayWidth, displayHeight);
     final overflow = _x < 0 || y < 0;
     if (_imageOverflow.value != overflow) {
@@ -2503,6 +2516,11 @@ class CanvasModel with ChangeNotifier {
   _resetCanvasOffset(int displayWidth, int displayHeight) {
     _x = (size.width - displayWidth * _scale) / 2;
     _y = (size.height - displayHeight * _scale) / 2;
+    if (_desktopViewport != null &&
+        _lastViewStyle.style == kRemoteViewStyleOriginal) {
+      _x = (_x * _devicePixelRatio).round() / _devicePixelRatio;
+      _y = (_y * _devicePixelRatio).round() / _devicePixelRatio;
+    }
     if (isMobile) {
       _moveToCenterCursor();
     }
@@ -2809,11 +2827,8 @@ class CanvasModel with ChangeNotifier {
 
   // For reset canvas to the last view style
   reset() {
-    _scale = _lastViewStyle.scale;
-    _devicePixelRatio = ui.window.devicePixelRatio;
-    if (kIgnoreDpi && _lastViewStyle.style == kRemoteViewStyleOriginal) {
-      _scale = 1.0 / _devicePixelRatio;
-    }
+    _devicePixelRatio = _viewportDevicePixelRatio;
+    _scale = _lastViewStyle.scaleForDevicePixelRatio(_devicePixelRatio);
     _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
     bind.sessionSetViewStyle(sessionId: sessionId, value: _lastViewStyle.style);
     notifyListeners();
@@ -3957,6 +3972,7 @@ class QualityMonitorModel with ChangeNotifier {
   QualityMonitorModel(this.parent);
   var _show = false;
   final _data = QualityMonitorData();
+  final _frameSizes = <int, String>{};
   int _connectionRound = -1;
   String? transport;
   bool direct = false;
@@ -3967,7 +3983,10 @@ class QualityMonitorModel with ChangeNotifier {
   void setConnectionDiagnostics(Map<String, dynamic> event) {
     final round = int.tryParse(event['round'] as String? ?? '');
     if (round == null || round < _connectionRound) return;
-    if (round != _connectionRound) firstFrameMs = null;
+    if (round != _connectionRound) {
+      firstFrameMs = null;
+      _frameSizes.clear();
+    }
     _connectionRound = round;
     final label = event['transport'] as String? ?? '';
     transport = label.isEmpty ? null : label;
@@ -3987,6 +4006,17 @@ class QualityMonitorModel with ChangeNotifier {
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+
+  String? get videoResolution {
+    final pi = parent.target?.ffiModel.pi;
+    if (pi == null || _frameSizes.isEmpty) return null;
+    if (pi.currentDisplay != kAllDisplayValue) {
+      return _frameSizes[pi.currentDisplay];
+    }
+    final sizes = List.generate(pi.displays.length, (i) => _frameSizes[i]);
+    if (sizes.every((size) => size == null)) return null;
+    return sizes.map((size) => size ?? '-').join(' / ');
+  }
 
   // Only a WebRTC session on the web names its transport here: web has no
   // session tab to show it on (the desktop tab's tooltip already does), and
@@ -4049,6 +4079,18 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
         _data.chroma = evt['chroma'];
+      }
+      if (evt['frame_sizes'] case final String sizes when sizes.isNotEmpty) {
+        final decoded = jsonDecode(sizes) as Map<String, dynamic>;
+        _frameSizes.clear();
+        for (final entry in decoded.entries) {
+          final display = int.tryParse(entry.key);
+          if (display == null || display < 0) continue;
+          if (entry.value case [int width, int height]
+              when width > 0 && height > 0) {
+            _frameSizes[display] = '$width×$height';
+          }
+        }
       }
       notifyListeners();
     } catch (e) {

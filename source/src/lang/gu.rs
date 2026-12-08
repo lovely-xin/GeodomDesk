@@ -881,5 +881,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Address book is full", ""),
         ("Connection manager", ""),
         ("No active connections", ""),
+        ("Text clarity", ""),
     ].iter().cloned().collect();
 }

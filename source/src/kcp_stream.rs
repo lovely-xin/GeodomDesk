@@ -4,20 +4,43 @@ use hbb_common::{
     bytes_codec::BytesCodec,
     config, log,
     tcp::{DynTcpStream, FramedStream},
-    tokio::{self, net::UdpSocket, sync::mpsc, sync::oneshot},
+    tokio::{
+        self,
+        net::UdpSocket,
+        sync::{mpsc, oneshot, watch},
+    },
     tokio_util, ResultType, Stream,
 };
 use kcp_sys::{
     endpoint::{ConnId, KcpEndpoint},
+    ffi_safe::KcpConfig,
     packet_def::{KcpPacket, KcpPacketHeader},
     stream,
 };
 use std::{net::SocketAddr, sync::Arc};
 
+mod mtu;
+
 pub struct KcpStream {
     endpoint: KcpEndpoint,
     conn_id: ConnId,
     stop_sender: Option<oneshot::Sender<()>>,
+}
+
+fn datagram_too_large(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(winapi::um::winsock2::WSAEMSGSIZE)
+    }
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(hbb_common::libc::EMSGSIZE)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 const KCP_IO_ERR_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -27,19 +50,26 @@ static KCP_RECV_ERR_LOG: hbb_common::log_throttle::LogThrottle =
     hbb_common::log_throttle::LogThrottle::new(KCP_IO_ERR_LOG_INTERVAL);
 
 impl KcpStream {
-    // Opt in to KCP's built-in congestion window (nc=0) instead of the pure turbo profile
-    // (nc=1) that has always shipped; see `get_kcp_cc_enabled` for why this is not the default.
-    // Sender-side only, so no wire negotiation is needed and either peer may run either profile.
-    // Requires kcp-sys from the `rustdesk-patches` branch, which wires the config factory into
-    // connection setup (on older revs the factory was stored but never consulted).
-    fn apply_kcp_config(endpoint: &mut KcpEndpoint) {
-        if crate::get_kcp_cc_enabled() {
-            endpoint.set_kcp_config_factory(Box::new(|conv| {
-                let mut config = kcp_sys::ffi_safe::KcpConfig::new_turbo(conv);
-                config.nc = Some(0);
+    // Check the connected route before KCP queues any segments.
+    // Apply the smaller budget before the first write. It affects only this sender.
+    fn apply_kcp_config(endpoint: &mut KcpEndpoint, socket: &UdpSocket) -> ResultType<()> {
+        let default_mtu = KcpConfig::new_turbo(0).mtu;
+        let mtu_limit = mtu::kcp_payload_limit(socket)?
+            .filter(|limit| default_mtu.is_some_and(|default| *limit < default));
+        let congestion_window = crate::get_kcp_cc_enabled();
+        if mtu_limit.is_some() || congestion_window {
+            endpoint.set_kcp_config_factory(Box::new(move |conv| {
+                let mut config = KcpConfig::new_turbo(conv);
+                if mtu_limit.is_some() {
+                    config.mtu = mtu_limit;
+                }
+                if congestion_window {
+                    config.nc = Some(0);
+                }
                 config
             }));
         }
+        Ok(())
     }
 
     /// How long since a valid packet was last received from the peer, or `None` once the
@@ -66,8 +96,7 @@ impl KcpStream {
     ) -> ResultType<(Self, Stream)> {
         hbb_common::tune_udp_socket_buffers(&udp_socket, 2 * 1024 * 1024);
         let mut endpoint = KcpEndpoint::new();
-        Self::apply_kcp_config(&mut endpoint);
-        endpoint.run().await;
+        Self::apply_kcp_config(&mut endpoint, &udp_socket)?;
 
         let (input, output) = (
             endpoint.input_sender(),
@@ -81,9 +110,15 @@ impl KcpStream {
                 input.send(packet.into()).await?;
             }
         }
-        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        let mut stopped = Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        endpoint
+            .run_until(Self::wait_for_udp_stop(stopped.clone()))
+            .await;
 
-        let conn_id = tokio::time::timeout(timeout, endpoint.accept()).await??;
+        let conn_id = tokio::select! {
+            result = tokio::time::timeout(timeout, endpoint.accept()) => result??,
+            _ = stopped.changed() => return Err(anyhow::anyhow!("KCP UDP socket stopped")),
+        };
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
             Ok((
                 Self {
@@ -104,8 +139,7 @@ impl KcpStream {
     ) -> ResultType<(Self, Stream)> {
         hbb_common::tune_udp_socket_buffers(&udp_socket, 2 * 1024 * 1024);
         let mut endpoint = KcpEndpoint::new();
-        Self::apply_kcp_config(&mut endpoint);
-        endpoint.run().await;
+        Self::apply_kcp_config(&mut endpoint, &udp_socket)?;
 
         let (input, output) = (
             endpoint.input_sender(),
@@ -114,9 +148,15 @@ impl KcpStream {
                 .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
         );
         let (stop_sender, stop_receiver) = oneshot::channel();
-        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        let mut stopped = Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        endpoint
+            .run_until(Self::wait_for_udp_stop(stopped.clone()))
+            .await;
 
-        let conn_id = endpoint.connect(timeout, 0, 0, Bytes::new()).await?;
+        let conn_id = tokio::select! {
+            result = endpoint.connect(timeout, 0, 0, Bytes::new()) => result?,
+            _ = stopped.changed() => return Err(anyhow::anyhow!("KCP UDP socket stopped")),
+        };
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
             Ok((
                 Self {
@@ -131,13 +171,17 @@ impl KcpStream {
         }
     }
 
+    async fn wait_for_udp_stop(mut stopped: watch::Receiver<bool>) {
+        let _ = stopped.wait_for(|stopped| *stopped).await;
+    }
+
     async fn kcp_io(
         udp_socket: Arc<UdpSocket>,
         input: mpsc::Sender<KcpPacket>,
         mut output: mpsc::Receiver<KcpPacket>,
         stop_receiver: oneshot::Receiver<()>,
-    ) {
-        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    ) -> watch::Receiver<bool> {
+        let (stop_tx, stop_rx) = watch::channel(false);
         let stop_tx = Arc::new(stop_tx);
         let stop_rx_tx = stop_tx.clone();
         tokio::spawn(async move {
@@ -148,6 +192,7 @@ impl KcpStream {
         let mut send_stop = stop_rx.clone();
         let send_stop_tx = stop_tx.clone();
         tokio::spawn(async move {
+            let mut retry_at = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     _ = send_stop.changed() => {
@@ -160,18 +205,35 @@ impl KcpStream {
                             let _ = send_stop_tx.send(true);
                             break;
                         };
-                        if let Err(e) = send_udp.send(&data.inner()).await {
-                            if let Some(n) = KCP_SEND_ERR_LOG.due() {
-                                log::debug!("KCP send error x{n} (treated as loss), last: {e}");
+                        if tokio::time::Instant::now() < retry_at {
+                            continue;
+                        }
+                        let bytes = data.inner();
+                        let sent = tokio::select! {
+                            _ = send_stop.changed() => break,
+                            sent = send_udp.send(&bytes) => sent,
+                        };
+                        if let Err(error) = sent {
+                            if datagram_too_large(&error) {
+                                if let Some(n) = KCP_SEND_ERR_LOG.due() {
+                                    log::debug!("KCP datagram exceeds path MTU x{n}: {error}");
+                                }
+                                let _ = send_stop_tx.send(true);
+                                break;
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            if let Some(n) = KCP_SEND_ERR_LOG.due() {
+                                log::debug!("KCP send error x{n} (treated as loss), last: {error}");
+                            }
+                            // Let KCP retransmit the affected window. Waiting on every
+                            // queued packet stalls the next ACK and receive-window update.
+                            retry_at = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
                         }
                     }
                 }
             }
         });
         let recv_udp = udp_socket;
-        let mut recv_stop = stop_rx;
+        let mut recv_stop = stop_rx.clone();
         let recv_stop_tx = stop_tx;
         tokio::spawn(async move {
             let mut buf = vec![0; 1500];
@@ -189,7 +251,11 @@ impl KcpStream {
                                 if size < std::mem::size_of::<KcpPacketHeader>() {
                                     continue;
                                 }
-                                if input.send(BytesMut::from(&buf[..size]).into()).await.is_err() {
+                                let queued = tokio::select! {
+                                    _ = recv_stop.changed() => break,
+                                    queued = input.send(BytesMut::from(&buf[..size]).into()) => queued,
+                                };
+                                if queued.is_err() {
                                     let _ = recv_stop_tx.send(true);
                                     break;
                                 }
@@ -205,6 +271,7 @@ impl KcpStream {
                 }
             }
         });
+        stop_rx
     }
 }
 
@@ -239,6 +306,17 @@ mod tests {
             connect_res.expect("connect over loopback"),
             accept_res.expect("accept over loopback"),
         )
+    }
+
+    #[tokio::test]
+    async fn stopping_udp_io_wakes_the_established_stream() {
+        let ((mut kcp, mut stream), _peer) = establish().await;
+        kcp.stop_sender.take().unwrap().send(()).unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("a stopped UDP path should wake the session reader");
+        assert!(received.map_or(true, |result| result.is_err()));
     }
 
     // The full client path over real loopback sockets: handshake through the kcp_io

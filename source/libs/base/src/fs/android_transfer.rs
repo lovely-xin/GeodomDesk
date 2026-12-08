@@ -2,7 +2,7 @@ use super::{
     android, android_descriptor::DocumentDescriptor, file_transfer_send_confirm_request,
     DataSource, DataStream, FileTransferBlock, FileTransferSendConfirmRequest, TransferJob,
 };
-use hbb_common::{anyhow::anyhow, bail, compress::decompress, ResultType};
+use hbb_common::{anyhow::anyhow, bail, compress::decompress_checked, ResultType};
 use serde_json::{json, Value};
 use tokio::{
     fs::File,
@@ -155,7 +155,7 @@ impl TransferJob {
             .as_mut()
             .ok_or(anyhow!("No open document"))?;
         let data = if block.compressed {
-            std::borrow::Cow::Owned(decompress(&block.data))
+            std::borrow::Cow::Owned(decompress_checked(&block.data)?)
         } else {
             std::borrow::Cow::Borrowed(block.data.as_ref())
         };
