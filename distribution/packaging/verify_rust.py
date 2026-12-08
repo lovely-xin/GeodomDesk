@@ -19,7 +19,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from release import channel
 
 
-def verify(source=None, update_lock=False):
+def default_target_dir():
+    configured = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+    return Path(tempfile.gettempdir()) / f"geodomdesk-verify-rust-target{suffix}"
+
+
+def verify(source=None, update_lock=False, target_dir=None, use_cache=True):
     with tempfile.TemporaryDirectory(prefix="geodomdesk-rust-check-") as tmp:
         work = Path(tmp)
         source = source or ROOT.parent / "source"
@@ -278,6 +286,12 @@ mod geodomdesk_contract_tests {
             shutil.copyfile(lock_path, crate / "Cargo.lock")
         env = {**os.environ, "CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS": "fallback"}
         env.setdefault("GEODOMDESK_BUILD_NUMBER", "1")
+        if use_cache:
+            cache_dir = Path(target_dir) if target_dir else default_target_dir()
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            env["CARGO_TARGET_DIR"] = str(cache_dir.resolve())
+        else:
+            env.pop("CARGO_TARGET_DIR", None)
         subprocess.run(
             [cargo, "test", "--manifest-path", str(crate / "Cargo.toml")]
             + (["--locked"] if lock_path.exists() and not update_lock else []),
@@ -294,5 +308,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path)
     parser.add_argument("--update-lock", action="store_true")
+    parser.add_argument("--target-dir", type=Path,
+                        help="Persistent Cargo target directory (defaults to CARGO_TARGET_DIR or temp cache)")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="Build dependencies fresh inside the temporary crate directory")
     args = parser.parse_args()
-    verify(args.source.resolve() if args.source else None, args.update_lock)
+    verify(
+        args.source.resolve() if args.source else None,
+        args.update_lock,
+        target_dir=args.target_dir,
+        use_cache=not args.no_cache,
+    )

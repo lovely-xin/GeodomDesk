@@ -88,8 +88,12 @@ jobs:
           key: ${{ runner.os }}-verify-rust-${{ env.RUST_VERSION }}-${{ hashFiles('distribution/tests/rust/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-verify-rust-${{ env.RUST_VERSION }}-
-      - name: Validate customized Rust components
-        run: CARGO_TARGET_DIR="$PWD/target/geodomdesk-verification" python3 ../distribution/packaging/verify_rust.py --source .
+      - name: Validate customized Rust components and distribution tests
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          CARGO_TARGET_DIR="$PWD/target/geodomdesk-verification" python3 -B ../distribution/packaging/verify_rust.py --source .
+          PYTHONPATH=../distribution python3 -B -m unittest discover -s ../distribution/tests -v
       - name: Compute Flutter bridge cache key
         id: bridge-key
         shell: bash
@@ -271,7 +275,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not determine native features' }
           python -m unittest discover -s ../distribution/tests -p test_terminal_cli.py -v
           if ($LASTEXITCODE -ne 0) { throw 'Terminal CLI stream forwarding failed' }
-          cargo test --locked --release --features $features --lib '--' terminal_exec:: client::transport_race:: client::native_udp_probe_tests:: client::webrtc_race_tests:: client::retry_tests:: port_forward_mux:: port_forward::login_tests:: server::port_forward_mux:: rendezvous_mediator::tests:: kcp_stream::tests:: server::video_service::tests:: common::tests::test_udp_punch audio_resampler::allocation_tests:: geodomdesk_recent::tests:: port_forward::
+          python -B ../distribution/packaging/run_rust_tests.py --source . --release --features $features --include-audio-resampler
           if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed' }
           $cli = './flutter/build/windows/x64/runner/Release/geodomdesk-cli.exe'
           $help = (& $cli --help | Out-String)
@@ -391,8 +395,8 @@ jobs:
           cargo build --locked --release --features "$features" --lib --bin geodomdesk-cli
           python3 -c 'import build; build.ffi_bindgen_function_refactor()'
           python3 ./build.py --flutter --skip-cargo --hwcodec --unix-file-copy-paste
-          cargo test --locked --release --features "$features" --lib -- terminal_exec:: client::transport_race:: client::native_udp_probe_tests:: client::webrtc_race_tests:: client::retry_tests:: port_forward_mux:: port_forward::login_tests:: server::port_forward_mux:: rendezvous_mediator::tests:: kcp_stream::tests:: server::video_service::tests:: common::tests::test_udp_punch geodomdesk_recent::tests:: port_forward::
-          python3 -m unittest discover -s ../distribution/tests -p test_terminal_cli.py -v
+          python3 -B ../distribution/packaging/run_rust_tests.py --source . --release --features "$features"
+          python3 -B -m unittest discover -s ../distribution/tests -p test_terminal_cli.py -v
           mkdir -p ../ubuntu-artifact
           python3 ../distribution/packaging/repack_deb.py --input "rustdesk-$VERSION.deb" --output ../ubuntu-artifact/geodomdesk.deb --version "$VERSION" --build-number "$BUILD_NUMBER" --cli target/release/geodomdesk-cli
           dpkg-deb -x ../ubuntu-artifact/geodomdesk.deb "$RUNNER_TEMP/geodomdesk-package"

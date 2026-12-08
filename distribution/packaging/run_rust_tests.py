@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Single source of truth for GeodomDesk client Rust regression tests."""
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+SOURCE_DIR = Path(__file__).resolve().parents[2] / "source"
+
+# Shared librustdesk --lib filter prefixes (Windows & Linux CI).
+LIB_FILTERS = [
+    "terminal_exec::",
+    "client::transport_race::",
+    "client::native_udp_probe_tests::",
+    "client::webrtc_race_tests::",
+    "client::retry_tests::",
+    "port_forward_mux::",
+    "server::port_forward_mux::",
+    "port_forward::",
+    "rendezvous_mediator::tests::",
+    "kcp_stream::tests::",
+    "server::video_service::tests::",
+    "common::tests::",
+    "hbbs_http::http_client::tests::",
+    "hbbs_http::record_upload::tests::",
+    "geodomdesk_recent::tests::",
+]
+
+# Offline unit test commands for workspace sub-crates that do not need GUI/vcpkg.
+SUBCRATE_COMMANDS = [
+    [
+        "-p", "hbb_common", "--features", "webrtc", "--lib", "--",
+        "webrtc::tests", "websocket::tests", "tcp::tests", "stream::tests", "direct_reply::",
+    ],
+    ["-p", "base", "--lib", "--", "fs::"],
+    ["-p", "kcp-sys", "--lib"],
+]
+
+
+def resolve_cargo():
+    cargo = shutil.which("cargo")
+    if cargo:
+        return cargo
+    exe = "cargo.exe" if sys.platform == "win32" else "cargo"
+    candidate = Path.home() / ".cargo/bin" / exe
+    return str(candidate) if candidate.is_file() else "cargo"
+
+
+def run_step(cmd, cwd):
+    print("+", " ".join(cmd), flush=True)
+    subprocess.run(cmd, cwd=cwd, check=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, default=SOURCE_DIR)
+    parser.add_argument("--features", default="",
+                        help="Comma/space-separated Cargo features for librustdesk")
+    parser.add_argument("--release", action="store_true",
+                        help="Run tests in --release profile")
+    parser.add_argument("--offline", action="store_true",
+                        help="Pass --offline to cargo")
+    parser.add_argument("--include-audio-resampler", action="store_true",
+                        help="Include Windows audio_resampler::allocation_tests::")
+    parser.add_argument("--subcrates-only", action="store_true",
+                        help="Run only hbb_common/base/kcp-sys offline tests (no GUI/vcpkg)")
+    parser.add_argument("--skip-subcrates", action="store_true",
+                        help="Skip workspace sub-crate tests")
+    args = parser.parse_args(argv)
+
+    source = args.source.resolve()
+    cargo = resolve_cargo()
+    base_flags = [cargo, "test", "--locked"]
+    if args.release:
+        base_flags.append("--release")
+    if args.offline:
+        base_flags.append("--offline")
+
+    if not args.subcrates_only:
+        filters = list(LIB_FILTERS)
+        if args.include_audio_resampler:
+            filters.append("audio_resampler::allocation_tests::")
+        cmd = list(base_flags)
+        if args.features.strip():
+            cmd.extend(["--features", args.features.strip()])
+        cmd.extend(["--lib", "--", *filters])
+        run_step(cmd, source)
+
+    if not args.skip_subcrates:
+        for extra in SUBCRATE_COMMANDS:
+            run_step([*base_flags, *extra], source)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
