@@ -1252,6 +1252,9 @@ mod tests {
             let addr = l.local_addr().unwrap();
             let client = TcpStream::connect(addr).await.unwrap();
             let (server, _) = l.accept().await.unwrap();
+            // Match the TCP settings on both ends of a live tunnel.
+            client.set_nodelay(true).unwrap();
+            server.set_nodelay(true).unwrap();
             (
                 Stream::Tcp(FramedStream::from(client, addr)),
                 Stream::Tcp(FramedStream::from(server, addr)),
@@ -1272,6 +1275,7 @@ mod tests {
             let addr = l.local_addr().unwrap();
             let a = TcpStream::connect(addr).await.unwrap();
             let (b, _) = l.accept().await.unwrap();
+            b.set_nodelay(true).unwrap();
             (a, b)
         }
 
