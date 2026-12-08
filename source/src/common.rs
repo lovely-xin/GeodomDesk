@@ -1127,8 +1127,7 @@ async fn process_software_update_check_response_inner(
     }
 
     if crate::geodomdesk_update::is_newer_release(&release_id, crate::VERSION, crate::geodomdesk_update::BUILD_NUMBER)? {
-        let (changelog, published_at) =
-            crate::geodomdesk_update::verified_release_notes(&release_id).await?;
+        let (changelog, published_at) = verified_release_notes(&release_id).await?;
         let info = crate::geodomdesk_update::verified_update_info(
             &response_url, &release_id, &changelog, &published_at,
         );
@@ -1155,6 +1154,38 @@ async fn process_software_update_check_response_inner(
         clear_software_update_url();
         Ok(None)
     }
+}
+
+async fn verified_release_notes(release_id: &str) -> ResultType<(String, String)> {
+    let version = crate::geodomdesk_update::display_version(release_id)?;
+    let base_url = crate::geodomdesk_update::BASE_URL;
+    let metadata_url = format!("{base_url}/releases/{release_id}/geodomdesk-update.json");
+    let signature_url = format!("{metadata_url}.sig");
+    let client = crate::hbbs_http::create_http_client_async_with_url_strict(&metadata_url)
+        .await?;
+    let (metadata, signature) = hbb_common::tokio::try_join!(
+        fetch_sidecar_async(&client, &metadata_url),
+        fetch_sidecar_async(&client, &signature_url),
+    )?;
+    crate::update_metadata::verify_release_notes(&metadata, &signature, &version, release_id)
+}
+
+async fn fetch_sidecar_async(client: &reqwest::Client, url: &str) -> ResultType<Vec<u8>> {
+    let mut response = client
+        .get(url)
+        .timeout(crate::geodomdesk_update::UPDATE_SIDECAR_HTTP_REQUEST_TIMEOUT)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut bytes = Vec::new();
+    let limit = crate::geodomdesk_update::UPDATE_METADATA_SIDECAR_MAX_BYTES as usize;
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            bail!("Update metadata sidecar exceeds size limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 async fn fetch_software_update_pointer() -> hbb_common::ResultType<Bytes> {
