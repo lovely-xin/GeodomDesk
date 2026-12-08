@@ -22,13 +22,12 @@ mod permanent_password;
 
 pub use permanent_password::{
     compute_permanent_password_h1, decode_permanent_password_h1_from_storage,
-    decode_preset_password_h1_from_storage, local_permanent_password_storage_is_usable_for_auth,
-    preset_permanent_password_storage_is_usable_for_auth, ENCRYPT_MAX_LEN,
+    local_permanent_password_storage_is_usable_for_auth, ENCRYPT_MAX_LEN,
 };
 use permanent_password::{
     decode_permanent_password_h1_from_hashed_storage, decrypt_permanent_password_str_or_original,
     encode_permanent_password_encrypted_storage_from_h1, password_is_empty_or_not_hashed,
-    preset_permanent_password_storage_matches_plain, DEFAULT_SALT_LEN, PASSWORD_ENC_VERSION,
+    DEFAULT_SALT_LEN, PASSWORD_ENC_VERSION,
 };
 
 use crate::{
@@ -1484,21 +1483,12 @@ impl Config {
 
     /// Sets the local permanent password.
     ///
-    /// Returns `true` when the password is accepted or already matches the effective
-    /// preset password. Returns `false` when changing the password is disabled or
-    /// the new password cannot be prepared for storage.
+    /// Returns `false` when changing the password is disabled or the new
+    /// password cannot be prepared for storage.
     pub fn set_permanent_password(password: &str) -> bool {
         if Self::is_disable_change_permanent_password() {
             return false;
         }
-        let (preset_storage, preset_salt) = Self::get_preset_password_storage_and_salt();
-        if preset_permanent_password_storage_matches_plain(&preset_storage, &preset_salt, password)
-        {
-            if CONFIG.read().unwrap().password.is_empty() {
-                return true;
-            }
-        }
-
         let mut config = CONFIG.write().unwrap();
 
         let stored = if password.is_empty() {
@@ -1587,54 +1577,16 @@ impl Config {
     }
 
     pub fn has_permanent_password() -> bool {
-        let (local_storage, local_salt) = Self::get_local_permanent_password_storage_and_salt();
-        if !local_storage.is_empty() {
-            return local_permanent_password_storage_is_usable_for_auth(
-                &local_storage,
-                &local_salt,
-            );
-        }
-        Self::has_usable_preset_password()
-    }
-
-    fn has_usable_preset_password() -> bool {
-        let (preset_storage, preset_salt) = Self::get_preset_password_storage_and_salt();
-        preset_permanent_password_storage_is_usable_for_auth(&preset_storage, &preset_salt)
-    }
-
-    pub fn is_using_preset_password() -> bool {
-        let (local_storage, _) = Self::get_local_permanent_password_storage_and_salt();
-        local_storage.is_empty() && Self::has_usable_preset_password()
-    }
-
-    pub fn get_preset_password_storage_and_salt() -> (String, String) {
-        let hard_settings = HARD_SETTINGS.read().unwrap();
-        let storage = hard_settings.get("password").cloned().unwrap_or_default();
-        let salt = hard_settings.get("salt").cloned().unwrap_or_default();
-        (storage, salt)
+        let (storage, salt) = Self::get_local_permanent_password_storage_and_salt();
+        local_permanent_password_storage_is_usable_for_auth(&storage, &salt)
     }
 
     pub fn get_effective_permanent_password_salt() -> String {
-        let (local_storage, local_salt) = Self::get_local_permanent_password_storage_and_salt();
-        if !local_storage.is_empty() {
-            if local_permanent_password_storage_is_usable_for_auth(&local_storage, &local_salt) {
-                return Self::get_salt();
-            }
-            return String::new();
-        }
-        let (preset_storage, preset_salt) = Self::get_preset_password_storage_and_salt();
-        if !preset_salt.is_empty() {
-            if preset_permanent_password_storage_is_usable_for_auth(&preset_storage, &preset_salt) {
-                return preset_salt;
-            }
+        let (storage, salt) = Self::get_local_permanent_password_storage_and_salt();
+        if !storage.is_empty() && !local_permanent_password_storage_is_usable_for_auth(&storage, &salt) {
             return String::new();
         }
         Self::get_salt()
-    }
-
-    pub fn has_local_permanent_password() -> bool {
-        let (local_storage, local_salt) = Self::get_local_permanent_password_storage_and_salt();
-        local_permanent_password_storage_is_usable_for_auth(&local_storage, &local_salt)
     }
 
     // This shouldn't happen under normal circumstances because the salt
@@ -3262,37 +3214,31 @@ mod tests {
     }
 
     #[test]
-    fn test_hbbs_00_hashed_preset_password_storage_matches_plain_with_salt() {
-        let salt = "salt123";
-        let h1 = compute_permanent_password_h1("p@ssw0rd", salt);
-        let storage = "00".to_owned() + &base64::encode(h1, base64::Variant::Original);
-        let hard_settings = HashMap::from([
-            ("password".to_owned(), storage),
-            ("salt".to_owned(), salt.to_owned()),
+    fn release_ignores_old_embedded_credentials_and_keeps_device_passwords() {
+        let _file = ConfigFileRestoreGuard::new(Config::file_(""));
+        let config = Config {
+            salt: "device-salt".to_owned(),
+            ..Default::default()
+        };
+        let old_defaults = HashMap::from([
+            ("password".to_owned(), "fixture-shared-password".to_owned()),
+            ("salt".to_owned(), "fixture-shared-salt".to_owned()),
         ]);
+        with_config_and_hard_settings(config, old_defaults, || {
+            assert!(!Config::has_permanent_password());
+            assert_eq!(Config::get_effective_permanent_password_salt(), "device-salt");
 
-        with_config_and_hard_settings(Config::default(), hard_settings, || {
+            assert!(Config::set_permanent_password("fixture-device-password"));
             assert!(Config::has_permanent_password());
-            assert!(Config::has_usable_preset_password());
-            assert!(Config::is_using_preset_password());
-            assert_eq!(Config::get_effective_permanent_password_salt(), salt);
-        });
-    }
+            let saved = Config::load();
+            assert_eq!(
+                decode_permanent_password_h1_from_storage(&saved.password),
+                Some(compute_permanent_password_h1("fixture-device-password", &saved.salt))
+            );
 
-    #[test]
-    fn test_legacy_plain_preset_password_with_00_hash_shape_without_salt_keeps_old_behavior() {
-        let h1 = compute_permanent_password_h1("p@ssw0rd", "salt123");
-        let storage = "00".to_owned() + &base64::encode(h1, base64::Variant::Original);
-        let hard_settings = HashMap::from([("password".to_owned(), storage.clone())]);
-
-        let mut config = Config::default();
-        config.salt = "local1".to_owned();
-
-        with_config_and_hard_settings(config, hard_settings, || {
-            assert!(Config::has_permanent_password());
-            assert!(Config::has_usable_preset_password());
-            assert!(Config::is_using_preset_password());
-            assert_eq!(Config::get_effective_permanent_password_salt(), "local1");
+            assert!(Config::set_permanent_password(""));
+            assert!(!Config::has_permanent_password());
+            assert!(Config::load().password.is_empty());
         });
     }
 
@@ -3304,8 +3250,6 @@ mod tests {
 
         with_config_and_hard_settings(config, HashMap::new(), || {
             assert!(!Config::has_permanent_password());
-            assert!(!Config::has_local_permanent_password());
-            assert!(!Config::is_using_preset_password());
         });
     }
 
@@ -3322,39 +3266,6 @@ mod tests {
                 ""
             );
         });
-    }
-
-    #[test]
-    fn test_legacy_plain_preset_password_uses_local_salt_for_challenge() {
-        let mut config = Config::default();
-        config.salt = "local1".to_owned();
-        let hard_settings = HashMap::from([("password".to_owned(), "legacy-password".to_owned())]);
-
-        with_config_and_hard_settings(config, hard_settings, || {
-            assert_eq!(Config::get_effective_permanent_password_salt(), "local1");
-            assert!(Config::has_permanent_password());
-            assert!(Config::is_using_preset_password());
-        });
-    }
-
-    #[test]
-    fn test_malformed_preset_password_with_salt_is_not_usable() {
-        for storage in ["01secret", "00not-a-valid-hash"] {
-            let hard_settings = HashMap::from([
-                ("password".to_owned(), storage.to_owned()),
-                ("salt".to_owned(), "preset-salt".to_owned()),
-            ]);
-
-            with_config_and_hard_settings(Config::default(), hard_settings, || {
-                assert_eq!(Config::get_effective_permanent_password_salt(), "");
-                assert_eq!(
-                    Config::get_local_permanent_password_storage_and_salt().1,
-                    ""
-                );
-                assert!(!Config::has_permanent_password());
-                assert!(!Config::is_using_preset_password());
-            });
-        }
     }
 
     #[test]

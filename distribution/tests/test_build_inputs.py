@@ -27,6 +27,28 @@ class BuildInputsTests(unittest.TestCase):
             self.assertNotIn("upstream_commit", recorded)
             self.assertEqual(manifest.read_text(encoding="utf-8"), original)
 
+    def test_stamp_rejects_device_password_presets_without_writing_a_build_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text('[package]\nversion = "1.6.1"\n', encoding="utf-8")
+            channel_file = root / "config/client-channel.json"
+            channel_file.parent.mkdir()
+            commit = "2" * 40
+            settings = (
+                {"password": "fixture"},
+                {"server": {"permanent_password": "fixture"}},
+                {"device": [{"default-connect-password": "fixture"}]},
+            )
+            with patch.dict(os.environ, {"GITHUB_SHA": commit}), patch.object(
+                subprocess, "check_output", return_value=commit + "\n"
+            ), patch.object(build_inputs, "DISTRIBUTION", root):
+                for config in settings:
+                    with self.subTest(config_fields=list(config)):
+                        channel_file.write_text(json.dumps(config), encoding="utf-8")
+                        with self.assertRaisesRegex(ValueError, "preset device passwords"):
+                            build_inputs.stamp(root, 16701)
+                        self.assertFalse((root / build_inputs.CONFIG_NAME).exists())
+
     def test_revisions_honor_the_existing_channel_order(self):
         self.assertEqual(build_inputs.build_revision(26, 141, 1), 16701)
         release = {

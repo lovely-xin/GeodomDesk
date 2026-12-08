@@ -483,6 +483,14 @@ class PublisherTests(unittest.TestCase):
 
         return stack
 
+    def test_publication_rejects_a_build_descriptor_with_device_password_presets(self):
+        release, build, local = self.build_fixture()
+        build["server"] = {"preset-password": "fixture"}
+        local["geodomdesk-build.json"].write_bytes(channel.stable_json(build))
+        with self.mocks(release, local), self.assertRaisesRegex(ValueError, "preset device passwords"):
+            self.p.run(self.config)
+        self.assertFalse((self.public / "latest.json").exists())
+
     def test_disabled_leaves_existing_downloads_and_portal(self):
         self.config["enabled"] = False
         self.p.run(self.config)

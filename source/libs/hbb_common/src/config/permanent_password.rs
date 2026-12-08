@@ -9,7 +9,6 @@ use crate::{
 pub(super) const PASSWORD_ENC_VERSION: &str = "00";
 pub(super) const PERMANENT_PASSWORD_ENC_VERSION: &str = "01";
 pub(super) const PERMANENT_PASSWORD_HASH_PREFIX: &str = "00";
-const HBBS_PRESET_PASSWORD_HASH_PREFIX: &str = "00";
 pub(super) const PERMANENT_PASSWORD_H1_LEN: usize = 32;
 pub(super) const DEFAULT_SALT_LEN: usize = 32;
 pub const ENCRYPT_MAX_LEN: usize = 128; // used for password, pin, etc, not for all
@@ -31,10 +30,6 @@ pub fn compute_permanent_password_h1(
     let mut h1 = [0u8; PERMANENT_PASSWORD_H1_LEN];
     h1.copy_from_slice(&out[..PERMANENT_PASSWORD_H1_LEN]);
     h1
-}
-
-pub(super) fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    sodiumoxide::utils::memcmp(a, b)
 }
 
 pub(super) fn encode_permanent_password_storage_from_h1(
@@ -121,22 +116,6 @@ pub fn local_permanent_password_storage_is_usable_for_auth(storage: &str, salt: 
     true
 }
 
-pub fn preset_permanent_password_storage_is_usable_for_auth(storage: &str, salt: &str) -> bool {
-    if storage.is_empty() {
-        return false;
-    }
-    if salt.is_empty() {
-        return true;
-    }
-    decode_preset_password_h1_from_storage(storage).is_some()
-}
-
-pub fn decode_preset_password_h1_from_storage(
-    storage: &str,
-) -> Option<[u8; PERMANENT_PASSWORD_H1_LEN]> {
-    decode_password_h1_after_prefix(storage, HBBS_PRESET_PASSWORD_HASH_PREFIX)
-}
-
 #[cfg(test)]
 fn local_permanent_password_storage_matches_plain(storage: &str, salt: &str, input: &str) -> bool {
     if storage.is_empty() || input.is_empty() {
@@ -151,27 +130,9 @@ fn local_permanent_password_storage_matches_plain(storage: &str, salt: &str, inp
             return false;
         }
         let h1 = compute_permanent_password_h1(input, salt);
-        return constant_time_eq_32(&h1, &stored_h1);
+        return sodiumoxide::utils::memcmp(&h1, &stored_h1);
     }
     storage == input
-}
-
-pub(super) fn preset_permanent_password_storage_matches_plain(
-    storage: &str,
-    salt: &str,
-    input: &str,
-) -> bool {
-    if storage.is_empty() || input.is_empty() {
-        return false;
-    }
-    if salt.is_empty() {
-        return storage == input;
-    }
-    let Some(stored_h1) = decode_preset_password_h1_from_storage(storage) else {
-        return false;
-    };
-    let h1 = compute_permanent_password_h1(input, salt);
-    constant_time_eq_32(&h1, &stored_h1)
 }
 
 pub fn decode_permanent_password_h1_from_storage(
@@ -208,10 +169,6 @@ pub(super) fn password_is_empty_or_not_hashed(permanent_password_storage: &str) 
 mod tests {
     use super::*;
     use crate::password_security::encrypt_str_or_original;
-
-    fn encode_hbbs_preset_password_storage_from_h1(h1: &[u8; PERMANENT_PASSWORD_H1_LEN]) -> String {
-        HBBS_PRESET_PASSWORD_HASH_PREFIX.to_owned() + &base64::encode(h1, base64::Variant::Original)
-    }
 
     #[test]
     fn test_permanent_password_h1_storage_roundtrip() {
@@ -261,62 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hbbs_00_hashed_preset_password_storage_is_decoded_for_preset_auth() {
-        let h1 = compute_permanent_password_h1("p@ssw0rd", "salt123");
-        let storage = encode_hbbs_preset_password_storage_from_h1(&h1);
-
-        assert_eq!(decode_preset_password_h1_from_storage(&storage), Some(h1));
-    }
-
-    #[test]
-    fn test_hbbs_00_hashed_preset_password_storage_matches_plain_with_salt() {
-        let salt = "salt123";
-        let h1 = compute_permanent_password_h1("p@ssw0rd", salt);
-        let storage = encode_hbbs_preset_password_storage_from_h1(&h1);
-
-        assert!(preset_permanent_password_storage_is_usable_for_auth(
-            &storage, salt
-        ));
-        assert!(preset_permanent_password_storage_matches_plain(
-            &storage, salt, "p@ssw0rd"
-        ));
-        assert!(!preset_permanent_password_storage_matches_plain(
-            &storage, salt, "wrong"
-        ));
-    }
-
-    #[test]
-    fn test_encrypted_hash_storage_is_not_accepted_as_preset_storage() {
-        let salt = "salt123";
-        let h1 = compute_permanent_password_h1("p@ssw0rd", salt);
-        let storage = encode_permanent_password_encrypted_storage_from_h1(&h1).unwrap();
-
-        assert!(!preset_permanent_password_storage_is_usable_for_auth(
-            &storage, salt
-        ));
-        assert!(!preset_permanent_password_storage_matches_plain(
-            &storage, salt, "p@ssw0rd"
-        ));
-    }
-
-    #[test]
-    fn test_hbbs_00_shaped_preset_password_without_salt_stays_plaintext() {
-        let h1 = compute_permanent_password_h1("p@ssw0rd", "salt123");
-        let storage = encode_hbbs_preset_password_storage_from_h1(&h1);
-
-        assert!(preset_permanent_password_storage_is_usable_for_auth(
-            &storage, ""
-        ));
-        assert!(preset_permanent_password_storage_matches_plain(
-            &storage, "", &storage
-        ));
-        assert!(!preset_permanent_password_storage_matches_plain(
-            &storage, "", "p@ssw0rd"
-        ));
-    }
-
-    #[test]
-    fn test_hashed_preset_password_storage_without_salt_is_not_usable() {
+    fn test_legacy_bare_hash_storage_without_salt_is_not_usable() {
         let h1 = compute_permanent_password_h1("p@ssw0rd", "salt123");
         let storage = encode_permanent_password_storage_from_h1(&h1);
 
@@ -326,35 +228,6 @@ mod tests {
         assert!(!local_permanent_password_storage_matches_plain(
             &storage, "", "p@ssw0rd"
         ));
-    }
-
-    #[test]
-    fn test_legacy_plain_preset_password_without_salt_keeps_old_behavior() {
-        let storage = "01not-a-valid-hash";
-
-        assert!(preset_permanent_password_storage_is_usable_for_auth(
-            storage, ""
-        ));
-        assert!(preset_permanent_password_storage_matches_plain(
-            storage,
-            "",
-            "01not-a-valid-hash"
-        ));
-    }
-
-    #[test]
-    fn test_malformed_preset_password_with_salt_is_not_usable_for_auth() {
-        for storage in ["01not-a-valid-hash", "00not-a-valid-hash"] {
-            assert!(!preset_permanent_password_storage_is_usable_for_auth(
-                storage,
-                "preset-salt"
-            ));
-            assert!(!preset_permanent_password_storage_matches_plain(
-                storage,
-                "preset-salt",
-                storage
-            ));
-        }
     }
 
     #[test]
@@ -375,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_plain_preset_password_that_decodes_as_hash_requires_salt() {
+    fn test_legacy_password_with_a_hash_shaped_value_requires_salt() {
         let h1 = compute_permanent_password_h1("plain-looking-hash", "salt123");
         let storage = encode_permanent_password_storage_from_h1(&h1);
 

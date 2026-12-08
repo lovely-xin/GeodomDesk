@@ -17,6 +17,7 @@ from release.channel import (
     extract_changelog_section,
     file_name,
     make_release_id,
+    require_password_free_config,
     sha256,
     stable_json,
     version_tuple,
@@ -29,6 +30,7 @@ def bundle(version, repository, windows, ubuntu, android, source_archive, output
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("Expected the GitHub owner/repository")
     cfg = json.loads(build_config.read_text())
+    require_password_free_config(cfg)
     if cfg["app"] != "GeodomDesk" or cfg["version"] != version:
         raise ValueError("Build must use the GeodomDesk source version")
     release_id = make_release_id(version, cfg["build_number"])

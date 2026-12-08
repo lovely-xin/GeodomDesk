@@ -18,6 +18,23 @@ CHANGELOG_MAX_BYTES = 8192
 CHANGELOG_MAX_LINES = 120
 TARGETS = (("windows", "x86_64", "exe"), ("linux", "x86_64", "deb"), ("android", "aarch64", "apk"))
 WINDOWS_LEGACY = ("windows-legacy", "x86_64", "exe")
+_DEVICE_PASSWORD_FIELDS = {
+    "password", "devicepassword", "defaultpassword", "defaultconnectpassword",
+    "fixedpassword", "permanentpassword", "presetpassword", "temporarypassword",
+}
+
+
+def require_password_free_config(config):
+    """Reject credential fields in public package inputs and release descriptors."""
+    if isinstance(config, dict):
+        for name, value in config.items():
+            field = name.casefold().replace("-", "").replace("_", "")
+            if field in _DEVICE_PASSWORD_FIELDS:
+                raise ValueError("Public client packages cannot contain preset device passwords")
+            require_password_free_config(value)
+    elif isinstance(config, list):
+        for item in config:
+            require_password_free_config(item)
 
 
 def normalize_changelog(text):

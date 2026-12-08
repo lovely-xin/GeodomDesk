@@ -131,37 +131,15 @@ fn normalize(mut password: Password, on_disk: bool) -> (Option<[u8; 32]>, String
             password.password = plain;
         }
     }
-    if !password.password.is_empty() {
-        if !config::local_permanent_password_storage_is_usable_for_auth(
-            &password.password,
-            &password.salt,
-        ) {
-            return (None, password.salt);
-        }
-        let h1 = config::decode_permanent_password_h1_from_storage(&password.password)
-            .unwrap_or_else(|| {
-                config::compute_permanent_password_h1(&password.password, &password.salt)
-            });
-        return (Some(h1), password.salt);
-    }
-    let (preset, salt) = Config::get_preset_password_storage_and_salt();
-    if !config::preset_permanent_password_storage_is_usable_for_auth(&preset, &salt) {
+    if !config::local_permanent_password_storage_is_usable_for_auth(
+        &password.password,
+        &password.salt,
+    ) {
         return (None, password.salt);
     }
-    if salt.is_empty() {
-        (
-            Some(config::compute_permanent_password_h1(
-                &preset,
-                &password.salt,
-            )),
-            password.salt,
-        )
-    } else {
-        (
-            config::decode_preset_password_h1_from_storage(&preset),
-            salt,
-        )
-    }
+    let h1 = config::decode_permanent_password_h1_from_storage(&password.password)
+        .unwrap_or_else(|| config::compute_permanent_password_h1(&password.password, &password.salt));
+    (Some(h1), password.salt)
 }
 
 fn build(

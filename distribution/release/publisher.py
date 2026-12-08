@@ -443,6 +443,7 @@ def prune_cache(cache, keep_paths, max_extra=4):
 
 
 def validate_build(build, release, config):
+    channel.require_password_free_config(build)
     version = release["tag_name"]
     release_id = build.get("release_id", version)
     if channel.release_parts(release_id) != (version, build.get("build_number", 0)):

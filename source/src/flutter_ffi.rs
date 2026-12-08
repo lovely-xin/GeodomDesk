@@ -2676,9 +2676,8 @@ pub fn is_preset_password() -> bool {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     return crate::ipc::is_permanent_password_preset();
 
-    // On mobile, we have no service IPC; verify against local storage.
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    return config::Config::is_using_preset_password();
+    return false;
 }
 
 // Don't call this function for desktop version.

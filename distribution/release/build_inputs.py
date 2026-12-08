@@ -10,7 +10,7 @@ import sys
 import urllib.error
 import urllib.request
 
-from release.channel import make_release_id, version_tuple
+from release.channel import make_release_id, require_password_free_config, version_tuple
 
 
 DISTRIBUTION = Path(__file__).resolve().parents[1]
@@ -43,6 +43,7 @@ def stamp(source, build_number):
     if not re.fullmatch(r"[a-f0-9]{40}", commit) or expected != commit:
         raise ValueError("Build checkout does not match its requested commit")
     channel = json.loads((DISTRIBUTION / "config/client-channel.json").read_text(encoding="utf-8"))
+    require_password_free_config(channel)
     build = dict(channel, version=version, build_number=build_number,
                  release_id=release_id, source_commit=commit)
     (source / CONFIG_NAME).write_text(json.dumps(build, indent=2) + "\n", encoding="utf-8")
