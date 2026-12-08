@@ -305,7 +305,7 @@ class ChannelTests(unittest.TestCase):
             cl = root / "CHANGELOG.md"
             cl.write_text(md, encoding="utf-8")
             out = root / "out"
-            with contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.dict(os.environ, {"GITHUB_SHA": "a" * 40}), contextlib.redirect_stdout(io.StringIO()):
                 release_bundle.bundle(
                     "1.5.3",
                     "owner/GeodomDesk",
