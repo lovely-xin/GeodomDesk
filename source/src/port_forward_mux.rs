@@ -50,47 +50,74 @@ pub fn cap_packet_size(stream: &mut hbb_common::Stream) {
     }
 }
 
-pub(crate) type WebRtcMuxWriter = AbortOnDropHandle<ResultType<()>>;
+pub(crate) type MuxWriter = AbortOnDropHandle<ResultType<()>>;
 
-pub(crate) fn webrtc_writer(
-    stream: &hbb_common::Stream,
+/// Detaches the write half of any transport (`Tcp`/Relay/KCP, `WebSocket`, `WebRTC`)
+/// into a dedicated full-duplex writer task so outbound backpressure never stalls
+/// inbound reads (`Data`, `WindowUpdate`, `TestDelay`, `Close`).
+pub(crate) fn spawn_mux_writer(
+    stream: &mut hbb_common::Stream,
     control: &mut Option<mpsc::UnboundedReceiver<Message>>,
     data: &mut Option<mpsc::Receiver<Message>>,
-) -> Option<WebRtcMuxWriter> {
-    let hbb_common::Stream::WebRTC(webrtc) = stream else {
-        return None;
-    };
+) -> Option<MuxWriter> {
     control.as_ref()?;
     data.as_ref()?;
+    let (mut writer, mut raw_rx) = stream.detach_writer()?;
     let mut control = control.take()?;
     let mut data = data.take()?;
-    // Only the reader owns the session. Dropping a Stream closes the shared connection.
-    let mut writer = webrtc.clone();
-    // Use WebRTCStream's built-in timeout so timed-out writes pass send_permit to close_detached_with.
+    // Bounds stalled writes across all transports; on WebRTC this uses WebRTCStream's
+    // built-in timeout so timed-out writes pass send_permit to close_detached_with.
     writer.set_send_timeout(10_000);
     Some(AbortOnDropHandle::new(tokio::spawn(async move {
-        loop {
+        let mut control_open = true;
+        let mut data_open = true;
+        let mut raw_open = true;
+        while control_open || data_open {
             tokio::select! {
-                Some(frame) = control.recv() => {
-                    writer.send(&frame).await?;
-                }
-                Some(frame) = data.recv() => {
-                    for _ in 0..16 {
-                        let Ok(control) = control.try_recv() else { break; };
-                        writer.send(&control).await?;
+                maybe_raw = raw_rx.recv(), if raw_open => match maybe_raw {
+                    Some(raw) => writer.send_raw(raw).await?,
+                    None => raw_open = false,
+                },
+                maybe_ctrl = control.recv(), if control_open => match maybe_ctrl {
+                    Some(frame) => writer.send(&frame).await?,
+                    None => control_open = false,
+                },
+                maybe_data = data.recv(), if data_open => match maybe_data {
+                    Some(frame) => {
+                        for _ in 0..16 {
+                            if let Ok(raw) = raw_rx.try_recv() {
+                                writer.send_raw(raw).await?;
+                            } else if let Ok(ctrl) = control.try_recv() {
+                                writer.send(&ctrl).await?;
+                            } else {
+                                break;
+                            }
+                        }
+                        writer.send(&frame).await?;
                     }
-                    writer.send(&frame).await?;
-                }
-                else => return Ok(()),
+                    None => data_open = false,
+                },
             }
         }
+        while let Ok(raw) = raw_rx.try_recv() {
+            writer.send_raw(raw).await?;
+        }
+        Ok(())
     })))
 }
 
-pub(crate) async fn poll_mux_writer(writer: &mut Option<WebRtcMuxWriter>) -> ResultType<()> {
+pub(crate) async fn poll_mux_writer(writer: &mut Option<MuxWriter>) -> ResultType<()> {
     match writer.as_mut() {
         Some(writer) => writer.await?,
         None => std::future::pending().await,
+    }
+}
+
+/// Gives a detached mux writer a brief window to drain final queued frames
+/// (such as `CloseReason`) after `control`/`data` senders are closed.
+pub(crate) async fn flush_mux_writer(writer: &mut Option<MuxWriter>) {
+    if let Some(handle) = writer.take() {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), handle).await;
     }
 }
 
@@ -781,7 +808,7 @@ mod tunnel {
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut data_rx = Some(data_rx);
         let mut control_rx = Some(control_rx);
-        let mut writer = super::webrtc_writer(&stream, &mut control_rx, &mut data_rx);
+        let mut writer = super::spawn_mux_writer(&mut stream, &mut control_rx, &mut data_rx);
         let err = loop {
             tokio::select! {
                 result = super::poll_mux_writer(&mut writer) => {
@@ -895,6 +922,7 @@ mod tunnel {
                 }
             }
         };
+        drop(writer);
         stream.close_webrtc();
         drop(stream);
         drop(kcp);
@@ -948,6 +976,95 @@ mod tests {
     }
 
     #[test]
+    fn tcp_tunnel_writes_do_not_block_reads_in_either_direction() {
+        use hbb_common::{
+            protobuf::Message as _,
+            sodiumoxide::crypto::secretbox::Key,
+            tcp::{FramedStream, KxTranscript},
+            Stream,
+        };
+        use std::time::Duration;
+
+        async fn exchange(stream: &mut Stream, local: u8, remote: u8) -> ResultType<()> {
+            const FRAMES: usize = 24;
+            let (control_tx, control_rx) = mpsc::unbounded_channel();
+            let (data_tx, data_rx) = mpsc::channel(4);
+            let mut writer = spawn_mux_writer(stream, &mut Some(control_rx), &mut Some(data_rx));
+            assert!(writer.is_some());
+            let send = async move {
+                for index in 0..FRAMES {
+                    let bytes = Bytes::from(vec![local.wrapping_add(index as u8); MAX_FRAME]);
+                    data_tx.send(data_msg(1, bytes)).await?;
+                    if index == 4 {
+                        let mut probe = Message::new();
+                        probe.set_test_delay(TestDelay {
+                            last_delay: u32::from(local),
+                            ..Default::default()
+                        });
+                        control_tx.send(probe)?;
+                    }
+                }
+                drop(control_tx);
+                Ok::<_, hbb_common::anyhow::Error>(())
+            };
+            let receive = async {
+                let mut index = 0;
+                let mut saw_probe = false;
+                while index < FRAMES || !saw_probe {
+                    let raw = stream
+                        .next()
+                        .await
+                        .ok_or_else(|| hbb_common::anyhow::anyhow!("unexpected eof"))??;
+                    let msg = Message::parse_from_bytes(&raw)?;
+                    match msg.union {
+                        Some(message::Union::TestDelay(t)) => {
+                            assert_eq!(t.last_delay, u32::from(remote));
+                            saw_probe = true;
+                        }
+                        Some(message::Union::PortForwardChannel(ch)) => {
+                            let Some(port_forward_channel::Union::Data(d)) = ch.union else {
+                                panic!("unexpected channel frame");
+                            };
+                            assert_eq!(d.data.len(), MAX_FRAME);
+                            assert_eq!(d.data[0], remote.wrapping_add(index as u8));
+                            index += 1;
+                        }
+                        other => panic!("unexpected msg: {other:?}"),
+                    }
+                }
+                Ok(())
+            };
+            tokio::try_join!(poll_mux_writer(&mut writer), send, receive)?;
+            Ok(())
+        }
+
+        rt().block_on(async {
+            // 16 KiB duplex buffer is far smaller than a single 56 KiB frame, so
+            // simultaneous bidirectional sends would deadlock without split read/write.
+            let (a, b) = tokio::io::duplex(16 * 1024);
+            let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let mut left = Stream::Tcp(FramedStream::from(a, addr));
+            let mut right = Stream::Tcp(FramedStream::from(b, addr));
+            let key = Key([0x5au8; 32]);
+            let t = KxTranscript {
+                initiator_pk: &[3u8; 32],
+                responder_pk: &[4u8; 32],
+                advertised: 1,
+                picked: 1,
+            };
+            left.set_negotiated_key(key.clone(), true, &t).unwrap();
+            right.set_negotiated_key(key, false, &t).unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                async { tokio::try_join!(exchange(&mut left, 1, 129), exchange(&mut right, 129, 1)) },
+            )
+            .await
+            .expect("full-duplex TCP mux must not deadlock")
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn webrtc_tunnel_writes_do_not_block_reads_in_either_direction() {
         use hbb_common::{anyhow::Context, env_logger, protobuf::Message as _, webrtc::WebRTCStream, Stream};
         use std::time::Duration;
@@ -958,7 +1075,7 @@ mod tests {
             const FRAMES: usize = 24;
             let (control_tx, control_rx) = mpsc::unbounded_channel();
             let (data_tx, data_rx) = mpsc::channel(4);
-            let mut writer = webrtc_writer(stream, &mut Some(control_rx), &mut Some(data_rx));
+            let mut writer = spawn_mux_writer(stream, &mut Some(control_rx), &mut Some(data_rx));
             let send = async move {
                 for index in 0..FRAMES {
                     let bytes = Bytes::from(vec![local.wrapping_add(index as u8); MAX_FRAME]);

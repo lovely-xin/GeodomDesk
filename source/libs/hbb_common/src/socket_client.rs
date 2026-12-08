@@ -228,16 +228,53 @@ fn nat64_destination(answer: Ipv6Addr, target: SocketAddrV4) -> Option<SocketAdd
     ))
 }
 
+const DNS64_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+const DNS64_NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+static DNS64_PREFIX_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, Vec<std::net::Ipv6Addr>)>>,
+> = std::sync::OnceLock::new();
+
+async fn cached_dns64_answers() -> ResultType<Vec<std::net::Ipv6Addr>> {
+    let cache = DNS64_PREFIX_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((cached_at, addrs)) = guard.as_ref() {
+            let ttl = if addrs.is_empty() {
+                DNS64_NEGATIVE_TTL
+            } else {
+                DNS64_CACHE_TTL
+            };
+            if cached_at.elapsed() < ttl {
+                return Ok(addrs.clone());
+            }
+        }
+    }
+    // Do not negative-cache transient DNS timeouts/errors; only cache completed responses,
+    // and keep only answers matching a valid RFC 7050 NAT64 prefix so unrelated AAAA
+    // records cannot promote an empty prefix set into the 120s positive cache.
+    let probe = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 0);
+    let answers = crate::timeout(1_000, tokio::net::lookup_host(("ipv4only.arpa.", 0))).await??;
+    let v6_addrs: Vec<std::net::Ipv6Addr> = answers
+        .filter_map(|addr| match addr {
+            SocketAddr::V6(v6) if nat64_destination(*v6.ip(), probe).is_some() => Some(*v6.ip()),
+            _ => None,
+        })
+        .collect();
+    {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some((std::time::Instant::now(), v6_addrs.clone()));
+    }
+    Ok(v6_addrs)
+}
+
 async fn nat64_destinations(target: SocketAddrV4) -> ResultType<Vec<SocketAddr>> {
     // Discover the local resolver's DNS64 prefixes without resolving the peer through a
     // third-party domain (RFC 7050). Try every distinct destination for multi-prefix networks.
-    let answers = crate::timeout(1_000, tokio::net::lookup_host(("ipv4only.arpa.", 0))).await??;
+    let answers = cached_dns64_answers().await?;
     let mut destinations = Vec::new();
     for answer in answers {
-        let SocketAddr::V6(answer) = answer else {
-            continue;
-        };
-        if let Some(address) = nat64_destination(*answer.ip(), target) {
+        if let Some(address) = nat64_destination(answer, target) {
             if !destinations.contains(&address) {
                 destinations.push(address);
             }

@@ -98,6 +98,137 @@ type WsStream = Either<
     WebSocketStream<MaybeTlsStream<DynTcpStream>>,
 >;
 
+pub struct WsFramedReader {
+    stream: futures::stream::SplitStream<WsStream>,
+    addr: SocketAddr,
+    encrypt: Option<Encrypt>,
+}
+
+pub struct WsFramedWriter {
+    stream: futures::stream::SplitSink<WsStream, WsMessage>,
+    encrypt: Option<Encrypt>,
+    send_timeout: u64,
+}
+
+impl WsFramedStream {
+    pub fn into_split(self) -> (WsFramedReader, WsFramedWriter) {
+        let (sink, stream) = self.stream.split();
+        let (tx_enc, rx_enc) = match self.encrypt {
+            Some(enc) => {
+                let (tx, rx) = enc.split();
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
+        (
+            WsFramedReader {
+                stream,
+                addr: self.addr,
+                encrypt: rx_enc,
+            },
+            WsFramedWriter {
+                stream: sink,
+                encrypt: tx_enc,
+                send_timeout: self.send_timeout,
+            },
+        )
+    }
+}
+
+impl WsFramedReader {
+    #[inline]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    #[inline]
+    pub fn is_secured(&self) -> bool {
+        self.encrypt.is_some()
+    }
+
+    pub async fn next(&mut self) -> Option<Result<BytesMut, Error>> {
+        while let Some(msg) = self.stream.next().await {
+            let msg = match msg {
+                Ok(msg) => msg,
+                Err(e) => {
+                    log::error!("{}", e);
+                    return Some(Err(Error::new(
+                        ErrorKind::Other,
+                        format!("WebSocket protocol error: {}", e),
+                    )));
+                }
+            };
+            match msg {
+                WsMessage::Binary(data) => {
+                    let mut bytes = data
+                        .try_into_mut()
+                        .unwrap_or_else(|data| BytesMut::from(&data[..]));
+                    if let Some(key) = self.encrypt.as_mut() {
+                        if let Err(err) = key.dec(&mut bytes) {
+                            return Some(Err(err));
+                        }
+                    }
+                    return Some(Ok(bytes));
+                }
+                WsMessage::Text(text) => {
+                    if self.is_secured() {
+                        return Some(Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "WebSocket text frame received after encryption was enabled",
+                        )));
+                    }
+                    return Some(Ok(BytesMut::from(text.as_bytes())));
+                }
+                WsMessage::Close(_) => return None,
+                _ => continue,
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub async fn next_timeout(&mut self, ms: u64) -> Option<Result<BytesMut, Error>> {
+        timeout(Duration::from_millis(ms), self.next())
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+impl WsFramedWriter {
+    #[inline]
+    pub fn set_send_timeout(&mut self, ms: u64) {
+        self.send_timeout = ms;
+    }
+
+    #[inline]
+    pub async fn send(&mut self, msg: &impl Message) -> ResultType<()> {
+        self.send_raw(msg.write_to_bytes()?).await
+    }
+
+    #[inline]
+    pub async fn send_raw(&mut self, mut msg: Vec<u8>) -> ResultType<()> {
+        if let Some(key) = self.encrypt.as_mut() {
+            msg = key.enc_in_place(msg);
+        }
+        self.send_bytes(Bytes::from(msg)).await
+    }
+
+    pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
+        let msg = WsMessage::Binary(bytes);
+        if self.send_timeout > 0 {
+            timeout(
+                Duration::from_millis(self.send_timeout),
+                self.stream.send(msg),
+            )
+            .await??;
+        } else {
+            self.stream.send(msg).await?;
+        }
+        Ok(())
+    }
+}
+
 pub struct WsFramedStream {
     stream: WsStream,
     addr: SocketAddr,

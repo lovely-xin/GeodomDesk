@@ -105,8 +105,12 @@ lazy_static::lazy_static! {
     static ref LAST_MSG: Mutex<(SocketAddr, Instant)> = Mutex::new((SocketAddr::new([0; 4].into(), 0), Instant::now()));
     static ref LAST_RELAY_MSG: Mutex<(SocketAddr, Instant)> = Mutex::new((SocketAddr::new([0; 4].into(), 0), Instant::now()));
     static ref WEBRTC_ICE_TXS: Mutex<HashMap<String, IceRoute>> = Default::default();
+    static ref EARLY_WEBRTC_ICE: Mutex<HashMap<String, (Instant, VecDeque<String>)>> = Default::default();
     static ref ICE_DIGEST_STATE: RandomState = Default::default();
 }
+const MAX_EARLY_ICE_SESSIONS: usize = 32;
+const MAX_EARLY_ICE_PER_SESSION: usize = 32;
+const EARLY_ICE_TTL: Duration = Duration::from_secs(5);
 /// Remote ICE candidates buffered per session while the answerer applies them. Same depth as the
 /// controller's own buffer (`Client::MAX_PENDING_WEBRTC_ICE`), though that one evicts its oldest
 /// where a full channel here refuses the newest.
@@ -660,18 +664,49 @@ impl RendezvousMediator {
                 });
             }
             Some(rendezvous_message::Union::IceCandidate(ice)) => {
-                let queued = {
-                    let mut txs = WEBRTC_ICE_TXS.lock().await;
-                    txs.get_mut(&ice.session_key)
-                        .map(|route| route.queue(ice.candidate))
+                // Consistent lock order (WEBRTC_ICE_TXS -> EARLY_WEBRTC_ICE) prevents both
+                // deadlocks and losing a candidate racing against answerer registration.
+                let mut txs = WEBRTC_ICE_TXS.lock().await;
+                let queued = txs
+                    .get_mut(&ice.session_key)
+                    .map(|route| route.queue(ice.candidate.clone()));
+                let early_buffered = if queued.is_none()
+                    && !ice.session_key.is_empty()
+                    && ice.session_key.len() <= 160
+                    && ice.candidate.len() <= 4096
+                {
+                    let now = Instant::now();
+                    let mut early = EARLY_WEBRTC_ICE.lock().await;
+                    early.retain(|_, (at, _)| now.saturating_duration_since(*at) < EARLY_ICE_TTL);
+                    if let Some((at, queue)) = early.get_mut(&ice.session_key) {
+                        if queue.contains(&ice.candidate) {
+                            true
+                        } else if queue.len() < MAX_EARLY_ICE_PER_SESSION {
+                            *at = now;
+                            queue.push_back(ice.candidate);
+                            true
+                        } else {
+                            false
+                        }
+                    } else if early.len() < MAX_EARLY_ICE_SESSIONS {
+                        let mut queue = VecDeque::with_capacity(4);
+                        queue.push_back(ice.candidate);
+                        early.insert(ice.session_key.clone(), (now, queue));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 };
+                drop(txs);
                 match queued {
                     Some(false) => {
                         if let Some(n) = FULL_ICE_QUEUE_LOG.due() {
                             log::debug!("dropped {} ICE candidate(s): queue full or closed", n);
                         }
                     }
-                    None => {
+                    None if !early_buffered => {
                         if let Some(n) = UNKNOWN_ICE_SESSION_LOG.due() {
                             log::debug!(
                                 "dropped {} ICE candidate(s) for unknown WebRTC session key, last: {}",
@@ -893,11 +928,24 @@ impl RendezvousMediator {
             secure,
         );
 
+        let relay_ipv4 = is_ipv4(&self.addr);
+        // Dial the relay in the background so RelayResponse is sent immediately once
+        // broker signaling is ready, without blocking on a slow relay connect.
+        let preconnect_task = (!relay_server.trim().is_empty()).then(|| {
+            let relay_target = check_port(relay_server.clone(), config::RELAY_PORT);
+            hbb_common::tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                socket_client::connect_tcp_with_nat64(relay_target, relay_ipv4, CONNECT_TIMEOUT)
+                    .await
+            }))
+        });
         let (mut socket, protected) = match prepared {
             Some(socket) => (socket, true),
-            None => self.reply_signaling_socket(
-                !webrtc_sdp_answer.is_empty() || !reply_challenge.is_empty(),
-            ).await?,
+            None => {
+                self.reply_signaling_socket(
+                    !webrtc_sdp_answer.is_empty() || !reply_challenge.is_empty(),
+                )
+                .await?
+            }
         };
         let mut webrtc_sdp_answer = webrtc_sdp_answer;
         if !protected {
@@ -920,14 +968,19 @@ impl RendezvousMediator {
         msg_out.set_relay_response(rr);
         sign_reply(&mut msg_out, &reply_challenge)?;
         socket.send(&msg_out).await?;
-        crate::create_relay_connection(
+        let preconnected_relay = match preconnect_task {
+            Some(task) => task.await.ok(),
+            None => None,
+        };
+        crate::server::create_relay_connection_with_stream(
             server,
             relay_server,
             uuid,
             peer_addr,
             secure,
-            is_ipv4(&self.addr),
+            relay_ipv4,
             meta,
+            preconnected_relay,
         )
         .await;
         Ok(())
@@ -1109,10 +1162,20 @@ impl RendezvousMediator {
         // sender are what keep that re-send from spending a slot of its own.
         let (remote_ice_tx, mut remote_ice_rx) = mpsc::channel::<String>(MAX_PENDING_REMOTE_ICE);
         let own_ice_tx = remote_ice_tx.clone();
-        WEBRTC_ICE_TXS
-            .lock()
-            .await
-            .insert(session_key.clone(), IceRoute::new(remote_ice_tx));
+        let mut route = IceRoute::new(remote_ice_tx);
+        {
+            // Consistent lock order (WEBRTC_ICE_TXS -> EARLY_WEBRTC_ICE).
+            let mut txs = WEBRTC_ICE_TXS.lock().await;
+            let now = Instant::now();
+            let mut early = EARLY_WEBRTC_ICE.lock().await;
+            early.retain(|_, (at, _)| now.saturating_duration_since(*at) < EARLY_ICE_TTL);
+            if let Some((_, candidates)) = early.remove(&session_key) {
+                for candidate in candidates {
+                    let _ = route.queue(candidate);
+                }
+            }
+            txs.insert(session_key.clone(), route);
+        }
 
         let stream_for_remote_ice = stream.clone();
         tokio::spawn(async move {

@@ -8,6 +8,7 @@ use sodiumoxide::crypto::{
     secretbox::{self, Key, Nonce},
 };
 use std::{
+    collections::VecDeque,
     io::{self, Error, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::{Deref, DerefMut},
@@ -19,7 +20,7 @@ use tokio::{
     net::{lookup_host, TcpListener, TcpSocket, ToSocketAddrs},
 };
 use tokio_socks::IntoTargetAddr;
-use tokio_util::codec::Framed;
+use tokio_util::codec::{Decoder, Framed, FramedRead, FramedWrite};
 
 pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {}
 pub struct DynTcpStream(pub Box<dyn TcpStreamTrait + Send + Sync>);
@@ -68,6 +69,134 @@ pub struct FramedStream(
     pub Option<Encrypt>,
     pub u64,
 );
+
+pub struct FramedStreamReader {
+    reader: FramedRead<tokio::io::ReadHalf<DynTcpStream>, BytesCodec>,
+    prefetched: VecDeque<Result<BytesMut, Error>>,
+    addr: SocketAddr,
+    encrypt: Option<Encrypt>,
+}
+
+pub struct FramedStreamWriter {
+    writer: FramedWrite<tokio::io::WriteHalf<DynTcpStream>, BytesCodec>,
+    encrypt: Option<Encrypt>,
+    send_timeout: u64,
+}
+
+impl FramedStream {
+    pub fn into_split(self) -> (FramedStreamReader, FramedStreamWriter) {
+        let mut parts = self.0.into_parts();
+        let mut read_codec = parts.codec;
+        let write_codec = parts.codec;
+        // `FramedRead::new` starts with `is_readable = false`, so assigning to
+        // `read_buffer_mut()` leaves already-complete pipelined frames stuck until
+        // another network read arrives. Drain all complete frames eagerly first.
+        let mut prefetched = VecDeque::new();
+        while !parts.read_buf.is_empty() {
+            match read_codec.decode(&mut parts.read_buf) {
+                Ok(Some(frame)) => prefetched.push_back(Ok(frame)),
+                Ok(None) => break,
+                Err(err) => {
+                    prefetched.push_back(Err(err));
+                    break;
+                }
+            }
+        }
+        let (read_half, write_half) = tokio::io::split(parts.io);
+        let mut reader = FramedRead::new(read_half, read_codec);
+        *reader.read_buffer_mut() = parts.read_buf;
+        let mut writer = FramedWrite::new(write_half, write_codec);
+        *writer.write_buffer_mut() = parts.write_buf;
+        let (tx_enc, rx_enc) = match self.2 {
+            Some(enc) => {
+                let (tx, rx) = enc.split();
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
+        (
+            FramedStreamReader {
+                reader,
+                prefetched,
+                addr: self.1,
+                encrypt: rx_enc,
+            },
+            FramedStreamWriter {
+                writer,
+                encrypt: tx_enc,
+                send_timeout: self.3,
+            },
+        )
+    }
+}
+
+impl FramedStreamReader {
+    #[inline]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    #[inline]
+    pub fn is_secured(&self) -> bool {
+        self.encrypt.is_some()
+    }
+
+    #[inline]
+    pub fn set_max_packet_length(&mut self, n: usize) {
+        self.reader.decoder_mut().set_max_packet_length(n);
+    }
+
+    #[inline]
+    pub async fn next(&mut self) -> Option<Result<BytesMut, Error>> {
+        let mut res = match self.prefetched.pop_front() {
+            Some(item) => Some(item),
+            None => self.reader.next().await,
+        };
+        if let Some(key) = self.encrypt.as_mut() {
+            if let Some(Ok(bytes)) = res.as_mut() {
+                if let Err(err) = key.dec(bytes) {
+                    return Some(Err(err));
+                }
+            }
+        }
+        res
+    }
+
+    #[inline]
+    pub async fn next_timeout(&mut self, ms: u64) -> Option<Result<BytesMut, Error>> {
+        super::timeout(ms, self.next()).await.ok().flatten()
+    }
+}
+
+impl FramedStreamWriter {
+    #[inline]
+    pub fn set_send_timeout(&mut self, ms: u64) {
+        self.send_timeout = ms;
+    }
+
+    #[inline]
+    pub async fn send(&mut self, msg: &impl Message) -> ResultType<()> {
+        self.send_raw(msg.write_to_bytes()?).await
+    }
+
+    #[inline]
+    pub async fn send_raw(&mut self, mut msg: Vec<u8>) -> ResultType<()> {
+        if let Some(key) = self.encrypt.as_mut() {
+            msg = key.enc_in_place(msg);
+        }
+        self.send_bytes(Bytes::from(msg)).await
+    }
+
+    #[inline]
+    pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
+        if self.send_timeout > 0 {
+            super::timeout(self.send_timeout, self.writer.send(bytes)).await??;
+        } else {
+            self.writer.send(bytes).await?;
+        }
+        Ok(())
+    }
+}
 
 impl Deref for FramedStream {
     type Target = Framed<DynTcpStream, BytesCodec>;
@@ -141,6 +270,83 @@ async fn dial_tcp_candidate(
     Ok((stream, addr))
 }
 
+pub fn configure_tcp_keepalive(stream: &tokio::net::TcpStream) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        unsafe {
+            let yes: libc::c_int = 1;
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&yes as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            ))]
+            let idle: libc::c_int = 30;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPIDLE,
+                    (&idle as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let user_timeout_ms: libc::c_uint = 45_000;
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_USER_TIMEOUT,
+                    (&user_timeout_ms as *const libc::c_uint).cast(),
+                    std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+                );
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPALIVE,
+                (&idle as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            ))]
+            {
+                let intvl: libc::c_int = 10;
+                let cnt: libc::c_int = 3;
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    (&intvl as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPCNT,
+                    (&cnt as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = stream;
+}
+
 pub(crate) fn new_socket(addr: std::net::SocketAddr, reuse: bool) -> Result<TcpSocket, std::io::Error> {
     let socket = match addr {
         std::net::SocketAddr::V4(..) => TcpSocket::new_v4()?,
@@ -165,10 +371,20 @@ impl FramedStream {
         local_addr: Option<SocketAddr>,
         ms_timeout: u64,
     ) -> ResultType<Self> {
-        let resolved: Vec<SocketAddr> = lookup_host(&remote_addr).await?.collect();
+        let started = tokio::time::Instant::now();
+        let total_budget = std::time::Duration::from_millis(ms_timeout.max(1));
+        let deadline = started + total_budget;
+        let resolved: Vec<SocketAddr> = super::timeout(ms_timeout.max(1), lookup_host(&remote_addr))
+            .await??
+            .collect();
         if resolved.is_empty() {
             bail!(format!("Failed to connect to {remote_addr}"));
         }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!(format!("Failed to connect to {remote_addr}"));
+        }
+        let remaining_ms = (remaining.as_millis() as u64).max(1);
         let filtered: Vec<SocketAddr> = match local_addr {
             Some(local) => {
                 let matching: Vec<SocketAddr> = resolved
@@ -190,8 +406,9 @@ impl FramedStream {
             let local = local_addr
                 .unwrap_or_else(|| crate::config::Config::get_any_listen_addr(target.is_ipv4()));
             if let Ok(socket) = new_socket(local, true) {
-                if let Ok(Ok(stream)) = super::timeout(ms_timeout, socket.connect(target)).await {
+                if let Ok(Ok(stream)) = super::timeout(remaining_ms, socket.connect(target)).await {
                     stream.set_nodelay(true).ok();
+                    configure_tcp_keepalive(&stream);
                     let addr = stream.local_addr()?;
                     return Ok(Self(
                         Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
@@ -203,8 +420,6 @@ impl FramedStream {
             }
             bail!(format!("Failed to connect to {remote_addr}"));
         }
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_millis(ms_timeout.max(1));
         let stagger = std::time::Duration::from_millis(250);
         let mut iter = ordered.into_iter();
         let mut inflight = futures::stream::FuturesUnordered::new();
@@ -237,6 +452,7 @@ impl FramedStream {
                     match res {
                         Some(Ok((stream, addr))) => {
                             stream.set_nodelay(true).ok();
+                            configure_tcp_keepalive(&stream);
                             return Ok(Self(
                                 Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
                                 addr,
@@ -496,6 +712,15 @@ impl Encrypt {
         let mut subkey = [0u8; secretbox::KEYBYTES];
         subkey.copy_from_slice(h.finalize().map_err(failed)?.as_ref());
         Ok(Key(subkey))
+    }
+
+    #[inline]
+    pub fn split(self) -> (Self, Self) {
+        let Self(send_key, send_seq, recv_seq, recv_key) = self;
+        let rx_key = recv_key.unwrap_or_else(|| send_key.clone());
+        let tx = Self(send_key, send_seq, 0, None);
+        let rx = Self(rx_key, 0, recv_seq, None);
+        (tx, rx)
     }
 
     pub fn dec(&mut self, bytes: &mut BytesMut) -> Result<(), Error> {

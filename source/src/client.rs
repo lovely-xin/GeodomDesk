@@ -568,16 +568,16 @@ impl Client {
     fn spawn_webrtc_ice_bridge(
         mut socket: Stream,
         mut local_ice_rx: Option<UnboundedReceiver<String>>,
+        mut pending_resend: std::collections::VecDeque<(
+            tokio::time::Instant,
+            RendezvousMessage,
+        )>,
         webrtc: WebRTCStream,
         peer: String,
         session_key: String,
     ) -> oneshot::Sender<()> {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
-            let mut pending_resend: std::collections::VecDeque<(
-                tokio::time::Instant,
-                RendezvousMessage,
-            )> = std::collections::VecDeque::new();
             loop {
                 let recv_local = async {
                     match local_ice_rx.as_mut() {
@@ -867,6 +867,10 @@ impl Client {
             .unwrap_or_default();
         let mut webrtc_sdp_answer = String::new();
         let mut pending_webrtc_ice = Vec::<String>::new();
+        let mut early_webrtc_resends = std::collections::VecDeque::<(
+            tokio::time::Instant,
+            RendezvousMessage,
+        )>::new();
         let mut local_webrtc_ice = webrtc_offerer.as_ref()
             .and_then(|guard| guard.stream())
             .and_then(WebRTCStream::take_local_ice_rx);
@@ -959,6 +963,13 @@ impl Client {
                                 log::debug!("Early ICE signaling stopped: {error}");
                                 break;
                             }
+                            if early_webrtc_resends.len() >= Self::MAX_PENDING_WEBRTC_ICE {
+                                early_webrtc_resends.pop_front();
+                            }
+                            early_webrtc_resends.push_back((
+                                tokio::time::Instant::now() + Self::WEBRTC_ICE_RESEND_DELAY,
+                                ice,
+                            ));
                         }
                         continue;
                     }
@@ -1087,6 +1098,7 @@ impl Client {
                                     webrtc_bridge_stop = Some(Self::spawn_webrtc_ice_bridge(
                                         socket,
                                         local_ice_rx,
+                                        std::mem::take(&mut early_webrtc_resends),
                                         webrtc.clone(),
                                         peer.clone(),
                                         session_key,
@@ -1297,6 +1309,7 @@ impl Client {
                     webrtc_bridge_stop = Some(Self::spawn_webrtc_ice_bridge(
                         socket,
                         local_ice_rx,
+                        std::mem::take(&mut early_webrtc_resends),
                         webrtc.clone(),
                         peer.clone(),
                         session_key,
@@ -5642,8 +5655,9 @@ async fn udp_nat_connect(
     typ: &'static str,
     ms_timeout: u64,
 ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
-    crate::punch_udp(socket.clone(), false)
+    hbb_common::timeout(ms_timeout.max(1), crate::punch_udp(socket.clone(), false))
         .await
+        .map_err(|_| anyhow!("UDP punch timed out after {}ms", ms_timeout))?
         .map_err(|err| {
             log::debug!("{err}");
             anyhow!(err)

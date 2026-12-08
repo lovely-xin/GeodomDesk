@@ -241,6 +241,35 @@ pub(crate) fn ipv6_source_among(members: &[Ipv6Addr]) -> Option<Ipv6Addr> {
     }
 }
 
+const ICE_UDP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+fn tune_ice_udp_socket(socket: &tokio::net::UdpSocket) {
+    let sock = socket2::SockRef::from(socket);
+    if sock
+        .recv_buffer_size()
+        .is_ok_and(|cur| cur < ICE_UDP_SOCKET_BUFFER_BYTES)
+    {
+        let _ = sock.set_recv_buffer_size(ICE_UDP_SOCKET_BUFFER_BYTES);
+    }
+    if sock
+        .send_buffer_size()
+        .is_ok_and(|cur| cur < ICE_UDP_SOCKET_BUFFER_BYTES)
+    {
+        let _ = sock.set_send_buffer_size(ICE_UDP_SOCKET_BUFFER_BYTES);
+    }
+}
+
+async fn bind_udp_tuned(vnet: &Arc<Net>, laddr: SocketAddr) -> Result<Arc<dyn Conn + Send + Sync>> {
+    match vnet.as_ref() {
+        Net::Ifs(_) => {
+            let socket = tokio::net::UdpSocket::bind(laddr).await?;
+            tune_ice_udp_socket(&socket);
+            Ok(Arc::new(socket))
+        }
+        Net::VNet(_) => Ok(vnet.bind(laddr).await?),
+    }
+}
+
 pub async fn listen_udp_in_port_range(
     vnet: &Arc<Net>,
     port_max: u16,
@@ -248,7 +277,7 @@ pub async fn listen_udp_in_port_range(
     laddr: SocketAddr,
 ) -> Result<Arc<dyn Conn + Send + Sync>> {
     if laddr.port() != 0 || (port_min == 0 && port_max == 0) {
-        return Ok(vnet.bind(laddr).await?);
+        return bind_udp_tuned(vnet, laddr).await;
     }
     let i = if port_min == 0 { 1 } else { port_min };
     let j = if port_max == 0 { 0xFFFF } else { port_max };
@@ -260,7 +289,7 @@ pub async fn listen_udp_in_port_range(
     let mut port_current = port_start;
     loop {
         let laddr = SocketAddr::new(laddr.ip(), port_current);
-        match vnet.bind(laddr).await {
+        match bind_udp_tuned(vnet, laddr).await {
             Ok(c) => return Ok(c),
             Err(err) => log::debug!("failed to listen {}: {}", laddr, err),
         };

@@ -761,12 +761,13 @@ impl Connection {
         let mut mux_writer = None;
         loop {
             if mux_writer.is_none() {
-                mux_writer = crate::port_forward_mux::webrtc_writer(
-                    &conn.stream, &mut conn.mux_ctrl_rx, &mut conn.mux_data_rx,
+                mux_writer = crate::port_forward_mux::spawn_mux_writer(
+                    &mut conn.stream, &mut conn.mux_ctrl_rx, &mut conn.mux_data_rx,
                 );
             }
             tokio::select! {
                 result = crate::port_forward_mux::poll_mux_writer(&mut mux_writer) => {
+                    mux_writer = None;
                     let reason = result.err().map_or_else(|| "port forward writer stopped".to_owned(), |err| err.to_string());
                     conn.on_close(&reason, false).await;
                     break;
@@ -1338,6 +1339,7 @@ impl Connection {
             try_stop_record_cursor_pos();
         }
         conn.on_close("End", true).await;
+        crate::port_forward_mux::flush_mux_writer(&mut mux_writer).await;
         log::info!("#{} connection loop exited", id);
     }
 

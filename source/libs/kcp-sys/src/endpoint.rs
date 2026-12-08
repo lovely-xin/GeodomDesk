@@ -123,8 +123,8 @@ impl KcpConnection {
         let conn_id = self.conn_id;
         self.kcp
             .lock()
-            .set_output_cb(Box::new(move |conv, data: BytesMut| {
-                let mut kcp_packet = KcpPacket::new_with_payload(&data);
+            .set_output_cb(Box::new(move |conv, data: &[u8]| {
+                let mut kcp_packet = KcpPacket::new_with_payload(data);
                 conn_id.fill_packet_header(&mut kcp_packet);
                 kcp_packet.mut_header().set_data(true).set_ack(true);
                 log::trace!("sending output data, conv {}: {:?}", conv, kcp_packet);
@@ -189,51 +189,62 @@ impl KcpConnection {
         let send_close_notifier = self.send_close_notifier.clone();
         self.tasks.spawn(async move {
             let mut send_failed = false;
-            while let Some(data) = send_receiver.recv().await {
-                let data = data.freeze();
+            while let Some(first) = send_receiver.recv().await {
                 let max_send = kcp.lock().max_chunk_size();
-
-                for chunk in data.chunks(max_send) {
-                    loop {
-                        // Probe and send under one guard; per-chunk this loop used
-                        // to take the kcp mutex four times, serializing against
-                        // the 10ms updater on the hot path for no benefit.
-                        let sent = {
-                            let mut kcp = kcp.lock();
-                            // saturating: a factory sndwnd near i32::MAX would make
-                            // `2 * sendwnd()` wrap negative (or panic under overflow
-                            // checks) and leave this comparison permanently true.
-                            if kcp.waitsnd() > kcp.sendwnd().saturating_mul(2) {
-                                None
-                            } else {
-                                Some(kcp.send(chunk))
+                let mut extra = Vec::new();
+                while extra.len() < 7 {
+                    match send_receiver.try_recv() {
+                        Ok(more) => extra.push(more),
+                        Err(_) => break,
+                    }
+                }
+                for item in std::iter::once(first).chain(extra.into_iter()) {
+                    let data = item.freeze();
+                    for chunk in data.chunks(max_send) {
+                        loop {
+                            // Probe and send under one guard; per-chunk this loop used
+                            // to take the kcp mutex four times, serializing against
+                            // the 10ms updater on the hot path for no benefit.
+                            let sent = {
+                                let mut kcp = kcp.lock();
+                                // saturating: a factory sndwnd near i32::MAX would make
+                                // `2 * sendwnd()` wrap negative (or panic under overflow
+                                // checks) and leave this comparison permanently true.
+                                if kcp.waitsnd() > kcp.sendwnd().saturating_mul(2) {
+                                    None
+                                } else {
+                                    Some(kcp.send(chunk))
+                                }
+                            };
+                            match sent {
+                                // flow control wait
+                                None => {
+                                    inner
+                                        .waiting_new_send_window
+                                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    inner.send_notifier.notified().await;
+                                }
+                                Some(Ok(n)) if n == chunk.len() => break,
+                                Some(ret) => {
+                                    // A failed (or short) ikcp_send leaves a hole in the
+                                    // byte stream; consuming further messages would splice
+                                    // later bytes after the gap and silently desynchronize
+                                    // the peer's framed stream. Stop consuming instead: the
+                                    // waitsnd drain below still runs, so the peer sees a
+                                    // clean prefix and then FIN.
+                                    log::error!(
+                                        "send data failed: {:?}, len: {}, closing conn: {:?}",
+                                        ret,
+                                        chunk.len(),
+                                        conn_id
+                                    );
+                                    send_failed = true;
+                                    break;
+                                }
                             }
-                        };
-                        match sent {
-                            // flow control wait
-                            None => {
-                                inner
-                                    .waiting_new_send_window
-                                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                                inner.send_notifier.notified().await;
-                            }
-                            Some(Ok(n)) if n == chunk.len() => break,
-                            Some(ret) => {
-                                // A failed (or short) ikcp_send leaves a hole in the
-                                // byte stream; consuming further messages would splice
-                                // later bytes after the gap and silently desynchronize
-                                // the peer's framed stream. Stop consuming instead: the
-                                // waitsnd drain below still runs, so the peer sees a
-                                // clean prefix and then FIN.
-                                log::error!(
-                                    "send data failed: {:?}, len: {}, closing conn: {:?}",
-                                    ret,
-                                    chunk.len(),
-                                    conn_id
-                                );
-                                send_failed = true;
-                                break;
-                            }
+                        }
+                        if send_failed {
+                            break;
                         }
                     }
                     if send_failed {
@@ -241,9 +252,8 @@ impl KcpConnection {
                     }
                 }
 
-                // One flush per message, not per chunk: the updater's own cadence
-                // already moves mid-message chunks, and the end-of-message flush
-                // bounds delivery latency.
+                // One flush per drained batch, not per chunk: reduces redundant O(snd_buf)
+                // scans under the kcp lock while bounding delivery latency.
                 kcp.lock().flush();
                 inner.update_notifier.notify_one();
 
@@ -333,11 +343,21 @@ impl KcpConnection {
     }
 
     fn handle_input(&mut self, packet: &KcpPacket) -> Result<(), Error> {
-        self.kcp.lock().handle_input(packet.payload())?;
-        self.inner
-            .has_new_input
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.inner.update_notifier.notify_one();
+        let readable = {
+            let mut kcp = self.kcp.lock();
+            kcp.handle_input(packet.payload())?;
+            kcp.peeksize() >= 0
+        };
+        if readable {
+            self.inner.recv_notifier.notify_one();
+        }
+        if self
+            .inner
+            .waiting_new_send_window
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.inner.send_notifier.notify_one();
+        }
         Ok(())
     }
 

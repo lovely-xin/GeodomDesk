@@ -47,7 +47,7 @@ impl KcpConfig {
     }
 }
 
-pub type OutputCb = Box<dyn Fn(u32, BytesMut) -> Result<(), Error> + Send>;
+pub type OutputCb = Box<dyn Fn(u32, &[u8]) -> Result<(), Error> + Send>;
 
 struct OutputContext {
     conv: IUINT32,
@@ -78,7 +78,7 @@ unsafe extern "C" fn ikcp_output(
     // This allocation remains separate from the Rust object borrowed by the caller.
     let output = &*context.cast::<OutputContext>();
     if let Some(callback) = &output.callback {
-        let data = BytesMut::from(std::slice::from_raw_parts(buf.cast::<u8>(), len as usize));
+        let data = std::slice::from_raw_parts(buf.cast::<u8>(), len as usize);
         let _ = callback(output.conv, data);
     }
     0

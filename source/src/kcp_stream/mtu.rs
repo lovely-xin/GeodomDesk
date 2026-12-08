@@ -32,7 +32,7 @@ fn path_mtu(socket: &UdpSocket, peer: SocketAddr) -> Option<i32> {
     use hbb_common::libc;
     use std::os::fd::AsRawFd;
 
-    let (level, name) = if peer.is_ipv4() {
+    let (level, name) = if peer.ip().to_canonical().is_ipv4() {
         (libc::IPPROTO_IP, libc::IP_MTU)
     } else {
         (libc::IPPROTO_IPV6, libc::IPV6_MTU)
@@ -58,7 +58,7 @@ fn path_mtu(socket: &UdpSocket, peer: SocketAddr) -> Option<i32> {
     const IP_MTU: i32 = 73;
     const IPV6_MTU: i32 = 72;
 
-    let (level, name) = if peer.is_ipv4() {
+    let (level, name) = if peer.ip().to_canonical().is_ipv4() {
         (IPPROTO_IP, IP_MTU)
     } else {
         (IPPROTO_IPV6 as i32, IPV6_MTU)
