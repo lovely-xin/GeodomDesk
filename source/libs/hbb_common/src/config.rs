@@ -80,7 +80,7 @@ lazy_static::lazy_static! {
     pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from([
         ("custom-rendezvous-server".to_owned(), "www.qcjcpt.com".to_owned()),
         ("key".to_owned(), "AKJROlsG4WAI103ADqoVrBs4Nb7+6dpbHYVO+MVd81Y=".to_owned()),
-        ("websocket-port".to_owned(), "21114".to_owned()),
+        ("websocket-port".to_owned(), "native".to_owned()),
         ("api-server".to_owned(), "https://www.qcjcpt.com/rustdesk".to_owned()),
         ("relay-server".to_owned(), "".to_owned())
     ]));
