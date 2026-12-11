@@ -26,6 +26,8 @@ LIB_FILTERS = [
     "server::connection::linux_terminal::tests::",
     "client::auto_login_tests::",
     "geodomdesk_update::tests::",
+    "flutter::sessions::tests::",
+    "ipc::ipc_auth::tests::",
     "server::portable_service::tests::portable_",
     "server::uinput::service::session_tests::",
     "platform::linux::desktop::tests::",
@@ -46,6 +48,7 @@ SUBCRATE_COMMANDS = [
         "-p", "hbb_common", "--features", "webrtc", "--lib", "--",
         "webrtc::tests", "websocket::tests", "tcp::tests", "stream::tests", "direct_reply::",
     ],
+    ["-p", "hbb_common", "--test", "cli_config_snapshot"],
     ["-p", "base", "--lib", "--", "fs::"],
     ["-p", "kcp-sys", "--lib"],
 ]

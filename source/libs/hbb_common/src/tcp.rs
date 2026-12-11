@@ -417,7 +417,6 @@ impl FramedStream {
                 0,
             ));
         }
-        let mut last_error = None;
         let stagger = std::time::Duration::from_millis(250);
         let mut iter = ordered.into_iter();
         let mut inflight = futures::stream::FuturesUnordered::new();
@@ -459,12 +458,11 @@ impl FramedStream {
                             ));
                         }
                         Some(Err(error)) => {
-                            last_error = Some(error);
                             if let Some(next_addr) = iter.next() {
                                 inflight.push(Box::pin(dial_tcp_candidate(next_addr, local_addr)));
                                 next_dial_at = (iter.len() > 0).then(|| tokio::time::Instant::now() + stagger);
                             } else if inflight.is_empty() {
-                                break;
+                                return Err(with_destination(error));
                             }
                         }
                         None => {
@@ -476,7 +474,7 @@ impl FramedStream {
                 }
             }
         }
-        Err(with_destination(last_error.unwrap_or_else(|| ErrorKind::TimedOut.into())))
+        Err(with_destination(ErrorKind::TimedOut.into()))
     }
 
     pub async fn connect<'t, T>(

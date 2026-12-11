@@ -1378,10 +1378,12 @@ pub(super) async fn sync_local_service_config() {
             if let Ok(Some(crate::ipc::Data::SyncConfig(Some(configs)))) =
                 conn.next_timeout(150).await
             {
-                let (mut config, config2) = *configs;
-                hbb_common::config::Config::preserve_host_identity(&mut config);
-                hbb_common::config::Config::set(config);
-                hbb_common::config::Config2::set(config2);
+                let (host, options) = *configs;
+                hbb_common::config::Config::use_cli_snapshot(
+                    host,
+                    options,
+                    base::config::keys::IPC_PRESERVED_KEYS,
+                );
             }
         }
     }

@@ -1781,12 +1781,26 @@ impl Config {
     }
 
     pub fn preserve_host_identity(cfg: &mut Config) {
-        let lock = CONFIG.read().unwrap();
-        cfg.default_id = lock.default_id.clone();
+        CONFIG.read().unwrap().copy_host_identity_to(cfg);
+    }
+
+    fn copy_host_identity_to(&self, snapshot: &mut Self) {
+        snapshot.default_id.clone_from(&self.default_id);
         #[cfg(target_os = "linux")]
+        snapshot.device_binding.clone_from(&self.device_binding);
+    }
+
+    /// Use the running client's settings for this CLI invocation. An IPC read
+    /// must not write a filtered snapshot back to the host's configuration.
+    pub fn use_cli_snapshot(mut host: Self, mut options: Config2, local_keys: &[&str]) {
         {
-            cfg.device_binding = lock.device_binding.clone();
+            let mut current = CONFIG.write().unwrap();
+            current.copy_host_identity_to(&mut host);
+            *current = host;
         }
+        let mut current = CONFIG2.write().unwrap();
+        current.preserve_keys(&mut options.options, local_keys);
+        *current = options;
     }
 
     pub fn set(mut cfg: Config) -> bool {
