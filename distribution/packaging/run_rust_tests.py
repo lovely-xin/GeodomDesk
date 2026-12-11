@@ -92,6 +92,8 @@ def main(argv=None):
             cmd.extend(["--features", args.features.strip()])
         cmd.extend(["--lib", "--", *filters])
         run_step(cmd, source)
+        if sys.platform == "win32":
+            run_step([*base_flags, "-p", "clipboard", "--lib"], source)
 
     if not args.skip_subcrates:
         for extra in SUBCRATE_COMMANDS:

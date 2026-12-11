@@ -522,6 +522,12 @@ extern "C" {
     pub(crate) fn uninit_cliprdr(context: *mut CliprdrClientContext) -> BOOL;
     pub(crate) fn empty_cliprdr(context: *mut CliprdrClientContext, connID: UINT32) -> BOOL;
     #[cfg(test)]
+    fn wf_cliprdr_format_request_allowed(
+        enable_others: BOOL,
+        requested_format_id: UINT32,
+        file_descriptor_format_id: UINT32,
+    ) -> BOOL;
+    #[cfg(test)]
     fn wf_cliprdr_file_descriptor_name_valid(name: *const WCHAR) -> BOOL;
 }
 
@@ -1379,6 +1385,24 @@ mod tests {
     fn file_descriptor_name_valid(name: &str) -> bool {
         let wide_name: Vec<_> = name.encode_utf16().chain(once(0)).collect();
         unsafe { wf_cliprdr_file_descriptor_name_valid(wide_name.as_ptr()) == TRUE }
+    }
+
+    #[test]
+    fn file_only_mode_shares_only_the_registered_file_descriptor_format() {
+        let file_descriptor = 0xc001; // Windows assigns registered formats at runtime.
+        let unicode_text = 13; // CF_UNICODETEXT
+        for (others, requested, registered, allowed) in [
+            (FALSE, file_descriptor, file_descriptor, TRUE),
+            (FALSE, unicode_text, file_descriptor, FALSE),
+            (TRUE, unicode_text, file_descriptor, TRUE),
+            (FALSE, unicode_text, 0, FALSE),
+            (TRUE, 0, 0, FALSE),
+        ] {
+            assert_eq!(
+                unsafe { wf_cliprdr_format_request_allowed(others, requested, registered) },
+                allowed
+            );
+        }
     }
 
     #[test]

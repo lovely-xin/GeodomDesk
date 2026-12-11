@@ -1418,7 +1418,8 @@ mod tests {
 
     #[tokio::test]
     async fn launch_failure_waits_for_listener_and_record_release() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let original_listener = Arc::downgrade(&listener);
         let address = listener.local_addr().unwrap();
         let mut record = control_record(1);
         record.local_port = address.port();
@@ -1447,14 +1448,15 @@ mod tests {
         let result = mapping.run_program(missing_program.to_str().unwrap(), &[]).await;
         assert!(result.unwrap_err().to_string().contains("Cannot start local tunnel program"));
         assert!(state.closed.load(Ordering::Relaxed));
-        assert!(TcpStream::connect(address).await.is_err());
+        assert!(original_listener.upgrade().is_none(), "the tunnel still owns its listener");
         assert!(!path.exists());
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn local_program_uses_mapping_and_releases_port_on_nonzero_exit() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let original_listener = Arc::downgrade(&listener);
         let address = listener.local_addr().unwrap();
         let mut record = control_record(1);
         record.local_port = address.port();
@@ -1494,7 +1496,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(6), mapping.run_program("/bin/bash", &args))
             .await.unwrap().unwrap();
         assert_eq!(result, 37);
-        assert!(TcpStream::connect(address).await.is_err());
+        assert!(original_listener.upgrade().is_none(), "the tunnel still owns its listener");
         assert!(!path.exists());
     }
 

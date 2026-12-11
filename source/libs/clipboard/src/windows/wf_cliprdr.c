@@ -3288,6 +3288,11 @@ static BOOL wf_cliprdr_process_filename(wfClipboard *clipboard, WCHAR *wFileName
 	return TRUE;
 }
 
+BOOL wf_cliprdr_format_request_allowed(BOOL enableOthers, UINT32 requestedFormatId, UINT32 fileDescriptorFormatId)
+{
+	return requestedFormatId != 0 && (enableOthers || requestedFormatId == fileDescriptorFormatId);
+}
+
 /**
  * Function description
  *
@@ -3322,7 +3327,7 @@ wf_cliprdr_server_format_data_request(CliprdrClientContext *context,
 
 	requestedFormatId = formatDataRequest->requestedFormatId;
 	fileDescriptorFormatId = RegisterClipboardFormat(CFSTR_FILEDESCRIPTORW);
-	if (!requestedFormatId || (!context->EnableOthers && requestedFormatId != fileDescriptorFormatId))
+	if (!wf_cliprdr_format_request_allowed(context->EnableOthers, requestedFormatId, fileDescriptorFormatId))
 	{
 		rc = ERROR_ACCESS_DENIED;
 		goto exit;
