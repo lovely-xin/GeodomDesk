@@ -2166,51 +2166,48 @@ pub mod sessions {
         SESSIONS.read().unwrap().get(&(peer_id, conn_type)).cloned()
     }
 
-    pub fn close_other_connections_on_remote_desktop_window_close(desktop: &FlutterSession) {
-        if !LocalConfig::get_bool_option(
+    pub fn remove_session_by_session_id(id: &SessionID) -> Option<FlutterSession> {
+        let close_related = LocalConfig::get_bool_option(
             keys::OPTION_ALLOW_CLOSE_OTHER_CONNECTIONS_ON_REMOTE_DESKTOP_WINDOW_CLOSE,
-        ) || !desktop.is_default()
-        {
-            return;
+        );
+        // Detaching the last view and taking the peer out of the map must be
+        // atomic with respect to attaching a replacement view on reconnect.
+        let mut sessions = SESSIONS.write().unwrap();
+        let mut remove_key = None;
+        for (key, session) in sessions.iter() {
+            let mut handlers = session.ui_handler.session_handlers.write().unwrap();
+            if handlers.remove(id).is_none() {
+                continue;
+            }
+            if !handlers.is_empty() {
+                check_remove_unused_displays(None, id, session, &handlers);
+                return None;
+            }
+            remove_key = Some(key.clone());
+            break;
         }
-        let peer_id = desktop.get_id();
-        let sessions: Vec<_> = SESSIONS
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|((id, conn_type), _)| id == &peer_id && *conn_type != ConnType::DEFAULT_CONN)
-            .map(|(_, session)| session.clone())
-            .collect();
-        for session in sessions {
+        let key = remove_key?;
+        let removed = sessions.remove(&key)?;
+        let related: Vec<_> = if close_related && key.1 == ConnType::DEFAULT_CONN {
+            sessions
+                .iter()
+                .filter(|((peer, kind), _)| peer == &key.0 && *kind != ConnType::DEFAULT_CONN)
+                .map(|(_, session)| session.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Never call IPC or notify Flutter while holding the global map lock.
+        drop(sessions);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        update_session_count_to_server();
+        for session in related {
             session.close();
             session
                 .ui_handler
                 .push_event::<&str>("close_connection", &[], &[]);
         }
-    }
-
-    #[inline]
-    pub fn remove_session_by_session_id(id: &SessionID) -> Option<FlutterSession> {
-        let mut remove_peer_key = None;
-        for (peer_key, s) in SESSIONS.write().unwrap().iter_mut() {
-            let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
-            let remove_ret = write_lock.remove(id);
-            match remove_ret {
-                Some(_) => {
-                    if write_lock.is_empty() {
-                        remove_peer_key = Some(peer_key.clone());
-                    } else {
-                        check_remove_unused_displays(None, id, s, &write_lock);
-                    }
-                    break;
-                }
-                None => {}
-            }
-        }
-        let s = SESSIONS.write().unwrap().remove(&remove_peer_key?);
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        update_session_count_to_server();
-        s
+        Some(removed)
     }
 
     /// Close every client session, returning how many peer sessions were closed.
@@ -2465,7 +2462,6 @@ pub mod sessions {
                 if kind == ConnType::DEFAULT_CONN {
                     let mut handlers = session.session_handlers.write().unwrap();
                     handlers.insert(desktop_id, Default::default());
-                    handlers.insert(display_id, Default::default());
                 }
                 SESSIONS.write().unwrap().insert((id.into(), kind), session);
                 receivers.push((id, kind, rx));
@@ -2482,7 +2478,9 @@ pub mod sessions {
                     .write()
                     .unwrap()
                     .insert(option.into(), value.into());
-                close_other_connections_on_remote_desktop_window_close(&desktop);
+                let detached = remove_session_by_session_id(&desktop_id).unwrap();
+                assert!(get_session_by_session_id(&desktop_id).is_none());
+                insert_session(desktop_id, ConnType::DEFAULT_CONN, detached);
                 assert!(receivers
                     .iter_mut()
                     .all(|(_, _, rx)| rx.try_recv().is_err()));
@@ -2491,7 +2489,15 @@ pub mod sessions {
                 .write()
                 .unwrap()
                 .insert(option.into(), "Y".into());
+            desktop
+                .session_handlers
+                .write()
+                .unwrap()
+                .insert(display_id, Default::default());
             crate::flutter_ffi::session_close(display_id);
+            // A delayed second close from the previous window is harmless.
+            crate::flutter_ffi::session_close(display_id);
+            assert!(get_session_by_session_id(&desktop_id).is_some());
             for (_, kind, rx) in &mut receivers {
                 assert!(*kind == ConnType::DEFAULT_CONN || rx.try_recv().is_err());
             }
