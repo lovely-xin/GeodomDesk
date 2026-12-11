@@ -33,6 +33,15 @@ public static class MainWindowRedraw {
              : "missing";
     }
     public static IntPtr Surface(IntPtr window) { return FindWindowEx(window, IntPtr.Zero, "FLUTTERVIEW", null); }
+    public static IntPtr NewToolWindow(uint pid, System.Collections.Generic.HashSet<IntPtr> seen) {
+        var window = IntPtr.Zero;
+        while ((window = FindWindowEx(IntPtr.Zero, window, "RustdeskMultiWindow", null)) != IntPtr.Zero) {
+            uint owner;
+            GetWindowThreadProcessId(window, out owner);
+            if (owner == pid && !seen.Contains(window) && IsWindowVisible(window)) return window;
+        }
+        return IntPtr.Zero;
+    }
     public static void HideSurface(IntPtr child) {
         ShowWindow(child, 0);
         if (!SetWindowPos(child, IntPtr.Zero, 0, 0, 0, 0, 0x16))
@@ -76,6 +85,42 @@ function Test-WindowPixels([IntPtr]$Window) {
         return $false
     } finally { $bitmap.Dispose() }
 }
+function Test-ToolWindows($StartInfo, $Owner) {
+    $seen = [Collections.Generic.HashSet[IntPtr]]::new()
+    # Reserve a loopback port without listening; no device can accept this connection.
+    $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,
+        [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
+    try {
+        $socket.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+        foreach ($mode in 'file-transfer','terminal','port-forward') {
+            $StartInfo.Arguments = "--$mode 127.0.0.1:$($socket.LocalEndPoint.Port)"
+            $launcher = [Diagnostics.Process]::Start($StartInfo)
+            try {
+                Wait-For {
+                    $hwnd = [MainWindowRedraw]::NewToolWindow($Owner.Id, $seen)
+                    $hwnd -ne [IntPtr]::Zero -and (Test-WindowPixels $hwnd)
+                } "$mode did not open and paint its tool window."
+            } finally { $launcher.Dispose() }
+            $tool = [MainWindowRedraw]::NewToolWindow($Owner.Id, $seen)
+            $null = $seen.Add($tool)
+            $child = [MainWindowRedraw]::Surface($tool)
+            Wait-For { [MainWindowRedraw]::Fits($tool, $child) } "$mode did not size its Flutter view."
+            if ($mode -eq 'terminal') {
+                # Simulate a view lost while hidden after the startup timer expires.
+                Start-Sleep -Seconds 6
+                $null = [MainWindowRedraw]::ShowWindow($tool, 0)
+                [MainWindowRedraw]::HideSurface($child)
+                $null = [MainWindowRedraw]::ShowWindow($tool, 4)
+                Wait-For { [MainWindowRedraw]::Fits($tool, $child) -and (Test-WindowPixels $tool) } 'Terminal did not recover its content on reopen.'
+            }
+            Write-Output "$mode opened a painted tool window."
+        }
+    } finally {
+        $socket.Dispose()
+        $StartInfo.Arguments = ''
+    }
+}
+
 $mainWindow = [IntPtr]::Zero
 $surface = [IntPtr]::Zero
 $start = [Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $Client).Path)
@@ -120,6 +165,7 @@ try {
                 } finally { $launcher.Dispose() }
             }
             Wait-For { Test-WindowPixels $mainWindow } "$role recovered its size but did not repaint."
+            if ($role -eq 'Home') { Test-ToolWindows $start $process }
             Write-Output "$role recovered its Flutter view and content."
         } finally {
             if (!$process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }

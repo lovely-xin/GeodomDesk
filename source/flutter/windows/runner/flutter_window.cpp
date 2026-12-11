@@ -1,6 +1,7 @@
 #include "flutter_window.h"
 
 #include <desktop_multi_window/desktop_multi_window_plugin.h>
+#include <flutter_windows.h>
 #include <texture_rgba_renderer/texture_rgba_renderer_plugin_c_api.h>
 #include <flutter_gpu_texture_renderer/flutter_gpu_texture_renderer_plugin_c_api.h>
 
@@ -18,6 +19,7 @@
 #include <optional>
 #include <memory>
 
+#include "utility_window_factory.h"
 #include "win32_desktop.h"
 
 namespace {
@@ -25,7 +27,7 @@ namespace {
 // Flutter 3.24 selects its CPU renderer if ANGLE cannot initialize a GL
 // device. A lid-equipped PC can lose Intel presentation while the LCD still
 // reports an active mode. The runner creates the home, installer and connection
-// manager. Session windows create their own engines in desktop_multi_window.
+// manager. Text and file tools use the same scope around plugin window creation.
 class ScopedAppWindowRenderer {
  public:
   ScopedAppWindowRenderer() {
@@ -52,6 +54,33 @@ class ScopedAppWindowRenderer {
   static constexpr const wchar_t* kPlatform = L"ANGLE_DEFAULT_PLATFORM";
   bool applied_ = false;
 };
+
+void RegisterUtilityWindowFactory(flutter::FlutterEngine* engine) {
+  flutter::MethodChannel<> channel(engine->messenger(),
+      "org.geodomdesk/windows/utility-window",
+      &flutter::StandardMethodCodec::GetInstance());
+  channel.SetMethodCallHandler([](const flutter::MethodCall<>& call,
+                                  std::unique_ptr<flutter::MethodResult<>> result) {
+    if (call.method_name() != "create") {
+      result->NotImplemented();
+      return;
+    }
+    const auto* args = call.arguments();
+    const auto* json = args ? std::get_if<std::string>(args) : nullptr;
+    if (!json) {
+      result->Error("invalid_arguments", "Expected window arguments as JSON.");
+      return;
+    }
+    std::int64_t id;
+    {
+      // Create the engine synchronously on the platform thread; release the
+      // preference before another window (including a video view) can open.
+      const ScopedAppWindowRenderer renderer;
+      id = GeodomDeskCreateUtilityWindow(json->data(), json->size());
+    }
+    result->Success(flutter::EncodableValue(id));
+  });
+}
 
 // If the window is resized between the creation of the Flutter surface and the
 // present of the first frame - which is what the PowerToys FancyZones option
@@ -106,6 +135,34 @@ void ForceChildRefresh(HWND parent, HWND child) {
                flags | SWP_SHOWWINDOW);
 }
 
+// The multi-window plugin forwards Win32 messages to its Flutter engine.
+// Recover a collapsed child after Windows has applied the final parent bounds.
+bool RecoverSessionView(HWND parent, UINT message, WPARAM wparam, LPARAM,
+                        void* user_data, LRESULT* result) {
+  constexpr UINT kRecoverView = WM_APP + 0x216;
+  const bool restoring = (message == WM_SHOWWINDOW && wparam) ||
+                         (message == WM_SIZE && wparam != SIZE_MINIMIZED) ||
+                         message == WM_DISPLAYCHANGE ||
+                         (message == WM_POWERBROADCAST &&
+                          wparam == PBT_APMRESUMEAUTOMATIC);
+  if (message != kRecoverView && !restoring) return false;
+  const HWND child = static_cast<HWND>(user_data);
+  if (GetParent(child) != parent) return false;
+
+  RECT bounds{};
+  if (GetClientRect(child, &bounds) &&
+      (!IsWindowVisible(child) || bounds.right == 0 || bounds.bottom == 0)) {
+    if (message != kRecoverView) {
+      PostMessageW(parent, kRecoverView, 0, 0);
+    } else if (IsWindowVisible(parent) && !IsIconic(parent)) {
+      ForceChildRefresh(parent, child);
+    }
+  }
+  if (message != kRecoverView) return false;
+  *result = 0;
+  return true;
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -141,6 +198,7 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  RegisterUtilityWindowFactory(flutter_controller_->engine());
 
   flutter::MethodChannel<> channel(
     flutter_controller_->engine()->messenger(),
@@ -187,6 +245,10 @@ bool FlutterWindow::OnCreate() {
     auto *flutter_view_controller =
         reinterpret_cast<flutter::FlutterViewController *>(controller);
     auto *registry = flutter_view_controller->engine();
+    RegisterUtilityWindowFactory(registry);
+    FlutterDesktopPluginRegistrarRegisterTopLevelWindowProcDelegate(
+        registry->GetRegistrarForPlugin("GeodomDeskSessionWindow"),
+        RecoverSessionView, flutter_view_controller->view()->GetNativeWindow());
     TextureRgbaRendererPluginCApiRegisterWithRegistrar(
         registry->GetRegistrarForPlugin("TextureRgbaRendererPlugin"));
     FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(

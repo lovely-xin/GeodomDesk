@@ -151,7 +151,20 @@ class RustDeskMultiWindowManager {
     List<int> windows,
     bool withScreenRect,
   ) async {
-    final windowController = await DesktopMultiWindow.createWindow(msg);
+    final WindowController windowController;
+    if (isWindows &&
+        (type == WindowType.FileTransfer ||
+            type == WindowType.Terminal ||
+            type == WindowType.PortForward)) {
+      const channel = MethodChannel('org.geodomdesk/windows/utility-window');
+      final id = await channel.invokeMethod<int>('create', msg);
+      if (id == null || id <= 0) {
+        throw StateError('Could not create the utility window.');
+      }
+      windowController = WindowController.fromWindowId(id);
+    } else {
+      windowController = await DesktopMultiWindow.createWindow(msg);
+    }
     if (isWindows) {
       windowController.setInitBackgroundColor(Colors.black);
     }

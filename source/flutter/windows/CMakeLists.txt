@@ -70,6 +70,10 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+target_sources(desktop_multi_window_plugin PRIVATE runner/utility_window_factory.cpp)
+target_include_directories(desktop_multi_window_plugin PRIVATE
+  "$<TARGET_PROPERTY:desktop_multi_window_plugin,SOURCE_DIR>")
+
 
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can
