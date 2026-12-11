@@ -230,6 +230,9 @@ mod tests {
         assert!(!is_newer_release("1.5.1-r101", "1.5.1", 101).unwrap());
         assert!(!is_newer_release("1.5.0-r999", "1.5.1", 101).unwrap());
         assert!(is_newer_release("1.5.2-r1", "1.5.1", 999).unwrap());
+        assert!(is_newer_release("1.5.5-r1", "1.5.3", 18701).unwrap());
+        assert!(is_newer_release("1.5.5-r1", "1.5.4", 99999).unwrap());
+        assert!(!is_newer_release("1.5.3-r99999", "1.5.5", 1).unwrap());
         assert_eq!(display_version("1.5.1-r102").unwrap(), "1.5.1");
         assert_eq!(format_release_id("1.5.3", 102), "1.5.3-r102");
         assert_eq!(format_release_id("1.5.3", 0), "1.5.3");

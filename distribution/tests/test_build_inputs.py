@@ -55,6 +55,7 @@ class BuildInputsTests(unittest.TestCase):
             "tag_name": "1.5.3",
             "assets": [{"name": "geodomdesk-1.5.3-r16601-windows-x64.exe"}],
         }
+        build_inputs.check_newer_release(release, "1.5.5", 1)
         build_inputs.check_newer_release(release, "1.5.3", 16701)
         with self.assertRaises(ValueError):
             build_inputs.check_newer_release(release, "1.5.3", 16601)

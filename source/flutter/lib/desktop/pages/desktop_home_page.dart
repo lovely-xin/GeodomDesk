@@ -420,6 +420,17 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   }
 
   Widget buildHelpCards(String updateUrl) {
+    if (isWindows &&
+        !bind.isDisableInstallation() &&
+        bind.mainIsInstalled() &&
+        !bind.isOutgoingOnly() &&
+        !mainGetBoolOptionSync(kOptionStopService) &&
+        !bind.mainIsInstalledDaemon(prompt: false)) {
+      return buildInstallCard("", "install_daemon_tip", "Install", () async {
+        await rustDeskWinManager.closeAllSubWindows();
+        await start_service(true);
+      });
+    }
     if (updateUrl.isNotEmpty && !isCardClosed) {
       final isToUpdate = (isWindows || isMacOS) && bind.mainIsInstalled();
       String btnText = isToUpdate ? 'Update' : 'Download';
@@ -502,25 +513,27 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         return Container();
       }
       final LinuxCards = <Widget>[];
-      if (bind.isSelinuxEnforcing()) {
-        // Check is SELinux enforcing, but show user a tip of is SELinux enabled for simple.
-        final keyShowSelinuxHelpTip = "show-selinux-help-tip";
-        if (bind.mainGetLocalOption(key: keyShowSelinuxHelpTip) != 'N') {
+      final drmSupported = bind.mainIsInstalled() &&
+          bind.mainGetCommonSync(key: 'is-drm-capture-supported') == 'true';
+      if (drmSupported && mainGetBoolOptionSync(kOptionAllowDrmCapture)) {
+        // DRM capture reaches the session and the login screen: no warning.
+      } else if (drmSupported &&
+          !isOptionFixed(kOptionAllowDrmCapture) &&
+          !bind.isDisableSettings()) {
+        final currentIsWayland = bind.mainCurrentIsWayland();
+        if (currentIsWayland || bind.mainIsLoginWayland()) {
           LinuxCards.add(buildInstallCard(
-            "Warning",
-            "selinux_tip",
-            "",
-            () async {},
-            marginTop: LinuxCards.isEmpty ? 20.0 : 5.0,
-            help: 'Help',
-            link:
-                'https://github.com/lovely-xin/GeodomDesk/blob/main/USER_GUIDE.md#ubuntu',
-            closeButton: true,
-            closeOption: keyShowSelinuxHelpTip,
-          ));
+              "Warning",
+              currentIsWayland ? "wayland-drm-tip" : "login-wayland-drm-tip",
+              "Enable", () async {
+            await mainSetBoolOption(kOptionAllowDrmCapture, true);
+            setState(() {});
+          },
+              marginTop: LinuxCards.isEmpty ? 20.0 : 5.0,
+              help: 'Help',
+              link: 'https://github.com/lovely-xin/GeodomDesk/blob/main/USER_GUIDE.md#ubuntu'));
         }
-      }
-      if (bind.mainCurrentIsWayland()) {
+      } else if (bind.mainCurrentIsWayland()) {
         LinuxCards.add(buildInstallCard(
             "Warning", "wayland_experiment_tip", "", () async {},
             marginTop: LinuxCards.isEmpty ? 20.0 : 5.0,
@@ -540,6 +553,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       }
     }
     if (bind.isIncomingOnly()) {
+      final quitButtonText =
+          bind.mainGetBuildinOption(key: kOptionQuitButtonText).trim();
       return Align(
         alignment: Alignment.centerRight,
         child: OutlinedButton(
@@ -550,7 +565,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
               exit(0);
             }
           },
-          child: Text(translate('Quit')),
+          child: Text(quitButtonText.isEmpty ? translate('Quit') : quitButtonText),
         ),
       ).marginAll(14);
     }

@@ -23,9 +23,9 @@ def repack(payload, output, version, build_number=0, cli=None):
         original = root / "usr/share/rustdesk"
         if not (original / "rustdesk").is_file():
             raise ValueError("Expected a Flutter DEB built from the prepared source")
-        # DRM and third-party helper variants require a separate dependency audit.
+        # Private native libraries must be staged under the product namespace.
         if (root / "usr/lib/rustdesk").exists():
-            raise ValueError("This coexist package targets the standard Flutter build, without DRM")
+            raise ValueError("Stock RustDesk library directory would conflict with the installed client")
         data = root / "usr/share/geodomdesk"
         original.rename(data)
         (data / "rustdesk").rename(data / "geodomdesk")

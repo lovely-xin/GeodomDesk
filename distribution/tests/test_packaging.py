@@ -73,6 +73,10 @@ class PackagingTests(unittest.TestCase):
             "#!/bin/sh\n# Must be discarded; never executed.\nservice rustdesk stop\n"
         )
         (package / "DEBIAN/preinst").chmod(0o755)
+        drm_dir = package / "usr/lib/geodomdesk"
+        drm_dir.mkdir(parents=True)
+        (drm_dir / "libdrmtap.so.0.6.1").write_bytes(b"test DRM payload")
+        (drm_dir / "libdrmtap.so.0").symlink_to("libdrmtap.so.0.6.1")
         payload = self.root / "input.deb"
         subprocess.run(
             ["dpkg-deb", "--root-owner-group", "-b", str(package), str(payload)],
@@ -98,6 +102,10 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(os.readlink(extracted / "usr/bin/geodomdesk-cli"),
                          "../share/geodomdesk/geodomdesk-cli")
         self.assertEqual(subprocess.run([str(extracted / "usr/bin/geodomdesk-cli")]).returncode, 37)
+        drm = extracted / "usr/lib/geodomdesk/libdrmtap.so.0"
+        self.assertTrue(drm.is_symlink())
+        self.assertEqual(drm.read_bytes(), b"test DRM payload")
+        self.assertFalse((extracted / "usr/lib/rustdesk").exists())
         self.assertFalse((extracted / "usr/bin/rustdesk").exists())
         self.assertFalse((extracted / "DEBIAN/preinst").exists())
         service_unit = (extracted / "usr/lib/systemd/system/geodomdesk.service").read_text()

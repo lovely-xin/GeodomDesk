@@ -261,12 +261,12 @@ fn order_happy_eyeballs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 async fn dial_tcp_candidate(
     remote_addr: SocketAddr,
     local_addr: Option<SocketAddr>,
-) -> Result<(tokio::net::TcpStream, SocketAddr), ()> {
+) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
     let local = local_addr
         .unwrap_or_else(|| crate::config::Config::get_any_listen_addr(remote_addr.is_ipv4()));
-    let socket = new_socket(local, true).map_err(|_| ())?;
-    let stream = socket.connect(remote_addr).await.map_err(|_| ())?;
-    let addr = stream.local_addr().map_err(|_| ())?;
+    let socket = new_socket(local, true)?;
+    let stream = socket.connect(remote_addr).await?;
+    let addr = stream.local_addr()?;
     Ok((stream, addr))
 }
 
@@ -374,17 +374,18 @@ impl FramedStream {
         let started = tokio::time::Instant::now();
         let total_budget = std::time::Duration::from_millis(ms_timeout.max(1));
         let deadline = started + total_budget;
-        let resolved: Vec<SocketAddr> = super::timeout(ms_timeout.max(1), lookup_host(&remote_addr))
-            .await??
+        let with_destination = |error: io::Error| {
+            let context = format!("Failed to connect to {remote_addr}: {error}");
+            anyhow::Error::new(error).context(context)
+        };
+        let resolved: Vec<SocketAddr> = tokio::time::timeout_at(deadline, lookup_host(&remote_addr))
+            .await
+            .map_err(|_| with_destination(ErrorKind::TimedOut.into()))?
+            .map_err(&with_destination)?
             .collect();
         if resolved.is_empty() {
-            bail!(format!("Failed to connect to {remote_addr}"));
+            return Err(with_destination(ErrorKind::AddrNotAvailable.into()));
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            bail!(format!("Failed to connect to {remote_addr}"));
-        }
-        let remaining_ms = (remaining.as_millis() as u64).max(1);
         let filtered: Vec<SocketAddr> = match local_addr {
             Some(local) => {
                 let matching: Vec<SocketAddr> = resolved
@@ -402,24 +403,21 @@ impl FramedStream {
         };
         let ordered = order_happy_eyeballs(filtered);
         if ordered.len() == 1 {
-            let target = ordered[0];
-            let local = local_addr
-                .unwrap_or_else(|| crate::config::Config::get_any_listen_addr(target.is_ipv4()));
-            if let Ok(socket) = new_socket(local, true) {
-                if let Ok(Ok(stream)) = super::timeout(remaining_ms, socket.connect(target)).await {
-                    stream.set_nodelay(true).ok();
-                    configure_tcp_keepalive(&stream);
-                    let addr = stream.local_addr()?;
-                    return Ok(Self(
-                        Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-                        addr,
-                        None,
-                        0,
-                    ));
-                }
-            }
-            bail!(format!("Failed to connect to {remote_addr}"));
+            let (stream, addr) =
+                tokio::time::timeout_at(deadline, dial_tcp_candidate(ordered[0], local_addr))
+                    .await
+                    .map_err(|_| with_destination(ErrorKind::TimedOut.into()))?
+                    .map_err(&with_destination)?;
+            stream.set_nodelay(true).ok();
+            configure_tcp_keepalive(&stream);
+            return Ok(Self(
+                Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+                addr,
+                None,
+                0,
+            ));
         }
+        let mut last_error = None;
         let stagger = std::time::Duration::from_millis(250);
         let mut iter = ordered.into_iter();
         let mut inflight = futures::stream::FuturesUnordered::new();
@@ -460,7 +458,8 @@ impl FramedStream {
                                 0,
                             ));
                         }
-                        Some(Err(())) => {
+                        Some(Err(error)) => {
+                            last_error = Some(error);
                             if let Some(next_addr) = iter.next() {
                                 inflight.push(Box::pin(dial_tcp_candidate(next_addr, local_addr)));
                                 next_dial_at = (iter.len() > 0).then(|| tokio::time::Instant::now() + stagger);
@@ -477,7 +476,7 @@ impl FramedStream {
                 }
             }
         }
-        bail!(format!("Failed to connect to {remote_addr}"));
+        Err(with_destination(last_error.unwrap_or_else(|| ErrorKind::TimedOut.into())))
     }
 
     pub async fn connect<'t, T>(
@@ -789,6 +788,20 @@ impl Encrypt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refused_connection_preserves_the_os_error_and_destination() {
+        // Keep the port bound without listening so another test cannot claim it.
+        let guard = TcpSocket::new_v4().unwrap();
+        guard.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = guard.local_addr().unwrap();
+        let err = FramedStream::new(addr, None, 5_000).await.err().unwrap();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            ErrorKind::ConnectionRefused,
+        );
+        assert!(err.to_string().contains(&addr.to_string()));
+    }
 
     const INITIATOR_PK: [u8; 32] = [1u8; 32];
     const RESPONDER_PK: [u8; 32] = [2u8; 32];

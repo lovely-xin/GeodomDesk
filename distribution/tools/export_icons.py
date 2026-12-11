@@ -20,7 +20,7 @@ def export(master):
     def render(content_size):
         scale = content_size / max(image.size)
         resized = image.resize(
-            tuple(round(edge * scale) for edge in image.size), Image.Resampling.LANCZOS
+            tuple(round(edge * scale) for edge in image.size), getattr(Image, "Resampling", Image).LANCZOS
         )
         canvas = Image.new("RGBA", (512, 512))
         canvas.alpha_composite(resized, ((512 - resized.width) // 2, (512 - resized.height) // 2))
@@ -29,7 +29,7 @@ def export(master):
     render(450).save(ROOT / "assets/geodomdesk.png")
     render(500).save(
         ROOT / "assets/geodomdesk.ico",
-        sizes=[(size, size) for size in [16, 20, 24, 32, 40, 48, 64, 128, 256]],
+        sizes=[(size, size) for size in [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]],
     )
 
 

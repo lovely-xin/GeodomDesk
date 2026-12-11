@@ -20,6 +20,12 @@ LIB_FILTERS = [
     "server::connection::test::tcp_pending_manual_disconnect_has_a_one_second_grace_period",
     "receives_manual_disconnect_reason",
     "ipc::portable::tests::",
+    "ipc::config_tests::",
+    "ipc::unix_credentials::tests::",
+    "platform::linux::terminal::tests::",
+    "server::connection::linux_terminal::tests::",
+    "client::auto_login_tests::",
+    "geodomdesk_update::tests::",
     "server::portable_service::tests::portable_",
     "server::uinput::service::session_tests::",
     "platform::linux::desktop::tests::",
@@ -27,6 +33,7 @@ LIB_FILTERS = [
     "rendezvous_mediator::tests::",
     "kcp_stream::tests::",
     "server::video_service::tests::",
+    "drm_capturer_tests::",
     "common::tests::",
     "hbbs_http::http_client::tests::",
     "hbbs_http::record_upload::tests::",
@@ -92,6 +99,8 @@ def main(argv=None):
             cmd.extend(["--features", args.features.strip()])
         cmd.extend(["--lib", "--", *filters])
         run_step(cmd, source)
+        if sys.platform.startswith("linux") and "drm" in args.features.replace(",", " ").split():
+            run_step([*base_flags, "-p", "scrap", "--features", "drm", "--lib", "--", "drmtap_dl::tests::"], source)
         if sys.platform == "win32":
             run_step([*base_flags, "-p", "clipboard", "--lib"], source)
 
