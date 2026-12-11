@@ -47,8 +47,6 @@ namespace {
 //   if the callback in fact only fired on a successful present, then
 //   first_frame_rendered_ would stay false and the timer below would keep
 //   nudging until it healed.
-// This also relies on HandleTopLevelWindowProc not consuming WM_TIMER (no
-// plugin registers a delegate for it today).
 constexpr UINT_PTR kForceRedrawTimerId = 0xFB15;
 constexpr UINT kForceRedrawIntervalMs = 200;
 // Give up eventually (with a log), so a genuinely stuck engine doesn't keep a
@@ -62,35 +60,32 @@ constexpr UINT kForceRedrawCheapTries = 2;
 // A nonzero intermediate width can time out before Flutter resizes its surface.
 // Restoring the old width then leaves that intermediate resize pending. Zero
 // width resends metrics without creating a new resize target, as in the plugin.
-void ForceChildRefresh(HWND child) {
-  if (!child) {
+void ForceChildRefresh(HWND parent, HWND child) {
+  RECT bounds{};
+  if (!child || !GetClientRect(parent, &bounds) || bounds.right <= 0 ||
+      bounds.bottom <= 0) {
     return;
   }
-  // FancyZones can queue a hide before the Flutter view is reparented.
-  if ((GetWindowLongPtr(child, GWL_STYLE) & WS_VISIBLE) == 0) {
-    ShowWindow(child, SW_SHOWNA);
-  }
-  RECT rect{};
-  if (!GetWindowRect(child, &rect)) {
-    return;
-  }
-  LONG width = rect.right - rect.left;
-  LONG height = rect.bottom - rect.top;
-  if (width <= 0 || height <= 0) {
-    return;
-  }
-  SetWindowPos(child, nullptr, 0, 0, 0, height,
-               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_FRAMECHANGED);
-  SetWindowPos(child, nullptr, 0, 0, width, height,
-               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_FRAMECHANGED);
+  // A hidden or zero-sized child cannot supply its own restore dimensions.
+  constexpr UINT flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE |
+                         SWP_NOACTIVATE | SWP_FRAMECHANGED;
+  SetWindowPos(child, nullptr, 0, 0, 0, bounds.bottom, flags);
+  SetWindowPos(child, nullptr, 0, 0, bounds.right, bounds.bottom,
+               flags | SWP_SHOWWINDOW);
 }
 
 }  // namespace
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project,
+                             bool is_main_window)
+    : is_main_window_(is_main_window), project_(project) {}
 
 FlutterWindow::~FlutterWindow() {}
+
+void FlutterWindow::ScheduleRedraw(HWND hwnd) {
+  force_redraw_tries_ = 0;
+  SetTimer(hwnd, kForceRedrawTimerId, kForceRedrawIntervalMs, nullptr);
+}
 
 bool FlutterWindow::OnCreate() {
   first_frame_rendered_ = std::make_shared<std::atomic_bool>(false);
@@ -169,13 +164,24 @@ bool FlutterWindow::OnCreate() {
       [frame_rendered = first_frame_rendered_]() {
         frame_rendered->store(true, std::memory_order_relaxed);
       });
-  SetTimer(GetHandle(), kForceRedrawTimerId, kForceRedrawIntervalMs, nullptr);
+  if (is_main_window_) {
+    // Closing the lid need not change the display topology or suspend Windows.
+    lid_notification_ = RegisterPowerSettingNotification(
+        GetHandle(), &GUID_LIDSWITCH_STATE_CHANGE, DEVICE_NOTIFY_WINDOW_HANDLE);
+  }
+  ScheduleRedraw(GetHandle());
 
   return true;
 }
 
 void FlutterWindow::OnDestroy() {
-  KillTimer(GetHandle(), kForceRedrawTimerId);
+  if (lid_notification_) {
+    UnregisterPowerSettingNotification(lid_notification_);
+    lid_notification_ = nullptr;
+  }
+  if (GetHandle()) {
+    KillTimer(GetHandle(), kForceRedrawTimerId);
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -187,6 +193,54 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Observe changes before plugins can consume the window message. The timer
+  // runs after show/restore has established the final client bounds.
+  if (flutter_controller_ && is_main_window_) {
+    bool refresh = message == kRefreshOnReopen || message == WM_DISPLAYCHANGE ||
+                   (message == WM_SHOWWINDOW && wparam);
+    if (message == WM_SIZE) {
+      refresh = was_minimized_ && wparam != SIZE_MINIMIZED;
+      was_minimized_ = wparam == SIZE_MINIMIZED;
+    } else if (message == WM_POWERBROADCAST) {
+      if (wparam == PBT_POWERSETTINGCHANGE && lparam) {
+        auto setting = reinterpret_cast<const POWERBROADCAST_SETTING*>(lparam);
+        refresh = IsEqualGUID(setting->PowerSetting, GUID_LIDSWITCH_STATE_CHANGE);
+      } else {
+        refresh = wparam == PBT_APMRESUMEAUTOMATIC;
+      }
+    }
+    if (refresh) {
+      ScheduleRedraw(hwnd);
+    }
+    if (message == kRefreshOnReopen) {
+      return 0;
+    }
+  }
+
+  if (message == WM_TIMER && wparam == kForceRedrawTimerId) {
+    if (!flutter_controller_ || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+      KillTimer(hwnd, kForceRedrawTimerId);
+    } else if (first_frame_rendered_->load(std::memory_order_relaxed)) {
+      // The engine may have generated a frame for the old surface.
+      KillTimer(hwnd, kForceRedrawTimerId);
+      ForceChildRefresh(hwnd, flutter_controller_->view()->GetNativeWindow());
+      flutter_controller_->ForceRedraw();
+    } else if (++force_redraw_tries_ > kForceRedrawMaxTries) {
+      // Not std::cerr: the runner only attaches a console when started from
+      // one or under a debugger (see main.cpp), and this fires on end-user
+      // machines. OutputDebugString is readable with DebugView there.
+      OutputDebugStringA(
+          "rustdesk: Flutter window did not render its first frame, "
+          "giving up.\n");
+      KillTimer(hwnd, kForceRedrawTimerId);
+    } else if (force_redraw_tries_ <= kForceRedrawCheapTries) {
+      flutter_controller_->ForceRedraw();
+    } else {
+      ForceChildRefresh(hwnd, flutter_controller_->view()->GetNativeWindow());
+    }
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -203,47 +257,15 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         flutter_controller_->engine()->ReloadSystemFonts();
       }
       break;
-    case WM_TIMER:
-      if (wparam == kForceRedrawTimerId) {
-        if (!flutter_controller_) {
-          KillTimer(hwnd, kForceRedrawTimerId);
-        } else if (first_frame_rendered_->load(std::memory_order_relaxed)) {
-          // A frame was generated, which does not mean it was presented: if a
-          // resize was pending, the gate rejected it (see the comment on
-          // kForceRedrawTimerId). One child refresh guarantees a present at the
-          // current size. Unconditional because gating it bought nothing: the
-          // WM_SIZE that CreateWindow() sends already arrives before the first
-          // frame, so the flag this used to check was always set by the time we
-          // got here. Doing it unconditionally is safe either way - at worst it
-          // is one extra nudge, and it is cheap once the engine is running.
-          ForceChildRefresh(flutter_controller_->view()->GetNativeWindow());
-          KillTimer(hwnd, kForceRedrawTimerId);
-        } else if (++force_redraw_tries_ > kForceRedrawMaxTries) {
-          // Not std::cerr: the runner only attaches a console when started from
-          // one or under a debugger (see main.cpp), and this fires on end-user
-          // machines. OutputDebugString is readable with DebugView there.
-          OutputDebugStringA(
-              "rustdesk: Flutter window did not render its first frame, "
-              "giving up.\n");
-          KillTimer(hwnd, kForceRedrawTimerId);
-        } else if (force_redraw_tries_ <= kForceRedrawCheapTries) {
-          flutter_controller_->ForceRedraw();
-        } else {
-          ForceChildRefresh(flutter_controller_->view()->GetNativeWindow());
-        }
-        return 0;
-      }
-      break;
     case WM_SHOWWINDOW:
       // A window created hidden (e.g. the connection manager) may be shown
       // long after the creation-time force-redraw timer has given up, and
       // FancyZones moves windows exactly when they are shown. Re-arm the
       // protection if the first frame still hasn't been rendered by now (see
       // kForceRedrawTimerId).
-      if (wparam == TRUE && flutter_controller_ &&
+      if (wparam && flutter_controller_ && !is_main_window_ &&
           !first_frame_rendered_->load(std::memory_order_relaxed)) {
-        force_redraw_tries_ = 0;
-        SetTimer(hwnd, kForceRedrawTimerId, kForceRedrawIntervalMs, nullptr);
+        ScheduleRedraw(hwnd);
       }
       break;
   }

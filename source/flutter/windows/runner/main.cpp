@@ -127,6 +127,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
         // So we just show the main window instead.
         ::ShowWindow(hwnd, SW_NORMAL);
         ::SetForegroundWindow(hwnd);
+        ::PostMessage(hwnd, FlutterWindow::kRefreshOnReopen, 0, 0);
       }
       return EXIT_FAILURE;
     }
@@ -158,7 +159,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   command_line_arguments.insert(command_line_arguments.end(), rust_args.begin(), rust_args.end());
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
-  FlutterWindow window(project);
+  FlutterWindow window(project, !is_cm_page && !is_install_page);
 
   // Get primary monitor's work area.
   Win32Window::Point workarea_origin(0, 0);

@@ -113,6 +113,7 @@ try {
   }
   Write-Output 'Native installation and fixed connection settings verified; external configuration ignored and no password provisioned.'
   & (Join-Path $PSScriptRoot 'test-windows-import.ps1') -Client $installed -BuildConfig $BuildConfig
+  & (Join-Path $PSScriptRoot 'test-main-window-redraw.ps1') -Client $installed
 } finally {
   Stop-Service -Name 'GeodomDesk' -ErrorAction SilentlyContinue
 }
