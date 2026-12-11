@@ -7,12 +7,18 @@ import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/utils/http_service.dart' as http;
 import 'package:flutter_test/flutter_test.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   String hidePasswordLogin = '';
   String? authenticatedProvider;
   Future<String?>? loginOptionsResponse;
+  String token = '';
+  final writes = <String>[];
+  final requests = <Completer<String>>[];
+  final requestPaths = <String>[];
+  Completer<String>? cachedGroup;
 
   @override
   String translate(
@@ -25,7 +31,11 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   String mainGetLocalOption({required String key, dynamic hint}) =>
-      key == kOptionEnableFlutterHttpOnRust ? 'Y' : '';
+      key == kOptionEnableFlutterHttpOnRust
+          ? 'Y'
+          : key == 'access_token'
+              ? token
+              : '';
 
   @override
   String getLocalFlutterOption({required String k, dynamic hint}) => '';
@@ -44,20 +54,50 @@ class _Binding extends Fake implements RustdeskImpl {
       'https://example.com';
 
   @override
-  Future<void> mainHttpRequest(
+  Future<String> mainGetMyId({dynamic hint}) async => '123456789';
+
+  @override
+  Future<String> mainGetUuid({dynamic hint}) async => 'test-device';
+
+  @override
+  String mainGetLoginDeviceInfo({dynamic hint}) => '{}';
+
+  @override
+  Future<void> mainSetLocalOption(
+      {required String key, required String value, dynamic hint}) async {
+    writes.add(key);
+    if (key == 'access_token') token = value;
+  }
+
+  @override
+  Future<String> mainLoadGroup({dynamic hint}) => cachedGroup!.future;
+
+  @override
+  Future<void> mainClearGroup({dynamic hint}) async {}
+
+  @override
+  Future<void> mainSaveGroup({required String json, dynamic hint}) async {
+    writes.add('group');
+  }
+
+  @override
+  Stream<String> mainHttpRequest(
       {required String url,
       required String method,
       String? body,
       required String header,
-      dynamic hint}) async {
-    expectSync(Uri.parse(url).path, '/api/login-options');
+      dynamic hint}) async* {
+    final path = Uri.parse(url).path;
+    if (path == '/api/login-options') {
+      yield await loginOptionsResponse ??
+          jsonEncode({'body': '["oidc/azure"]', 'headers': {}, 'status_code': 200});
+      return;
+    }
+    requestPaths.add(path);
+    final reply = Completer<String>();
+    requests.add(reply);
+    yield await reply.future;
   }
-
-  @override
-  Future<String?> mainGetHttpStatus(
-          {required String url, dynamic hint}) async =>
-      await loginOptionsResponse ??
-      jsonEncode({'body': '["oidc/azure"]', 'headers': {}, 'status_code': 200});
 
   @override
   Future<void> mainAccountAuth(
@@ -81,6 +121,21 @@ void main() {
     await initGlobalFFI();
   });
 
+  setUp(() {
+    binding.hidePasswordLogin = '';
+    binding.token = '';
+    binding.requests.clear();
+    binding.requestPaths.clear();
+    binding.writes.clear();
+    binding.cachedGroup = null;
+  });
+
+  String response(Object data, {int status = 200}) => jsonEncode({
+        'body': jsonEncode(data),
+        'headers': <String, String>{},
+        'status_code': status
+      });
+
   Future<void> openLogin(WidgetTester tester) async {
     await tester.pumpWidget(MaterialApp(
       navigatorKey: globalKey,
@@ -90,6 +145,149 @@ void main() {
     addTearDown(gFFI.dialogManager.dismissAll);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('cancel and immediate retry isolate two logins to the same URL',
+      (tester) async {
+    Future<void> submit() async {
+      await openLogin(tester);
+      await tester.enterText(find.byType(TextField).first, 'account');
+      await tester.enterText(find.byType(TextField).last, 'fixture');
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Login'));
+      await tester.pump();
+    }
+
+    await submit();
+    expect(binding.requests, hasLength(1));
+    await tester.tap(find.byIcon(Icons.close).first);
+    await tester.pumpAndSettle();
+    await submit();
+    expect(binding.requestPaths, ['/api/login', '/api/login']);
+    const unavailable = 'Account verification is temporarily unavailable';
+    binding.requests.last.complete(response({'error': unavailable}, status: 503));
+    await tester.pumpAndSettle();
+    expect(find.text(unavailable), findsOneWidget);
+    binding.requests.first.complete(response({
+      'type': 'access_token',
+      'access_token': 'expired-fixture',
+      'user': {'name': 'previous account'}
+    }));
+    await tester.pumpAndSettle();
+    expect(binding.writes, isEmpty);
+    expect(gFFI.userModel.isLogin, isFalse);
+    expect(find.text(unavailable), findsOneWidget);
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Login'));
+    await tester.pump();
+    expect(find.text(unavailable), findsNothing);
+    expect(binding.requests, hasLength(3));
+    binding.requests.last.complete(response({'type': 'access_token', 'access_token': ''}));
+    await tester.pumpAndSettle();
+    expect(find.text('Invalid login response'), findsOneWidget);
+    expect(binding.writes, isEmpty);
+    gFFI.dialogManager.dismissAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('verification submits once and cancellation discards a late token',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      home: const Scaffold(),
+    ));
+    verificationCodeDialog(null, 'challenge', false);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, '123456');
+    await tester.pump();
+    expect(binding.requests, hasLength(1));
+    final dialog =
+        tester.widget<CustomAlertDialog>(find.byType(CustomAlertDialog));
+    expect(dialog.onSubmit, isNull);
+    gFFI.dialogManager.dismissAll();
+    await tester.pumpAndSettle();
+    binding.requests.single.complete(response({
+      'type': 'access_token',
+      'access_token': 'late-fixture',
+      'user': {'name': 'old'}
+    }));
+    await tester.pumpAndSettle();
+    expect(binding.writes, isEmpty);
+    expect(gFFI.userModel.isLogin, isFalse);
+  });
+
+  testWidgets('a delayed 401 cannot sign out the next account', (tester) async {
+    binding.token = 'previous';
+    gFFI.userModel.refreshCurrentUser();
+    gFFI.userModel.refreshCurrentUser();
+    await tester.pump();
+    expect(binding.requestPaths, ['/api/currentUser']);
+    binding.token = 'next';
+    binding.requests.single.complete(response({}, status: 401));
+    await tester.pump();
+    expect(binding.token, 'next');
+    expect(binding.writes, isEmpty);
+    expect(gFFI.userModel.networkError.value, isEmpty);
+  });
+
+  testWidgets('device list retries after a failure without caching an empty list',
+      (tester) async {
+    binding.token = 'current';
+    gFFI.userModel.userName.value = 'account';
+    final group = gFFI.groupModel;
+    addTearDown(() async {
+      gFFI.userModel.userName.value = '';
+      await group.reset();
+    });
+
+    final emptyPage = response({'total': 0, 'data': []});
+    Future<void> reply(String payload) async {
+      await tester.pump();
+      binding.requests.last.complete(payload);
+      await tester.pump();
+    }
+
+    final first = group.pull(force: false);
+    await reply(emptyPage);
+    await reply(response({'error': 'temporary failure'}, status: 503));
+    await first;
+    expect(group.initialized, isFalse);
+    expect(group.groupLoading.value, isFalse);
+    expect(binding.writes, isEmpty);
+
+    final second = group.pull(force: false);
+    await reply(emptyPage);
+    await reply(emptyPage);
+    await reply(emptyPage);
+    await second;
+    expect(group.initialized, isTrue);
+    expect(group.groupLoadError.value, isEmpty);
+    expect(binding.writes, ['group']);
+  });
+
+  testWidgets('a delayed device cache cannot replace a new account', (tester) async {
+    binding.token = 'previous';
+    binding.cachedGroup = Completer<String>();
+    final load = gFFI.groupModel.loadCache();
+    binding.token = 'next';
+    binding.cachedGroup!.complete(jsonEncode({
+      'access_token': 'previous',
+      'users': [{'name': 'stale'}]
+    }));
+    await load;
+    expect(gFFI.groupModel.users, isEmpty);
+    await gFFI.groupModel.reset();
+  });
+
+  testWidgets('parallel native requests keep Unicode results in request order',
+      (tester) async {
+    final uri = Uri.parse('https://example.com/api/users');
+    final first = http.get(uri);
+    final second = http.get(uri);
+    await tester.pump();
+    expect(binding.requests, hasLength(2));
+    binding.requests.last.complete(response({'name': '第二台'}));
+    binding.requests.first.complete(response({'name': '第一台'}));
+    expect(jsonDecode(decode_http_response(await first))['name'], '第一台');
+    expect(jsonDecode(decode_http_response(await second))['name'], '第二台');
+  });
 
   for (final option in ['', 'N', 'Y']) {
     testWidgets('account password visibility with option "$option"',

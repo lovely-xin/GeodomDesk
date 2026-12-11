@@ -876,6 +876,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Request approval", "请求批准"),
         ("Forever", "永久"),
         ("Please log in before starting a remote connection", "请先登录账号后再发起远程连接"),
+        ("Account verification is temporarily unavailable", "账号验证服务暂时不可用，请稍后重试"),
+        ("Too many login attempts; try again later", "登录尝试过于频繁，请稍后重试"),
+        ("Invalid login response", "登录响应异常，请稍后重试"),
+        ("Remote terminal not supported", "远端不支持终端"),
+        ("Remote terminal is not supported by the remote side", "远端未提供终端，请检查远端版本和终端设置"),
+        ("Remote terminal is not supported by the remote side. Please upgrade to version 1.4.1 or higher.", "请将远端升级到 1.4.1 或更高版本后再使用终端"),
         ("Invalid account or password", "账号或密码错误"),
         ("Too many tags", "标签数量已达上限"),
         ("Address book is full", "通讯录设备数量已达上限"),
@@ -910,6 +916,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Keyboard mode", "键盘模式"),
         ("Enable Unicode input", "启用 Unicode 输入"),
         ("unicode-input-tip", "捕获 KeePassXC 自动输入等工具发送的 Unicode 文本。需要使用输入源 1。"),
-        ("Remote terminal access requires an active desktop session", "访问远程终端需要一个活动的桌面会话"),
+        ("Remote terminal access requires an active desktop session", "远端以 root 运行，需要先在远端登录本地图形桌面"),
     ].iter().cloned().collect();
 }

@@ -1019,10 +1019,6 @@ pub fn main_get_async_status() -> String {
     get_async_job_status()
 }
 
-pub fn main_get_http_status(url: String) -> Option<String> {
-    get_async_http_status(url)
-}
-
 pub fn main_get_option(key: String) -> String {
     get_option(key)
 }
@@ -1301,8 +1297,23 @@ pub fn main_resolve_avatar_url(avatar: String) -> SyncReturn<String> {
     SyncReturn(resolve_avatar_url(avatar))
 }
 
-pub fn main_http_request(url: String, method: String, body: Option<String>, header: String) {
-    http_request(url, method, body, header)
+// Each call owns its reply. Two logins, refreshes or address book requests
+// can share a URL without consuming each other's responses.
+pub fn main_http_request(
+    sink: StreamSink<String>,
+    url: String,
+    method: String,
+    body: Option<String>,
+    header: String,
+) -> ResultType<()> {
+    std::thread::Builder::new().spawn(move || {
+        let reply = crate::http_request_sync(url, method, body, header);
+        // A successful HTTP response is always a JSON envelope. Do not pass
+        // URLs or request bodies from transport errors back to the UI.
+        sink.add(reply.unwrap_or_default());
+        sink.close();
+    })?;
+    Ok(())
 }
 
 pub fn main_get_local_option(key: String) -> SyncReturn<String> {

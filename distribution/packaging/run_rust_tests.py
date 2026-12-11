@@ -11,6 +11,7 @@ SOURCE_DIR = Path(__file__).resolve().parents[2] / "source"
 # Shared librustdesk --lib filter prefixes (Windows & Linux CI).
 LIB_FILTERS = [
     "terminal_exec::",
+    "auth_2fa::tests::",
     "client::transport_race::",
     "client::native_udp_probe_tests::",
     "client::webrtc_race_tests::",

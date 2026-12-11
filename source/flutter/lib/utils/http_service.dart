@@ -39,27 +39,38 @@ class HttpService {
           !(enableFlutterHttpOnRust || await bind.mainGetProxyStatus());
     }
 
-    if (useFlutterHttp) {
-      return await _pollFlutterHttp(url, method, headers: headers, body: body);
+    // An old account's late success or 401 must not update the new account.
+    final authorization = headers['Authorization'];
+    void checkAccount() {
+      if (authorization != null &&
+          authorization.startsWith('Bearer ') &&
+          authorization != getHttpHeaders()['Authorization']) {
+        throw http.ClientException('Account changed');
+      }
     }
 
-    String headersJson = jsonEncode(headers);
-    String methodName = method.toString().split('.').last;
-    await bind.mainHttpRequest(
-        url: url.toString(),
-        method: methodName.toLowerCase(),
-        body: body,
-        header: headersJson);
-
-    var resJson = await _pollForResponse(url.toString());
-    return _parseHttpResponse(resJson);
+    checkAccount();
+    final http.Response response;
+    if (useFlutterHttp) {
+      response = await _pollFlutterHttp(url, method, headers: headers, body: body);
+    } else {
+      final json = await bind
+          .mainHttpRequest(
+              url: url.toString(),
+              method: method.name,
+              body: body,
+              header: jsonEncode(headers))
+          .single
+          .timeout(const Duration(seconds: 60));
+      if (json.isEmpty) throw http.ClientException('The HTTP request failed');
+      response = _parseHttpResponse(json);
+    }
+    checkAccount();
+    return response;
   }
 
-  // Bounds only the pure-Dart branch below, which the OS would otherwise
-  // let hang forever (e.g. a black-holed TLS handshake), see #15700.
-  // The Rust branch has its own 12s-per-attempt timeouts and must be
-  // awaited to completion: a Dart-side timeout there would race the
-  // URL-keyed ASYNC_HTTP_STATUS entry of the abandoned request.
+  // Native HTTP already bounds each attempt, including TCP fallback. Allow
+  // it to finish before the outer bridge deadline. Dart has only one attempt.
   static const _requestTimeout = Duration(seconds: 30);
 
   Future<http.Response> _pollFlutterHttp(
@@ -106,20 +117,6 @@ class HttpService {
     }
   }
 
-  Future<String> _pollForResponse(String url) async {
-    String? responseJson = " ";
-    while (responseJson == " ") {
-      responseJson = await bind.mainGetHttpStatus(url: url);
-      if (responseJson == null) {
-        throw Exception('The HTTP request failed');
-      }
-      if (responseJson == " ") {
-        await Future.delayed(const Duration(milliseconds: 100));
-      }
-    }
-    return responseJson!;
-  }
-
   http.Response _parseHttpResponse(String responseJson) {
     try {
       var parsedJson = jsonDecode(responseJson);
@@ -129,7 +126,9 @@ class HttpService {
         headers[key] = parsedJson['headers'][key];
       }
       int statusCode = parsedJson['status_code'];
-      return http.Response(body, statusCode, headers: headers);
+      // Rust supplied text. Do not encode Chinese names as Latin-1 when
+      // an older server omits the charset from Content-Type.
+      return http.Response.bytes(utf8.encode(body), statusCode, headers: headers);
     } catch (_) {
       throw const FormatException('Failed to parse the API response');
     }

@@ -68,7 +68,6 @@ lazy_static::lazy_static! {
         video_conn_count: 0,
     }));
     static ref ASYNC_JOB_STATUS : Arc<Mutex<String>> = Default::default();
-    static ref ASYNC_HTTP_STATUS : Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
     static ref TEMPORARY_PASSWD : Arc<Mutex<String>> = Arc::new(Mutex::new("".to_owned()));
     static ref IS_REMOTE_MODIFY_ENABLED_BY_CONTROL_PERMISSIONS : Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
 }
@@ -908,6 +907,12 @@ pub fn change_id(id: String) {
     });
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
+lazy_static::lazy_static! {
+    static ref ASYNC_HTTP_STATUS : Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
 #[inline]
 pub fn http_request(url: String, method: String, body: Option<String>, header: String) {
     // Respond to concurrent requests for resources
@@ -928,6 +933,7 @@ pub fn http_request(url: String, method: String, body: Option<String>, header: S
     });
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
 #[inline]
 pub fn get_async_http_status(url: String) -> Option<String> {
     match ASYNC_HTTP_STATUS.lock().unwrap().get(&url) {

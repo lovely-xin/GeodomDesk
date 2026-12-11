@@ -966,7 +966,7 @@ class RustdeskImpl {
     return Future(() => false);
   }
 
-  Future<void> mainHttpRequest({
+  Stream<String> mainHttpRequest({
     required String url,
     required String method,
     String? body,
@@ -974,10 +974,6 @@ class RustdeskImpl {
     dynamic hint,
   }) {
     throw UnimplementedError("mainHttpRequest");
-  }
-
-  Future<String?> mainGetHttpStatus({required String url, dynamic hint}) {
-    throw UnimplementedError("mainGetHttpStatus");
   }
 
   String mainGetLocalOption({required String key, dynamic hint}) {

@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
@@ -12,9 +11,8 @@ import '../utils/http_service.dart' as http;
 import 'model.dart';
 import 'platform_model.dart';
 
-bool refreshingUser = false;
-
 class UserModel {
+  String? _refreshingToken;
   final RxString userName = ''.obs;
   final RxString displayName = ''.obs;
   final RxString avatar = ''.obs;
@@ -52,38 +50,36 @@ class UserModel {
 
   void refreshCurrentUser() async {
     if (bind.isDisableAccount()) return;
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    if (token == _refreshingToken) return;
     networkError.value = '';
     networkErrorFromServer.value = false;
-    final token = bind.mainGetLocalOption(key: 'access_token');
     if (token == '') {
       await updateOtherModels();
       return;
     }
-    _updateLocalUserInfo();
-    final url = await bind.mainGetApiServer();
-    final body = {
-      'id': await bind.mainGetMyId(),
-      'uuid': await bind.mainGetUuid()
-    };
-    if (refreshingUser) return;
+    _refreshingToken = token;
+    bool current() =>
+        _refreshingToken == token &&
+        bind.mainGetLocalOption(key: 'access_token') == token;
     try {
-      refreshingUser = true;
-      final http.Response response;
-      try {
-        response = await http.post(Uri.parse('$url/api/currentUser'),
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer $token'
-            },
-            body: json.encode(body));
-      } catch (e) {
-        networkError.value = e.toString();
-        rethrow;
-      }
-      refreshingUser = false;
+      _updateLocalUserInfo();
+      final url = await bind.mainGetApiServer();
+      final body = {
+        'id': await bind.mainGetMyId(),
+        'uuid': await bind.mainGetUuid()
+      };
+      if (!current()) return;
+      final response = await http.post(Uri.parse('$url/api/currentUser'),
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer $token'
+          },
+          body: json.encode(body));
+      if (!current()) return;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
-        reset(resetOther: status == 401);
+        await reset(resetOther: status == 401);
         return;
       }
       final data = json.decode(decode_http_response(response));
@@ -99,7 +95,8 @@ class UserModel {
       final user = UserPayload.fromJson(data);
       _parseAndUpdateUser(user);
     } catch (e) {
-      debugPrint('Failed to refreshCurrentUser: $e');
+      if (!current()) return;
+      debugPrint('Failed to refresh current account (${e.runtimeType})');
       // Surface failures in the address book / group tabs, which offer a
       // retry. Anything not flagged above -- transport errors, non-JSON or
       // unexpected-schema bodies (e.g. a filter's block page) -- keeps the
@@ -108,8 +105,9 @@ class UserModel {
         networkError.value = e.toString();
       }
     } finally {
-      refreshingUser = false;
-      await updateOtherModels();
+      final shouldRefresh = current();
+      if (_refreshingToken == token) _refreshingToken = null;
+      if (shouldRefresh) await updateOtherModels();
     }
   }
 
@@ -121,7 +119,7 @@ class UserModel {
     try {
       return json.decode(userInfo);
     } catch (e) {
-      debugPrint('Failed to get local user info "$userInfo": $e');
+      debugPrint('Invalid local user info (${e.runtimeType})');
     }
     return null;
   }
@@ -136,6 +134,8 @@ class UserModel {
   }
 
   Future<void> reset({bool resetOther = false}) async {
+    _refreshingToken = null;
+    isAdmin.value = false;
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     if (resetOther) {
@@ -168,9 +168,11 @@ class UserModel {
   }
 
   Future<void> logOut({String? apiServer}) async {
+    final token = bind.mainGetLocalOption(key: 'access_token');
     final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
     try {
       final url = apiServer ?? await bind.mainGetApiServer();
+      if (bind.mainGetLocalOption(key: 'access_token') != token) return;
       final authHeaders = getHttpHeaders();
       authHeaders['Content-Type'] = "application/json";
       await http
@@ -184,33 +186,34 @@ class UserModel {
     } catch (e) {
       debugPrint("request /api/logout failed: err=$e");
     } finally {
-      await reset(resetOther: true);
-      gFFI.dialogManager.dismissByTag(tag);
+      try {
+        if (bind.mainGetLocalOption(key: 'access_token') == token) {
+          await reset(resetOther: true);
+        }
+      } finally {
+        gFFI.dialogManager.dismissByTag(tag);
+      }
     }
   }
 
   /// throw [RequestException]
-  Future<LoginResponse> login(LoginRequest loginRequest) async {
+  Future<LoginResponse?> login(LoginRequest loginRequest,
+      {required bool Function() isCurrent}) async {
     final url = await bind.mainGetApiServer();
+    if (!isCurrent()) return null;
     final resp = await http.post(Uri.parse('$url/api/login'),
         body: jsonEncode(loginRequest.toJson()));
+    // Closing the password or verification dialog invalidates its response
+    // before parsing can update the user model or persist account data.
+    if (!isCurrent()) return null;
 
-    final Map<String, dynamic> body;
-    try {
-      body = jsonDecode(decode_http_response(resp));
-    } catch (e) {
-      debugPrint("login: jsonDecode resp body failed: ${e.toString()}");
-      if (resp.statusCode != 200) {
-        BotToast.showText(
-            contentColor: Colors.red, text: 'HTTP ${resp.statusCode}');
-      }
-      rethrow;
+    final body = jsonDecode(decode_http_response(resp));
+    if (body is! Map<String, dynamic>) {
+      throw const FormatException('Invalid login response');
     }
-    if (resp.statusCode != 200) {
-      throw RequestException(resp.statusCode, body['error'] ?? '');
-    }
-    if (body['error'] != null) {
-      throw RequestException(0, body['error']);
+    final error = body['error'];
+    if (resp.statusCode != 200 || error != null) {
+      throw RequestException(resp.statusCode, error is String ? error : '');
     }
 
     return getLoginResponseFromAuthBody(body);
@@ -221,12 +224,12 @@ class UserModel {
     try {
       loginResponse = LoginResponse.fromJson(body);
     } catch (e) {
-      debugPrint("login: jsonDecode LoginResponse failed: ${e.toString()}");
+      debugPrint('Invalid account response (${e.runtimeType})');
       rethrow;
     }
 
     final isLogInDone = loginResponse.type == HttpType.kAuthResTypeToken &&
-        loginResponse.access_token != null;
+        (loginResponse.access_token?.isNotEmpty ?? false);
     if (isLogInDone && loginResponse.user != null) {
       _parseAndUpdateUser(loginResponse.user!);
     }

@@ -727,9 +727,15 @@ Future<bool?> _openLoginDialog() async {
       TextEditingController(text: UserModel.getLocalUserInfo()?['name'] ?? '');
   var password = TextEditingController();
   final userFocusNode = FocusNode();
+  var active = true;
+  Timer? focusTimer;
   if (!hideAccountPasswordLogin) {
     userFocusNode.requestFocus();
-    Timer(Duration(milliseconds: 100), () => userFocusNode..requestFocus());
+    focusTimer = Timer(const Duration(milliseconds: 100), () {
+      if (active && username.text.isEmpty && password.text.isEmpty) {
+        userFocusNode.requestFocus();
+      }
+    });
   }
 
   String? usernameMsg;
@@ -758,21 +764,19 @@ Future<bool?> _openLoginDialog() async {
 
   Future.delayed(Duration.zero, fetchLoginOptions);
 
+  // Register once. Hover and validation rebuilds must not add listeners.
+  late StateSetter redraw;
+  username.addListener(() {
+    if (active && usernameMsg != null) redraw(() => usernameMsg = null);
+  });
+  password.addListener(() {
+    if (active && passwordMsg != null) redraw(() => passwordMsg = null);
+  });
+
   final res = await gFFI.dialogManager.show<bool>((setState, close, context) {
-    username.addListener(() {
-      if (usernameMsg != null) {
-        setState(() => usernameMsg = null);
-      }
-    });
-
-    password.addListener(() {
-      if (passwordMsg != null) {
-        setState(() => passwordMsg = null);
-      }
-    });
-
+    redraw = setState;
     onDialogCancel() {
-      isInProgress = false;
+      active = false;
       close(false);
     }
 
@@ -780,7 +784,7 @@ Future<bool?> _openLoginDialog() async {
         void Function([dynamic])? close) async {
       switch (resp.type) {
         case HttpType.kAuthResTypeToken:
-          if (resp.access_token != null) {
+          if (resp.access_token?.isNotEmpty ?? false) {
             if (storeIfAccessToken) {
               await bind.mainSetLocalOption(
                   key: 'access_token', value: resp.access_token!);
@@ -792,6 +796,7 @@ Future<bool?> _openLoginDialog() async {
             }
             return;
           }
+          passwordMsg = translate('Invalid login response');
           break;
         case HttpType.kAuthResTypeEmailCheck:
           bool? isEmailVerification;
@@ -801,7 +806,7 @@ Future<bool?> _openLoginDialog() async {
           } else if (resp.tfa_type == HttpType.kAuthResTypeTfaCheck) {
             isEmailVerification = false;
           } else {
-            passwordMsg = "Failed, bad tfa type from server";
+            passwordMsg = translate('Invalid login response');
           }
           if (isEmailVerification != null) {
             if (isMobile) {
@@ -829,17 +834,17 @@ Future<bool?> _openLoginDialog() async {
           }
           break;
         default:
-          passwordMsg = "Failed, bad response from server";
+          passwordMsg = translate('Invalid login response');
           break;
       }
     }
 
     onLogin() async {
-      if (curOP.value.isNotEmpty || isInProgress) {
+      if (!active || curOP.value.isNotEmpty || isInProgress) {
         return;
       }
       // validate
-      if (username.text.isEmpty) {
+      if (username.text.trim().isEmpty) {
         setState(() => usernameMsg = translate('Username missed'));
         return;
       }
@@ -848,23 +853,29 @@ Future<bool?> _openLoginDialog() async {
         return;
       }
       curOP.value = 'rustdesk';
-      setState(() => isInProgress = true);
+      setState(() {
+        usernameMsg = passwordMsg = null;
+        isInProgress = true;
+      });
       try {
-        final resp = await gFFI.userModel.login(LoginRequest(
-            username: username.text,
-            password: password.text,
-            id: await bind.mainGetMyId(),
-            uuid: await bind.mainGetUuid(),
-            autoLogin: true,
-            type: HttpType.kAuthReqTypeAccount));
-        await handleLoginResponse(resp, true, close);
-      } on RequestException catch (err) {
-        passwordMsg = translate(err.cause);
+        final resp = await gFFI.userModel.login(
+            LoginRequest(
+                username: username.text.trim(),
+                password: password.text,
+                id: await bind.mainGetMyId(),
+                uuid: await bind.mainGetUuid(),
+                autoLogin: true,
+                type: HttpType.kAuthReqTypeAccount),
+            isCurrent: () => active);
+        if (active && resp != null) await handleLoginResponse(resp, true, close);
       } catch (err) {
-        passwordMsg = "Unknown Error: $err";
+        passwordMsg = _loginError(err);
+      } finally {
+        if (active) {
+          curOP.value = '';
+          setState(() => isInProgress = false);
+        }
       }
-      curOP.value = '';
-      setState(() => isInProgress = false);
     }
 
     thirdAuthWidget() => Obx(() {
@@ -937,8 +948,12 @@ Future<bool?> _openLoginDialog() async {
                       resp =
                           gFFI.userModel.getLoginResponseFromAuthBody(authBody);
                     } catch (e) {
-                      debugPrint(
-                          'Failed to parse oidc login body: "$authBody"');
+                      debugPrint('Invalid OIDC response (${e.runtimeType})');
+                      if (active) {
+                        curOP.value = '';
+                        setState(() => passwordMsg = _loginError(e));
+                      }
+                      return;
                     }
                     close(true);
 
@@ -1012,7 +1027,11 @@ Future<bool?> _openLoginDialog() async {
       onCancel: onDialogCancel,
       onSubmit: hideAccountPasswordLogin ? null : onLogin,
     );
-  }).whenComplete(oidcAuth.close);
+  }).whenComplete(() {
+    active = false;
+    focusTimer?.cancel();
+    return oidcAuth.close();
+  });
 
   if (res == true && (!isDesktop || desktopType == DesktopType.main)) {
     try {
@@ -1026,49 +1045,62 @@ Future<bool?> _openLoginDialog() async {
   return res;
 }
 
+String _loginError(Object error) {
+  if (error is RequestException && error.cause.trim().isNotEmpty) {
+    return translate(error.cause.trim());
+  }
+  if (error is TimeoutException) return translate('Timeout');
+  if (error is FormatException || error is RequestException) {
+    return translate('Invalid login response');
+  }
+  return translate('network_error_tip');
+}
+
 Future<bool?> verificationCodeDialog(
     UserPayload? user, String? secret, bool isEmailVerification) async {
-  var autoLogin = true;
+  var active = true;
   var isInProgress = false;
   String? errorText;
 
   final code = TextEditingController();
 
   final res = await gFFI.dialogManager.show<bool>((setState, close, context) {
+    void cancel() {
+      active = false;
+      close();
+    }
+
     void onVerify() async {
-      setState(() => isInProgress = true);
-
+      if (!active || isInProgress) return;
+      setState(() {
+        isInProgress = true;
+        errorText = null;
+      });
       try {
-        final resp = await gFFI.userModel.login(LoginRequest(
-            verificationCode: code.text,
-            tfaCode: isEmailVerification ? null : code.text,
-            secret: secret,
-            username: user?.name,
-            id: await bind.mainGetMyId(),
-            uuid: await bind.mainGetUuid(),
-            autoLogin: autoLogin,
-            type: HttpType.kAuthReqTypeEmailCode));
-
-        switch (resp.type) {
-          case HttpType.kAuthResTypeToken:
-            if (resp.access_token != null) {
-              await bind.mainSetLocalOption(
-                  key: 'access_token', value: resp.access_token!);
-              close(true);
-              return;
-            }
-            break;
-          default:
-            errorText = "Failed, bad response from server";
-            break;
+        final resp = await gFFI.userModel.login(
+            LoginRequest(
+                verificationCode: code.text,
+                tfaCode: isEmailVerification ? null : code.text,
+                secret: secret,
+                username: user?.name,
+                id: await bind.mainGetMyId(),
+                uuid: await bind.mainGetUuid(),
+                autoLogin: true,
+                type: HttpType.kAuthReqTypeEmailCode),
+            isCurrent: () => active);
+        if (!active || resp == null) return;
+        if (resp.type == HttpType.kAuthResTypeToken &&
+            (resp.access_token?.isNotEmpty ?? false)) {
+          await bind.mainSetLocalOption(
+              key: 'access_token', value: resp.access_token!);
+          if (active) close(true);
+          return;
         }
-      } on RequestException catch (err) {
-        errorText = translate(err.cause);
+        errorText = translate('Invalid login response');
       } catch (err) {
-        errorText = "Unknown Error: $err";
+        errorText = _loginError(err);
       }
-
-      setState(() => isInProgress = false);
+      if (active) setState(() => isInProgress = false);
     }
 
     final codeField = isEmailVerification
@@ -1085,7 +1117,7 @@ Future<bool?> verificationCodeDialog(
             onChanged: () => errorText = null,
           );
 
-    getOnSubmit() => codeField.isReady ? onVerify : null;
+    getOnSubmit() => !isInProgress && codeField.isReady ? onVerify : null;
 
     return CustomAlertDialog(
         title: Text(translate("Verification code")),
@@ -1121,12 +1153,14 @@ Future<bool?> verificationCodeDialog(
             if (isInProgress) const LinearProgressIndicator(),
           ],
         ),
-        onCancel: close,
+        onCancel: cancel,
         onSubmit: getOnSubmit(),
         actions: [
-          dialogButton("Cancel", onPressed: close, isOutline: true),
+          dialogButton("Cancel", onPressed: cancel, isOutline: true),
           dialogButton("Verify", onPressed: getOnSubmit()),
         ]);
+  }).whenComplete(() {
+    active = false;
   });
   // For verification code, desktop update other models in login dialog, mobile need to close login dialog first,
   // otherwise the soft keyboard will jump out on each key press, so mobile update in verification code dialog.
