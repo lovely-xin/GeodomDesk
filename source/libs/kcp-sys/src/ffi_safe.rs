@@ -1,5 +1,8 @@
 use crate::{error::Error, ffi::*};
-use std::{ptr::NonNull, time::Instant};
+use std::ptr::NonNull;
+// Use the updater's clock for ikcp_update, ikcp_flush and the next deadline.
+// A paused runtime must advance ACK and resend timers with its scheduled tasks.
+use tokio::time::Instant;
 
 use bytes::BytesMut;
 
@@ -273,6 +276,21 @@ impl Drop for Kcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn kcp_flush_tracks_the_updater_clock() {
+        let mut config = KcpConfig::new_turbo(1);
+        config.interval = Some(10);
+        let mut kcp = Kcp::new(config).unwrap();
+        kcp.update();
+        assert_eq!(kcp.next_update_delay_ms(), 10);
+        tokio::time::advance(std::time::Duration::from_millis(9)).await;
+        assert_eq!(kcp.next_update_delay_ms(), 1);
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert_eq!(kcp.next_update_delay_ms(), 0);
+        kcp.update();
+        assert_eq!(kcp.next_update_delay_ms(), 10);
+    }
 
     #[test]
     fn reset_congestion_control_uses_builtin_algorithm() {

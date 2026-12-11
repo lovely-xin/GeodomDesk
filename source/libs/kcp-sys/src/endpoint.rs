@@ -441,7 +441,7 @@ struct KcpConnectionState {
     conn_data: Bytes,
     // Refreshed by every valid inbound packet, not just pongs: this is when the peer was
     // last heard from, which is what both the reaper and `peer_silent_for` want.
-    last_rx: std::time::Instant,
+    last_rx: tokio::time::Instant,
     // Timer-driven SYN-ACK retransmits consumed so far (see the liveness
     // task). Atomic so the liveness scan can consume budget under DashMap's
     // shard read lock; that task is the only writer. The budget is never
@@ -466,7 +466,7 @@ impl KcpConnectionState {
             fsm,
             notify: Arc::new(Notify::new()),
             conn_data: Bytes::new(),
-            last_rx: std::time::Instant::now(),
+            last_rx: tokio::time::Instant::now(),
             syn_ack_retries: AtomicU32::new(0),
         }
     }
@@ -527,7 +527,7 @@ impl KcpConnectionState {
     }
 
     fn note_rx(&mut self) {
-        self.last_rx = std::time::Instant::now();
+        self.last_rx = tokio::time::Instant::now();
     }
 
     fn silent_for(&self) -> std::time::Duration {
@@ -1718,12 +1718,16 @@ mod tests {
 
         let server_input_sender = server_endpoint.input_sender();
         let mut client_output_receiver = client_endpoint.output_receiver().unwrap();
+        let (fin_tx, mut fin_rx) = tokio::sync::mpsc::channel(2);
         t.spawn(async move {
             let mut fin_dropped = false;
             while let Some(packet) = client_output_receiver.recv().await {
-                if packet.header().is_fin() && !fin_dropped {
-                    fin_dropped = true;
-                    continue;
+                if packet.header().is_fin() {
+                    let _ = fin_tx.try_send(());
+                    if !fin_dropped {
+                        fin_dropped = true;
+                        continue;
+                    }
                 }
                 let _ = server_input_sender.send(packet).await;
             }
@@ -1744,11 +1748,16 @@ mod tests {
         assert_eq!("hello", String::from_utf8_lossy(&data));
 
         drop(client_sender);
-        // The reader must see end-of-stream via the retransmitted FIN (ping-slot
-        // cadence, at most PING_SLOTS + 1 virtual seconds away), not hang forever.
-        let eof = tokio::time::timeout(std::time::Duration::from_secs(30), server_receiver.recv())
+        // Distinguish a stuck data ACK (no initial FIN) from a missing retry.
+        tokio::time::timeout(std::time::Duration::from_secs(1), fin_rx.recv())
             .await
-            .expect("lost FIN was never retransmitted; reader hung");
+            .expect("initial FIN blocked while waiting for the data ACK")
+            .expect("client output ended before FIN");
+        // A FIN replaces the next heartbeat for this slot (two ticks plus slack).
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(3), server_receiver.recv())
+            .await
+            .expect("reader hung after dropping the first FIN");
+        assert!(fin_rx.try_recv().is_ok(), "no retransmitted FIN on the wire");
         assert!(eof.is_none(), "expected end-of-stream after close");
 
         drop(client_endpoint);
