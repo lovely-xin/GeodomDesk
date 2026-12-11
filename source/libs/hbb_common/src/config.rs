@@ -224,6 +224,8 @@ pub enum NetworkType {
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
 pub struct Config {
+    #[serde(skip)]
+    cli_snapshot: bool,
     #[serde(
         default,
         skip_serializing_if = "String::is_empty",
@@ -262,6 +264,8 @@ pub struct Socks5Server {
 // more variable configs
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
 pub struct Config2 {
+    #[serde(skip)]
+    cli_snapshot: bool,
     #[serde(default, deserialize_with = "deserialize_string")]
     rendezvous_server: String,
     #[serde(default, deserialize_with = "deserialize_i32")]
@@ -546,6 +550,9 @@ impl Config2 {
     }
 
     fn store(&self) {
+        if self.cli_snapshot {
+            return;
+        }
         let mut config = self.clone();
         let stored = match try_load_path_for_store::<Self>(Self::file()) {
             Ok(mut stored) => {
@@ -926,6 +933,9 @@ impl Config {
     }
 
     fn store(&self) {
+        if self.cli_snapshot {
+            return;
+        }
         let mut config = self.clone();
         Self::prepare_config_for_store(&mut config);
         if !config.password.is_empty()
@@ -1793,6 +1803,10 @@ impl Config {
     /// Use the running client's settings for this CLI invocation. An IPC read
     /// must not write a filtered snapshot back to the host's configuration.
     pub fn use_cli_snapshot(mut host: Self, mut options: Config2, local_keys: &[&str]) {
+        // Even later updates (e.g. NAT detection or key confirmation) must
+        // stay in memory. Peer preferences and account storage are separate.
+        host.cli_snapshot = true;
+        options.cli_snapshot = true;
         {
             let mut current = CONFIG.write().unwrap();
             current.copy_host_identity_to(&mut host);

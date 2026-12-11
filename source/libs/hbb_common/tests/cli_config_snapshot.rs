@@ -33,6 +33,13 @@ fn a_read_only_cli_snapshot_keeps_the_local_display_recovery_record_and_files() 
         .insert("custom-rendezvous-server".into(), "relay.example".into());
     Config::use_cli_snapshot(host, settings, &["reg_recovery"]);
 
+    // Connection setup can change both host profiles after IPC has returned.
+    assert!(!Config::get_key_confirmed());
+    assert_eq!(Config::get_nat_type(), 0);
+    Config::set_key_confirmed(true);
+    Config::set_nat_type(2);
+    assert!(Config::get_key_confirmed());
+    assert_eq!(Config::get_nat_type(), 2);
     assert_eq!(Config::get().id, "987654321");
     assert_eq!(Config::get_default_id(), default_id);
     assert_eq!(
