@@ -47,7 +47,7 @@ class GroupModel {
     final token = bind.mainGetLocalOption(key: 'access_token');
     if (token.isEmpty || token == _pullToken) return;
     if (gFFI.userModel.networkError.isNotEmpty) return;
-    if (!force && initialized) return;
+    if (!force && initialized && groupLoadError.value.isEmpty) return;
     _pullToken = token;
     _statusCode = 200;
     groupLoading.value = !quiet;
@@ -78,7 +78,7 @@ class GroupModel {
   Future<bool> _pull(String token) async {
     List<DeviceGroupPayload> tmpDeviceGroups = List.empty(growable: true);
     // Older servers may omit device groups. The user and peer lists still work.
-    await _getDeviceGroups(tmpDeviceGroups, token);
+    if (!await _getDeviceGroups(tmpDeviceGroups, token)) return false;
     if (!_current(token) || _statusCode == 401) return false;
     tmpDeviceGroups.sort((a, b) => a.name.compareTo(b.name));
     List<UserPayload> tmpUsers = List.empty(growable: true);
@@ -99,25 +99,36 @@ class GroupModel {
       selectedAccessibleItemName.value = '';
     }
     // recover online
-    final oldOnlineIDs = peers.where((e) => e.online).map((e) => e.id).toList();
+    final oldOnlineIDs = peers.where((e) => e.online).map((e) => e.id).toSet();
     peers.value = tmpPeers;
-    peers
-        .where((e) => oldOnlineIDs.contains(e.id))
-        .map((e) => e.online = true)
-        .toList();
+    for (final peer in peers) {
+      if (oldOnlineIDs.contains(peer.id)) peer.online = true;
+    }
     groupLoadError.value = '';
     _callbackPeerUpdate();
     return true;
   }
 
+  int _pageTotal(Map<String, dynamic> json, int page, int size, int previous) {
+    final total = json['total'];
+    final data = json['data'];
+    if (total == 0 && data == null && page == 1) return 0;
+    if (total is! int || total < 0 || (page > 1 && total != previous) ||
+        data is! List || data.length != (total - (page - 1) * size).clamp(0, size)) {
+      throw const FormatException('Incomplete device list');
+    }
+    return total;
+  }
+
   Future<bool> _getDeviceGroups(
       List<DeviceGroupPayload> tmpDeviceGroups, String token) async {
     final api = "${await bind.mainGetApiServer()}/api/device-group/accessible";
+    int current = 0;
     try {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
       var total = 0;
-      int current = 0;
+      final byKey = <String, DeviceGroupPayload>{};
       do {
         current += 1;
         var uri = Uri(
@@ -141,31 +152,22 @@ class GroupModel {
         if (resp.statusCode != 200) {
           throw 'HTTP ${resp.statusCode}';
         }
-        if (json.containsKey('total')) {
-          if (total == 0) total = json['total'];
-          if (json.containsKey('data')) {
-            final data = json['data'];
-            if (data is List) {
-              for (final user in data) {
-                final u = DeviceGroupPayload.fromJson(user);
-                int index = tmpDeviceGroups.indexWhere((e) => e.name == u.name);
-                if (index < 0) {
-                  tmpDeviceGroups.add(u);
-                } else {
-                  tmpDeviceGroups[index] = u;
-                }
-              }
-            }
-          }
+        if (current == 1 && json.isEmpty) return true;
+        total = _pageTotal(json, current, pageSize, total);
+        if (total == 0) return true;
+        for (final item in json['data'] as List) {
+          final value = DeviceGroupPayload.fromJson(item);
+          byKey[value.name] = value;
         }
       } while (current * pageSize < total);
+      tmpDeviceGroups.addAll(byKey.values);
       return true;
     } catch (err) {
       if (!_current(token)) return false;
       debugPrint('get accessible device groups: $err');
-      // old hbbs doesn't support this api
-      // groupLoadError.value =
-      //     '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
+      if (current == 1 && const [404, 405, 501].contains(_statusCode)) return true;
+      groupLoadError.value =
+          '${translate('pull_group_failed_tip')}: ${translate(err.toString())}';
     }
     return false;
   }
@@ -176,6 +178,7 @@ class GroupModel {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
       var total = 0;
+      final byKey = <String, UserPayload>{};
       int current = 0;
       do {
         current += 1;
@@ -209,24 +212,14 @@ class GroupModel {
         if (resp.statusCode != 200) {
           throw 'HTTP ${resp.statusCode}';
         }
-        if (json.containsKey('total')) {
-          if (total == 0) total = json['total'];
-          if (json.containsKey('data')) {
-            final data = json['data'];
-            if (data is List) {
-              for (final user in data) {
-                final u = UserPayload.fromJson(user);
-                int index = tmpUsers.indexWhere((e) => e.name == u.name);
-                if (index < 0) {
-                  tmpUsers.add(u);
-                } else {
-                  tmpUsers[index] = u;
-                }
-              }
-            }
-          }
+        total = _pageTotal(json, current, pageSize, total);
+        if (total == 0) return true;
+        for (final item in json['data'] as List) {
+          final value = UserPayload.fromJson(item);
+          byKey[value.name] = value;
         }
       } while (current * pageSize < total);
+      tmpUsers.addAll(byKey.values);
       return true;
     } catch (err) {
       if (!_current(token)) return false;
@@ -243,6 +236,7 @@ class GroupModel {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
       var total = 0;
+      final byKey = <String, Peer>{};
       int current = 0;
       do {
         current += 1;
@@ -271,25 +265,18 @@ class GroupModel {
         if (resp.statusCode != 200) {
           throw 'HTTP ${resp.statusCode}';
         }
-        if (json.containsKey('total')) {
-          if (total == 0) total = json['total'];
-          if (json.containsKey('data')) {
-            final data = json['data'];
-            if (data is List) {
-              for (final p in data) {
-                final peerPayload = PeerPayload.fromJson(p);
-                final peer = PeerPayload.toPeer(peerPayload);
-                int index = tmpPeers.indexWhere((e) => e.id == peer.id);
-                if (index < 0) {
-                  tmpPeers.add(peer);
-                } else {
-                  tmpPeers[index] = peer;
-                }
-              }
-            }
-          }
+        total = _pageTotal(json, current, pageSize, total);
+        if (total == 0) return true;
+        for (final item in json['data'] as List) {
+          final value = PeerPayload.toPeer(PeerPayload.fromJson(item));
+          if (value.id.isEmpty) throw const FormatException('Missing device ID');
+          byKey[value.id] = value;
         }
       } while (current * pageSize < total);
+      if (byKey.length != total) {
+        throw const FormatException('Inconsistent device list');
+      }
+      tmpPeers.addAll(byKey.values);
       return true;
     } catch (err) {
       if (!_current(token)) return false;

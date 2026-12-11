@@ -191,7 +191,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
       final response = await http.post(uri, headers: getHttpHeaders());
       if (token != _token) return;
       if (response.statusCode >= 200 && response.statusCode < 300) {
-        final decoded = jsonDecode(response.body);
+        final decoded = jsonDecode(decode_http_response(response));
         if (decoded is Map<String, dynamic>) {
           final available = decoded['geodom_recent_store'] == 1 ||
               decoded['geodom_recent_sync'] == 2;
@@ -209,6 +209,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
   void schedule({bool force = false}) {
     _ensureObserver();
     if (isDesktop && desktopType != DesktopType.main) return;
+    if (force) _next = DateTime.fromMillisecondsSinceEpoch(0);
     if (_paused || _running) return;
     if (!enabled) {
       if (_canQueue &&
@@ -227,6 +228,8 @@ class GeodomRecentSync with WidgetsBindingObserver {
     unawaited(_sync().whenComplete(() {
       _running = false;
       syncing.value = false;
+      // Coalesce changes made while the snapshot or confirmation was in flight.
+      if (_next.millisecondsSinceEpoch == 0 && enabled) schedule();
     }));
   }
 
@@ -246,10 +249,11 @@ class GeodomRecentSync with WidgetsBindingObserver {
     }
   }
 
-  Future<({List<Peer> peers, int historyFloor})?> _fetchRecentPeers(http.HttpService service, Uri base,
+  Future<({Map<String, Peer> peers, int historyFloor})?> _fetchRecentPeers(http.HttpService service, Uri base,
       Map<String, String> headers, bool Function() current) async {
     final prefix = base.path.replaceFirst(RegExp(r'/$'), '');
-    final fetched = <Peer>[];
+    final fetched = <String, Peer>{};
+    int? expectedTotal;
     const pageSize = 100;
     var maxPages = 100;
     var historyFloor = 0;
@@ -265,7 +269,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
       if (response.statusCode < 200 || response.statusCode >= 300) {
         return null;
       }
-      final decoded = jsonDecode(response.body);
+      final decoded = jsonDecode(decode_http_response(response));
       if (decoded is! Map<String, dynamic> || decoded['data'] is! List) {
         return null;
       }
@@ -274,17 +278,22 @@ class GeodomRecentSync with WidgetsBindingObserver {
       final total = decoded['total'];
       final floor = decoded['history_floor'];
       if (floor is int && floor > historyFloor) historyFloor = floor;
-      if (page == 1 && total is int && total > 0) {
+      // Absence acknowledges a deletion. Never infer it from a partial snapshot.
+      if (total != null) {
+        if (total is! int || total < 0 || total > 400 * pageSize) return null;
+        if (expectedTotal != null && total != expectedTotal) return null;
+        expectedTotal = total;
         maxPages = (total + pageSize - 1) ~/ pageSize;
-        if (maxPages > 400) return null;
       }
       for (final item in rows) {
-        if (item is Map<String, dynamic>) {
-          fetched.add(Peer.fromJson(item));
-        }
+        if (item is! Map<String, dynamic>) return null;
+        final peer = Peer.fromJson(item);
+        if (peer.id.isEmpty || fetched.containsKey(peer.id)) return null;
+        fetched[peer.id] = peer;
       }
       if (rows.length < pageSize ||
-          (total is int && total >= 0 && page * pageSize >= total)) {
+          (expectedTotal != null && fetched.length >= expectedTotal)) {
+        if (expectedTotal != null && fetched.length != expectedTotal) return null;
         return (peers: fetched, historyFloor: historyFloor);
       }
     }
@@ -305,7 +314,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
       final initialList = await _fetchRecentPeers(service, base, headers, current);
       if (initialList == null || !current()) return;
 
-      final saved = {for (final peer in initialList.peers) peer.id: peer};
+      final saved = initialList.peers;
       final pending = _pending(_recentSyncRemovals);
       final forgotten = _pending(_recentSyncForgotten);
       final acknowledged = <String, int>{};
@@ -465,7 +474,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
           ? await _fetchRecentPeers(service, base, headers, current)
           : initialList;
       if (latestList == null || !current()) return;
-      final latest = {for (final peer in latestList.peers) peer.id: peer};
+      final latest = latestList.peers;
       acknowledged.removeWhere((id, _) {
         if (!verifyRemoved.contains(id)) return false;
         final peer = latest[id];
@@ -489,7 +498,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
       if (!current()) return;
       final cacheJson = jsonEncode({
         'access_token': token,
-        'peers': latestList.peers
+        'peers': latest.values
             .map((e) => {
                   ...e.toCustomJson(includingHash: true),
                   'geodom_recent_hash_present': e.geodomRecentHashPresent,
@@ -511,7 +520,9 @@ class GeodomRecentSync with WidgetsBindingObserver {
       if (current()) {
         if (synced) {
           _consecutiveFailures = 0;
-          _next = DateTime.now().add(const Duration(seconds: 30));
+          if (_next.millisecondsSinceEpoch != 0) {
+            _next = DateTime.now().add(const Duration(seconds: 30));
+          }
         } else {
           _consecutiveFailures = (_consecutiveFailures + 1).clamp(1, 4);
           const delays = [30, 60, 120, 300];

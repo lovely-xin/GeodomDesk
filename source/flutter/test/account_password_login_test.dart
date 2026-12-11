@@ -16,6 +16,7 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<String?>? loginOptionsResponse;
   String token = '';
   final writes = <String>[];
+  final options = <String, String>{};
   final requests = <Completer<String>>[];
   final requestPaths = <String>[];
   Completer<String>? cachedGroup;
@@ -35,7 +36,7 @@ class _Binding extends Fake implements RustdeskImpl {
           ? 'Y'
           : key == 'access_token'
               ? token
-              : '';
+              : options[key] ?? '';
 
   @override
   String getLocalFlutterOption({required String k, dynamic hint}) => '';
@@ -67,6 +68,21 @@ class _Binding extends Fake implements RustdeskImpl {
       {required String key, required String value, dynamic hint}) async {
     writes.add(key);
     if (key == 'access_token') token = value;
+    options[key] = value;
+  }
+
+  @override
+  Future<String> mainLoadRecentPeersForAb(
+      {required String filter, dynamic hint}) async => '[]';
+
+  @override
+  Future<void> mainLoadRecentPeers({dynamic hint}) async {}
+
+  @override
+  Future<void> mainSetCommon(
+      {required String key, required String value, dynamic hint}) async {
+    writes.add(key);
+    options[key] = value;
   }
 
   @override
@@ -127,6 +143,7 @@ void main() {
     binding.requests.clear();
     binding.requestPaths.clear();
     binding.writes.clear();
+    binding.options.clear();
     binding.cachedGroup = null;
   });
 
@@ -260,6 +277,85 @@ void main() {
     expect(group.initialized, isTrue);
     expect(group.groupLoadError.value, isEmpty);
     expect(binding.writes, ['group']);
+  });
+
+  testWidgets('a partial directory preserves the cache and allows a normal retry',
+      (tester) async {
+    binding.token = 'current';
+    gFFI.userModel.userName.value = 'account';
+    final group = gFFI.groupModel;
+    addTearDown(() async {
+      gFFI.userModel.userName.value = '';
+      await group.reset();
+    });
+    Future<void> load(String devices, {bool force = true}) async {
+      final future = group.pull(force: force);
+      await tester.pump();
+      for (final payload in [
+        response({'error': 'not supported'}, status: 404),
+        response({'total': 0, 'data': []}),
+        devices,
+      ]) {
+        binding.requests.last.complete(payload);
+        await tester.pump();
+      }
+      await future;
+    }
+
+    final valid = response({'total': 1, 'data': [{'id': '123456789'}]});
+    await load(valid);
+    expect(group.peers.single.id, '123456789');
+    await load(response({'total': 2, 'data': [{'id': '987654321'}]}));
+    expect(group.peers.single.id, '123456789');
+    expect(group.groupLoadError.value, isNotEmpty);
+    expect(binding.writes, ['group']);
+    await load(valid, force: false);
+    expect(binding.writes, ['group', 'group']);
+    expect(group.groupLoadError.value, isEmpty);
+  });
+
+  testWidgets('recent sync keeps deletions on short or repeated pages and coalesces refresh',
+      (tester) async {
+    binding.token = 'current';
+    gFFI.userModel.userName.value = 'account';
+    final recent = gFFI.abModel.recentDevices;
+    final previousType = desktopType;
+    desktopType = DesktopType.main;
+    addTearDown(() {
+      desktopType = previousType;
+      gFFI.userModel.userName.value = '';
+      recent.resetSupport();
+    });
+    await recent.setSupport(true, binding.token);
+    binding.writes.clear();
+    const removals = 'geodom-recent-sync-removals';
+    const cache = 'geodom-recent-cache';
+    binding.options[removals] = jsonEncode({'123456789': 1});
+    final row = {'id': '987654321', 'alias': '测试设备'};
+    for (final rows in [[row], [row, row]]) {
+      recent.schedule(force: true);
+      await tester.pump();
+      expect(binding.requestPaths.last, '/api/recent/peers');
+      binding.requests.last.complete(response({'total': 2, 'data': rows}));
+      await tester.pump();
+      expect(recent.syncing.value, isFalse);
+      expect(binding.writes, isEmpty);
+    }
+    recent.schedule(force: true);
+    await tester.pump();
+    recent.schedule(force: true);
+    recent.schedule(force: true);
+    expect(binding.requests.length, 3);
+    final complete = response({'total': 1, 'data': [row]});
+    binding.requests.last.complete(complete);
+    await tester.pump();
+    expect(binding.requests.length, 4);
+    binding.requests.last.complete(complete);
+    await tester.pump();
+    expect(binding.options[removals], '{}');
+    expect(binding.writes, [removals, cache]);
+    expect(jsonDecode(binding.options[cache]!)['peers'][0]['alias'], '测试设备');
+    expect(recent.syncing.value, isFalse);
   });
 
   testWidgets('a delayed device cache cannot replace a new account', (tester) async {
