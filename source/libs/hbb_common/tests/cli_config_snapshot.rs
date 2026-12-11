@@ -17,6 +17,9 @@ fn a_read_only_cli_snapshot_keeps_the_local_display_recovery_record_and_files() 
     Config::set_id("123456789");
     Config::set_option("reg_recovery".into(), "local display state".into());
     let default_id = Config::get_default_id();
+    let fixed_server = Config::get_option("custom-rendezvous-server");
+    assert!(!fixed_server.is_empty());
+    assert_ne!(fixed_server, "relay.example");
     use std::io::Write;
     fs::OpenOptions::new()
         .append(true)
@@ -31,6 +34,9 @@ fn a_read_only_cli_snapshot_keeps_the_local_display_recovery_record_and_files() 
     settings
         .options
         .insert("custom-rendezvous-server".into(), "relay.example".into());
+    settings
+        .options
+        .insert("allow-remote-config-modification".into(), "N".into());
     Config::use_cli_snapshot(host, settings, &["reg_recovery"]);
 
     // Connection setup can change both host profiles after IPC has returned.
@@ -42,10 +48,13 @@ fn a_read_only_cli_snapshot_keeps_the_local_display_recovery_record_and_files() 
     assert_eq!(Config::get_nat_type(), 2);
     assert_eq!(Config::get().id, "987654321");
     assert_eq!(Config::get_default_id(), default_id);
+    // The service snapshot is visible, but product policy always wins over it.
     assert_eq!(
-        Config::get_option("custom-rendezvous-server"),
+        Config2::get().options["custom-rendezvous-server"],
         "relay.example"
     );
+    assert_eq!(Config::get_option("custom-rendezvous-server"), fixed_server);
+    assert_eq!(Config::get_option("allow-remote-config-modification"), "N");
     assert_eq!(Config::get_option("reg_recovery"), "local display state");
     assert_eq!(paths.each_ref().map(|p| fs::read(p).unwrap()), before);
 }
