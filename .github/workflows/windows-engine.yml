@@ -1,0 +1,64 @@
+name: Windows Flutter engine
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches-ignore: [main]
+    paths:
+      - '.github/workflows/windows-engine.yml'
+      - 'distribution/windows/engine/**'
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: windows-2022
+    timeout-minutes: 170
+    env:
+      FLUTTER_ENGINE_REV: a18df97ca57a249df5d8d68cd0820600223ce262
+      DEPOT_TOOLS_REV: 6f354aad03b5f78cb9377016f86bf928abbaa80c
+      DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
+      DEPOT_TOOLS_UPDATE: '0'
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned Windows engine
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'gd'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          Set-Location $root
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name,Free
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          function Get-PinnedSource($dir, $url, $rev) {
+            git init -q $dir
+            git -C $dir remote add origin $url
+            git -C $dir fetch -q --depth=1 origin $rev
+            if ($LASTEXITCODE) { throw "Cannot fetch $dir" }
+            git -C $dir checkout -q --detach FETCH_HEAD
+            if ((git -C $dir rev-parse HEAD) -ne $rev) { throw "Incorrect checkout $dir" }
+          }
+          Get-PinnedSource depot_tools 'https://chromium.googlesource.com/chromium/tools/depot_tools.git' $env:DEPOT_TOOLS_REV
+          Get-PinnedSource src/flutter 'https://github.com/flutter/engine.git' $env:FLUTTER_ENGINE_REV
+          $env:PATH = "$root\depot_tools;$env:PATH"
+          "$root\depot_tools" >> $env:GITHUB_PATH
+          'solutions = [{"name":"src/flutter", "url":"https://github.com/flutter/engine.git", "deps_file":"DEPS", "managed":False, "custom_vars":{"download_android_deps":False, "download_esbuild":False}}]' | Set-Content .gclient -Encoding ascii
+          gclient.bat --version
+          if ($LASTEXITCODE) { throw 'Could not bootstrap depot_tools' }
+      - name: Resolve locked engine dependencies
+        working-directory: ${{ runner.temp }}/gd
+        run: |
+          gclient.bat sync --no-history --nohooks --jobs=6
+          if ($LASTEXITCODE) { throw 'Engine dependency checkout failed' }
+          gclient.bat runhooks
+          if ($LASTEXITCODE) { throw 'Engine preparation failed' }
+          if ((git -C src/flutter rev-parse HEAD) -ne $env:FLUTTER_ENGINE_REV) { throw 'Engine revision changed during sync' }
+      - name: Check the Windows release target
+        working-directory: ${{ runner.temp }}/gd/src
+        run: |
+          python flutter/tools/gn --runtime-mode=release --no-goma --no-rbe --no-lto --no-enable-unittests
+          if ($LASTEXITCODE) { throw 'GN generation failed' }
+          flutter/third_party/ninja/ninja.exe -C out/host_release -n flutter_windows.dll
+          if ($LASTEXITCODE) { throw 'Flutter release target missing' }
