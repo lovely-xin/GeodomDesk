@@ -54,7 +54,7 @@ function Wait-For([scriptblock]$Check, [string]$Failure) {
     throw "$Failure Main $([MainWindowRedraw]::Describe($mainWindow)), Flutter $([MainWindowRedraw]::Describe($surface)), process exited=$($process.HasExited)."
 }
 
-function Test-HomePixels([IntPtr]$Window) {
+function Test-WindowPixels([IntPtr]$Window) {
     $size = [MainWindowRedraw]::Extent($Window)
     if ($size[0] -lt 80 -or $size[1] -lt 80) { return $false }
     $bitmap = [Drawing.Bitmap]::new($size[0], $size[1])
@@ -84,34 +84,48 @@ $start.CreateNoWindow = $true
 # Exercise CPU presentation on the hosted VM, which has no physical laptop lid.
 $start.EnvironmentVariables['ANGLE_DEFAULT_PLATFORM'] = 'swiftshader'
 $oldDpi = [MainWindowRedraw]::SetThreadDpiAwarenessContext([IntPtr](-4))
-$process = [Diagnostics.Process]::Start($start)
 try {
-    Wait-For {
-        $script:mainWindow = [MainWindowRedraw]::FindWindow('GEODOMDESK_RUNNER_WIN32_WINDOW', 'GeodomDesk')
-        if ($mainWindow -eq [IntPtr]::Zero) { return $false }
-        [uint32]$ownerId = 0
-        $null = [MainWindowRedraw]::GetWindowThreadProcessId($mainWindow, [ref]$ownerId)
-        if ($ownerId -ne $process.Id) { return $false }
-        $script:surface = [MainWindowRedraw]::Surface($mainWindow)
-        $surface -ne [IntPtr]::Zero -and [MainWindowRedraw]::Fits($mainWindow, $surface)
-    } 'The installed main window did not show a full-size Flutter view on startup.'
-    Wait-For { Test-HomePixels $mainWindow } 'The installed home did not paint its content.'
-    # Let the startup watchdog expire so it cannot satisfy the reopen check.
-    Start-Sleep -Seconds 8
-    $null = [MainWindowRedraw]::ShowWindow($mainWindow, 0)
-    [MainWindowRedraw]::HideSurface($surface)
-    $null = [MainWindowRedraw]::ShowWindow($mainWindow, 4)
-    Wait-For { [MainWindowRedraw]::Fits($mainWindow, $surface) } 'Showing the main window left a blank surface.'
-
-    [MainWindowRedraw]::HideSurface($surface)
-    $launcher = [Diagnostics.Process]::Start($start)
-    try {
-        Wait-For { [MainWindowRedraw]::Fits($mainWindow, $surface) } 'Reopening the visible main window left a blank surface.'
-    } finally { $launcher.Dispose() }
-    Wait-For { Test-HomePixels $mainWindow } 'The surface was resized but the home stayed blank.'
-    Write-Output 'The Flutter view recovered after show and shortcut reopen.'
+    foreach ($role in 'Home', 'Installer') {
+        $title = 'GeodomDesk'
+        $start.Arguments = ''
+        if ($role -eq 'Installer') {
+            $title = 'GeodomDesk - Install'
+            $start.Arguments = '--install'
+        }
+        $mainWindow = [IntPtr]::Zero
+        $surface = [IntPtr]::Zero
+        $process = [Diagnostics.Process]::Start($start)
+        try {
+            Wait-For {
+                $script:mainWindow = [MainWindowRedraw]::FindWindow('GEODOMDESK_RUNNER_WIN32_WINDOW', $title)
+                if ($mainWindow -eq [IntPtr]::Zero) { return $false }
+                [uint32]$ownerId = 0
+                $null = [MainWindowRedraw]::GetWindowThreadProcessId($mainWindow, [ref]$ownerId)
+                if ($ownerId -ne $process.Id) { return $false }
+                $script:surface = [MainWindowRedraw]::Surface($mainWindow)
+                $surface -ne [IntPtr]::Zero -and [MainWindowRedraw]::Fits($mainWindow, $surface)
+            } "$role did not show its Flutter view on startup."
+            Wait-For { Test-WindowPixels $mainWindow } "$role did not paint its content."
+            # Let the startup watchdog expire so it cannot satisfy the reopen check.
+            Start-Sleep -Seconds 8
+            $null = [MainWindowRedraw]::ShowWindow($mainWindow, 0)
+            [MainWindowRedraw]::HideSurface($surface)
+            $null = [MainWindowRedraw]::ShowWindow($mainWindow, 4)
+            Wait-For { [MainWindowRedraw]::Fits($mainWindow, $surface) } "$role stayed blank after showing its window."
+            if ($role -eq 'Home') {
+                [MainWindowRedraw]::HideSurface($surface)
+                $launcher = [Diagnostics.Process]::Start($start)
+                try {
+                    Wait-For { [MainWindowRedraw]::Fits($mainWindow, $surface) } 'Reopening the visible home left a blank surface.'
+                } finally { $launcher.Dispose() }
+            }
+            Wait-For { Test-WindowPixels $mainWindow } "$role recovered its size but did not repaint."
+            Write-Output "$role recovered its Flutter view and content."
+        } finally {
+            if (!$process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }
+            $process.Dispose()
+        }
+    }
 } finally {
-    if (!$process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }
-    $process.Dispose()
     $null = [MainWindowRedraw]::SetThreadDpiAwarenessContext($oldDpi)
 }

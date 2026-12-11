@@ -13,7 +13,7 @@
 class FlutterWindow : public Win32Window {
  public:
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
-  FlutterWindow(const flutter::DartProject& project, bool is_main_window);
+  explicit FlutterWindow(const flutter::DartProject& project);
   static constexpr UINT kRefreshOnReopen = WM_APP + 0x215;
   virtual ~FlutterWindow();
 
@@ -27,7 +27,6 @@ class FlutterWindow : public Win32Window {
  private:
   void ScheduleRedraw(HWND hwnd);
 
-  const bool is_main_window_;
   bool was_minimized_ = false;
   HPOWERNOTIFY lid_notification_ = nullptr;
 

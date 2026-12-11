@@ -24,13 +24,13 @@ namespace {
 
 // Flutter 3.24 selects its CPU renderer if ANGLE cannot initialize a GL
 // device. A lid-equipped PC can lose Intel presentation while the LCD still
-// reports an active mode. Choose the software path for the home engine at
-// startup so reopening the lid never requires destroying an active session.
-class ScopedHomeRenderer {
+// reports an active mode. The runner creates the home, installer and connection
+// manager. Session windows create their own engines in desktop_multi_window.
+class ScopedAppWindowRenderer {
  public:
-  explicit ScopedHomeRenderer(bool is_home) {
+  ScopedAppWindowRenderer() {
     SYSTEM_POWER_CAPABILITIES power{};
-    if (!is_home || !GetPwrCapabilities(&power) || !power.LidPresent) {
+    if (!GetPwrCapabilities(&power) || !power.LidPresent) {
       return;
     }
     // Preserve an explicit launcher preference, including an empty one.
@@ -41,12 +41,12 @@ class ScopedHomeRenderer {
     }
   }
 
-  ~ScopedHomeRenderer() {
+  ~ScopedAppWindowRenderer() {
     if (applied_) SetEnvironmentVariableW(kPlatform, nullptr);
   }
 
-  ScopedHomeRenderer(const ScopedHomeRenderer&) = delete;
-  ScopedHomeRenderer& operator=(const ScopedHomeRenderer&) = delete;
+  ScopedAppWindowRenderer(const ScopedAppWindowRenderer&) = delete;
+  ScopedAppWindowRenderer& operator=(const ScopedAppWindowRenderer&) = delete;
 
  private:
   static constexpr const wchar_t* kPlatform = L"ANGLE_DEFAULT_PLATFORM";
@@ -108,9 +108,8 @@ void ForceChildRefresh(HWND parent, HWND child) {
 
 }  // namespace
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project,
-                             bool is_main_window)
-    : is_main_window_(is_main_window), project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project)
+    : project_(project) {}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -132,7 +131,7 @@ bool FlutterWindow::OnCreate() {
   // creation / destruction in the startup path.
   {
     // Engine construction is synchronous and precedes remote-window plugins.
-    const ScopedHomeRenderer renderer(is_main_window_);
+    const ScopedAppWindowRenderer renderer;
     flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
         frame.right - frame.left, frame.bottom - frame.top, project_);
   }
@@ -200,11 +199,9 @@ bool FlutterWindow::OnCreate() {
       [frame_rendered = first_frame_rendered_]() {
         frame_rendered->store(true, std::memory_order_relaxed);
       });
-  if (is_main_window_) {
-    // Closing the lid need not change the display topology or suspend Windows.
-    lid_notification_ = RegisterPowerSettingNotification(
-        GetHandle(), &GUID_LIDSWITCH_STATE_CHANGE, DEVICE_NOTIFY_WINDOW_HANDLE);
-  }
+  // Closing the lid need not change the display topology or suspend Windows.
+  lid_notification_ = RegisterPowerSettingNotification(
+      GetHandle(), &GUID_LIDSWITCH_STATE_CHANGE, DEVICE_NOTIFY_WINDOW_HANDLE);
   ScheduleRedraw(GetHandle());
 
   return true;
@@ -231,7 +228,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               LPARAM const lparam) noexcept {
   // Observe changes before plugins can consume the window message. The timer
   // runs after show/restore has established the final client bounds.
-  if (flutter_controller_ && is_main_window_) {
+  if (flutter_controller_) {
     bool refresh = message == kRefreshOnReopen || message == WM_DISPLAYCHANGE ||
                    (message == WM_SHOWWINDOW && wparam);
     if (message == WM_SIZE) {
@@ -291,17 +288,6 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case WM_FONTCHANGE:
       if (flutter_controller_) {
         flutter_controller_->engine()->ReloadSystemFonts();
-      }
-      break;
-    case WM_SHOWWINDOW:
-      // A window created hidden (e.g. the connection manager) may be shown
-      // long after the creation-time force-redraw timer has given up, and
-      // FancyZones moves windows exactly when they are shown. Re-arm the
-      // protection if the first frame still hasn't been rendered by now (see
-      // kForceRedrawTimerId).
-      if (wparam && flutter_controller_ && !is_main_window_ &&
-          !first_frame_rendered_->load(std::memory_order_relaxed)) {
-        ScheduleRedraw(hwnd);
       }
       break;
   }
