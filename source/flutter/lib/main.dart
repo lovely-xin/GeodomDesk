@@ -142,36 +142,38 @@ void runMainApp(bool startService) async {
   }
   await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
   gFFI.userModel.refreshCurrentUser();
-  runApp(App());
+  final binding = WidgetsBinding.instance;
+  if (isWindows) binding.deferFirstFrame();
+  try {
+    runApp(App());
 
-  bool? alwaysOnTop;
-  if (isDesktop) {
-    alwaysOnTop =
-        bind.mainGetBuildinOption(key: "main-window-always-on-top") == 'Y';
-  }
-
-  // Set window option.
-  WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
-      isMainWindow: true, alwaysOnTop: alwaysOnTop);
-  windowManager.waitUntilReadyToShow(windowOptions, () async {
-    // Restore the location of the main window before window hide or show.
+    final alwaysOnTop = isDesktop
+        ? bind.mainGetBuildinOption(key: "main-window-always-on-top") == 'Y'
+        : null;
+    final options = getHiddenTitleBarWindowOptions(
+        isMainWindow: true, alwaysOnTop: alwaysOnTop);
+    await windowManager.waitUntilReadyToShow(options);
     await restoreWindowPosition(WindowType.Main);
-    // Check the startup argument, if we successfully handle the argument, we keep the main window hidden.
     final handledByUniLinks = await initUniLinks();
-    debugPrint("handled by uni links: $handledByUniLinks");
     if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
-      windowManager.hide();
+      await windowManager.hide();
     } else {
-      windowManager.show();
-      windowManager.focus();
-      // Move registration of active main window here to prevent from async visible check.
+      await windowManager.show();
+      await windowManager.focus();
       rustDeskWinManager.registerActiveWindow(kWindowMainId);
     }
-    windowManager.setOpacity(1);
-    windowManager.setTitle(getWindowName());
-    // Do not use `windowManager.setResizable()` here.
+    // On Windows even opacity 1 creates a layered window. The main UI is opaque.
+    if (!isWindows) await windowManager.setOpacity(1);
+    await windowManager.setTitle(getWindowName());
     setResizable(!bind.isIncomingOnly());
-  });
+  } finally {
+    // Submit the first Windows frame at the restored size, including when the
+    // lid is closed and Windows has not delivered another display update.
+    if (isWindows) {
+      binding.allowFirstFrame();
+      binding.scheduleForcedFrame();
+    }
+  }
 }
 
 void runMobileApp() async {
@@ -403,7 +405,8 @@ WindowOptions getHiddenTitleBarWindowOptions(
   return WindowOptions(
     size: size,
     center: center,
-    backgroundColor: (isMacOS && isMainWindow) ? null : Colors.transparent,
+    backgroundColor:
+        (isMainWindow && (isMacOS || isWindows)) ? null : Colors.transparent,
     skipTaskbar: false,
     titleBarStyle: defaultTitleBarStyle,
     alwaysOnTop: alwaysOnTop,

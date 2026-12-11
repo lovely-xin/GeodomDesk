@@ -18,6 +18,13 @@ public static class MainWindowRedraw {
     [DllImport("user32")] private static extern bool GetClientRect(IntPtr window, out Rect rect);
     [DllImport("user32")] private static extern bool SetWindowPos(IntPtr window, IntPtr after,
         int x, int y, int width, int height, uint flags);
+    [DllImport("user32")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    public static string Describe(IntPtr window) {
+        Rect r;
+        return GetClientRect(window, out r)
+             ? String.Format("{0}x{1} visible={2}", r.Right, r.Bottom, IsWindowVisible(window))
+             : "missing";
+    }
     public static IntPtr Surface(IntPtr window) { return FindWindowEx(window, IntPtr.Zero, "FLUTTERVIEW", null); }
     public static void HideSurface(IntPtr child) {
         ShowWindow(child, 0);
@@ -37,24 +44,26 @@ function Wait-For([scriptblock]$Check, [string]$Failure) {
         if (& $Check) { return }
         Start-Sleep -Milliseconds 150
     } while ($timer.Elapsed.TotalSeconds -lt 15)
-    throw $Failure
+    throw "$Failure Main $([MainWindowRedraw]::Describe($mainWindow)), Flutter $([MainWindowRedraw]::Describe($surface)), process exited=$($process.HasExited)."
 }
 
-$process = Start-Process -FilePath $Client -ArgumentList '--no-server' -WindowStyle Hidden -PassThru
+$mainWindow = [IntPtr]::Zero
+$surface = [IntPtr]::Zero
+$start = [Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $Client).Path)
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$oldDpi = [MainWindowRedraw]::SetThreadDpiAwarenessContext([IntPtr](-4))
+$process = [Diagnostics.Process]::Start($start)
 try {
     Wait-For {
         $script:mainWindow = [MainWindowRedraw]::FindWindow('GEODOMDESK_RUNNER_WIN32_WINDOW', 'GeodomDesk')
         if ($mainWindow -eq [IntPtr]::Zero) { return $false }
+        [uint32]$ownerId = 0
+        $null = [MainWindowRedraw]::GetWindowThreadProcessId($mainWindow, [ref]$ownerId)
+        if ($ownerId -ne $process.Id) { return $false }
         $script:surface = [MainWindowRedraw]::Surface($mainWindow)
-        $surface -ne [IntPtr]::Zero
-    } 'The installed main window did not create a Flutter view.'
-    [uint32]$ownerId = 0
-    $null = [MainWindowRedraw]::GetWindowThreadProcessId($mainWindow, [ref]$ownerId)
-    if ((Get-Process -Id $ownerId).Path -ne (Resolve-Path -LiteralPath $Client).Path) {
-        throw 'The window belongs to a different executable.'
-    }
-    $null = [MainWindowRedraw]::ShowWindow($mainWindow, 4)
-    Wait-For { [MainWindowRedraw]::Fits($mainWindow, $surface) } 'The initial Flutter view did not fill the main window.'
+        $surface -ne [IntPtr]::Zero -and [MainWindowRedraw]::Fits($mainWindow, $surface)
+    } 'The installed main window did not show a full-size Flutter view on startup.'
     # Let the startup watchdog expire so it cannot satisfy the reopen check.
     Start-Sleep -Seconds 8
     $null = [MainWindowRedraw]::ShowWindow($mainWindow, 0)
@@ -63,7 +72,7 @@ try {
     Wait-For { [MainWindowRedraw]::Fits($mainWindow, $surface) } 'Showing the main window left a blank surface.'
 
     [MainWindowRedraw]::HideSurface($surface)
-    $launcher = Start-Process -FilePath $Client -WindowStyle Hidden -PassThru
+    $launcher = [Diagnostics.Process]::Start($start)
     try {
         Wait-For { [MainWindowRedraw]::Fits($mainWindow, $surface) } 'Reopening the visible main window left a blank surface.'
     } finally { $launcher.Dispose() }
@@ -71,4 +80,5 @@ try {
 } finally {
     if (!$process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }
     $process.Dispose()
+    $null = [MainWindowRedraw]::SetThreadDpiAwarenessContext($oldDpi)
 }
