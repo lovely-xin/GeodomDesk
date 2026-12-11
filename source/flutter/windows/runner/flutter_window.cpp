@@ -13,6 +13,7 @@
 #include <flutter/standard_method_codec.h>
 
 #include <windows.h>
+#include <powrprof.h>
 
 #include <optional>
 #include <memory>
@@ -20,6 +21,37 @@
 #include "win32_desktop.h"
 
 namespace {
+
+// Flutter 3.24 selects its CPU renderer if ANGLE cannot initialize a GL
+// device. A lid-equipped PC can lose Intel presentation while the LCD still
+// reports an active mode. Choose the software path for the home engine at
+// startup so reopening the lid never requires destroying an active session.
+class ScopedHomeRenderer {
+ public:
+  explicit ScopedHomeRenderer(bool is_home) {
+    SYSTEM_POWER_CAPABILITIES power{};
+    if (!is_home || !GetPwrCapabilities(&power) || !power.LidPresent) {
+      return;
+    }
+    // Preserve an explicit launcher preference, including an empty one.
+    SetLastError(ERROR_SUCCESS);
+    if (GetEnvironmentVariableW(kPlatform, nullptr, 0) == 0 &&
+        GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+      applied_ = SetEnvironmentVariableW(kPlatform, L"swiftshader") != FALSE;
+    }
+  }
+
+  ~ScopedHomeRenderer() {
+    if (applied_) SetEnvironmentVariableW(kPlatform, nullptr);
+  }
+
+  ScopedHomeRenderer(const ScopedHomeRenderer&) = delete;
+  ScopedHomeRenderer& operator=(const ScopedHomeRenderer&) = delete;
+
+ private:
+  static constexpr const wchar_t* kPlatform = L"ANGLE_DEFAULT_PLATFORM";
+  bool applied_ = false;
+};
 
 // If the window is resized between the creation of the Flutter surface and the
 // present of the first frame - which is what the PowerToys FancyZones option
@@ -98,8 +130,12 @@ bool FlutterWindow::OnCreate() {
 
   // The size here must match the window dimensions to avoid unnecessary surface
   // creation / destruction in the startup path.
-  flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
-      frame.right - frame.left, frame.bottom - frame.top, project_);
+  {
+    // Engine construction is synchronous and precedes remote-window plugins.
+    const ScopedHomeRenderer renderer(is_main_window_);
+    flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
+        frame.right - frame.left, frame.bottom - frame.top, project_);
+  }
   // Ensure that basic setup of the controller was successful.
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     flutter_controller_.reset();

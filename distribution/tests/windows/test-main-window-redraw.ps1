@@ -2,6 +2,7 @@ param([Parameter(Mandatory=$true)][string]$Client)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true') { throw 'Run the window test on a disposable Windows runner.' }
 
+Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -19,6 +20,12 @@ public static class MainWindowRedraw {
     [DllImport("user32")] private static extern bool SetWindowPos(IntPtr window, IntPtr after,
         int x, int y, int width, int height, uint flags);
     [DllImport("user32")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    public static int[] Extent(IntPtr window) {
+        Rect r;
+        if (!GetClientRect(window, out r)) return new int[] {0, 0};
+        return new int[] {r.Right, r.Bottom};
+    }
     public static string Describe(IntPtr window) {
         Rect r;
         return GetClientRect(window, out r)
@@ -47,11 +54,35 @@ function Wait-For([scriptblock]$Check, [string]$Failure) {
     throw "$Failure Main $([MainWindowRedraw]::Describe($mainWindow)), Flutter $([MainWindowRedraw]::Describe($surface)), process exited=$($process.HasExited)."
 }
 
+function Test-HomePixels([IntPtr]$Window) {
+    $size = [MainWindowRedraw]::Extent($Window)
+    if ($size[0] -lt 80 -or $size[1] -lt 80) { return $false }
+    $bitmap = [Drawing.Bitmap]::new($size[0], $size[1])
+    try {
+        $g = [Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $dc = $g.GetHdc()
+            try { $painted = [MainWindowRedraw]::PrintWindow($Window, $dc, 3) }
+            finally { $g.ReleaseHdc($dc) }
+        } finally { $g.Dispose() }
+        if (!$painted) { return $false }
+        $colors = [Collections.Generic.HashSet[int]]::new()
+        for ($y = 42; $y -lt $size[1]-6; $y += [Math]::Max(1,[int]($size[1]/34))) {
+            for ($x = 8; $x -lt $size[0]-8; $x += [Math]::Max(1,[int]($size[0]/48))) {
+                $null = $colors.Add($bitmap.GetPixel($x,$y).ToArgb())
+                if ($colors.Count -ge 6) { return $true }
+            }
+        }
+        return $false
+    } finally { $bitmap.Dispose() }
+}
 $mainWindow = [IntPtr]::Zero
 $surface = [IntPtr]::Zero
 $start = [Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $Client).Path)
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
+# Exercise CPU presentation on the hosted VM, which has no physical laptop lid.
+$start.EnvironmentVariables['ANGLE_DEFAULT_PLATFORM'] = 'swiftshader'
 $oldDpi = [MainWindowRedraw]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $process = [Diagnostics.Process]::Start($start)
 try {
@@ -64,6 +95,7 @@ try {
         $script:surface = [MainWindowRedraw]::Surface($mainWindow)
         $surface -ne [IntPtr]::Zero -and [MainWindowRedraw]::Fits($mainWindow, $surface)
     } 'The installed main window did not show a full-size Flutter view on startup.'
+    Wait-For { Test-HomePixels $mainWindow } 'The installed home did not paint its content.'
     # Let the startup watchdog expire so it cannot satisfy the reopen check.
     Start-Sleep -Seconds 8
     $null = [MainWindowRedraw]::ShowWindow($mainWindow, 0)
@@ -76,6 +108,7 @@ try {
     try {
         Wait-For { [MainWindowRedraw]::Fits($mainWindow, $surface) } 'Reopening the visible main window left a blank surface.'
     } finally { $launcher.Dispose() }
+    Wait-For { Test-HomePixels $mainWindow } 'The surface was resized but the home stayed blank.'
     Write-Output 'The Flutter view recovered after show and shortcut reopen.'
 } finally {
     if (!$process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }
