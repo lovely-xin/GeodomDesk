@@ -105,13 +105,14 @@ function Test-ToolWindows($StartInfo, $Owner) {
             $null = $seen.Add($tool)
             $child = [MainWindowRedraw]::Surface($tool)
             Wait-For { [MainWindowRedraw]::Fits($tool, $child) } "$mode did not size its Flutter view."
-            if ($mode -eq 'terminal') {
+            if ($mode -in 'terminal','port-forward') {
                 # Simulate a view lost while hidden after the startup timer expires.
                 Start-Sleep -Seconds 6
                 $null = [MainWindowRedraw]::ShowWindow($tool, 0)
                 [MainWindowRedraw]::HideSurface($child)
                 $null = [MainWindowRedraw]::ShowWindow($tool, 4)
-                Wait-For { [MainWindowRedraw]::Fits($tool, $child) -and (Test-WindowPixels $tool) } 'Terminal did not recover its content on reopen.'
+                Wait-For { [MainWindowRedraw]::Fits($tool, $child) } "$mode did not restore its Flutter view size."
+                Wait-For { Test-WindowPixels $tool } "$mode did not repaint its restored view."
             }
             Write-Output "$mode opened a painted tool window."
         }

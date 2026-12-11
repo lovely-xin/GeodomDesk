@@ -1,7 +1,6 @@
 #include "flutter_window.h"
 
 #include <desktop_multi_window/desktop_multi_window_plugin.h>
-#include <flutter_windows.h>
 #include <texture_rgba_renderer/texture_rgba_renderer_plugin_c_api.h>
 #include <flutter_gpu_texture_renderer/flutter_gpu_texture_renderer_plugin_c_api.h>
 
@@ -14,6 +13,7 @@
 #include <flutter/standard_method_codec.h>
 
 #include <windows.h>
+#include <commctrl.h>
 #include <powrprof.h>
 
 #include <optional>
@@ -135,32 +135,53 @@ void ForceChildRefresh(HWND parent, HWND child) {
                flags | SWP_SHOWWINDOW);
 }
 
-// The multi-window plugin forwards Win32 messages to its Flutter engine.
-// Recover a collapsed child after Windows has applied the final parent bounds.
-bool RecoverSessionView(HWND parent, UINT message, WPARAM wparam, LPARAM,
-                        void* user_data, LRESULT* result) {
-  constexpr UINT kRecoverView = WM_APP + 0x216;
-  const bool restoring = (message == WM_SHOWWINDOW && wparam) ||
-                         (message == WM_SIZE && wparam != SIZE_MINIMIZED) ||
-                         message == WM_DISPLAYCHANGE ||
-                         (message == WM_POWERBROADCAST &&
-                          wparam == PBT_APMRESUMEAUTOMATIC);
-  if (message != kRecoverView && !restoring) return false;
-  const HWND child = static_cast<HWND>(user_data);
-  if (GetParent(child) != parent) return false;
-
+// Queue recovery after the native show/resize has finished. A plugin can
+// handle a parent's show message or resize the child later in the same pass.
+bool NeedsSessionBounds(HWND child) {
   RECT bounds{};
-  if (GetClientRect(child, &bounds) &&
-      (!IsWindowVisible(child) || bounds.right == 0 || bounds.bottom == 0)) {
-    if (message != kRecoverView) {
-      PostMessageW(parent, kRecoverView, 0, 0);
-    } else if (IsWindowVisible(parent) && !IsIconic(parent)) {
-      ForceChildRefresh(parent, child);
+  return GetClientRect(child, &bounds) &&
+         (!IsWindowVisible(child) || IsRectEmpty(&bounds));
+}
+
+LRESULT CALLBACK WatchSessionView(HWND window, UINT message, WPARAM wparam,
+                                  LPARAM lparam, UINT_PTR id, DWORD_PTR data) {
+  constexpr UINT kRestoreView = WM_APP + 0x216;
+  const HWND child = reinterpret_cast<HWND>(data);
+  bool recheck = false;
+  switch (message) {
+    case WM_NCDESTROY:
+      RemoveWindowSubclass(window, WatchSessionView, id);
+      break;
+    case kRestoreView:
+      if (window != child && GetParent(child) == window &&
+          IsWindowVisible(window) && !IsIconic(window) && NeedsSessionBounds(child)) {
+        ForceChildRefresh(window, child);
+      }
+      return 0;
+    case WM_SHOWWINDOW:
+      recheck = wparam != 0;
+      break;
+    case WM_WINDOWPOSCHANGED: {
+      const auto* pos = reinterpret_cast<const WINDOWPOS*>(lparam);
+      recheck = (pos->flags & SWP_SHOWWINDOW) ||
+                (window == child && !(pos->flags & SWP_NOSIZE) &&
+                 (pos->cx == 0 || pos->cy == 0));
+      break;
     }
+    case WM_SIZE:
+      recheck = window != child && wparam != SIZE_MINIMIZED && NeedsSessionBounds(child);
+      break;
+    case WM_DISPLAYCHANGE:
+      recheck = window != child;
+      break;
+    case WM_POWERBROADCAST:
+      recheck = window != child && wparam == PBT_APMRESUMEAUTOMATIC;
+      break;
   }
-  if (message != kRecoverView) return false;
-  *result = 0;
-  return true;
+  if (recheck) {
+    if (HWND parent = GetParent(child)) PostMessageW(parent, kRestoreView, 0, 0);
+  }
+  return DefSubclassProc(window, message, wparam, lparam);
 }
 
 }  // namespace
@@ -246,9 +267,10 @@ bool FlutterWindow::OnCreate() {
         reinterpret_cast<flutter::FlutterViewController *>(controller);
     auto *registry = flutter_view_controller->engine();
     RegisterUtilityWindowFactory(registry);
-    FlutterDesktopPluginRegistrarRegisterTopLevelWindowProcDelegate(
-        registry->GetRegistrarForPlugin("GeodomDeskSessionWindow"),
-        RecoverSessionView, flutter_view_controller->view()->GetNativeWindow());
+    const HWND child = flutter_view_controller->view()->GetNativeWindow();
+    const DWORD_PTR view = reinterpret_cast<DWORD_PTR>(child);
+    SetWindowSubclass(GetParent(child), WatchSessionView, 1, view);
+    SetWindowSubclass(child, WatchSessionView, 1, view);
     TextureRgbaRendererPluginCApiRegisterWithRegistrar(
         registry->GetRegistrarForPlugin("TextureRgbaRendererPlugin"));
     FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(
