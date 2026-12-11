@@ -1,15 +1,27 @@
 import json
 import os
+import plistlib
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 from release import build_inputs
 
 
 class BuildInputsTests(unittest.TestCase):
+    def test_flutter_assets_and_export_options_parse(self):
+        flutter = Path(__file__).resolve().parents[2] / "source/flutter"
+        icons = sorted((flutter / "assets").rglob("*.svg"))
+        self.assertTrue(icons)
+        for icon in icons:
+            with self.subTest(icon=icon.name):
+                ET.parse(icon)
+        with (flutter / "ios/exportOptions.plist").open("rb") as options:
+            self.assertIsInstance(plistlib.load(options), dict)
+
     def test_version_and_checkout_are_recorded_without_source_edits(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)
