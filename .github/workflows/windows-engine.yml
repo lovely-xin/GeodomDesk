@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 270
     env:
       FLUTTER_ENGINE_REV: a18df97ca57a249df5d8d68cd0820600223ce262
+      # Flutter 3.41.9 Clang, compatible with the runner's VS 2022 17.14 STL.
+      CLANG_REV: 8c7a2ce01a77c96028fe2c8566f65c45ad9408d3
       DEPOT_TOOLS_REV: 6f354aad03b5f78cb9377016f86bf928abbaa80c
       DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
       DEPOT_TOOLS_UPDATE: '0'
@@ -32,7 +34,7 @@ jobs:
         id: binaries
         with:
           path: ${{ runner.temp }}/engine-bundle
-          key: flutter-windows-x64-${{ env.FLUTTER_ENGINE_REV }}-${{ env.DEPOT_TOOLS_REV }}-${{ hashFiles('distribution/windows/engine/**') }}
+          key: flutter-windows-x64-${{ env.FLUTTER_ENGINE_REV }}-${{ env.DEPOT_TOOLS_REV }}-${{ env.CLANG_REV }}-${{ hashFiles('distribution/windows/engine/**') }}
       - name: Prepare the pinned Windows engine
         if: steps.binaries.outputs.cache-hit != 'true'
         run: |
@@ -57,7 +59,7 @@ jobs:
           '@git.exe %*' | Set-Content 'depot_tools/git.bat' -Encoding ascii
           $env:PATH = "$root\depot_tools;$env:PATH"
           "$root\depot_tools" >> $env:GITHUB_PATH
-          'solutions = [{"name":"src/flutter", "url":"https://github.com/flutter/engine.git", "deps_file":"DEPS", "managed":False, "custom_vars":{"download_android_deps":False, "download_esbuild":False, "setup_githooks":False}}]' | Set-Content .gclient -Encoding ascii
+          'solutions = [{"name":"src/flutter", "url":"https://github.com/flutter/engine.git", "deps_file":"DEPS", "managed":False, "custom_vars":{"download_android_deps":False, "download_esbuild":False, "setup_githooks":False, "clang_version":"git_revision:CLANG_REV"}}]'.Replace('CLANG_REV', $env:CLANG_REV) | Set-Content .gclient -Encoding ascii
           gclient.bat --version
           if ($LASTEXITCODE) { throw 'Could not bootstrap depot_tools' }
       - name: Resolve locked engine dependencies
@@ -79,6 +81,8 @@ jobs:
           $patch = Join-Path $env:GITHUB_WORKSPACE 'distribution/windows/engine/window-composition.patch'
           git -C flutter apply --whitespace=error-all $patch
           if ($LASTEXITCODE) { throw 'Windows patch does not match the pinned engine' }
+          & ./flutter/buildtools/windows-x64/clang/bin/clang-cl.exe --version
+          if ($LASTEXITCODE) { throw 'Missing pinned Windows Clang' }
           python flutter/tools/gn --runtime-mode=release --no-goma --no-rbe --no-lto --no-enable-unittests
           if ($LASTEXITCODE) { throw 'GN generation failed' }
           $ninja = if (Test-Path 'flutter/third_party/ninja/ninja.exe') { './flutter/third_party/ninja/ninja.exe' } else { 'ninja.exe' }
