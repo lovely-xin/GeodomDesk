@@ -62,8 +62,9 @@ jobs:
         if: steps.binaries.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}/gd
         run: |
-          # The original mirror retired. Preserve the exact Dart DEPS commit.
+          # Bypass two unavailable mirrors, preserving the exact DEPS commits.
           git config --global url.https://github.com/dart-archive/json_rpc_2.git.insteadOf https://dart.googlesource.com/json_rpc_2.git
+          git config --global url.https://github.com/syoyo/tinygltf.git.insteadOf https://flutter.googlesource.com/third_party/tinygltf.git
           gclient.bat sync --no-history --nohooks --jobs=6
           if ($LASTEXITCODE) { throw 'Engine dependency checkout failed' }
           gclient.bat runhooks
