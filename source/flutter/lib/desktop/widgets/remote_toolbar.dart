@@ -1989,16 +1989,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
               MenuButton(
                 ffi: ffi,
                 child: Text(translate('Text clarity')),
-                onPressed: () async {
-                  final session = ffi;
-                  await bind.sessionSetViewStyle(
-                      sessionId: session.sessionId,
-                      value: kRemoteViewStyleOriginal);
-                  await bind.sessionSetImageQuality(
-                      sessionId: session.sessionId,
-                      value: kRemoteImageQualityBest);
-                  await session.canvasModel.updateViewStyle();
-                },
+                onPressed: () => applyTextClarity(ffi),
               ),
             ],
           );

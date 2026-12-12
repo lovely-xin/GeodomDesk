@@ -2033,13 +2033,15 @@ class ImageModel with ChangeNotifier {
     _webDecodingRgba = false;
   }
 
-  onRgba(int display, Uint8List rgba) async {
+  Future<bool> onRgba(int display, Uint8List rgba) async {
     try {
-      await decodeAndUpdate(display, rgba);
+      return await decodeAndUpdate(display, rgba);
     } catch (e) {
       debugPrint('onRgba error: $e');
+      return false;
+    } finally {
+      platformFFI.nextRgba(sessionId, display);
     }
-    platformFFI.nextRgba(sessionId, display);
   }
 
   // web only: image already created from a decoded WebCodecs frame
@@ -2048,34 +2050,27 @@ class ImageModel with ChangeNotifier {
     await update(image, isCurrentSession: isCurrentSession);
   }
 
-  decodeAndUpdate(int display, Uint8List rgba) async {
-    final pid = parent.target?.id;
-    final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
-    final image = await img.decodeImageFromPixels(
-      rgba,
-      rect?.width.toInt() ?? 0,
-      rect?.height.toInt() ?? 0,
-      isWeb | isWindows | isLinux
-          ? ui.PixelFormat.rgba8888
-          : ui.PixelFormat.bgra8888,
-    );
-    if (parent.target?.id != pid) {
-      image?.dispose();
-      return;
-    }
-    await update(image);
-  }
-
   Future<bool> onSoftwareFrame(
-      int display, int width, int height, Uint8List pixels) async {
+          int display, int width, int height, Uint8List pixels) =>
+      decodeAndUpdate(display, pixels, softwareWidth: width, softwareHeight: height);
+
+  Future<bool> decodeAndUpdate(int display, Uint8List rgba,
+      {int? softwareWidth, int? softwareHeight}) async {
     final ffi = parent.target;
     if (ffi == null || ffi.closed) return false;
     final pi = ffi.ffiModel.pi;
-    // Older peers always send display 0 for the currently selected screen.
+    // Older peers send display 0 for the currently selected screen.
     final index = pi.isSupportMultiUiSession ? display : pi.currentDisplay;
     final rect = pi.getDisplayRect(index);
-    // A rotation can swap width and height without changing the byte count.
-    if (rect == null || rect.width != width || rect.height != height) {
+    if (rect == null) return false;
+    final width = rect.width.toInt();
+    final height = rect.height.toInt();
+    final software = softwareWidth != null;
+    // Rotation can swap width and height without changing the byte count.
+    if (width <= 0 ||
+        height <= 0 ||
+        rgba.length != width * height * 4 ||
+        (software && (softwareWidth != width || softwareHeight != height))) {
       return false;
     }
     final epoch = softwareFrames.generation;
@@ -2087,10 +2082,18 @@ class ImageModel with ChangeNotifier {
         (pi.currentDisplay == kAllDisplayValue || pi.currentDisplay == index) &&
         pi.getDisplayRect(index) == rect;
     if (!active()) return false;
-    final frame = await softwareFrames.decode(pixels, rect);
+    final frame = await img.decodeImageFromPixels(
+      rgba,
+      width,
+      height,
+      software || isWeb || isWindows || isLinux
+          ? ui.PixelFormat.rgba8888
+          : ui.PixelFormat.bgra8888,
+    );
     if (frame == null) return false;
-    await update(frame, softwareDisplay: index, isCurrentSession: active);
-    return active() && identical(softwareFrames[index], frame);
+    await update(frame,
+        softwareDisplay: software ? index : null, isCurrentSession: active);
+    return active() && identical(software ? softwareFrames[index] : _image, frame);
   }
 
   Future<void> update(ui.Image? image,
@@ -3574,25 +3577,20 @@ class CursorModel with ChangeNotifier {
     notifyListeners();
   }
 
-  bool _isInCurrentWindow(double x, double y) {
-    final w = _windowRect!.width / devicePixelRatio;
-    final h = _windowRect!.width / devicePixelRatio;
-    return x >= 0 && y >= 0 && x <= w && y <= h;
-  }
-
   _handleTouchMode(Offset delta, Offset localPosition) async {
+    final ratio = isWindows ? devicePixelRatio : 1.0;
     bool isMoved = false;
     if (_remoteWindowCoords.isNotEmpty &&
         _windowRect != null &&
-        !_isInCurrentWindow(localPosition.dx, localPosition.dy)) {
+        !InputModel.windowContainsPoint(_windowRect!, localPosition, ratio)) {
       final coords = InputModel.findRemoteCoords(localPosition.dx,
           localPosition.dy, _remoteWindowCoords, devicePixelRatio);
       if (coords != null) {
         double x2 =
-            (localPosition.dx - coords.relativeOffset.dx / devicePixelRatio) /
+            (localPosition.dx - coords.relativeOffset.dx / ratio) /
                 coords.canvas.scale;
         double y2 =
-            (localPosition.dy - coords.relativeOffset.dy / devicePixelRatio) /
+            (localPosition.dy - coords.relativeOffset.dy / ratio) /
                 coords.canvas.scale;
         x2 += coords.cursor.offset.dx;
         y2 += coords.cursor.offset.dy;
@@ -4017,6 +4015,8 @@ class QualityMonitorData {
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
+
+  String get delayText => delay == null ? '-' : '$delay ms';
 }
 
 class QualityMonitorModel with ChangeNotifier {
@@ -4024,7 +4024,7 @@ class QualityMonitorModel with ChangeNotifier {
 
   QualityMonitorModel(this.parent);
   var _show = false;
-  final _data = QualityMonitorData();
+  var _data = QualityMonitorData();
   final _frameSizes = <int, String>{};
   int _connectionRound = -1;
   String? transport;
@@ -4038,6 +4038,7 @@ class QualityMonitorModel with ChangeNotifier {
     if (round == null || round < _connectionRound) return;
     if (round != _connectionRound) {
       firstFrameMs = null;
+      _data = QualityMonitorData();
       _frameSizes.clear();
     }
     _connectionRound = round;
@@ -4104,11 +4105,10 @@ class QualityMonitorModel with ChangeNotifier {
         if (pi != null) {
           final currentDisplay = pi.currentDisplay;
           if (currentDisplay != kAllDisplayValue) {
-            final fps2 = fps[currentDisplay.toString()];
-            if (fps2 != null) {
-              _data.fps = fps2.toString();
-            }
-          } else if (fps.isNotEmpty) {
+            _data.fps = fps[currentDisplay.toString()]?.toString();
+          } else if (fps.isEmpty) {
+            _data.fps = null;
+          } else {
             final fpsList = [];
             for (var i = 0; i < pi.displays.length; i++) {
               fpsList.add((fps[i.toString()] ?? 0).toString());
@@ -4480,8 +4480,9 @@ class FFI {
           }
           final rgba = platformFFI.getRgba(sessionId, display, sz);
           if (rgba != null) {
-            onEvent2UIRgba();
-            await imageModel.onRgba(display, rgba);
+            if (await imageModel.onRgba(display, rgba)) {
+              onEvent2UIRgba();
+            }
           } else {
             platformFFI.nextRgba(sessionId, display);
           }

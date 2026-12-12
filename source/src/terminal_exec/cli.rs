@@ -29,7 +29,7 @@ pub(super) const USAGE: &str =
        geodomdesk-cli exec --id ID --shell bash|powershell|pwsh --command TEXT
        geodomdesk-cli session --id ID [--shell SHELL] [authentication options]
        geodomdesk-cli probe --id ID [authentication options]
-  device list --recent [--online] [--json] [--pretty]
+  device list --recent [--online] [--query TEXT] [--limit N] [--json] [--pretty]
                           List account-owned recent devices; --online checks current presence
   doctor --id ID [--remote-host HOST --remote-port PORT] [--json] [--pretty]
                           Check terminal or TCP forwarding without sending a user command

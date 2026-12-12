@@ -849,6 +849,14 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
   ], ownedActionIds: _kToolbarViewStyleActionIds);
 }
 
+Future<void> applyTextClarity(FFI ffi) async {
+  final id = ffi.sessionId;
+  await bind.sessionSetViewStyle(sessionId: id, value: kRemoteViewStyleOriginal);
+  if (ffi.sessionId != id) return;
+  await bind.sessionSetImageQuality(sessionId: id, value: kRemoteImageQualityBest);
+  if (ffi.sessionId == id) await ffi.canvasModel.updateViewStyle();
+}
+
 Future<List<TRadioMenu<String>>> toolbarImageQuality(
     BuildContext context, String id, FFI ffi) async {
   final groupValue =

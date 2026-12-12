@@ -2299,15 +2299,14 @@ class InputModel {
     );
   }
 
-  bool _isInCurrentWindow(double x, double y) {
-    var w = _windowRect!.width;
-    var h = _windowRect!.height;
-    if (isWindows) {
-      w /= devicePixelRatio;
-      h /= devicePixelRatio;
-    }
-    return x >= 0 && y >= 0 && x <= w && y <= h;
-  }
+  bool _isInCurrentWindow(double x, double y) => windowContainsPoint(
+      _windowRect!, Offset(x, y), isWindows ? devicePixelRatio : 1.0);
+
+  static bool windowContainsPoint(Rect frame, Offset point, double ratio) =>
+      point.dx >= 0 &&
+      point.dy >= 0 &&
+      point.dx <= frame.width / ratio &&
+      point.dy <= frame.height / ratio;
 
   static RemoteWindowCoords? findRemoteCoords(double x, double y,
       List<RemoteWindowCoords> remoteWindowCoords, double devicePixelRatio) {

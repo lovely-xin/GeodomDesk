@@ -57,6 +57,30 @@ void main() {
   final red = Uint8List.fromList([255, 0, 0, 255]);
   final blue = Uint8List.fromList([0, 0, 255, 255]);
 
+  test('RGBA keeps a good image and drops invalid or late frames', () async {
+    final view = _View();
+    final image = view.imageModel;
+    final pi = view.ffiModel.pi..currentDisplay = 0;
+    addTearDown(image.disposeImage);
+    expect(await image.decodeAndUpdate(0, red), isTrue);
+    final good = image.image;
+    expect(await image.decodeAndUpdate(0, Uint8List(3)), isFalse);
+    expect(image.image, same(good));
+    final pending = image.decodeAndUpdate(0, blue);
+    pi.currentDisplay = 1;
+    expect(await pending, isFalse);
+    expect(image.image, same(good));
+    expect(await image.decodeAndUpdate(0, red), isFalse);
+    pi.isSupportMultiUiSession = false;
+    expect(await image.decodeAndUpdate(0, blue), isTrue);
+    final late = image.decodeAndUpdate(0, red);
+    image.disposeImage();
+    expect(await late, isFalse);
+    expect(image.image, isNull);
+    view.closed = true;
+    expect(await image.decodeAndUpdate(0, blue), isFalse);
+  });
+
   test('CPU remote and camera frames stay on their own monitors', () async {
     final view = _View();
     final image = view.imageModel;

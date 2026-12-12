@@ -90,6 +90,9 @@ Future<ui.Image?> decodeImageFromPixels(
   return frameInfo.image;
 }
 
+bool isNativePixelScale(double scale, double devicePixelRatio) =>
+    (scale * devicePixelRatio - 1.0).abs() <= 0.001;
+
 class ImagePainter extends CustomPainter {
   ImagePainter({
     required this.image,
@@ -99,32 +102,30 @@ class ImagePainter extends CustomPainter {
     this.devicePixelRatio,
   });
 
-  ui.Image? image;
+  final ui.Image? image;
   final double? devicePixelRatio;
-  double x;
-  double y;
-  double scale;
+  final double x;
+  final double y;
+  final double scale;
+
+  FilterQuality get filterQuality {
+    // On web medium filtering can drop frames below half scale.
+    if (isWeb) return FilterQuality.high;
+    final ratio = devicePixelRatio ?? 1.0;
+    if (isNativePixelScale(scale, ratio)) return FilterQuality.none;
+    final pixelScale = scale * ratio;
+    if (pixelScale < 1) return FilterQuality.medium;
+    return pixelScale > 10 ? FilterQuality.high : FilterQuality.low;
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (image == null) return;
-    if (x.isNaN || y.isNaN) return;
+    if (image == null || !x.isFinite || !y.isFinite ||
+        !scale.isFinite || scale <= 0) {
+      return;
+    }
     canvas.scale(scale, scale);
-    // https://github.com/flutter/flutter/issues/76187#issuecomment-784628161
-    // https://api.flutter-io.cn/flutter/dart-ui/FilterQuality.html
-    var paint = Paint();
-    final pixelScale = scale * (devicePixelRatio ?? 1.0);
-    if ((pixelScale - 1.0).abs() > 0.001) {
-      paint.filterQuality = FilterQuality.medium;
-      if (pixelScale > 10.00000) {
-        paint.filterQuality = FilterQuality.high;
-      }
-    }
-    // It's strange that if (scale < 0.5 && paint.filterQuality == FilterQuality.medium)
-    // The canvas.drawImage will not work on web
-    if (isWeb) {
-      paint.filterQuality = FilterQuality.high;
-    }
+    final paint = Paint()..filterQuality = filterQuality;
     final offset = devicePixelRatio == null
         ? Offset(x.toInt().toDouble(), y.toInt().toDouble())
         : Offset(x, y);
@@ -132,7 +133,10 @@ class ImagePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(CustomPainter oldDelegate) {
-    return oldDelegate != this;
-  }
+  bool shouldRepaint(ImagePainter oldDelegate) =>
+      !identical(image, oldDelegate.image) ||
+      x != oldDelegate.x ||
+      y != oldDelegate.y ||
+      scale != oldDelegate.scale ||
+      devicePixelRatio != oldDelegate.devicePixelRatio;
 }

@@ -29,12 +29,12 @@ CLI 优先复用独立 CLI 的账号登录和已保存的设备凭据。需要�
 ## 查找设备和验证 TCP 链路
 
 ```text
-geodomdesk-cli device list --recent --online --json
+geodomdesk-cli device list --recent --online --limit 5 --json
 geodomdesk-cli doctor --id DEVICE_ID --remote-port 22 --expect-hostname HOSTNAME --pretty
 geodomdesk-cli tunnel run --id DEVICE_ID --remote-port 22 --expect-hostname HOSTNAME -- ssh -o HostKeyAlias=TRUSTED_ALIAS -p "{port}" OS_USER@127.0.0.1
 ```
 
-`device list` 优先读取当前账号匹配的桌面最近访问记录与本地同步缓存。没有可用记录时，通过当前账号查询云端最近访问。`--online` 只返回本次在线查询确认在线的条目。设备认证、功能授权和目标身份由后续连接检查。
+`device list` 优先读取当前账号的云端最近访问。服务不可用时可用同账号本地记录，认证被拒绝时直接报错。`--query TEXT` 匹配设备 ID、别名、主机名或平台，忽略大小写。`--online` 仅保留本次确认在线的设备，`--limit N` 在筛选后按最近访问顺序最多返回 N 台。连接前核对设备 ID、平台、主机名和授权。
 
 `doctor` 省略 `--remote-port` 时检查终端能力。指定端口时检查转发连接，返回阶段、实际链路和下一步。应用协议握手由相应工具完成。`tunnel run` 在本机启动指定程序，并在该程序结束时回收该映射。支持完整参数 `{port}`、`{address}` 以及 `GEODOMDESK_TUNNEL_PORT`。随包版也可用此流程对接系统 OpenSSH、WinRM 或其他 TCP 工具。
 

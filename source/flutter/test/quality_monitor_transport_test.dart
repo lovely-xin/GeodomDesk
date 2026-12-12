@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/utils/image.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -94,6 +95,52 @@ void main() {
     outputPicture.dispose();
     image.dispose();
     sourcePicture.dispose();
+  });
+
+  test('physical pixel sampling follows zoom and device scale', () {
+    ImagePainter painter(double scale, double dpr, {double x = 0}) =>
+        ImagePainter(
+            image: null, x: x, y: 0, scale: scale, devicePixelRatio: dpr);
+
+    for (final dpr in [1.0, 1.25, 1.5, 2.0, 3.0]) {
+      final native = painter(1 / dpr, dpr);
+      expect(native.filterQuality, FilterQuality.none);
+      expect(painter(0.5 / dpr, dpr).filterQuality, FilterQuality.medium);
+      expect(painter(2 / dpr, dpr).filterQuality, FilterQuality.low);
+      expect(painter(1 / dpr, dpr).shouldRepaint(native), isFalse);
+      expect(painter(1 / dpr, dpr, x: 0.5).shouldRepaint(native), isTrue);
+      expect(painter(1 / dpr, dpr + 0.5).shouldRepaint(native), isTrue);
+      expect(painter(2 / dpr, dpr).shouldRepaint(native), isTrue);
+    }
+  });
+
+  test('touch routing uses both axes at the window scale', () {
+    const wide = Rect.fromLTWH(80, 40, 1200, 600);
+    const tall = Rect.fromLTWH(80, 40, 600, 1200);
+    for (final dpr in [1.0, 1.5, 2.0]) {
+      final point = Offset(500 / dpr, 900 / dpr);
+      expect(InputModel.windowContainsPoint(wide, point, dpr), isFalse);
+      expect(InputModel.windowContainsPoint(tall, point, dpr), isTrue);
+      expect(InputModel.windowContainsPoint(tall, const Offset(-1, 0), dpr),
+          isFalse);
+    }
+  });
+
+  test('idle video retains measured delay and reconnect clears old stats', () {
+    final ffi = _FakeFFI();
+    final model = QualityMonitorModel(WeakReference(ffi));
+    model.setConnectionDiagnostics({'round': '1', 'transport': 'TCP'});
+    model.updateQualityStatus({'delay': '43', 'fps': '{"0":0}'});
+    expect(model.data.fps, '0');
+    expect(model.data.delayText, '43 ms');
+    model.updateQualityStatus({'fps': '{"1":25}'});
+    expect(model.data.fps, isNull);
+    expect(model.data.delayText, '43 ms');
+    model.setConnectionDiagnostics({'round': '1', 'transport': 'UDP'});
+    expect(model.data.delayText, '43 ms');
+    model.setConnectionDiagnostics({'round': '2', 'transport': 'TCP'});
+    expect(model.data.delayText, '-');
+    model.dispose();
   });
 
   test('resolution follows the decoded frame for the selected display', () {

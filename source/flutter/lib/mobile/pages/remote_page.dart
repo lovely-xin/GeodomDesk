@@ -739,7 +739,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         color: MyTheme.canvasColor,
         child: Stack(children: () {
           final paints = [
-            ImagePaint(ffiModel: gFFI.ffiModel),
+            SizedBox.expand(
+              child: IgnorePointer(
+                child: RepaintBoundary(child: ImagePaint(ffiModel: gFFI.ffiModel)),
+              ),
+            ),
             Positioned(
               top: 10,
               right: 10,
@@ -1242,7 +1246,11 @@ class ImagePaint extends StatelessWidget {
     final adjust = c.getAdjustY();
     return CustomPaint(
       painter: ImagePainter(
-          image: m.image, x: c.x / s, y: (c.y + adjust) / s, scale: s),
+          image: m.image,
+          x: c.x / s,
+          y: (c.y + adjust) / s,
+          scale: s,
+          devicePixelRatio: MediaQuery.devicePixelRatioOf(context)),
     );
   }
 }
@@ -1293,7 +1301,8 @@ class CursorPaint extends StatelessWidget {
           image: image,
           x: (m.x - hotx) * factor + c.x / s2,
           y: (m.y - hoty) * factor + (c.y + adjust) / s2,
-          scale: s2),
+          scale: s2,
+          devicePixelRatio: MediaQuery.devicePixelRatioOf(context)),
     );
   }
 }
@@ -1415,6 +1424,16 @@ void showOptions(
                     if (v != null) imageQuality.value = v;
                   }
                 : null)),
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.text_fields),
+        title: Text(translate('Text clarity')),
+        onTap: () async {
+          final session = gFFI;
+          close();
+          await applyTextClarity(session);
+        },
+      ),
       const Divider(color: MyTheme.border),
       for (var e in codecRadios)
         Obx(() => getRadio<String>(

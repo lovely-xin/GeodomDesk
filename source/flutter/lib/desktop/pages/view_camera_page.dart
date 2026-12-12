@@ -516,8 +516,6 @@ class _ImagePaintState extends State<ImagePaint> {
     var c = Provider.of<CanvasModel>(context);
     final s = c.scale;
 
-    bool isViewOriginal() => c.viewStyle.style == kRemoteViewStyleOriginal;
-
     if (c.imageOverflow.isTrue && c.scrollStyle != ScrollStyle.scrollauto) {
       final paintWidth = c.getDisplayWidth() * s;
       final paintHeight = c.getDisplayHeight() * s;
@@ -525,7 +523,7 @@ class _ImagePaintState extends State<ImagePaint> {
       final paintWidget =
           m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
               ? _BuildPaintTextureRender(
-                  c, s, Offset.zero, paintSize, isViewOriginal())
+                  c, s, Offset.zero, paintSize)
               : _buildScrollbarNonTextureRender(m, paintSize, s);
       return NotificationListener<ScrollNotification>(
         onNotification: (notification) {
@@ -553,8 +551,7 @@ class _ImagePaintState extends State<ImagePaint> {
                       isLinux ? c.x.toInt().toDouble() : c.x,
                       isLinux ? c.y.toInt().toDouble() : c.y,
                     ),
-                    c.size,
-                    isViewOriginal())
+                    c.size)
                 : _buildScrollAutoNonTextureRender(m, c, s);
         return Container(child: _buildListener(paintWidget));
       } else {
@@ -567,7 +564,12 @@ class _ImagePaintState extends State<ImagePaint> {
       ImageModel m, Size imageSize, double s) {
     return CustomPaint(
       size: imageSize,
-      painter: ImagePainter(image: m.image, x: 0, y: 0, scale: s),
+      painter: ImagePainter(
+          image: m.image,
+          x: 0,
+          y: 0,
+          scale: s,
+          devicePixelRatio: widget.ffi.canvasModel.devicePixelRatio),
     );
   }
 
@@ -575,12 +577,17 @@ class _ImagePaintState extends State<ImagePaint> {
       ImageModel m, CanvasModel c, double s) {
     return CustomPaint(
       size: Size(c.size.width, c.size.height),
-      painter: ImagePainter(image: m.image, x: c.x / s, y: c.y / s, scale: s),
+      painter: ImagePainter(
+          image: m.image,
+          x: c.x / s,
+          y: c.y / s,
+          scale: s,
+          devicePixelRatio: c.devicePixelRatio),
     );
   }
 
   Widget _BuildPaintTextureRender(
-      CanvasModel c, double s, Offset offset, Size size, bool isViewOriginal) {
+      CanvasModel c, double s, Offset offset, Size size) {
     final ffiModel = c.parent.target!.ffiModel;
     final displays = ffiModel.pi.getCurDisplays();
     final children = <Widget>[];
@@ -597,7 +604,10 @@ class _ImagePaintState extends State<ImagePaint> {
         width: displays[i].width * s,
         height: displays[i].height * s,
         child: widget.ffi.textureModel.displayFrame(
-            index, isViewOriginal ? FilterQuality.none : FilterQuality.low),
+            index,
+            isNativePixelScale(s, c.devicePixelRatio)
+                ? FilterQuality.none
+                : FilterQuality.low),
       ));
     }
     return SizedBox(

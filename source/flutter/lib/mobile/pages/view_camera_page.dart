@@ -371,7 +371,11 @@ class _ViewCameraPageState extends State<ViewCameraPage>
         color: MyTheme.canvasColor,
         child: Stack(children: () {
           final paints = [
-            ImagePaint(),
+            SizedBox.expand(
+              child: IgnorePointer(
+                child: RepaintBoundary(child: ImagePaint()),
+              ),
+            ),
             Positioned(
               top: 10,
               right: 10,
@@ -580,7 +584,11 @@ class ImagePaint extends StatelessWidget {
     final adjust = c.getAdjustY();
     return CustomPaint(
       painter: ImagePainter(
-          image: m.image, x: c.x / s, y: (c.y + adjust) / s, scale: s),
+          image: m.image,
+          x: c.x / s,
+          y: (c.y + adjust) / s,
+          scale: s,
+          devicePixelRatio: MediaQuery.devicePixelRatioOf(context)),
     );
   }
 }

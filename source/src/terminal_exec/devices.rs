@@ -2,10 +2,14 @@ use super::{auth, cli, output, stage};
 use hbb_common::{anyhow::Context, bail, config::AbPeer, tokio, ResultType};
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 100_000;
+type Device = HashMap<&'static str, String>;
 
 #[derive(Deserialize)]
 struct RecentPage {
@@ -33,10 +37,11 @@ fn recent_status(status: u16) -> RecentResponse {
 async fn cloud_recent(token: &str) -> ResultType<Option<Vec<AbPeer>>> {
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
-    let mut page = 1;
-    let mut pages = 1;
-    while page <= pages {
-        let action = format!("recent/peers?current={page}&pageSize={PAGE_SIZE}&history=1");
+    let mut page: usize = 1;
+    let mut expected_total = None;
+    loop {
+        // Discovery needs active devices, not the deletion history used by sync.
+        let action = format!("recent/peers?current={page}&pageSize={PAGE_SIZE}");
         let (status, body) =
             crate::common::post_terminal_account(&action, "{}".to_owned(), Some(token)).await?;
         match recent_status(status) {
@@ -51,24 +56,41 @@ async fn cloud_recent(token: &str) -> ResultType<Option<Vec<AbPeer>>> {
             }
             _ => bail!("Recent device service returned HTTP {status}"),
         }
-        let response: RecentPage = serde_json::from_str(&body).context("Invalid recent device response")?;
-        let count = response.data.len();
-        if count > PAGE_SIZE || response.total > PAGE_SIZE * MAX_PAGES {
-            bail!("Recent device service exceeded its pagination limit");
-        }
-        if page == 1 {
-            pages = response.total.div_ceil(PAGE_SIZE);
-        }
-        rows.extend(response.data.into_iter().filter(|peer| seen.insert(peer.id.clone())));
-        if count < PAGE_SIZE || page * PAGE_SIZE >= response.total {
+        let response: RecentPage =
+            serde_json::from_str(&body).context("Invalid recent device response")?;
+        let total = *expected_total.get_or_insert(response.total);
+        validate_page(&response, total, rows.len(), &mut seen)?;
+        rows.extend(response.data);
+        if rows.len() == total {
             return Ok(Some(rows));
         }
         page += 1;
     }
-    bail!("Recent device list changed while it was being read")
 }
 
-async fn recent_devices(token: &str) -> ResultType<Vec<std::collections::HashMap<&'static str, String>>> {
+fn validate_page(
+    page: &RecentPage,
+    total: usize,
+    offset: usize,
+    seen: &mut HashSet<String>,
+) -> ResultType<()> {
+    if total > PAGE_SIZE * MAX_PAGES {
+        bail!("Recent device service exceeded its pagination limit");
+    }
+    if page.total != total
+        || offset > total
+        || page.data.len() != (total - offset).min(PAGE_SIZE)
+        || page
+            .data
+            .iter()
+            .any(|peer| peer.id.is_empty() || !seen.insert(peer.id.clone()))
+    {
+        bail!("Recent device list changed while it was being read");
+    }
+    Ok(())
+}
+
+async fn recent_devices(token: &str) -> ResultType<Vec<Device>> {
     let cloud = tokio::time::timeout(Duration::from_secs(15), cloud_recent(token))
         .await
         .map_err(hbb_common::anyhow::Error::from)
@@ -99,6 +121,56 @@ async fn recent_devices(token: &str) -> ResultType<Vec<std::collections::HashMap
     })
 }
 
+#[derive(Default)]
+struct ListOptions {
+    online: bool,
+    pretty: bool,
+    query: Option<String>,
+    limit: Option<usize>,
+}
+
+impl ListOptions {
+    fn parse(mut args: impl Iterator<Item = String>) -> ResultType<Option<Self>> {
+        let mut options = Self::default();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--recent" | "--json" | "--non-interactive" => {}
+                "--online" => options.online = true,
+                "--pretty" => options.pretty = true,
+                "--query" if options.query.is_none() => {
+                    let value = args.next().context("--query requires text")?;
+                    let value = value.trim();
+                    if value.is_empty() || value.starts_with("--") {
+                        bail!("--query requires non-empty text");
+                    }
+                    options.query = Some(value.to_lowercase());
+                }
+                "--limit" if options.limit.is_none() => {
+                    let n = args
+                        .next()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|&n| n > 0)
+                        .context("--limit requires a positive integer")?;
+                    options.limit = Some(n);
+                }
+                "--help" | "-h" => return Ok(None),
+                _ => bail!("Unknown or repeated device list option: {arg}"),
+            }
+        }
+        Ok(Some(options))
+    }
+
+    fn matches(&self, peer: &Device) -> bool {
+        let Some(query) = &self.query else {
+            return true;
+        };
+        ["id", "alias", "hostname", "platform"].iter().any(|key| {
+            peer.get(*key)
+                .is_some_and(|v| v.to_lowercase().contains(query.as_str()))
+        })
+    }
+}
+
 pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i32> {
     match args.next().as_deref() {
         Some("list" | "ls") => {}
@@ -106,35 +178,35 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
             println!("{}", cli::USAGE);
             return Ok(0);
         }
-        _ => bail!("Use device list --recent [--online] [--json] [--pretty]"),
+        _ => bail!(
+            "Use device list --recent [--online] [--query TEXT] [--limit N] [--json] [--pretty]"
+        ),
     }
-    let mut online = false;
-    let mut pretty = false;
-    for arg in args {
-        match arg.as_str() {
-            "--recent" | "--json" | "--non-interactive" => {}
-            "--online" => online = true,
-            "--pretty" => pretty = true,
-            "--help" | "-h" => {
-                println!("{}", cli::USAGE);
-                return Ok(0);
-            }
-            _ => bail!("Unknown device list option: {arg}"),
-        }
-    }
+    let Some(options) = ListOptions::parse(args)? else {
+        println!("{}", cli::USAGE);
+        return Ok(0);
+    };
+    let limit = options.limit.unwrap_or(usize::MAX);
     let token = auth::account_token(None, true)
         .await
         .map_err(|error| stage::wrap(error, "account_auth", "not_started"))?;
-    let peers = recent_devices(&token).await?;
+    let mut peers = recent_devices(&token).await?;
+    peers.retain(|peer| options.matches(peer));
     let mut online_ids = HashSet::new();
-    if online && !peers.is_empty() {
+    if options.online && !peers.is_empty() {
         cli::sync_local_service_config().await;
-        let ids: Vec<_> = peers.iter().filter_map(|peer| peer.get("id").cloned()).collect();
-        // Batch the existing rendezvous query and bound the whole lookup.
         let lookup = tokio::time::timeout(Duration::from_secs(12), async {
-            for batch in ids.chunks(128) {
-                let (available, _) = crate::client::peer_online::query_cli_online_states(batch).await?;
+            for batch in peers.chunks(128) {
+                let ids: Vec<_> = batch
+                    .iter()
+                    .filter_map(|peer| peer.get("id").cloned())
+                    .collect();
+                let (available, _) =
+                    crate::client::peer_online::query_cli_online_states(&ids).await?;
                 online_ids.extend(available);
+                if online_ids.len() >= limit {
+                    break;
+                }
             }
             Ok::<_, hbb_common::anyhow::Error>(())
         })
@@ -144,6 +216,21 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
         .map_err(|error| stage::wrap(error, "presence", "not_started"));
         lookup?;
     }
+    let value = list_result(peers, options.online, &online_ids, limit);
+    if options.pretty {
+        output::write_pretty(value)?;
+    } else {
+        output::write(value)?;
+    }
+    Ok(0)
+}
+
+fn list_result(
+    peers: Vec<Device>,
+    online: bool,
+    online_ids: &HashSet<String>,
+    limit: usize,
+) -> serde_json::Value {
     let devices: Vec<_> = peers
         .into_iter()
         .filter_map(|peer| {
@@ -160,16 +247,12 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
                 "online": is_online,
             }))
         })
+        .take(limit)
         .collect();
-    let value = json!({"event": "device_list", "ok": true, "source": "recent", "devices": devices});
-    if pretty {
-        output::write_pretty(value)?;
-    } else {
-        output::write(value)?;
-    }
-    Ok(0)
+    let mut result = json!({"event": "device_list", "ok": true, "source": "recent"});
+    result["devices"] = serde_json::Value::Array(devices);
+    result
 }
-
 
 #[cfg(feature = "embedded-ssh")]
 async fn verified_owner(token: &str) -> ResultType<Option<String>> {
@@ -189,6 +272,78 @@ async fn verified_owner(_token: &str) -> ResultType<Option<String>> {
 mod tests {
     use super::*;
     #[test]
+    fn recent_pages_reject_missing_duplicate_or_changing_rows() {
+        let mut seen = HashSet::new();
+        let page: RecentPage = serde_json::from_value(json!({
+            "total": 1, "data": [{"id":"123456781"}]
+        }))
+        .unwrap();
+        assert!(validate_page(&page, 1, 0, &mut seen).is_ok());
+        assert!(validate_page(&page, 1, 0, &mut seen).is_err());
+        assert!(validate_page(&page, 2, 0, &mut HashSet::new()).is_err());
+        let partial = RecentPage {
+            total: 3,
+            data: page.data,
+        };
+        assert!(validate_page(&partial, 3, 0, &mut HashSet::new()).is_err());
+        let empty = RecentPage {
+            total: 0,
+            data: vec![],
+        };
+        assert!(validate_page(&empty, 0, 0, &mut HashSet::new()).is_ok());
+    }
+
+    #[test]
+    fn query_filters_only_public_fields_before_presence_and_limits_afterwards() {
+        let parse = |args: &[&str]| ListOptions::parse(args.iter().map(|s| s.to_string()));
+        for invalid in [
+            vec!["--limit", "0"],
+            vec!["--limit", "-1"],
+            vec!["--query", " "],
+            vec!["--query", "--online"],
+            vec!["--limit", "2", "--limit", "1"],
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
+        let options = parse(&["--query", " Desk ", "--limit", "1", "--online"])
+            .unwrap()
+            .unwrap();
+        let mut peers: Vec<_> = ["1", "2", "3"]
+            .into_iter()
+            .map(|id| {
+                Device::from([
+                    ("id", id.to_owned()),
+                    ("hostname", "DESK-office".into()),
+                    ("alias", "测试".into()),
+                    ("username", "private".into()),
+                ])
+            })
+            .collect();
+        assert!(parse(&["--query", "测试"])
+            .unwrap()
+            .unwrap()
+            .matches(&peers[0]));
+        assert!(!parse(&["--query", "private"])
+            .unwrap()
+            .unwrap()
+            .matches(&peers[0]));
+        let all = list_result(peers.clone(), false, &HashSet::new(), usize::MAX);
+        assert_eq!(all["devices"].as_array().unwrap().len(), 3);
+        assert!(all["devices"][0]["online"].is_null());
+        peers.retain(|peer| options.matches(peer));
+        let result = list_result(
+            peers,
+            options.online,
+            &HashSet::from(["3".into(), "2".into()]),
+            options.limit.unwrap(),
+        );
+        assert_eq!(
+            result["devices"],
+            json!([{"id":"2","hostname":"DESK-office","alias":"测试","platform":null,"online":true}])
+        );
+    }
+
+    #[test]
     fn cloud_recent_wire_rows_respect_tombstones_and_expose_only_metadata() {
         let page: RecentPage = serde_json::from_value(json!({
             "total": 2,
@@ -197,7 +352,8 @@ mod tests {
                  "hash": "fixture-credential", "geodom_recent": "{\"timestamp\":2}"},
                 {"id": "123456782", "geodom_recent": "{\"timestamp\":3,\"removed\":true}"}
             ]
-        })).unwrap();
+        }))
+        .unwrap();
         let peers = crate::geodomdesk_recent::cli_cloud_peers(page.data);
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0]["id"], "123456781");

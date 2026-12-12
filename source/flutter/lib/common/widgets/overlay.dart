@@ -628,10 +628,6 @@ class QualityMonitor extends StatelessWidget {
         final transport = qualityMonitorModel.transport;
         final hasRouteSection =
             transport != null || qualityMonitorModel.webrtcTransport != null;
-        final fpsRaw = qualityMonitorModel.data.fps ?? '';
-        final delayText = qualityMonitorModel.data.delay == null
-            ? '-'
-            : '${fpsRaw.replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay} ms';
         final bitrateText = qualityMonitorModel.data.targetBitrate == null
             ? '-'
             : '${qualityMonitorModel.data.targetBitrate} kb';
@@ -670,10 +666,9 @@ class QualityMonitor extends StatelessWidget {
                 qualityMonitorModel.data.fps ?? '-',
                 tabular: true,
               ),
-              // let delay be 0 if fps is 0
               _row(
                 translate("Delay"),
-                delayText,
+                qualityMonitorModel.data.delayText,
                 rightColor: const Color(0xFF4ADE80),
                 tabular: true,
               ),
