@@ -77,7 +77,10 @@ pub(crate) fn refresh_texture_render() {
     let value = if enabled { "Y" } else { "N" };
     for session in sessions::get_sessions() {
         if session.is_default() || session.is_view_camera() {
-            session.ui_handler.use_texture_render.store(enabled, Ordering::Release);
+            session
+                .ui_handler
+                .use_texture_render
+                .store(enabled, Ordering::Release);
             session.push_event("use_texture_render", &[("v", value)], &[]);
             session.use_texture_render_changed();
         }
@@ -283,20 +286,25 @@ struct SessionHandler {
 // A slow monitor cannot block a second window or queue stale video.
 #[cfg(windows)]
 #[derive(Default)]
-struct SoftwareFrames(std::sync::Mutex<HashMap<usize, Option<Vec<u8>>>>);
+struct SoftwareFrames(std::sync::Mutex<HashMap<usize, Option<EventToUI>>>);
 
 #[cfg(windows)]
 impl SoftwareFrames {
-    fn submit(&self, display: usize, pixels: Vec<u8>, post: impl FnOnce(Vec<u8>) -> bool) {
+    fn submit(
+        &self,
+        display: usize,
+        frame: EventToUI,
+        post: impl FnOnce(EventToUI) -> bool,
+    ) {
         let mut pending = self.0.lock().unwrap();
         if let Some(latest) = pending.get_mut(&display) {
-            *latest = Some(pixels);
-        } else if post(pixels) {
+            *latest = Some(frame);
+        } else if post(frame) {
             pending.insert(display, None);
         }
     }
 
-    fn consumed(&self, display: usize, post: impl FnOnce(Vec<u8>) -> bool) {
+    fn consumed(&self, display: usize, post: impl FnOnce(EventToUI) -> bool) {
         let mut pending = self.0.lock().unwrap();
         if let Some(Some(latest)) = pending.remove(&display) {
             if post(latest) {
@@ -977,7 +985,7 @@ impl InvokeUiSession for FlutterHandler {
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
         #[cfg(windows)]
         if !supports_external_textures() {
-            self.send_software_frames(display, &mut rgba.raw);
+            self.send_software_frames(display, rgba);
             return;
         }
         let use_texture_render = self.use_texture_render.load(Ordering::Acquire);
@@ -1320,7 +1328,7 @@ impl FlutterHandler {
     // Send owned bytes, so detaching or switching views cannot free an
     // outstanding frame. Only overlapping views of the same display copy it.
     #[cfg(windows)]
-    fn send_software_frames(&self, display: usize, rgba: &mut Vec<u8>) {
+    fn send_software_frames(&self, display: usize, rgba: &mut scrap::ImageRgb) {
         let views = self.session_handlers.read().unwrap();
         let mut recipients = views
             .values()
@@ -1328,14 +1336,17 @@ impl FlutterHandler {
             .filter_map(|h| h.event_stream.as_ref().map(|stream| (&h.software, stream)))
             .peekable();
         while let Some((frames, stream)) = recipients.next() {
-            let pixels = if recipients.peek().is_some() {
-                rgba.clone()
-            } else {
-                std::mem::take(rgba)
+            let frame = EventToUI::SoftwareFrame {
+                display,
+                width: rgba.w,
+                height: rgba.h,
+                pixels: if recipients.peek().is_some() {
+                    rgba.raw.clone()
+                } else {
+                    std::mem::take(&mut rgba.raw)
+                },
             };
-            frames.submit(display, pixels, |pixels| {
-                stream.add(EventToUI::SoftwareFrame { display, pixels })
-            });
+            frames.submit(display, frame, |frame| stream.add(frame));
         }
     }
 
@@ -1891,10 +1902,8 @@ pub fn session_next_rgba(session_id: SessionID, display: usize) {
         #[cfg(windows)]
         if !supports_external_textures() {
             if let Some(h) = s.ui_handler.session_handlers.read().unwrap().get(&session_id) {
-                h.software.consumed(display, |pixels| {
-                    h.event_stream.as_ref().is_some_and(|stream| {
-                        stream.add(EventToUI::SoftwareFrame { display, pixels })
-                    })
+                h.software.consumed(display, |frame| {
+                    h.event_stream.as_ref().is_some_and(|stream| stream.add(frame))
                 });
             }
             return;
@@ -2543,23 +2552,36 @@ pub mod sessions {
         use hbb_common::{config::OVERWRITE_LOCAL_SETTINGS, tokio::sync::mpsc};
 
         #[cfg(windows)]
+        fn test_frame(color: u8) -> EventToUI {
+            EventToUI::SoftwareFrame {
+                display: 0,
+                width: 1,
+                height: 1,
+                pixels: vec![color, 0, 0, 255],
+            }
+        }
+
+        #[cfg(windows)]
         #[test]
         fn software_frames_keep_only_latest_per_view_and_display() {
             let first = SoftwareFrames::default();
             let other = SoftwareFrames::default();
             let mut received = Vec::new();
-            let mut send = |frame: Vec<u8>| {
-                received.push(frame[0]);
+            let mut send = |frame| {
+                let EventToUI::SoftwareFrame { pixels, .. } = frame else {
+                    panic!("expected software pixels");
+                };
+                received.push(pixels[0]);
                 true
             };
             for value in [1, 2, 3] {
-                first.submit(0, vec![value], &mut send);
+                first.submit(0, test_frame(value), &mut send);
             }
-            first.submit(1, vec![4], &mut send);
-            other.submit(0, vec![5], &mut send);
+            first.submit(1, test_frame(4), &mut send);
+            other.submit(0, test_frame(5), &mut send);
             first.consumed(0, &mut send);
             first.consumed(0, &mut send);
-            first.submit(0, vec![6], &mut send);
+            first.submit(0, test_frame(6), &mut send);
             assert_eq!(received, [1, 4, 5, 3, 6]);
         }
 
@@ -2567,9 +2589,9 @@ pub mod sessions {
         #[test]
         fn failed_software_frame_delivery_does_not_stall_a_new_stream() {
             let frames = SoftwareFrames::default();
-            frames.submit(0, vec![1], |_| false);
-            frames.submit(0, vec![2], |_| true);
-            frames.submit(0, vec![3], |_| true);
+            frames.submit(0, test_frame(1), |_| false);
+            frames.submit(0, test_frame(2), |_| true);
+            frames.submit(0, test_frame(3), |_| true);
             frames.consumed(0, |_| false);
             assert!(frames.0.lock().unwrap().is_empty());
         }

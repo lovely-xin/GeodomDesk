@@ -1,16 +1,18 @@
-param([Parameter(Mandatory=$true)][string]$Client)
+param(
+    [Parameter(Mandatory=$true)][string]$Client,
+    [Parameter(Mandatory=$true)][ValidateSet('default','software','fallback')][string]$Renderer
+)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true') { throw 'Run the window test on a disposable Windows runner.' }
 
 Add-Type -AssemblyName System.Drawing
+if (-not ('MainWindowRedraw' -as [type])) {
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class MainWindowRedraw {
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
-    [DllImport("user32", CharSet=CharSet.Unicode)]
-    public static extern IntPtr FindWindow(string cls, string title);
     [DllImport("user32", CharSet=CharSet.Unicode)]
     private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport("user32")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
@@ -21,6 +23,47 @@ public static class MainWindowRedraw {
         int x, int y, int width, int height, uint flags);
     [DllImport("user32")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    [DllImport("user32", CharSet=CharSet.Unicode)]
+    private static extern IntPtr GetProp(IntPtr window, string property);
+    [DllImport("user32")] private static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    public static int Presentation(IntPtr child) {
+        return GetProp(child, "GeodomDesk.Presentation").ToInt32();
+    }
+    public static bool SoftwareFrames(IntPtr child) {
+        return GetProp(child, "GeodomDesk.SoftwareFrames") != IntPtr.Zero;
+    }
+
+    // DirectComposition surfaces may be absent from PrintWindow's GDI copy.
+    // Sample only visible points belonging to this runner's Flutter client.
+    [DllImport("user32")] private static extern IntPtr GetDC(IntPtr window);
+    [DllImport("user32")] private static extern int ReleaseDC(IntPtr window, IntPtr dc);
+    [DllImport("gdi32")] private static extern uint GetPixel(IntPtr dc, int x, int y);
+    [DllImport("gdi32")] private static extern bool PtVisible(IntPtr dc, int x, int y);
+    public static bool HasComposedPixels(IntPtr window) {
+        var child = Surface(window);
+        if (child == IntPtr.Zero || !Fits(window, child)) return false;
+        var size = Extent(child);
+        var dc = GetDC(child);
+        if (dc == IntPtr.Zero) return false;
+        try {
+            var colors = new System.Collections.Generic.HashSet<uint>();
+            for (int y=45; y < size[1]-6; y+=Math.Max(1, size[1]/34)) {
+                for (int x=8; x < size[0]-8; x+=Math.Max(1, size[0]/48)) {
+                    if (!PtVisible(dc, x, y)) continue;
+                    var color = GetPixel(dc, x, y);
+                    if (color != 0xffffffff) colors.Add(color);
+                    if (colors.Count >= 6) return true;
+                }
+            }
+            return false;
+        } finally { ReleaseDC(child, dc); }
+    }
+    public static void Resize(IntPtr window, int dx, int dy) {
+        Rect r;
+        if (!GetWindowRect(window, out r) ||
+            !SetWindowPos(window, IntPtr.Zero, 0, 0, r.Right-r.Left+dx, r.Bottom-r.Top+dy, 0x16))
+            throw new InvalidOperationException("Cannot resize the application window");
+    }
     public static int[] Extent(IntPtr window) {
         Rect r;
         if (!GetClientRect(window, out r)) return new int[] {0, 0};
@@ -33,7 +76,16 @@ public static class MainWindowRedraw {
              : "missing";
     }
     public static IntPtr Surface(IntPtr window) { return FindWindowEx(window, IntPtr.Zero, "FLUTTERVIEW", null); }
-    public static IntPtr NewToolWindow(uint pid, System.Collections.Generic.HashSet<IntPtr> seen) {
+    public static IntPtr OwnedWindow(uint pid, string title) {
+        var window = IntPtr.Zero;
+        while ((window = FindWindowEx(IntPtr.Zero, window, "GEODOMDESK_RUNNER_WIN32_WINDOW", title)) != IntPtr.Zero) {
+            uint owner;
+            GetWindowThreadProcessId(window, out owner);
+            if (owner == pid) return window;
+        }
+        return IntPtr.Zero;
+    }
+    public static IntPtr NewSessionWindow(uint pid, System.Collections.Generic.HashSet<IntPtr> seen) {
         var window = IntPtr.Zero;
         while ((window = FindWindowEx(IntPtr.Zero, window, "RustdeskMultiWindow", null)) != IntPtr.Zero) {
             uint owner;
@@ -54,6 +106,7 @@ public static class MainWindowRedraw {
     }
 }
 '@
+}
 function Wait-For([scriptblock]$Check, [string]$Failure) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -74,7 +127,7 @@ function Test-WindowPixels([IntPtr]$Window) {
             try { $painted = [MainWindowRedraw]::PrintWindow($Window, $dc, 3) }
             finally { $g.ReleaseHdc($dc) }
         } finally { $g.Dispose() }
-        if (!$painted) { return $false }
+        if (!$painted) { return [MainWindowRedraw]::HasComposedPixels($Window) }
         $colors = [Collections.Generic.HashSet[int]]::new()
         for ($y = 42; $y -lt $size[1]-6; $y += [Math]::Max(1,[int]($size[1]/34))) {
             for ($x = 8; $x -lt $size[0]-8; $x += [Math]::Max(1,[int]($size[0]/48))) {
@@ -82,39 +135,45 @@ function Test-WindowPixels([IntPtr]$Window) {
                 if ($colors.Count -ge 6) { return $true }
             }
         }
-        return $false
+        return [MainWindowRedraw]::HasComposedPixels($Window)
     } finally { $bitmap.Dispose() }
 }
-function Test-ToolWindows($StartInfo, $Owner) {
+function Assert-Presentation([IntPtr]$Child, [string]$Role) {
+    $actual = [MainWindowRedraw]::Presentation($Child)
+    $expected = if ($Renderer -eq 'default') { 1 } else { 2 }
+    if ($actual -ne $expected) { throw "$Role requested $Renderer but selected presentation $actual." }
+    $softwareFrames = [MainWindowRedraw]::SoftwareFrames($Child)
+    if ($softwareFrames -ne ($actual -eq 2)) { throw "$Role video delivery does not match its compositor." }
+    Write-Output "$Role requested $Renderer, actual=$actual, software frames=$softwareFrames."
+}
+
+function Test-SessionWindows($StartInfo, $Owner) {
     $seen = [Collections.Generic.HashSet[IntPtr]]::new()
     # Reserve a loopback port without listening; no device can accept this connection.
     $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,
         [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
     try {
         $socket.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
-        foreach ($mode in 'file-transfer','terminal','port-forward') {
+        foreach ($mode in 'file-transfer','terminal','port-forward','connect','view-camera') {
             $StartInfo.Arguments = "--$mode 127.0.0.1:$($socket.LocalEndPoint.Port)"
             $launcher = [Diagnostics.Process]::Start($StartInfo)
             try {
                 Wait-For {
-                    $hwnd = [MainWindowRedraw]::NewToolWindow($Owner.Id, $seen)
+                    $hwnd = [MainWindowRedraw]::NewSessionWindow($Owner.Id, $seen)
                     $hwnd -ne [IntPtr]::Zero -and (Test-WindowPixels $hwnd)
-                } "$mode did not open and paint its tool window."
+                } "$mode did not open and paint its session window."
             } finally { $launcher.Dispose() }
-            $tool = [MainWindowRedraw]::NewToolWindow($Owner.Id, $seen)
+            $tool = [MainWindowRedraw]::NewSessionWindow($Owner.Id, $seen)
             $null = $seen.Add($tool)
             $child = [MainWindowRedraw]::Surface($tool)
             Wait-For { [MainWindowRedraw]::Fits($tool, $child) } "$mode did not size its Flutter view."
-            if ($mode -in 'terminal','port-forward') {
-                # Simulate a view lost while hidden after the startup timer expires.
-                Start-Sleep -Seconds 6
-                $null = [MainWindowRedraw]::ShowWindow($tool, 0)
-                [MainWindowRedraw]::HideSurface($child)
-                $null = [MainWindowRedraw]::ShowWindow($tool, 4)
-                Wait-For { [MainWindowRedraw]::Fits($tool, $child) } "$mode did not restore its Flutter view size."
-                Wait-For { Test-WindowPixels $tool } "$mode did not repaint its restored view."
-            }
-            Write-Output "$mode opened a painted tool window."
+            Assert-Presentation $child $mode
+            $null = [MainWindowRedraw]::ShowWindow($tool, 0)
+            [MainWindowRedraw]::HideSurface($child)
+            $null = [MainWindowRedraw]::ShowWindow($tool, 4)
+            Wait-For { [MainWindowRedraw]::Fits($tool, $child) } "$mode did not restore its Flutter view size."
+            Wait-For { Test-WindowPixels $tool } "$mode did not repaint its restored view."
+            Write-Output "$mode restored its view and content."
         }
     } finally {
         $socket.Dispose()
@@ -127,31 +186,53 @@ $surface = [IntPtr]::Zero
 $start = [Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $Client).Path)
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
-# Exercise CPU presentation on the hosted VM, which has no physical laptop lid.
-$start.EnvironmentVariables['ANGLE_DEFAULT_PLATFORM'] = 'swiftshader'
+# Default must work without any user setup. Simulate an unavailable ANGLE
+# platform only inside the fallback child process.
+$start.EnvironmentVariables.Remove('ANGLE_DEFAULT_PLATFORM')
+$start.EnvironmentVariables.Remove('GEODOMDESK_WINDOW_RENDERER')
+if ($Renderer -eq 'software') { $start.EnvironmentVariables['GEODOMDESK_WINDOW_RENDERER'] = 'software' }
+if ($Renderer -eq 'fallback') { $start.EnvironmentVariables['ANGLE_DEFAULT_PLATFORM'] = 'swiftshader' }
 $oldDpi = [MainWindowRedraw]::SetThreadDpiAwarenessContext([IntPtr](-4))
 try {
-    foreach ($role in 'Home', 'Installer') {
+    foreach ($role in 'Home', 'Installer', 'ConnectionManager') {
         $title = 'GeodomDesk'
         $start.Arguments = ''
         if ($role -eq 'Installer') {
             $title = 'GeodomDesk - Install'
             $start.Arguments = '--install'
+        } elseif ($role -eq 'ConnectionManager') {
+            $title = 'GeodomDesk - Connection Manager'
+            $start.Arguments = '--cm'
         }
         $mainWindow = [IntPtr]::Zero
         $surface = [IntPtr]::Zero
         $process = [Diagnostics.Process]::Start($start)
         try {
             Wait-For {
-                $script:mainWindow = [MainWindowRedraw]::FindWindow('GEODOMDESK_RUNNER_WIN32_WINDOW', $title)
+                $script:mainWindow = [MainWindowRedraw]::OwnedWindow($process.Id, $title)
                 if ($mainWindow -eq [IntPtr]::Zero) { return $false }
-                [uint32]$ownerId = 0
-                $null = [MainWindowRedraw]::GetWindowThreadProcessId($mainWindow, [ref]$ownerId)
-                if ($ownerId -ne $process.Id) { return $false }
                 $script:surface = [MainWindowRedraw]::Surface($mainWindow)
+                if ($role -eq 'ConnectionManager') {
+                    return $surface -ne [IntPtr]::Zero -and [MainWindowRedraw]::Presentation($surface) -ne 0
+                }
                 $surface -ne [IntPtr]::Zero -and [MainWindowRedraw]::Fits($mainWindow, $surface)
             } "$role did not show its Flutter view on startup."
+            Assert-Presentation $surface $role
+            # Without an active incoming connection, the manager stays hidden.
+            if ($role -eq 'ConnectionManager') { continue }
             Wait-For { Test-WindowPixels $mainWindow } "$role did not paint its content."
+            if ($role -eq 'Home') {
+                $original = [MainWindowRedraw]::Extent($mainWindow)
+                foreach ($delta in 1, -1) {
+                    [MainWindowRedraw]::Resize($mainWindow, (73*$delta), (31*$delta))
+                    $factor = if ($delta -gt 0) { 1 } else { 0 }
+                    Wait-For {
+                        $size = [MainWindowRedraw]::Extent($mainWindow)
+                        $size[0] -eq ($original[0]+73*$factor) -and $size[1] -eq ($original[1]+31*$factor) -and
+                            [MainWindowRedraw]::Fits($mainWindow, $surface) -and (Test-WindowPixels $mainWindow)
+                    } "$role did not repaint after an asymmetric resize."
+                }
+            }
             # Let the startup watchdog expire so it cannot satisfy the reopen check.
             Start-Sleep -Seconds 8
             $null = [MainWindowRedraw]::ShowWindow($mainWindow, 0)
@@ -166,7 +247,7 @@ try {
                 } finally { $launcher.Dispose() }
             }
             Wait-For { Test-WindowPixels $mainWindow } "$role recovered its size but did not repaint."
-            if ($role -eq 'Home') { Test-ToolWindows $start $process }
+            if ($role -eq 'Home') { Test-SessionWindows $start $process }
             Write-Output "$role recovered its Flutter view and content."
         } finally {
             if (!$process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }

@@ -113,7 +113,13 @@ try {
   }
   Write-Output 'Native installation and fixed connection settings verified; external configuration ignored and no password provisioned.'
   & (Join-Path $PSScriptRoot 'test-windows-import.ps1') -Client $installed -BuildConfig $BuildConfig
-  & (Join-Path $PSScriptRoot 'test-main-window-redraw.ps1') -Client $installed
+  $engine = Join-Path (Split-Path -Parent $installed) 'flutter_windows.dll'
+  if ((Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash -ne $env:ENGINE_SHA256) {
+    throw 'Installed Windows engine differs from the validated build'
+  }
+  foreach ($renderer in 'default','software','fallback') {
+    & (Join-Path $PSScriptRoot 'test-main-window-redraw.ps1') -Client $installed -Renderer $renderer
+  }
 } finally {
   Stop-Service -Name 'GeodomDesk' -ErrorAction SilentlyContinue
 }

@@ -6,6 +6,7 @@
 - `packaging/` 负责安装包、对应源码归档及产物验证。
 - `release/` 负责构建版本、GitHub Release、下载入口和签名更新。
 - `tests/` 覆盖安装、命令行、版本及签名下载流程。
+- `windows/engine/` 保存 Windows 窗口呈现补丁，随客户端的对应版本维护。
 
 ## 构建入口
 
@@ -18,3 +19,13 @@
 云端从本项目的 Release 取得匹配文件，验证大小和 SHA-256 后生成 Ed25519 签名清单，再切换官网与自动更新入口。签名私钥由部署环境管理。
 
 旧版 Windows 兼容包通过[官网下载页](https://www.qcjcpt.com/downloads/geodomdesk/)提供归档。
+
+## Windows 窗口呈现
+
+`Windows Flutter engine` 从指定的 Flutter 引擎提交构建 DLL。工具链和补丁不变时复用缓存。更换 SDK 时，更新工作流中的引擎提交，复核 ANGLE 的 DirectComposition 支持，并用对应版本重跑三端检查。打包时核对 SDK 的 `engine.version`，打包前和安装后均核对 DLL 的 SHA256。
+
+所有 Windows 窗口通过同一个 Flutter 引擎策略创建。ANGLE 使用 DirectComposition 和 DXGI FLIP_SEQUENTIAL，在创建绘制线程前处理合成表面初始化失败。无需根据机型、机盖状态或窗口用途配置。
+
+当任一窗口只能使用软件绘制时，共用解码器的会话在本次进程内改用 RGBA 帧，每个窗口按显示器保留一张待处理的新帧。重新启动时再次检测，保留用户设置。排查驱动时可仅在本次启动的进程环境里设置 GEODOMDESK_WINDOW_RENDERER=software。
+
+Windows 安装测试分别运行默认模式、强制软件模式和模拟 ANGLE 不可用的场景，核对实际渲染器、视频帧路径、窗口尺寸和内容。连接管理器空闲时保持隐藏，只检查初始化状态。

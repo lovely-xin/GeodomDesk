@@ -796,8 +796,8 @@ class FfiModel with ChangeNotifier {
 
   Future<void> updateCurDisplay(SessionID sessionId,
       {updateCursorPos = false}) async {
-    parent.target?.imageModel.softwareFrames.retain(
-        _pi.currentDisplay, _pi.displays.length);
+    parent.target?.imageModel.softwareFrames
+        .retain(_pi.currentDisplay, _pi.displays.length);
     final newRect = displaysRect();
     if (newRect == null) {
       return;
@@ -2066,14 +2066,18 @@ class ImageModel with ChangeNotifier {
     await update(image);
   }
 
-  Future<bool> onSoftwareFrame(int display, Uint8List pixels) async {
+  Future<bool> onSoftwareFrame(
+      int display, int width, int height, Uint8List pixels) async {
     final ffi = parent.target;
     if (ffi == null || ffi.closed) return false;
     final pi = ffi.ffiModel.pi;
     // Older peers always send display 0 for the currently selected screen.
     final index = pi.isSupportMultiUiSession ? display : pi.currentDisplay;
     final rect = pi.getDisplayRect(index);
-    if (rect == null) return false;
+    // A rotation can swap width and height without changing the byte count.
+    if (rect == null || rect.width != width || rect.height != height) {
+      return false;
+    }
     final epoch = softwareFrames.generation;
     final id = ffi.id;
     bool active() =>
@@ -4457,7 +4461,8 @@ class FFI {
           }
         } else if (message is EventToUI_SoftwareFrame) {
           try {
-            if (await imageModel.onSoftwareFrame(message.display, message.pixels)) {
+            if (await imageModel.onSoftwareFrame(message.display, message.width,
+                message.height, message.pixels)) {
               onEvent2UIRgba();
             }
           } catch (e) {

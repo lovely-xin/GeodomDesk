@@ -62,8 +62,8 @@ void main() {
     final image = view.imageModel;
     final texture = TextureModel(WeakReference<FFI>(view));
     addTearDown(image.disposeImage);
-    expect(await image.onSoftwareFrame(0, red), isTrue);
-    expect(await image.onSoftwareFrame(1, blue), isTrue);
+    expect(await image.onSoftwareFrame(0, 1, 1, red), isTrue);
+    expect(await image.onSoftwareFrame(1, 1, 1, blue), isTrue);
     for (final index in [0, 1]) {
       final widget = texture.displayFrame(index, FilterQuality.none) as RawImage;
       final bytes = await widget.image!.toByteData(format: ui.ImageByteFormat.rawRgba);
@@ -74,8 +74,8 @@ void main() {
     image.softwareFrames.retain(1, 2);
     expect(image.softwareFrames[0], isNull);
     expect(image.image, same(image.softwareFrames[1]));
-    expect(await image.onSoftwareFrame(0, red), isFalse);
-    expect(await image.onSoftwareFrame(1, Uint8List(3)), isFalse);
+    expect(await image.onSoftwareFrame(0, 1, 1, red), isFalse);
+    expect(await image.onSoftwareFrame(1, 1, 1, Uint8List(3)), isFalse);
     expect(image.image, isNotNull);
   });
 
@@ -83,14 +83,15 @@ void main() {
     final view = _View();
     final image = view.imageModel;
     addTearDown(image.disposeImage);
-    final pending = image.onSoftwareFrame(0, red);
+    final pending = image.onSoftwareFrame(0, 1, 1, red);
     image.disposeImage();
     expect(await pending, isFalse);
-    final resize = image.onSoftwareFrame(0, red);
+    final resize = image.onSoftwareFrame(0, 1, 1, red);
     view.ffiModel.pi.displays[0].width = 2;
     expect(await resize, isFalse);
+    expect(await image.onSoftwareFrame(0, 1, 2, Uint8List(8)), isFalse);
     view.closed = true;
-    expect(await image.onSoftwareFrame(1, blue), isFalse);
+    expect(await image.onSoftwareFrame(1, 1, 1, blue), isFalse);
     expect(image.softwareFrames.isEmpty, isTrue);
   });
 
@@ -101,7 +102,7 @@ void main() {
       ..isSupportMultiUiSession = false;
     final image = view.imageModel;
     addTearDown(image.disposeImage);
-    expect(await image.onSoftwareFrame(0, blue), isTrue);
+    expect(await image.onSoftwareFrame(0, 1, 1, blue), isTrue);
     expect(image.softwareFrames[0], isNull);
     expect(image.image, same(image.softwareFrames[1]));
   });

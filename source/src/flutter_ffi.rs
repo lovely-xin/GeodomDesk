@@ -105,6 +105,8 @@ pub enum EventToUI {
     Rgba(usize),
     SoftwareFrame {
         display: usize,
+        width: usize,
+        height: usize,
         pixels: Vec<u8>,
     },
     Texture(usize, bool), // (display, gpu_texture)

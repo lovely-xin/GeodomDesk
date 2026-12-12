@@ -25,6 +25,8 @@ sealed class EventToUI {
   ) = EventToUI_Rgba;
   const factory EventToUI.softwareFrame({
     required int display,
+    required int width,
+    required int height,
     required Uint8List pixels,
   }) = EventToUI_SoftwareFrame;
   const factory EventToUI.texture(
@@ -54,8 +56,15 @@ class EventToUI_Rgba implements EventToUI {
 }
 
 class EventToUI_SoftwareFrame implements EventToUI {
-  const EventToUI_SoftwareFrame({required this.display, required this.pixels});
+  const EventToUI_SoftwareFrame({
+    required this.display,
+    required this.width,
+    required this.height,
+    required this.pixels,
+  });
   final int display;
+  final int width;
+  final int height;
   final Uint8List pixels;
 }
 

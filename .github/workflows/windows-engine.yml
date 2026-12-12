@@ -5,11 +5,6 @@ on:
     outputs:
       sha256:
         value: ${{ jobs.engine.outputs.sha256 }}
-  push:
-    branches: [upgrade/rustdesk-1.5.5]
-    paths:
-      - '.github/workflows/windows-engine.yml'
-      - 'distribution/windows/engine/**'
 permissions:
   contents: read
 jobs:

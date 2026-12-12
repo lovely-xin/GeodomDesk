@@ -37,7 +37,7 @@ bool ConfigureVideoRendering(HWND child) {
   static_assert(sizeof(entry) == sizeof(use_software));
   std::memcpy(&use_software, &entry, sizeof(use_software));
   if (use_software && use_software()) {
-    SetPropW(child, L"GeodomDesk.SoftwareFrames", reinterpret_cast<HANDLE>(1));
+    SetPropW(child, L"GeodomDesk.SoftwareFrames", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(1)));
   } else {
     OutputDebugStringW(L"GeodomDesk: software frame delivery unavailable.\n");
   }
@@ -112,6 +112,7 @@ LRESULT CALLBACK WatchSessionView(HWND window, UINT message, WPARAM wparam,
   bool recheck = false;
   switch (message) {
     case WM_NCDESTROY:
+      if (window == child) RemovePropW(child, L"GeodomDesk.SoftwareFrames");
       RemoveWindowSubclass(window, WatchSessionView, id);
       break;
     case kRestoreView:
@@ -255,6 +256,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (flutter_controller_ && flutter_controller_->view()) {
+    RemovePropW(flutter_controller_->view()->GetNativeWindow(),
+                L"GeodomDesk.SoftwareFrames");
+  }
   if (lid_notification_) {
     UnregisterPowerSettingNotification(lid_notification_);
     lid_notification_ = nullptr;
