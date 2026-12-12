@@ -10,7 +10,11 @@ import 'package:uuid/uuid.dart';
 
 class _Canvas extends Fake implements CanvasModel {
   @override
-  Future<void> updateViewStyle({refreshMousePos = true, notify = true}) async {}
+  Future<void> updateViewStyle({
+    bool refreshMousePos = true,
+    bool notify = true,
+    bool userInitiated = false,
+  }) async {}
   @override
   Future<void> updateScrollStyle() async {}
   @override
@@ -49,6 +53,8 @@ class _View extends Fake implements FFI {
   @override
   var closed = false;
   @override
+  int sessionEpoch = 0;
+  @override
   late final imageModel = ImageModel(WeakReference<FFI>(this));
 }
 
@@ -56,6 +62,34 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final red = Uint8List.fromList([255, 0, 0, 255]);
   final blue = Uint8List.fromList([0, 0, 255, 255]);
+
+  testWidgets('explicit original zoom wins over pinch and keyboard restore',
+      (tester) async {
+    final view = _View();
+    final canvas = CanvasModel(WeakReference<FFI>(view));
+    addTearDown(canvas.dispose);
+    canvas.setDesktopViewport(const Size(800, 600), 2);
+    void original({bool user = false}) => canvas.applyViewStyle(
+        kRemoteViewStyleOriginal, refreshMousePos: false, userInitiated: user);
+    original();
+    expect(canvas.scale, 0.5);
+    canvas.update(10, 20, 1.3);
+    original();
+    expect(canvas.scale, 1.3);
+    canvas.saveMobileOffsetBeforeSoftKeyboard();
+    canvas.restoreMobileOffsetAfterSoftKeyboard();
+    original(user: true);
+    expect(canvas.scale, 0.5);
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(canvas.scale, 0.5);
+    canvas.update(4, 5, 0.8);
+    canvas.saveMobileOffsetBeforeSoftKeyboard();
+    canvas.update(6, 7, 1.1);
+    canvas.restoreMobileOffsetAfterSoftKeyboard();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(canvas.scale, 0.8);
+    expect(Offset(canvas.x, canvas.y), const Offset(4, 5));
+  });
 
   test('RGBA keeps a good image and drops invalid or late frames', () async {
     final view = _View();
@@ -73,6 +107,10 @@ void main() {
     expect(await image.decodeAndUpdate(0, red), isFalse);
     pi.isSupportMultiUiSession = false;
     expect(await image.decodeAndUpdate(0, blue), isTrue);
+    final reconnect = image.decodeAndUpdate(0, red);
+    view.sessionEpoch++;
+    expect(await reconnect, isFalse);
+    expect(await image.decodeAndUpdate(0, red), isTrue);
     final late = image.decodeAndUpdate(0, red);
     image.disposeImage();
     expect(await late, isFalse);

@@ -630,7 +630,7 @@ class QualityMonitor extends StatelessWidget {
             transport != null || qualityMonitorModel.webrtcTransport != null;
         final bitrateText = qualityMonitorModel.data.targetBitrate == null
             ? '-'
-            : '${qualityMonitorModel.data.targetBitrate} kb';
+            : '${qualityMonitorModel.data.targetBitrate} kbps';
         final routeColor = qualityMonitorModel.direct
             ? const Color(0xFF4ADE80)
             : const Color(0xFFFBBF24);

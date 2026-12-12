@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/mobile/widgets/remote_orientation.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/utils/image.dart';
@@ -95,6 +96,26 @@ void main() {
     outputPicture.dispose();
     image.dispose();
     sourcePicture.dispose();
+  });
+
+  testWidgets('a rotation settles once and never runs after leaving the page',
+      (tester) async {
+    final rotation = RemoteOrientation();
+    final events = <Orientation>[];
+    void layout(Orientation value) =>
+        rotation.update(value, () => events.add(value));
+    layout(Orientation.portrait);
+    await tester.pump(const Duration(milliseconds: 100));
+    layout(Orientation.landscape);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(events, isEmpty);
+    layout(Orientation.landscape);
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(events, [Orientation.landscape]);
+    layout(Orientation.portrait);
+    rotation.dispose();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(events, [Orientation.landscape]);
   });
 
   test('physical pixel sampling follows zoom and device scale', () {

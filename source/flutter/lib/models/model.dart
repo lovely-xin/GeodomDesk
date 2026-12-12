@@ -2034,13 +2034,18 @@ class ImageModel with ChangeNotifier {
   }
 
   Future<bool> onRgba(int display, Uint8List rgba) async {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) return false;
+    final session = ffi.sessionEpoch;
     try {
       return await decodeAndUpdate(display, rgba);
     } catch (e) {
       debugPrint('onRgba error: $e');
       return false;
     } finally {
-      platformFFI.nextRgba(sessionId, display);
+      if (ffi.sessionEpoch == session) {
+        platformFFI.nextRgba(sessionId, display);
+      }
     }
   }
 
@@ -2074,10 +2079,10 @@ class ImageModel with ChangeNotifier {
       return false;
     }
     final epoch = softwareFrames.generation;
-    final id = ffi.id;
+    final session = ffi.sessionEpoch;
     bool active() =>
         !ffi.closed &&
-        ffi.id == id &&
+        ffi.sessionEpoch == session &&
         softwareFrames.generation == epoch &&
         (pi.currentDisplay == kAllDisplayValue || pi.currentDisplay == index) &&
         pi.getDisplayRect(index) == rect;
@@ -2509,7 +2514,14 @@ class CanvasModel with ChangeNotifier {
 
   updateSize() => _size = getSize();
 
-  updateViewStyle({refreshMousePos = true, notify = true}) async {
+  Future<void> updateViewStyle({
+    bool refreshMousePos = true,
+    bool notify = true,
+    bool userInitiated = false,
+  }) async {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) return;
+    final session = ffi.sessionEpoch;
     final style = await bind.sessionGetViewStyle(sessionId: sessionId);
     if (style == null) {
       return;
@@ -2526,6 +2538,20 @@ class CanvasModel with ChangeNotifier {
       }
     }
 
+    if (ffi.closed || ffi.sessionEpoch != session) return;
+    applyViewStyle(style,
+        customScale: customScale,
+        refreshMousePos: refreshMousePos,
+        notify: notify,
+        userInitiated: userInitiated);
+  }
+
+  void applyViewStyle(String style, {
+    double? customScale,
+    bool refreshMousePos = true,
+    bool notify = true,
+    bool userInitiated = false,
+  }) {
     updateSize();
     final devicePixelRatio = _viewportDevicePixelRatio;
     final displayWidth = getDisplayWidth();
@@ -2537,13 +2563,11 @@ class CanvasModel with ChangeNotifier {
       displayWidth: displayWidth,
       displayHeight: displayHeight,
     );
-    // If only the Custom scale percent changed, proceed to update even if
-    // the basic ViewStyle fields are equal.
-    // In Custom scale mode, the scale percent can change independently of the other
-    // ViewStyle fields and is not captured by the equality check. Therefore, we must
-    // allow updates to proceed when style == kRemoteViewStyleCustom, even if the
-    // rest of the ViewStyle fields are unchanged.
-    if (_lastViewStyle == viewStyle &&
+    // Passive refreshes preserve pinch zoom. A menu selection must win over
+    // both an unchanged preset and a pending soft-keyboard restore.
+    if (userInitiated) {
+      _cancelKeyboardRestore();
+    } else if (_lastViewStyle == viewStyle &&
         _devicePixelRatio == devicePixelRatio &&
         style != kRemoteViewStyleCustom) {
       return;
@@ -2897,6 +2921,10 @@ class CanvasModel with ChangeNotifier {
     _locked = false;
     _lastViewStyle = ViewStyle.defaultViewStyle();
     _timerMobileFocusCanvasCursor?.cancel();
+    _cancelKeyboardRestore();
+  }
+
+  void _cancelKeyboardRestore() {
     _timerMobileRestoreCanvasOffset?.cancel();
     _offsetBeforeMobileSoftKeyboard = null;
     _scaleBeforeMobileSoftKeyboard = null;
@@ -4208,6 +4236,10 @@ class FFI {
   var connType = ConnType.defaultConn;
   var closed = false;
 
+  // Mobile reuses one FFI and session ID, even for a reconnect to the same peer.
+  int _sessionEpoch = 0;
+  int get sessionEpoch => _sessionEpoch;
+
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager();
 
@@ -4300,6 +4332,7 @@ class FFI {
     List<int>? displays,
     String loginMethod = '',
   }) {
+    final epoch = ++_sessionEpoch;
     closed = false;
     if (isMobile) mobileReset();
     assert(
@@ -4392,9 +4425,11 @@ class FFI {
 
     if (isWeb) {
       platformFFI.setCursorDataCallback(ffiModel.handleCursorData);
-      platformFFI.setRgbaCallback((int display, Uint8List data) {
-        onEvent2UIRgba();
-        imageModel.onRgba(display, data);
+      platformFFI.setRgbaCallback((int display, Uint8List data) async {
+        if (closed || epoch != _sessionEpoch) return;
+        if (await imageModel.onRgba(display, data) && epoch == _sessionEpoch) {
+          onEvent2UIRgba();
+        }
       });
       platformFFI.setVideoFrameCallback((int display, ui.Image image,
           bool Function() isCurrentSession) async {
@@ -4402,8 +4437,10 @@ class FFI {
           image.dispose();
           return;
         }
-        await onEvent2UIRgba();
         await imageModel.onImage(display, image, isCurrentSession);
+        if (isCurrentSession() && epoch == _sessionEpoch) {
+          await onEvent2UIRgba();
+        }
       });
       this.id = id;
       return;
@@ -4416,7 +4453,7 @@ class FFI {
     final SimpleWrapper<bool> isToNewWindowNotified = SimpleWrapper(false);
     // Preserved for the rgba data.
     stream.listen((message) {
-      if (closed) return;
+      if (closed || epoch != _sessionEpoch) return;
       if (tabWindowId != null && !isToNewWindowNotified.value) {
         // Session is read to be moved to a new window.
         // Get the cached data and handle the cached data.
@@ -4462,13 +4499,15 @@ class FFI {
         } else if (message is EventToUI_SoftwareFrame) {
           try {
             if (await imageModel.onSoftwareFrame(message.display, message.width,
-                message.height, message.pixels)) {
+                message.height, message.pixels) && epoch == _sessionEpoch) {
               onEvent2UIRgba();
             }
           } catch (e) {
             debugPrint('Cannot display software frame: $e');
           } finally {
-            platformFFI.nextRgba(sessionId, message.display);
+            if (epoch == _sessionEpoch) {
+              platformFFI.nextRgba(sessionId, message.display);
+            }
           }
         } else if (message is EventToUI_Rgba) {
           final display = message.field0;
@@ -4480,7 +4519,7 @@ class FFI {
           }
           final rgba = platformFFI.getRgba(sessionId, display, sz);
           if (rgba != null) {
-            if (await imageModel.onRgba(display, rgba)) {
+            if (await imageModel.onRgba(display, rgba) && epoch == _sessionEpoch) {
               onEvent2UIRgba();
             }
           } else {
@@ -4508,6 +4547,8 @@ class FFI {
   }
 
   Future<void> onEvent2UIRgba() async {
+    if (closed) return;
+    final epoch = _sessionEpoch;
     if (ffiModel.waitForImageDialogShow.isTrue) {
       ffiModel.waitForImageDialogShow.value = false;
       ffiModel.waitForImageTimer?.cancel();
@@ -4520,13 +4561,16 @@ class FFI {
       dialogManager.dismissAll();
       try {
         await canvasModel.updateViewStyle();
+        if (closed || epoch != _sessionEpoch) return;
         await canvasModel.updateScrollStyle();
+        if (closed || epoch != _sessionEpoch) return;
         await canvasModel.initializeEdgeScrollEdgeThickness();
+        if (closed || epoch != _sessionEpoch) return;
         for (final cb in imageModel.callbacksOnFirstImage) {
           cb(id);
         }
       } finally {
-        _applyPendingMonitorRestore();
+        if (epoch == _sessionEpoch) _applyPendingMonitorRestore();
       }
     }
   }
@@ -4562,6 +4606,7 @@ class FFI {
 
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
+    final epoch = _sessionEpoch;
     closed = true;
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
@@ -4582,9 +4627,11 @@ class FFI {
           canvasModel.scale,
           ffiModel.pi.currentDisplay);
     }
+    if (epoch != _sessionEpoch) return;
     imageModel.callbacksOnFirstImage.clear();
     shortcutModel.clear();
     await imageModel.update(null);
+    if (epoch != _sessionEpoch) return;
     cursorModel.clear();
     ffiModel.clear();
     canvasModel.clear();
@@ -4594,6 +4641,7 @@ class FFI {
     inputModel.disposeSideButtonTracking();
     if (closeSession) {
       await bind.sessionClose(sessionId: sessionId);
+      if (epoch != _sessionEpoch) return;
     }
     debugPrint('model $id closed');
     id = '';

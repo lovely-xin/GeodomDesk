@@ -822,9 +822,11 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
       await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '';
   void onChanged(String? value) async {
     if (value == null) return;
-    bind
-        .sessionSetViewStyle(sessionId: ffi.sessionId, value: value)
-        .then((_) => ffi.canvasModel.updateViewStyle());
+    final epoch = ffi.sessionEpoch;
+    await bind.sessionSetViewStyle(sessionId: ffi.sessionId, value: value);
+    if (!ffi.closed && ffi.sessionEpoch == epoch) {
+      await ffi.canvasModel.updateViewStyle(userInitiated: true);
+    }
   }
 
   return _registerRadioMenuShortcuts(ffi, [
@@ -850,11 +852,15 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
 }
 
 Future<void> applyTextClarity(FFI ffi) async {
+  if (ffi.closed) return;
+  final epoch = ffi.sessionEpoch;
   final id = ffi.sessionId;
   await bind.sessionSetViewStyle(sessionId: id, value: kRemoteViewStyleOriginal);
-  if (ffi.sessionId != id) return;
+  if (ffi.closed || ffi.sessionEpoch != epoch) return;
   await bind.sessionSetImageQuality(sessionId: id, value: kRemoteImageQualityBest);
-  if (ffi.sessionId == id) await ffi.canvasModel.updateViewStyle();
+  if (!ffi.closed && ffi.sessionEpoch == epoch) {
+    await ffi.canvasModel.updateViewStyle(userInitiated: true);
+  }
 }
 
 Future<List<TRadioMenu<String>>> toolbarImageQuality(

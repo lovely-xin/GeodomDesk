@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/mobile/remote_session.dart';
+import 'package:flutter_hbb/mobile/widgets/remote_orientation.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_keyboard_visibility/flutter_keyboard_visibility.dart';
 import 'package:flutter_svg/svg.dart';
@@ -58,10 +60,11 @@ class ViewCameraPage extends StatefulWidget {
 
 class _ViewCameraPageState extends State<ViewCameraPage>
     with WidgetsBindingObserver {
-  Timer? _timer;
   bool _showBar = !isWebDesktop;
   bool _showGestureHelp = false;
-  Orientation? _currentOrientation;
+  final _orientation = RemoteOrientation();
+  late final int _sessionEpoch;
+  bool get _ownsSession => _sessionEpoch == gFFI.sessionEpoch;
   double _viewInsetsBottom = 0;
   final _uniqueKey = UniqueKey();
   Timer? _timerDidChangeMetrics;
@@ -97,7 +100,9 @@ class _ViewCameraPageState extends State<ViewCameraPage>
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
     );
+    _sessionEpoch = gFFI.sessionEpoch;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_ownsSession) return;
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       gFFI.dialogManager
           .showLoading(translate('Connecting...'), onCancel: closeConnection);
@@ -110,6 +115,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
         .changeCurrentKey(MessageKey(widget.id, ChatModel.clientModeID));
     _blockableOverlayState.applyFfi(gFFI);
     gFFI.imageModel.addCallbackOnFirstImage((String peerId) {
+      if (!mounted || !_ownsSession) return;
       gFFI.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: gFFI.sessionId));
       if (gFFI.recordingModel.start) {
@@ -122,29 +128,15 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   }
 
   @override
-  Future<void> dispose() async {
+  void dispose() {
+    _orientation.dispose();
+    _timerDidChangeMetrics?.cancel();
     WidgetsBinding.instance.removeObserver(this);
-    // https://github.com/flutter/flutter/issues/64935
-    super.dispose();
-    gFFI.dialogManager.hideMobileActionsOverlay(store: false);
-    gFFI.inputModel.listenToMouse(false);
-    gFFI.imageModel.disposeImage();
-    gFFI.cursorModel.disposeImages();
-    await gFFI.invokeMethod("enable_soft_keyboard", true);
+    _textController.dispose();
     _mobileFocusNode.dispose();
     _physicalFocusNode.dispose();
-    await gFFI.close();
-    _timer?.cancel();
-    _timerDidChangeMetrics?.cancel();
-    gFFI.dialogManager.dismissAll();
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-        overlays: SystemUiOverlay.values);
-    WakelockManager.disable(_uniqueKey);
-    removeSharedStates(widget.id);
-    // `on_voice_call_closed` should be called when the connection is ended.
-    // The inner logic of `on_voice_call_closed` will check if the voice call is active.
-    // Only one client is considered here for now.
-    gFFI.chatModel.onVoiceCallClosed("End connection");
+    unawaited(closeMobileRemote(widget.id, _uniqueKey, _sessionEpoch));
+    super.dispose();
   }
 
   @override
@@ -161,7 +153,8 @@ class _ViewCameraPageState extends State<ViewCameraPage>
 
     final newBottom = MediaQueryData.fromView(ui.window).viewInsets.bottom;
     _timerDidChangeMetrics?.cancel();
-    _timerDidChangeMetrics = Timer(Duration(milliseconds: 100), () async {
+    _timerDidChangeMetrics = Timer(Duration(milliseconds: 100), () {
+      if (!mounted || !_ownsSession) return;
       // We need this comparison because popping up the floating action will also trigger `didChangeMetrics()`.
       if (newBottom != _viewInsetsBottom) {
         gFFI.canvasModel.mobileFocusCanvasCursor();
@@ -252,14 +245,12 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                     color: kColorCanvas,
                     child: SafeArea(
                       child: OrientationBuilder(builder: (ctx, orientation) {
-                        if (_currentOrientation != orientation) {
-                          Timer(const Duration(milliseconds: 200), () {
-                            gFFI.dialogManager
-                                .resetMobileActionsOverlay(ffi: gFFI);
-                            _currentOrientation = orientation;
-                            gFFI.canvasModel.updateViewStyle();
-                          });
-                        }
+                        _orientation.update(orientation, () {
+                          if (!mounted || !_ownsSession || gFFI.closed) return;
+                          gFFI.dialogManager
+                              .resetMobileActionsOverlay(ffi: gFFI);
+                          gFFI.canvasModel.updateViewStyle();
+                        });
                         return Container(
                           color: MyTheme.canvasColor,
                           child: inputModel.isPhysicalMouse.value

@@ -100,21 +100,30 @@ abstract class CustomScaleControls<T extends StatefulWidget> extends State<T> {
   }
 
   Future<void> _applyScale(int v) async {
+    if (!mounted) return;
+    final session = ffi;
+    final epoch = session.sessionEpoch;
+    bool active() => !session.closed && session.sessionEpoch == epoch;
+    if (!active()) return;
     v = clampCustomScalePercent(v);
     setState(() {
       _scaleValue = v;
     });
     try {
       await bind.sessionSetFlutterOption(
-          sessionId: ffi.sessionId,
+          sessionId: session.sessionId,
           k: kCustomScalePercentKey,
           v: v.toString());
-      final curStyle = await bind.sessionGetViewStyle(sessionId: ffi.sessionId);
+      if (!active()) return;
+      final curStyle = await bind.sessionGetViewStyle(sessionId: session.sessionId);
+      if (!active()) return;
       if (curStyle != kRemoteViewStyleCustom) {
         await bind.sessionSetViewStyle(
-            sessionId: ffi.sessionId, value: kRemoteViewStyleCustom);
+            sessionId: session.sessionId, value: kRemoteViewStyleCustom);
+        if (!active()) return;
       }
-      await ffi.canvasModel.updateViewStyle();
+      await session.canvasModel.updateViewStyle(userInitiated: true);
+      if (!mounted || !active()) return;
       if (isMobile) {
         HapticFeedback.selectionClick();
       }
