@@ -24,9 +24,13 @@ Windows 和 Ubuntu 的独立 CLI 发布包内附 Codex 技能。也可以直接�
 
 ## 开发与维护
 
-- [原生客户端源码](source/)
-- [构建与分发说明](distribution/README.md)
-- [使用说明](USER_GUIDE.md)
-- [许可协议](LICENSE)
+| 任务 | 入口 |
+| --- | --- |
+| 使用客户端、查看版本变化 | [使用说明](USER_GUIDE.md) · [更新日志](CHANGELOG.md) |
+| 修改客户端 | [Rust 核心](source/src/) · [Flutter 界面](source/flutter/) · [公共库](source/libs/) |
+| 维护命令行 | [发行版和参数](docs/standalone-cli.md) · [能力与验证](docs/cli-evolution.md) · [可靠性](docs/cli-reliability.md) · [独立版更新日志](docs/standalone-cli-changelog.md) |
+| 构建和分发 | [构建说明](distribution/README.md) · [安装包](distribution/packaging/) · [发布工具](distribution/release/) · [验证用例](distribution/tests/) |
+| 调整 Windows 窗口呈现 | [引擎补丁](distribution/windows/engine/) · [原生窗口](source/flutter/windows/runner/) · [安装与重绘验证](distribution/tests/windows/) |
+| 查看许可 | [AGPL-3.0](LICENSE) |
 
 本项目沿用 RustDesk 的 AGPL-3.0 许可，对应修改后的源码随版本分发。

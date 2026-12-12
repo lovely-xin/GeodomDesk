@@ -12,7 +12,13 @@
 
 在 `source/Cargo.toml` 维护客户端版本，在 `source/flutter/pubspec.yaml` 同步应用基础版本。CI 为每次构建分配 `GEODOMDESK_BUILD_NUMBER`，并记录源码提交。Windows 和 Ubuntu 安装包附带 CLI，独立 CLI 通过 `embedded-ssh` 启用内置 SSH。
 
-`Build GeodomDesk` 构建和验证 Windows、Ubuntu 和 Android。`Build standalone GeodomDesk CLI` 验证 Windows 和 Ubuntu 命令行包。主线通过检查后发布 Release。同一工作流中重跑失败作业可以继续使用已经成功的构建产物。
+| 工作流 | 职责 |
+| --- | --- |
+| [Build GeodomDesk](../.github/workflows/build-client.yml) | 构建和验证 Windows、Ubuntu、Android 客户端及桌面端随包 CLI。 |
+| [Windows Flutter engine](../.github/workflows/windows-engine.yml) | 为 Windows 客户端构建或复用与 SDK 匹配的引擎。 |
+| [Build standalone GeodomDesk CLI](../.github/workflows/build-standalone-cli.yml) | 单独构建和验证 Windows、Ubuntu 命令行包。 |
+
+手动验证客户端分支时，选择 `validation_only`，需要 Android 时同时选择 `validate_android`。可填写 `expected_sha` 锁定提交。验证模式跳过 Release，主线正式构建通过检查后发布。同一工作流中重跑失败作业可以继续使用已经成功的构建产物。
 
 官网安装包和自动更新包预置服务器连接参数。首次安装可使用自动生成的一次性密码，管理员可按设备设置永久密码。升级沿用设备已有的密码设置，发布校验拒绝带有预设设备密码的构建配置。
 

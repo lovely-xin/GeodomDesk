@@ -1,10 +1,22 @@
 __pycache__/
-*.pyc
-*.pyo
+*.py[co]
 .venv/
 .DS_Store
 /target/
 *.log
+*.orig
+*.rej
+
+# Local release credentials
+.env
+.env.*
+!.env.example
+*.pfx
+*.key
+*.pem
+!/source/libs/hbb_common/tests/data/websocket-cert.pem
+!/source/libs/hbb_common/tests/data/websocket-key.pem
+!/source/libs/webrtc/dtls/examples/certificates/*.pub.pem
 *.p12
 *.jks
 *.keystore
