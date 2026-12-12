@@ -1,77 +1,63 @@
---- a/shell/platform/windows/egl/manager.h
-+++ b/shell/platform/windows/egl/manager.h
-@@ -37,4 +37,6 @@
-   // Whether the manager is currently valid.
-   bool IsValid() const;
-+
-+  bool uses_composition() const { return use_composition_; }
+--- a/shell/platform/windows/platform_handler.cc
++++ b/shell/platform/windows/platform_handler.cc
+@@ -176,10 +176,10 @@
+   HANDLE data = ::GetClipboardData(CF_UNICODETEXT);
+   if (data == nullptr) {
+-    return ::GetLastError();
++    return static_cast<int>(::GetLastError());
+   }
+   ScopedGlobalLock locked_data(data);
 
-   // Creates an EGL surface that can be used to render a Flutter view into a
-@@ -97,4 +99,5 @@
-   // Whether the manager was initialized successfully.
-   bool is_valid_ = false;
-+  bool use_composition_ = false;
-
-   // EGL representation of native display.
+   if (!locked_data.get()) {
+-    return ::GetLastError();
++    return static_cast<int>(::GetLastError());
+   }
+   return static_cast<wchar_t*>(locked_data.get());
 --- a/shell/platform/windows/egl/manager.cc
 +++ b/shell/platform/windows/egl/manager.cc
-@@ -13,9 +13,28 @@
- namespace egl {
+@@ -5,4 +5,5 @@
+ #include "flutter/shell/platform/windows/egl/manager.h"
 
-+// Only the synchronous creation of a selected UI engine opts in. A second
-+// engine (including a video window) must not inherit the presentation mode.
-+namespace {
-+thread_local int next_presentation = 0;
-+constexpr int kComposition = 1;
-+constexpr int kSoftware = 2;
-+}  // namespace
-+
-+extern "C" __declspec(dllexport) int GeodomDeskSetWindowPresentation(int mode) {
-+  const int previous = next_presentation;
-+  next_presentation = mode;
-+  return previous;
-+}
-+
- int Manager::instance_count_ = 0;
++#include <string_view>
+ #include <vector>
+
+@@ -16,4 +17,13 @@
 
  std::unique_ptr<Manager> Manager::Create(bool enable_impeller) {
-+  const int mode = GeodomDeskSetWindowPresentation(0);
-+  if (!enable_impeller && mode == kSoftware) {
++  // Every Windows engine uses the same policy, including plugin-created
++  // views. An explicit software override is for driver diagnostics only.
++  wchar_t preference[16] = {};
++  const DWORD length = ::GetEnvironmentVariableW(
++      L"GEODOMDESK_WINDOW_RENDERER", preference, 16);
++  if (!enable_impeller && length > 0 && length < 16 &&
++      std::wstring_view(preference, length) == L"software") {
 +    return nullptr;
 +  }
    std::unique_ptr<Manager> manager;
    manager.reset(new Manager(enable_impeller));
-+  manager->use_composition_ = !enable_impeller && mode == kComposition;
-   if (!manager->IsValid()) {
-     return nullptr;
-@@ -280,4 +299,8 @@
+@@ -280,4 +290,6 @@
                                         EGL_HEIGHT,
                                         static_cast<EGLint>(height),
-+                                       use_composition_
-+                                           ? EGL_DIRECT_COMPOSITION_ANGLE
-+                                           : EGL_NONE,
++                                       EGL_DIRECT_COMPOSITION_ANGLE,
 +                                       EGL_TRUE,
                                         EGL_NONE};
 
 --- a/shell/platform/windows/flutter_windows_engine.cc
 +++ b/shell/platform/windows/flutter_windows_engine.cc
-@@ -500,4 +500,19 @@
+@@ -500,4 +500,16 @@
 
    view->CreateRenderSurface();
 +
-+  // Choose the software compositor before Run creates the raster thread.
-+  // ANGLE rejects the attribute if DirectComposition is unavailable.
++  // Settle the renderer before Run creates the compositor and raster thread.
++  // ANGLE rejects the surface if DirectComposition is unavailable.
 +  if (!running() && view->IsImplicitView()) {
-+    if (egl_manager_ && egl_manager_->uses_composition() && !view->surface()) {
++    if (egl_manager_ && !view->surface() && !enable_impeller_) {
 +      FML_LOG(WARNING) << "DirectComposition unavailable, using software";
 +      egl_manager_.reset();
 +    }
-+    // Report the selected path, including fallback, on the actual Flutter HWND.
-+    if (!egl_manager_ || egl_manager_->uses_composition()) {
-+      const INT_PTR mode = egl_manager_ ? 1 : 2;
-+      ::SetPropW(view->GetWindowHandle(), L"GeodomDesk.Presentation",
-+                 reinterpret_cast<HANDLE>(mode));
-+    }
++    const INT_PTR mode = egl_manager_ ? 1 : 2;
++    ::SetPropW(view->GetWindowHandle(), L"GeodomDesk.Presentation",
++               reinterpret_cast<HANDLE>(mode));
 +  }
 
    next_view_id_++;

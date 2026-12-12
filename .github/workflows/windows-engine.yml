@@ -74,7 +74,7 @@ jobs:
           gclient.bat runhooks
           if ($LASTEXITCODE) { throw 'Engine preparation failed' }
           if ((git -C src/flutter rev-parse HEAD) -ne $env:FLUTTER_ENGINE_REV) { throw 'Engine revision changed during sync' }
-      - name: Build Flutter with per-window DirectComposition
+      - name: Build Flutter with DirectComposition
         if: steps.binaries.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}/gd/src
         run: |
@@ -86,6 +86,11 @@ jobs:
           python flutter/tools/gn --runtime-mode=release --no-goma --no-rbe --no-lto --no-enable-unittests
           if ($LASTEXITCODE) { throw 'GN generation failed' }
           $ninja = if (Test-Path 'flutter/third_party/ninja/ninja.exe') { './flutter/third_party/ninja/ninja.exe' } else { 'ninja.exe' }
+          # Build the affected Windows units first to surface compiler errors early.
+          $units = @('platform_handler', 'egl/flutter_windows_source.manager', 'flutter_windows_view', 'flutter_windows_engine') |
+            ForEach-Object { if ($_ -like 'egl/*') { "obj/flutter/shell/platform/windows/$_.obj" } else { "obj/flutter/shell/platform/windows/flutter_windows_source.$_.obj" } }
+          & $ninja -C out/host_release -j4 @units
+          if ($LASTEXITCODE) { throw 'Flutter Windows embedder compilation failed' }
           & $ninja -C out/host_release -j4 flutter_windows.dll
           if ($LASTEXITCODE) { throw 'Flutter Windows engine build failed' }
           $bundle = New-Item -Type Directory -Path (Join-Path $env:RUNNER_TEMP 'engine-bundle')
