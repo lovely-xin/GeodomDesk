@@ -14,72 +14,34 @@
 
 #include <windows.h>
 #include <commctrl.h>
-#include <powrprof.h>
 
+#include <cstring>
 #include <optional>
 #include <memory>
 
-#include "utility_window_factory.h"
 #include "win32_desktop.h"
 
 namespace {
 
-// Flutter 3.24 selects its CPU renderer if ANGLE cannot initialize a GL
-// device. A lid-equipped PC can lose Intel presentation while the LCD still
-// reports an active mode. The runner creates the home, installer and connection
-// manager. Text and file tools use the same scope around plugin window creation.
-class ScopedAppWindowRenderer {
- public:
-  ScopedAppWindowRenderer() {
-    SYSTEM_POWER_CAPABILITIES power{};
-    if (!GetPwrCapabilities(&power) || !power.LidPresent) {
-      return;
-    }
-    // Preserve an explicit launcher preference, including an empty one.
-    SetLastError(ERROR_SUCCESS);
-    if (GetEnvironmentVariableW(kPlatform, nullptr, 0) == 0 &&
-        GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
-      applied_ = SetEnvironmentVariableW(kPlatform, L"swiftshader") != FALSE;
-    }
+// The engine owns presentation, including windows created by plugins. A
+// software Flutter view cannot sample GPU or pixel-buffer textures. Inform
+// the shared decoder before the Dart isolate can request its first video.
+bool ConfigureVideoRendering(HWND child) {
+  if (reinterpret_cast<INT_PTR>(GetPropW(child, L"GeodomDesk.Presentation")) != 2) {
+    return true;
   }
-
-  ~ScopedAppWindowRenderer() {
-    if (applied_) SetEnvironmentVariableW(kPlatform, nullptr);
+  const auto core = GetModuleHandleW(L"librustdesk.dll");
+  const auto entry = core ? GetProcAddress(core, "geodomdesk_use_software_frames")
+                          : nullptr;
+  int (*use_software)() = nullptr;
+  static_assert(sizeof(entry) == sizeof(use_software));
+  std::memcpy(&use_software, &entry, sizeof(use_software));
+  if (use_software && use_software()) {
+    SetPropW(child, L"GeodomDesk.SoftwareFrames", reinterpret_cast<HANDLE>(1));
+  } else {
+    OutputDebugStringW(L"GeodomDesk: software frame delivery unavailable.\n");
   }
-
-  ScopedAppWindowRenderer(const ScopedAppWindowRenderer&) = delete;
-  ScopedAppWindowRenderer& operator=(const ScopedAppWindowRenderer&) = delete;
-
- private:
-  static constexpr const wchar_t* kPlatform = L"ANGLE_DEFAULT_PLATFORM";
-  bool applied_ = false;
-};
-
-void RegisterUtilityWindowFactory(flutter::FlutterEngine* engine) {
-  flutter::MethodChannel<> channel(engine->messenger(),
-      "org.geodomdesk/windows/utility-window",
-      &flutter::StandardMethodCodec::GetInstance());
-  channel.SetMethodCallHandler([](const flutter::MethodCall<>& call,
-                                  std::unique_ptr<flutter::MethodResult<>> result) {
-    if (call.method_name() != "create") {
-      result->NotImplemented();
-      return;
-    }
-    const auto* args = call.arguments();
-    const auto* json = args ? std::get_if<std::string>(args) : nullptr;
-    if (!json) {
-      result->Error("invalid_arguments", "Expected window arguments as JSON.");
-      return;
-    }
-    std::int64_t id;
-    {
-      // Create the engine synchronously on the platform thread; release the
-      // preference before another window (including a video view) can open.
-      const ScopedAppWindowRenderer renderer;
-      id = GeodomDeskCreateUtilityWindow(json->data(), json->size());
-    }
-    result->Success(flutter::EncodableValue(id));
-  });
+  return false;
 }
 
 // If the window is resized between the creation of the Flutter surface and the
@@ -154,8 +116,12 @@ LRESULT CALLBACK WatchSessionView(HWND window, UINT message, WPARAM wparam,
       break;
     case kRestoreView:
       if (window != child && GetParent(child) == window &&
-          IsWindowVisible(window) && !IsIconic(window) && NeedsSessionBounds(child)) {
-        ForceChildRefresh(window, child);
+          IsWindowVisible(window) && !IsIconic(window)) {
+        if (NeedsSessionBounds(child)) {
+          ForceChildRefresh(window, child);
+        } else {
+          InvalidateRect(child, nullptr, FALSE);
+        }
       }
       return 0;
     case WM_SHOWWINDOW:
@@ -207,19 +173,15 @@ bool FlutterWindow::OnCreate() {
 
   // The size here must match the window dimensions to avoid unnecessary surface
   // creation / destruction in the startup path.
-  {
-    // Engine construction is synchronous and precedes remote-window plugins.
-    const ScopedAppWindowRenderer renderer;
-    flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
-        frame.right - frame.left, frame.bottom - frame.top, project_);
-  }
+  flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
+      frame.right - frame.left, frame.bottom - frame.top, project_);
   // Ensure that basic setup of the controller was successful.
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     flutter_controller_.reset();
     return false;
   }
+  ConfigureVideoRendering(flutter_controller_->view()->GetNativeWindow());
   RegisterPlugins(flutter_controller_->engine());
-  RegisterUtilityWindowFactory(flutter_controller_->engine());
 
   flutter::MethodChannel<> channel(
     flutter_controller_->engine()->messenger(),
@@ -266,15 +228,16 @@ bool FlutterWindow::OnCreate() {
     auto *flutter_view_controller =
         reinterpret_cast<flutter::FlutterViewController *>(controller);
     auto *registry = flutter_view_controller->engine();
-    RegisterUtilityWindowFactory(registry);
     const HWND child = flutter_view_controller->view()->GetNativeWindow();
     const DWORD_PTR view = reinterpret_cast<DWORD_PTR>(child);
     SetWindowSubclass(GetParent(child), WatchSessionView, 1, view);
     SetWindowSubclass(child, WatchSessionView, 1, view);
-    TextureRgbaRendererPluginCApiRegisterWithRegistrar(
-        registry->GetRegistrarForPlugin("TextureRgbaRendererPlugin"));
-    FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(
-        registry->GetRegistrarForPlugin("FlutterGpuTextureRendererPluginCApi"));
+    if (ConfigureVideoRendering(child)) {
+      TextureRgbaRendererPluginCApiRegisterWithRegistrar(
+          registry->GetRegistrarForPlugin("TextureRgbaRendererPlugin"));
+      FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(
+          registry->GetRegistrarForPlugin("FlutterGpuTextureRendererPluginCApi"));
+    }
   });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 

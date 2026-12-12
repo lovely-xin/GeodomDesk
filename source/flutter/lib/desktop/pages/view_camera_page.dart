@@ -590,22 +590,15 @@ class _ImagePaintState extends State<ImagePaint> {
     }
     final curDisplay = ffiModel.pi.currentDisplay;
     for (var i = 0; i < displays.length; i++) {
-      final textureId = widget.ffi.textureModel
-          .getTextureId(curDisplay == kAllDisplayValue ? i : curDisplay);
-      if (true) {
-        // both "textureId.value != -1" and "true" seems ok
-        children.add(Positioned(
-          left: (displays[i].x - rect.left) * s + offset.dx,
-          top: (displays[i].y - rect.top) * s + offset.dy,
-          width: displays[i].width * s,
-          height: displays[i].height * s,
-          child: Obx(() => Texture(
-                textureId: textureId.value,
-                filterQuality:
-                    isViewOriginal ? FilterQuality.none : FilterQuality.low,
-              )),
-        ));
-      }
+      final index = curDisplay == kAllDisplayValue ? i : curDisplay;
+      children.add(Positioned(
+        left: (displays[i].x - rect.left) * s + offset.dx,
+        top: (displays[i].y - rect.top) * s + offset.dy,
+        width: displays[i].width * s,
+        height: displays[i].height * s,
+        child: widget.ffi.textureModel.displayFrame(
+            index, isViewOriginal ? FilterQuality.none : FilterQuality.low),
+      ));
     }
     return SizedBox(
       width: size.width,

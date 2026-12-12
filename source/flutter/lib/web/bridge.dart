@@ -23,6 +23,10 @@ sealed class EventToUI {
   const factory EventToUI.rgba(
     int field0,
   ) = EventToUI_Rgba;
+  const factory EventToUI.softwareFrame({
+    required int display,
+    required Uint8List pixels,
+  }) = EventToUI_SoftwareFrame;
   const factory EventToUI.texture(
     int field0,
     bool field1,
@@ -47,6 +51,12 @@ class EventToUI_Rgba implements EventToUI {
   const EventToUI_Rgba(final int field0) : field = field0;
   final int field;
   int get field0 => field;
+}
+
+class EventToUI_SoftwareFrame implements EventToUI {
+  const EventToUI_SoftwareFrame({required this.display, required this.pixels});
+  final int display;
+  final Uint8List pixels;
 }
 
 class EventToUI_Texture implements EventToUI {
@@ -1691,6 +1701,8 @@ class RustdeskImpl {
   bool mainHasFileClipboard({dynamic hint}) {
     return false;
   }
+
+  bool mainSupportsExternalTextures({dynamic hint}) => false;
 
   bool mainHasGpuTextureRender({dynamic hint}) {
     return false;

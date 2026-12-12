@@ -25,6 +25,7 @@ import 'package:flutter_hbb/models/shortcut_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
+import 'package:flutter_hbb/models/software_frames.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
@@ -795,6 +796,8 @@ class FfiModel with ChangeNotifier {
 
   Future<void> updateCurDisplay(SessionID sessionId,
       {updateCursorPos = false}) async {
+    parent.target?.imageModel.softwareFrames.retain(
+        _pi.currentDisplay, _pi.displays.length);
     final newRect = displaysRect();
     if (newRect == null) {
       return;
@@ -1981,8 +1984,13 @@ class VirtualMouseMode with ChangeNotifier {
 
 class ImageModel with ChangeNotifier {
   ui.Image? _image;
+  final softwareFrames = SoftwareFrames();
 
-  ui.Image? get image => _image;
+  ui.Image? get image {
+    if (softwareFrames.isEmpty) return _image;
+    final display = parent.target?.ffiModel.pi.currentDisplay;
+    return display == null ? null : softwareFrames[display];
+  }
 
   String id = '';
 
@@ -2002,7 +2010,7 @@ class ImageModel with ChangeNotifier {
 
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 
-  clearImage() => _image = null;
+  clearImage() => disposeImage();
 
   bool _webDecodingRgba = false;
   final List<Uint8List> _webRgbaList = List.empty(growable: true);
@@ -2058,10 +2066,33 @@ class ImageModel with ChangeNotifier {
     await update(image);
   }
 
+  Future<bool> onSoftwareFrame(int display, Uint8List pixels) async {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) return false;
+    final pi = ffi.ffiModel.pi;
+    // Older peers always send display 0 for the currently selected screen.
+    final index = pi.isSupportMultiUiSession ? display : pi.currentDisplay;
+    final rect = pi.getDisplayRect(index);
+    if (rect == null) return false;
+    final epoch = softwareFrames.generation;
+    final id = ffi.id;
+    bool active() =>
+        !ffi.closed &&
+        ffi.id == id &&
+        softwareFrames.generation == epoch &&
+        (pi.currentDisplay == kAllDisplayValue || pi.currentDisplay == index) &&
+        pi.getDisplayRect(index) == rect;
+    if (!active()) return false;
+    final frame = await softwareFrames.decode(pixels, rect);
+    if (frame == null) return false;
+    await update(frame, softwareDisplay: index, isCurrentSession: active);
+    return active() && identical(softwareFrames[index], frame);
+  }
+
   Future<void> update(ui.Image? image,
-      {bool Function()? isCurrentSession}) async {
+      {bool Function()? isCurrentSession, int? softwareDisplay}) async {
     if (_disposeIfStale(image, isCurrentSession)) return;
-    if (_image == null && image != null) {
+    if (_image == null && softwareFrames.isEmpty && image != null) {
       if (isDesktop || isWebDesktop) {
         await parent.target?.canvasModel.updateViewStyle();
         await parent.target?.canvasModel.updateScrollStyle();
@@ -2073,7 +2104,12 @@ class ImageModel with ChangeNotifier {
     }
     if (_disposeIfStale(image, isCurrentSession)) return;
     _image?.dispose();
-    _image = image;
+    if (softwareDisplay != null && image != null) {
+      _image = null;
+      softwareFrames.replace(softwareDisplay, image);
+    } else {
+      _image = image;
+    }
     if (image != null) notifyListeners();
   }
 
@@ -2116,6 +2152,7 @@ class ImageModel with ChangeNotifier {
   }
 
   void disposeImage() {
+    softwareFrames.clear();
     _image?.dispose();
     _image = null;
   }
@@ -4417,6 +4454,16 @@ class FFI {
           }
           if (event != null) {
             await cb(event);
+          }
+        } else if (message is EventToUI_SoftwareFrame) {
+          try {
+            if (await imageModel.onSoftwareFrame(message.display, message.pixels)) {
+              onEvent2UIRgba();
+            }
+          } catch (e) {
+            debugPrint('Cannot display software frame: $e');
+          } finally {
+            platformFFI.nextRgba(sessionId, message.display);
           }
         } else if (message is EventToUI_Rgba) {
           final display = message.field0;

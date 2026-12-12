@@ -50,6 +50,40 @@ const CORE_MAIN_EXIT_FAILURE: i32 = 1;
 
 pub type FlutterSession = Arc<Session<FlutterHandler>>;
 
+// Peer decoders can feed several windows. Once one compositor cannot import
+// textures, send frames usable by all views for the rest of this process.
+// The preference in LocalConfig is never changed by a graphics failure.
+#[cfg(windows)]
+static SOFTWARE_FRAMES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn supports_external_textures() -> bool {
+    #[cfg(windows)]
+    return !SOFTWARE_FRAMES.load(Ordering::Acquire);
+    #[cfg(not(windows))]
+    true
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub extern "C" fn geodomdesk_use_software_frames() -> c_int {
+    if !SOFTWARE_FRAMES.swap(true, Ordering::AcqRel) {
+        refresh_texture_render();
+    }
+    (!crate::ui_interface::use_texture_render()) as c_int
+}
+
+pub(crate) fn refresh_texture_render() {
+    let enabled = crate::ui_interface::use_texture_render();
+    let value = if enabled { "Y" } else { "N" };
+    for session in sessions::get_sessions() {
+        if session.is_default() || session.is_view_camera() {
+            session.ui_handler.use_texture_render.store(enabled, Ordering::Release);
+            session.push_event("use_texture_render", &[("v", value)], &[]);
+            session.use_texture_render_changed();
+        }
+    }
+}
+
 lazy_static::lazy_static! {
     pub(crate) static ref CUR_SESSION_ID: RwLock<SessionID> = Default::default(); // For desktop only
     static ref GLOBAL_EVENT_STREAM: RwLock<HashMap<String, StreamSink<String>>> = Default::default(); // rust to dart event channel
@@ -241,6 +275,35 @@ struct SessionHandler {
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
     renderer: VideoRenderer,
+    #[cfg(windows)]
+    software: SoftwareFrames,
+}
+
+// Each view can hold one frame in Dart and one replacement per display.
+// A slow monitor cannot block a second window or queue stale video.
+#[cfg(windows)]
+#[derive(Default)]
+struct SoftwareFrames(std::sync::Mutex<HashMap<usize, Option<Vec<u8>>>>);
+
+#[cfg(windows)]
+impl SoftwareFrames {
+    fn submit(&self, display: usize, pixels: Vec<u8>, post: impl FnOnce(Vec<u8>) -> bool) {
+        let mut pending = self.0.lock().unwrap();
+        if let Some(latest) = pending.get_mut(&display) {
+            *latest = Some(pixels);
+        } else if post(pixels) {
+            pending.insert(display, None);
+        }
+    }
+
+    fn consumed(&self, display: usize, post: impl FnOnce(Vec<u8>) -> bool) {
+        let mut pending = self.0.lock().unwrap();
+        if let Some(Some(latest)) = pending.remove(&display) {
+            if post(latest) {
+                pending.insert(display, None);
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -662,12 +725,6 @@ impl FlutterHandler {
         }
         serde_json::ser::to_string(&msg_vec).unwrap_or("".to_owned())
     }
-
-    pub fn update_use_texture_render(&self) {
-        self.use_texture_render
-            .store(crate::ui_interface::use_texture_render(), Ordering::Relaxed);
-        self.display_rgbas.write().unwrap().clear();
-    }
 }
 
 impl InvokeUiSession for FlutterHandler {
@@ -918,7 +975,12 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
+        #[cfg(windows)]
+        if !supports_external_textures() {
+            self.send_software_frames(display, &mut rgba.raw);
+            return;
+        }
+        let use_texture_render = self.use_texture_render.load(Ordering::Acquire);
         self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
         if !use_texture_render {
             self.on_rgba_soft_render(display, rgba);
@@ -934,7 +996,7 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(feature = "vram")]
     fn on_texture(&self, display: usize, texture: *mut c_void) {
-        if !self.use_texture_render.load(Ordering::Relaxed) {
+        if !self.use_texture_render.load(Ordering::Acquire) || !supports_external_textures() {
             return;
         }
         for (_, session) in self.session_handlers.read().unwrap().iter() {
@@ -1255,6 +1317,28 @@ impl InvokeUiSession for FlutterHandler {
 }
 
 impl FlutterHandler {
+    // Send owned bytes, so detaching or switching views cannot free an
+    // outstanding frame. Only overlapping views of the same display copy it.
+    #[cfg(windows)]
+    fn send_software_frames(&self, display: usize, rgba: &mut Vec<u8>) {
+        let views = self.session_handlers.read().unwrap();
+        let mut recipients = views
+            .values()
+            .filter(|h| views.len() == 1 || h.displays.contains(&display))
+            .filter_map(|h| h.event_stream.as_ref().map(|stream| (&h.software, stream)))
+            .peekable();
+        while let Some((frames, stream)) = recipients.next() {
+            let pixels = if recipients.peek().is_some() {
+                rgba.clone()
+            } else {
+                std::mem::take(rgba)
+            };
+            frames.submit(display, pixels, |pixels| {
+                stream.add(EventToUI::SoftwareFrame { display, pixels })
+            });
+        }
+    }
+
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
         // If the current rgba is not fetched by flutter, i.e., is valid.
@@ -1455,6 +1539,8 @@ pub fn session_start_(
         if let Some(h) = s.session_handlers.write().unwrap().get_mut(session_id) {
             is_connected = h.event_stream.is_some();
             try_send_close_event(&h.event_stream);
+            #[cfg(windows)]
+            h.software.0.get_mut().unwrap().clear();
             h.event_stream = Some(event_stream);
             is_found = true;
             break;
@@ -1802,7 +1888,18 @@ pub extern "C" fn session_get_rgba(session_uuid_str: *const char, display: usize
 
 pub fn session_next_rgba(session_id: SessionID, display: usize) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
-        return s.ui_handler.next_rgba(display);
+        #[cfg(windows)]
+        if !supports_external_textures() {
+            if let Some(h) = s.ui_handler.session_handlers.read().unwrap().get(&session_id) {
+                h.software.consumed(display, |pixels| {
+                    h.event_stream.as_ref().is_some_and(|stream| {
+                        stream.add(EventToUI::SoftwareFrame { display, pixels })
+                    })
+                });
+            }
+            return;
+        }
+        s.ui_handler.next_rgba(display);
     }
 }
 
@@ -2284,6 +2381,11 @@ pub mod sessions {
             if k == session_id {
                 continue;
             }
+            #[cfg(windows)]
+            if !supports_external_textures() {
+                remains_displays.extend(h.displays.iter().copied());
+                continue;
+            }
             remains_displays.extend(
                 h.renderer
                     .map_display_sessions
@@ -2439,6 +2541,38 @@ pub mod sessions {
     mod tests {
         use super::*;
         use hbb_common::{config::OVERWRITE_LOCAL_SETTINGS, tokio::sync::mpsc};
+
+        #[cfg(windows)]
+        #[test]
+        fn software_frames_keep_only_latest_per_view_and_display() {
+            let first = SoftwareFrames::default();
+            let other = SoftwareFrames::default();
+            let mut received = Vec::new();
+            let mut send = |frame: Vec<u8>| {
+                received.push(frame[0]);
+                true
+            };
+            for value in [1, 2, 3] {
+                first.submit(0, vec![value], &mut send);
+            }
+            first.submit(1, vec![4], &mut send);
+            other.submit(0, vec![5], &mut send);
+            first.consumed(0, &mut send);
+            first.consumed(0, &mut send);
+            first.submit(0, vec![6], &mut send);
+            assert_eq!(received, [1, 4, 5, 3, 6]);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn failed_software_frame_delivery_does_not_stall_a_new_stream() {
+            let frames = SoftwareFrames::default();
+            frames.submit(0, vec![1], |_| false);
+            frames.submit(0, vec![2], |_| true);
+            frames.submit(0, vec![3], |_| true);
+            frames.consumed(0, |_| false);
+            assert!(frames.0.lock().unwrap().is_empty());
+        }
 
         #[test]
         fn closing_last_desktop_window_stops_same_peer_connections_before_ui_cleanup() {

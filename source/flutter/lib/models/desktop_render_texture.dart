@@ -180,8 +180,19 @@ class TextureModel {
     return _control[display]!.textureID;
   }
 
+  Widget displayFrame(int display, FilterQuality quality) {
+    final frames = parent.target?.imageModel.softwareFrames;
+    if (frames != null && !frames.isEmpty) {
+      return RawImage(
+          image: frames[display], fit: BoxFit.fill, filterQuality: quality);
+    }
+    final textureId = getTextureId(display);
+    return Obx(() =>
+        Texture(textureId: textureId.value, filterQuality: quality));
+  }
+
   updateCurrentDisplay(int curDisplay) {
-    if (isWeb) return;
+    if (isWeb || (isWindows && !bind.mainSupportsExternalTextures())) return;
     final ffi = parent.target;
     if (ffi == null) return;
     tryCreateTexture(int idx) {

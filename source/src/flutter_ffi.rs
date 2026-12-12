@@ -103,6 +103,10 @@ pub fn stop_global_event_stream(app_type: String) {
 pub enum EventToUI {
     Event(String),
     Rgba(usize),
+    SoftwareFrame {
+        display: usize,
+        pixels: Vec<u8>,
+    },
     Texture(usize, bool), // (display, gpu_texture)
     // A shape's RGBA as bytes: as text it was four times the size and parsed on the UI thread.
     // The id stays text, since the peer's ids can exceed Dart's int.
@@ -1359,19 +1363,11 @@ pub fn main_set_env(key: String, value: Option<String>) -> SyncReturn<()> {
 pub fn main_set_local_option(key: String, value: String) {
     let is_texture_render_key = key.eq(keys::OPTION_TEXTURE_RENDER);
     let is_d3d_render_key = key.eq(keys::OPTION_ALLOW_D3D_RENDER);
-    set_local_option(key, value.clone());
+    set_local_option(key, value);
     let is_render_target =
         |session: &crate::flutter::FlutterSession| session.is_default() || session.is_view_camera();
     if is_texture_render_key {
-        let session_event = [("v", &value)];
-        for session in sessions::get_sessions() {
-            if !is_render_target(&session) {
-                continue;
-            }
-            session.push_event("use_texture_render", &session_event, &[]);
-            session.use_texture_render_changed();
-            session.ui_handler.update_use_texture_render();
-        }
+        flutter::refresh_texture_render();
     }
     if is_d3d_render_key {
         for session in sessions::get_sessions() {
@@ -2620,8 +2616,12 @@ pub fn main_has_file_clipboard() -> SyncReturn<bool> {
     SyncReturn(ret)
 }
 
+pub fn main_supports_external_textures() -> SyncReturn<bool> {
+    SyncReturn(flutter::supports_external_textures())
+}
+
 pub fn main_has_gpu_texture_render() -> SyncReturn<bool> {
-    SyncReturn(cfg!(feature = "vram"))
+    SyncReturn(cfg!(feature = "vram") && flutter::supports_external_textures())
 }
 
 pub fn cm_init() {

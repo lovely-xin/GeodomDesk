@@ -735,7 +735,7 @@ class _GeneralState extends State<_General> {
               kOptionAllowAlwaysSoftwareRender,
             ),
           ),
-        if (!isWeb)
+        if (!isWeb && (!isWindows || bind.mainSupportsExternalTextures()))
           Tooltip(
             message: translate('texture_render_tip'),
             child: _OptionCheckBox(
@@ -747,7 +747,7 @@ class _GeneralState extends State<_General> {
                   await bind.mainSetLocalOption(key: k, value: v ? 'Y' : 'N'),
             ),
           ),
-        if (isWindows)
+        if (isWindows && bind.mainSupportsExternalTextures())
           Tooltip(
             message: translate('d3d_render_tip'),
             child: _OptionCheckBox(

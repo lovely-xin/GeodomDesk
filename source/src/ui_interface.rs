@@ -202,6 +202,10 @@ pub fn use_texture_render() -> bool {
 
     #[cfg(target_os = "windows")]
     {
+        #[cfg(feature = "flutter")]
+        if !crate::flutter::supports_external_textures() {
+            return false;
+        }
         if !cfg!(feature = "flutter") {
             return false;
         }
