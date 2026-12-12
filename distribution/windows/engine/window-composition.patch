@@ -1,0 +1,144 @@
+--- a/shell/platform/windows/egl/manager.h
++++ b/shell/platform/windows/egl/manager.h
+@@ -37,4 +37,6 @@
+   // Whether the manager is currently valid.
+   bool IsValid() const;
++
++  bool uses_composition() const { return use_composition_; }
+
+   // Creates an EGL surface that can be used to render a Flutter view into a
+@@ -97,4 +99,5 @@
+   // Whether the manager was initialized successfully.
+   bool is_valid_ = false;
++  bool use_composition_ = false;
+
+   // EGL representation of native display.
+--- a/shell/platform/windows/egl/manager.cc
++++ b/shell/platform/windows/egl/manager.cc
+@@ -13,9 +13,28 @@
+ namespace egl {
+
++// Only the synchronous creation of a selected UI engine opts in. A second
++// engine (including a video window) must not inherit the presentation mode.
++namespace {
++thread_local int next_presentation = 0;
++constexpr int kComposition = 1;
++constexpr int kSoftware = 2;
++}  // namespace
++
++extern "C" __declspec(dllexport) int GeodomDeskSetWindowPresentation(int mode) {
++  const int previous = next_presentation;
++  next_presentation = mode;
++  return previous;
++}
++
+ int Manager::instance_count_ = 0;
+
+ std::unique_ptr<Manager> Manager::Create(bool enable_impeller) {
++  const int mode = GeodomDeskSetWindowPresentation(0);
++  if (!enable_impeller && mode == kSoftware) {
++    return nullptr;
++  }
+   std::unique_ptr<Manager> manager;
+   manager.reset(new Manager(enable_impeller));
++  manager->use_composition_ = !enable_impeller && mode == kComposition;
+   if (!manager->IsValid()) {
+     return nullptr;
+@@ -280,4 +299,8 @@
+                                        EGL_HEIGHT,
+                                        static_cast<EGLint>(height),
++                                       use_composition_
++                                           ? EGL_DIRECT_COMPOSITION_ANGLE
++                                           : EGL_NONE,
++                                       EGL_TRUE,
+                                        EGL_NONE};
+
+--- a/shell/platform/windows/flutter_windows_engine.cc
++++ b/shell/platform/windows/flutter_windows_engine.cc
+@@ -500,4 +500,19 @@
+
+   view->CreateRenderSurface();
++
++  // Choose the software compositor before Run creates the raster thread.
++  // ANGLE rejects the attribute if DirectComposition is unavailable.
++  if (!running() && view->IsImplicitView()) {
++    if (egl_manager_ && egl_manager_->uses_composition() && !view->surface()) {
++      FML_LOG(WARNING) << "DirectComposition unavailable, using software";
++      egl_manager_.reset();
++    }
++    // Report the selected path, including fallback, on the actual Flutter HWND.
++    if (!egl_manager_ || egl_manager_->uses_composition()) {
++      const INT_PTR mode = egl_manager_ ? 1 : 2;
++      ::SetPropW(view->GetWindowHandle(), L"GeodomDesk.Presentation",
++                 reinterpret_cast<HANDLE>(mode));
++    }
++  }
+
+   next_view_id_++;
+--- a/shell/platform/windows/flutter_windows_view.cc
++++ b/shell/platform/windows/flutter_windows_view.cc
+@@ -120,4 +120,5 @@
+
+ FlutterWindowsView::~FlutterWindowsView() {
++  ::RemovePropW(GetWindowHandle(), L"GeodomDesk.Presentation");
+   // The view owns the child window.
+   // Notify the engine the view's child window will no longer be visible.
+@@ -133,13 +134,13 @@
+   std::unique_lock<std::mutex> lock(resize_mutex_);
+
+-  if (surface_ == nullptr || !surface_->IsValid()) {
++  if (!surface_) {
+     return false;
+   }
+
+   if (resize_status_ != ResizeState::kResizeStarted) {
+-    return true;
+-  }
+-
+-  if (!ResizeRenderSurface(resize_target_height_, resize_target_width_)) {
++    return surface_->IsValid();
++  }
++
++  if (!ResizeRenderSurface(resize_target_width_, resize_target_height_)) {
+     return false;
+   }
+@@ -155,10 +156,10 @@
+   std::unique_lock<std::mutex> lock(resize_mutex_);
+
+-  if (surface_ == nullptr || !surface_->IsValid()) {
++  if (!surface_) {
+     return false;
+   }
+
+   if (resize_status_ != ResizeState::kResizeStarted) {
+-    return true;
++    return surface_->IsValid();
+   }
+
+@@ -201,5 +202,5 @@
+   }
+
+-  if (!surface_ || !surface_->IsValid()) {
++  if (!surface_) {
+     SendWindowMetrics(width, height, binding_handler_->GetDpiScale());
+     return true;
+@@ -208,6 +209,10 @@
+   // We're using OpenGL rendering. Resizing the surface must happen on the
+   // raster thread.
++  // A failed replacement leaves a destroyed surface. Let the next nonzero
++  // size or matching frame retry, even when the old dimensions are identical.
+   bool surface_will_update =
+-      SurfaceWillUpdate(surface_->width(), surface_->height(), width, height);
++      surface_->IsValid()
++          ? SurfaceWillUpdate(surface_->width(), surface_->height(), width, height)
++          : width > 0 && height > 0;
+   if (!surface_will_update) {
+     SendWindowMetrics(width, height, binding_handler_->GetDpiScale());
+@@ -714,5 +719,6 @@
+
+   // No-op if the surface is already the desired size.
+-  if (width == surface_->width() && height == surface_->height()) {
++  if (surface_->IsValid() && width == surface_->width() &&
++      height == surface_->height()) {
+     return true;
+   }

@@ -2,8 +2,11 @@ name: Windows Flutter engine
 on:
   workflow_dispatch:
   workflow_call:
+    outputs:
+      sha256:
+        value: ${{ jobs.engine.outputs.sha256 }}
   push:
-    branches-ignore: [main]
+    branches: [upgrade/rustdesk-1.5.5]
     paths:
       - '.github/workflows/windows-engine.yml'
       - 'distribution/windows/engine/**'
@@ -12,7 +15,9 @@ permissions:
 jobs:
   engine:
     runs-on: windows-2022
-    timeout-minutes: 170
+    outputs:
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    timeout-minutes: 270
     env:
       FLUTTER_ENGINE_REV: a18df97ca57a249df5d8d68cd0820600223ce262
       DEPOT_TOOLS_REV: 6f354aad03b5f78cb9377016f86bf928abbaa80c
@@ -23,7 +28,13 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        id: binaries
+        with:
+          path: ${{ runner.temp }}/engine-bundle
+          key: flutter-windows-x64-${{ env.FLUTTER_ENGINE_REV }}-${{ env.DEPOT_TOOLS_REV }}-${{ hashFiles('distribution/windows/engine/**') }}
       - name: Prepare the pinned Windows engine
+        if: steps.binaries.outputs.cache-hit != 'true'
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'gd'
@@ -48,17 +59,41 @@ jobs:
           gclient.bat --version
           if ($LASTEXITCODE) { throw 'Could not bootstrap depot_tools' }
       - name: Resolve locked engine dependencies
+        if: steps.binaries.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}/gd
         run: |
+          # The original mirror retired. Preserve the exact Dart DEPS commit.
+          git config --global url.https://github.com/dart-archive/json_rpc_2.git.insteadOf https://dart.googlesource.com/json_rpc_2.git
           gclient.bat sync --no-history --nohooks --jobs=6
           if ($LASTEXITCODE) { throw 'Engine dependency checkout failed' }
           gclient.bat runhooks
           if ($LASTEXITCODE) { throw 'Engine preparation failed' }
           if ((git -C src/flutter rev-parse HEAD) -ne $env:FLUTTER_ENGINE_REV) { throw 'Engine revision changed during sync' }
-      - name: Check the Windows release target
+      - name: Build Flutter with per-window DirectComposition
+        if: steps.binaries.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}/gd/src
         run: |
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'distribution/windows/engine/window-composition.patch'
+          git -C flutter apply --whitespace=error-all $patch
+          if ($LASTEXITCODE) { throw 'Windows patch does not match the pinned engine' }
           python flutter/tools/gn --runtime-mode=release --no-goma --no-rbe --no-lto --no-enable-unittests
           if ($LASTEXITCODE) { throw 'GN generation failed' }
-          flutter/third_party/ninja/ninja.exe -C out/host_release -n flutter_windows.dll
-          if ($LASTEXITCODE) { throw 'Flutter release target missing' }
+          $ninja = if (Test-Path 'flutter/third_party/ninja/ninja.exe') { './flutter/third_party/ninja/ninja.exe' } else { 'ninja.exe' }
+          & $ninja -C out/host_release -j4 flutter_windows.dll
+          if ($LASTEXITCODE) { throw 'Flutter Windows engine build failed' }
+          $bundle = New-Item -Type Directory -Path (Join-Path $env:RUNNER_TEMP 'engine-bundle')
+          Copy-Item out/host_release/flutter_windows.dll $bundle.FullName
+          $env:FLUTTER_ENGINE_REV | Set-Content (Join-Path $bundle 'revision') -Encoding ascii
+      - name: Identify the verified DLL
+        id: digest
+        run: |
+          $dll = Join-Path $env:RUNNER_TEMP 'engine-bundle/flutter_windows.dll'
+          $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          Write-Output "Windows engine $env:FLUTTER_ENGINE_REV SHA256 $hash"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: flutter-windows-engine
+          path: ${{ runner.temp }}/engine-bundle/
+          if-no-files-found: error
+          retention-days: 2
