@@ -32,6 +32,8 @@
 
 所有 Windows 窗口通过同一个 Flutter 引擎策略创建。ANGLE 使用 DirectComposition 和 DXGI FLIP_SEQUENTIAL，在创建绘制线程前处理合成表面初始化失败。无需根据机型、机盖状态或窗口用途配置。
 
+窗口改变尺寸时，Flutter 等到新尺寸帧就绪，再让 ANGLE 原地调整交换链缓冲。固定尺寸的 DirectComposition 表面在第一次交换时只调整缓冲，完整绘制后再呈现。调整失败时才重建表面。升级引擎时需同时验证 `window-composition.patch` 和 `angle-resize.patch`，并在 Windows 测试中覆盖最大化、还原和连续拖动。
+
 当任一窗口只能使用软件绘制时，共用解码器的会话在本次进程内改用 RGBA 帧，每个窗口按显示器保留一张待处理的新帧。重新启动时再次检测，保留用户设置。排查驱动时可仅在本次启动的进程环境里设置 GEODOMDESK_WINDOW_RENDERER=software。
 
 Windows 安装测试分别运行默认模式、强制软件模式和模拟 ANGLE 不可用的场景，核对实际渲染器、视频帧路径、窗口尺寸和内容。连接管理器空闲时保持隐藏，只检查初始化状态。

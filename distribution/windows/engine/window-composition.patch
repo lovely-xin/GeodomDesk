@@ -1,27 +1,15 @@
---- a/shell/platform/windows/platform_handler.cc
-+++ b/shell/platform/windows/platform_handler.cc
-@@ -176,10 +176,10 @@
-   HANDLE data = ::GetClipboardData(CF_UNICODETEXT);
-   if (data == nullptr) {
--    return ::GetLastError();
-+    return static_cast<int>(::GetLastError());
-   }
-   ScopedGlobalLock locked_data(data);
-
-   if (!locked_data.get()) {
--    return ::GetLastError();
-+    return static_cast<int>(::GetLastError());
-   }
-   return static_cast<wchar_t*>(locked_data.get());
 --- a/shell/platform/windows/egl/manager.cc
 +++ b/shell/platform/windows/egl/manager.cc
-@@ -5,4 +5,5 @@
+@@ -4,6 +4,7 @@
+
  #include "flutter/shell/platform/windows/egl/manager.h"
 
 +#include <string_view>
  #include <vector>
 
-@@ -16,4 +17,13 @@
+ #include "flutter/fml/logging.h"
+@@ -15,6 +16,15 @@
+ int Manager::instance_count_ = 0;
 
  std::unique_ptr<Manager> Manager::Create(bool enable_impeller) {
 +  // Every Windows engine uses the same policy, including plugin-created
@@ -35,16 +23,73 @@
 +  }
    std::unique_ptr<Manager> manager;
    manager.reset(new Manager(enable_impeller));
-@@ -280,4 +290,6 @@
+   if (!manager->IsValid()) {
+@@ -270,15 +280,16 @@
+     return nullptr;
+   }
+
+-  // Disable ANGLE's automatic surface resizing and provide an explicit size.
+-  // The surface will need to be destroyed and re-created if the HWND is
+-  // resized.
++  // Keep the current composition target until a matching frame is ready.
++  // WindowSurface::Resize applies both fixed dimensions on the raster thread.
+   const EGLint surface_attributes[] = {EGL_FIXED_SIZE_ANGLE,
+                                        EGL_TRUE,
+                                        EGL_WIDTH,
+                                        static_cast<EGLint>(width),
                                         EGL_HEIGHT,
                                         static_cast<EGLint>(height),
 +                                       EGL_DIRECT_COMPOSITION_ANGLE,
 +                                       EGL_TRUE,
                                         EGL_NONE};
 
+   auto const surface = ::eglCreateWindowSurface(
+--- a/shell/platform/windows/egl/window_surface.cc
++++ b/shell/platform/windows/egl/window_surface.cc
+@@ -29,6 +29,27 @@
+   return true;
+ }
+
++bool WindowSurface::Resize(size_t width, size_t height) {
++  // In the pinned ANGLE backend a swap with a pending fixed-size DComp
++  // change only resizes the buffers. No blank or stale frame is submitted.
++  if (!IsValid() || !width || !height || !MakeCurrent()) {
++    return false;
++  }
++  if (::eglSurfaceAttrib(display_, surface_, EGL_WIDTH,
++                         static_cast<EGLint>(width)) != EGL_TRUE ||
++      ::eglSurfaceAttrib(display_, surface_, EGL_HEIGHT,
++                         static_cast<EGLint>(height)) != EGL_TRUE) {
++    WINDOWS_LOG_EGL_ERROR;
++    return false;
++  }
++  if (!SwapBuffers()) {
++    return false;
++  }
++  width_ = width;
++  height_ = height;
++  return true;
++}
++
+ size_t WindowSurface::width() const {
+   return width_;
+ }
+--- a/shell/platform/windows/egl/window_surface.h
++++ b/shell/platform/windows/egl/window_surface.h
+@@ -32,6 +32,9 @@
+   // The surface must be current before calling this.
+   virtual bool SetVSyncEnabled(bool enabled);
+
++  // Resize the fixed-size composition buffers before the next full blit.
++  bool Resize(size_t width, size_t height);
++
+   // Get the surface's width in physical pixels.
+   virtual size_t width() const;
+
 --- a/shell/platform/windows/flutter_windows_engine.cc
 +++ b/shell/platform/windows/flutter_windows_engine.cc
-@@ -500,4 +500,16 @@
+@@ -499,6 +499,18 @@
+       view_id, this, std::move(window), windows_proc_table_);
 
    view->CreateRenderSurface();
 +
@@ -61,15 +106,20 @@
 +  }
 
    next_view_id_++;
+
 --- a/shell/platform/windows/flutter_windows_view.cc
 +++ b/shell/platform/windows/flutter_windows_view.cc
-@@ -120,4 +120,5 @@
+@@ -119,6 +119,8 @@
+ }
 
  FlutterWindowsView::~FlutterWindowsView() {
++  ::RemovePropW(GetWindowHandle(), L"GeodomDesk.SurfaceRecreated");
 +  ::RemovePropW(GetWindowHandle(), L"GeodomDesk.Presentation");
    // The view owns the child window.
    // Notify the engine the view's child window will no longer be visible.
-@@ -133,13 +134,13 @@
+   engine_->OnWindowStateEvent(GetWindowHandle(), WindowStateEvent::kHide);
+@@ -132,15 +134,15 @@
+   // Called on the raster thread.
    std::unique_lock<std::mutex> lock(resize_mutex_);
 
 -  if (surface_ == nullptr || !surface_->IsValid()) {
@@ -88,7 +138,9 @@
 +  if (!ResizeRenderSurface(resize_target_width_, resize_target_height_)) {
      return false;
    }
-@@ -155,10 +156,10 @@
+
+@@ -154,12 +156,14 @@
+   // Called on the raster thread.
    std::unique_lock<std::mutex> lock(resize_mutex_);
 
 -  if (surface_ == nullptr || !surface_->IsValid()) {
@@ -98,17 +150,36 @@
 
    if (resize_status_ != ResizeState::kResizeStarted) {
 -    return true;
-+    return surface_->IsValid();
++    // A late frame for an abandoned resize must not cover the restored view.
++    return surface_->IsValid() && surface_->width() == width &&
++           surface_->height() == height;
    }
 
-@@ -201,5 +202,5 @@
+   if (resize_target_width_ != width || resize_target_height_ != height) {
+@@ -185,10 +189,9 @@
+ }
+
+ void FlutterWindowsView::ForceRedraw() {
+-  if (resize_status_ == ResizeState::kDone) {
+-    // Request new frame.
+-    engine_->ScheduleFrame();
+-  }
++  // A first frame at an obsolete size can be rejected while the resize
++  // is pending. Repaint without collapsing the child window to zero width.
++  engine_->ScheduleFrame();
+ }
+
+ bool FlutterWindowsView::OnWindowSizeChanged(size_t width, size_t height) {
+@@ -200,16 +203,24 @@
+     return true;
    }
 
 -  if (!surface_ || !surface_->IsValid()) {
 +  if (!surface_) {
      SendWindowMetrics(width, height, binding_handler_->GetDpiScale());
      return true;
-@@ -208,6 +209,10 @@
+   }
+
    // We're using OpenGL rendering. Resizing the surface must happen on the
    // raster thread.
 +  // A failed replacement leaves a destroyed surface. Let the next nonzero
@@ -119,8 +190,15 @@
 +          ? SurfaceWillUpdate(surface_->width(), surface_->height(), width, height)
 +          : width > 0 && height > 0;
    if (!surface_will_update) {
++    // A timed-out A -> B -> A resize must not wait forever for B.
++    if (resize_status_ == ResizeState::kResizeStarted) {
++      resize_status_ = ResizeState::kDone;
++    }
      SendWindowMetrics(width, height, binding_handler_->GetDpiScale());
-@@ -714,5 +719,6 @@
+     return true;
+   }
+@@ -713,15 +724,20 @@
+   FML_DCHECK(surface_ != nullptr);
 
    // No-op if the surface is already the desired size.
 -  if (width == surface_->width() && height == surface_->height()) {
@@ -128,3 +206,37 @@
 +      height == surface_->height()) {
      return true;
    }
+
++  if (surface_->Resize(width, height)) {
++    return true;
++  }
++
++  // Recover if the driver cannot resize its buffers. Never retain a
++  // partially resized target. The runner checks this path during resize CI.
++  ::SetPropW(GetWindowHandle(), L"GeodomDesk.SurfaceRecreated",
++             reinterpret_cast<HANDLE>(static_cast<INT_PTR>(1)));
+   auto const existing_vsync = surface_->vsync_enabled();
+-
+-  // TODO: Destroying the surface and re-creating it is expensive.
+-  // Ideally this would use ANGLE's automatic surface sizing instead.
+-  // See: https://github.com/flutter/flutter/issues/79427
+   if (!surface_->Destroy()) {
+     FML_LOG(ERROR) << "View resize failed to destroy surface";
+     return false;
+--- a/shell/platform/windows/platform_handler.cc
++++ b/shell/platform/windows/platform_handler.cc
+@@ -175,12 +175,12 @@
+
+   HANDLE data = ::GetClipboardData(CF_UNICODETEXT);
+   if (data == nullptr) {
+-    return ::GetLastError();
++    return static_cast<int>(::GetLastError());
+   }
+   ScopedGlobalLock locked_data(data);
+
+   if (!locked_data.get()) {
+-    return ::GetLastError();
++    return static_cast<int>(::GetLastError());
+   }
+   return static_cast<wchar_t*>(locked_data.get());
+ }

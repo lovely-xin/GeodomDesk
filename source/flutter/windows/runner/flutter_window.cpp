@@ -44,57 +44,25 @@ bool ConfigureVideoRendering(HWND child) {
   return false;
 }
 
-// If the window is resized between the creation of the Flutter surface and the
-// present of the first frame - which is what the PowerToys FancyZones option
-// "Move newly created windows to their last known zone" does - the embedder's
-// resize synchronization enters kResizeStarted and from then on only presents
-// frames that match the new size. A frame already generated for the old size
-// is rejected, nothing schedules a matching one, and the window stays white
-// until a real resize re-enters OnWindowSizeChanged, which resets the resize
-// target and resends the window metrics. That is why minimize/restore heals
-// it; ForceChildRefresh() below does the same programmatically.
-// https://github.com/rustdesk/rustdesk/issues/6756
-// https://github.com/flutter/flutter/issues/159630
-//
-// The timer below drives that recovery. Two subtleties, verified against the
-// embedder sources (identical in 3.24.5 and 3.44.0):
-// - FlutterViewController::ForceRedraw() only schedules a frame when NO resize
-//   is pending (resize_status_ == kDone), so it cannot heal the wedge above.
-//   It is kept as a cheap first kick for the case it was designed for: a
-//   window created hidden and shown later, with nothing scheduling a frame.
-// - The SetNextFrameCallback used to detect the first frame fires when a frame
-//   is GENERATED (raster thread), even if the resize gate then rejects its
-//   present. So it must not be the only stop condition: one final
-//   ForceChildRefresh() is issued to guarantee a present at the current size.
-//   Note this premise is not load-bearing, and the redundancy is deliberate:
-//   if the callback in fact only fired on a successful present, then
-//   first_frame_rendered_ would stay false and the timer below would keep
-//   nudging until it healed.
+// Initial sizing can race the first frame. The patched engine accepts a
+// redraw while resizing, so recovery never needs a zero-width intermediate.
 constexpr UINT_PTR kForceRedrawTimerId = 0xFB15;
 constexpr UINT kForceRedrawIntervalMs = 200;
-// Give up eventually (with a log), so a genuinely stuck engine doesn't keep a
-// timer alive forever. 25 * 200ms covers slow starts comfortably.
 constexpr UINT kForceRedrawMaxTries = 25;
-// The first ticks use the cheap ForceRedraw(); later ticks use
-// ForceChildRefresh(), which may block the platform thread for up to 2x100ms
-// per call (each nudge re-enters the 100ms resize wait).
-constexpr UINT kForceRedrawCheapTries = 2;
 
-// A nonzero intermediate width can time out before Flutter resizes its surface.
-// Restoring the old width then leaves that intermediate resize pending. Zero
-// width resends metrics without creating a new resize target, as in the plugin.
-void ForceChildRefresh(HWND parent, HWND child) {
+void RestoreChildBounds(HWND parent, HWND child) {
   RECT bounds{};
-  if (!child || !GetClientRect(parent, &bounds) || bounds.right <= 0 ||
-      bounds.bottom <= 0) {
+  RECT current{};
+  if (!child || !GetClientRect(parent, &bounds) ||
+      !GetClientRect(child, &current) || IsRectEmpty(&bounds)) {
     return;
   }
-  // A hidden or zero-sized child cannot supply its own restore dimensions.
-  constexpr UINT flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE |
-                         SWP_NOACTIVATE | SWP_FRAMECHANGED;
-  SetWindowPos(child, nullptr, 0, 0, 0, bounds.bottom, flags);
+  if (IsWindowVisible(child) && EqualRect(&bounds, &current)) {
+    return;
+  }
   SetWindowPos(child, nullptr, 0, 0, bounds.right, bounds.bottom,
-               flags | SWP_SHOWWINDOW);
+               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE |
+                   SWP_SHOWWINDOW);
 }
 
 // Queue recovery after the native show/resize has finished. A plugin can
@@ -119,7 +87,7 @@ LRESULT CALLBACK WatchSessionView(HWND window, UINT message, WPARAM wparam,
       if (window != child && GetParent(child) == window &&
           IsWindowVisible(window) && !IsIconic(window)) {
         if (NeedsSessionBounds(child)) {
-          ForceChildRefresh(window, child);
+          RestoreChildBounds(window, child);
         } else {
           InvalidateRect(child, nullptr, FALSE);
         }
@@ -305,23 +273,15 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   if (message == WM_TIMER && wparam == kForceRedrawTimerId) {
     if (!flutter_controller_ || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
       KillTimer(hwnd, kForceRedrawTimerId);
-    } else if (first_frame_rendered_->load(std::memory_order_relaxed)) {
-      // The engine may have generated a frame for the old surface.
-      KillTimer(hwnd, kForceRedrawTimerId);
-      ForceChildRefresh(hwnd, flutter_controller_->view()->GetNativeWindow());
-      flutter_controller_->ForceRedraw();
     } else if (++force_redraw_tries_ > kForceRedrawMaxTries) {
-      // Not std::cerr: the runner only attaches a console when started from
-      // one or under a debugger (see main.cpp), and this fires on end-user
-      // machines. OutputDebugString is readable with DebugView there.
-      OutputDebugStringA(
-          "rustdesk: Flutter window did not render its first frame, "
-          "giving up.\n");
+      OutputDebugStringA("GeodomDesk: Flutter first frame timed out.\n");
       KillTimer(hwnd, kForceRedrawTimerId);
-    } else if (force_redraw_tries_ <= kForceRedrawCheapTries) {
-      flutter_controller_->ForceRedraw();
     } else {
-      ForceChildRefresh(hwnd, flutter_controller_->view()->GetNativeWindow());
+      if (first_frame_rendered_->load(std::memory_order_relaxed)) {
+        KillTimer(hwnd, kForceRedrawTimerId);
+      }
+      RestoreChildBounds(hwnd, flutter_controller_->view()->GetNativeWindow());
+      flutter_controller_->ForceRedraw();
     }
     return 0;
   }

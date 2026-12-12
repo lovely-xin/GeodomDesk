@@ -1,0 +1,48 @@
+--- a/src/libANGLE/renderer/d3d/SurfaceD3D.cpp
++++ b/src/libANGLE/renderer/d3d/SurfaceD3D.cpp
+@@ -353,6 +353,13 @@
+ egl::Error SurfaceD3D::swap(const gl::Context *context)
+ {
+     DisplayD3D *displayD3D = GetImplAs<DisplayD3D>(context->getDisplay());
++    // Flutter prepares a full-size blit on the next swap. Resize in place
++    // first, keeping the previously committed DirectComposition visual.
++    if (mState.directComposition && mFixedSize &&
++        (mFixedWidth != mWidth || mFixedHeight != mHeight))
++    {
++        return checkForOutOfDateSwapChain(displayD3D);
++    }
+     return swapRect(displayD3D, 0, 0, mWidth, mHeight);
+ }
+
+--- a/src/libANGLE/renderer/d3d/d3d11/NativeWindow11.h
++++ b/src/libANGLE/renderer/d3d/d3d11/NativeWindow11.h
+@@ -31,6 +31,7 @@
+                                     UINT height,
+                                     UINT samples,
+                                     IDXGISwapChain **swapChain) = 0;
++    virtual bool usesDirectComposition() const { return false; }
+     virtual void commitChange()                                 = 0;
+ };
+ }  // namespace rx
+--- a/src/libANGLE/renderer/d3d/d3d11/SwapChain11.cpp
++++ b/src/libANGLE/renderer/d3d/d3d11/SwapChain11.cpp
+@@ -369,7 +369,8 @@
+         deviceContext->CopySubresourceRegion(mOffscreenTexture.get(), 0, 0, yoffset, 0,
+                                              previousOffscreenTexture.get(), 0, &sourceBox);
+
+-        if (mSwapChain)
++        // Do not expose a partially copied frame while growing a DComp view.
++        if (mSwapChain && !mNativeWindow->usesDirectComposition())
+         {
+             swapRect(displayD3D, 0, 0, backbufferWidth, backbufferHeight);
+         }
+--- a/src/libANGLE/renderer/d3d/d3d11/win32/NativeWindow11Win32.h
++++ b/src/libANGLE/renderer/d3d/d3d11/win32/NativeWindow11Win32.h
+@@ -36,6 +36,7 @@
+                             UINT samples,
+                             IDXGISwapChain **swapChain) override;
+
++    bool usesDirectComposition() const override { return mDirectComposition; }
+     void commitChange() override;
+
+     static bool IsValidNativeWindow(EGLNativeWindowType window);

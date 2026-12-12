@@ -76,6 +76,9 @@ jobs:
           $patch = Join-Path $env:GITHUB_WORKSPACE 'distribution/windows/engine/window-composition.patch'
           git -C flutter apply --whitespace=error-all $patch
           if ($LASTEXITCODE) { throw 'Windows patch does not match the pinned engine' }
+          $anglePatch = Join-Path $env:GITHUB_WORKSPACE 'distribution/windows/engine/angle-resize.patch'
+          git -C flutter/third_party/angle apply --whitespace=error-all $anglePatch
+          if ($LASTEXITCODE) { throw 'Resize patch does not match the pinned ANGLE revision' }
           & ./flutter/buildtools/windows-x64/clang/bin/clang-cl.exe --version
           if ($LASTEXITCODE) { throw 'Missing pinned Windows Clang' }
           python flutter/tools/gn --runtime-mode=release --no-goma --no-rbe --no-lto --no-enable-unittests

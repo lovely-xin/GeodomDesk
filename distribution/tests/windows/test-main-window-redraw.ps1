@@ -58,6 +58,63 @@ public static class MainWindowRedraw {
             return false;
         } finally { ReleaseDC(child, dc); }
     }
+    [DllImport("dwmapi")] private static extern int DwmFlush();
+    [DllImport("user32")] public static extern bool IsZoomed(IntPtr window);
+    public static bool Recreated(IntPtr child) {
+        return GetProp(child, "GeodomDesk.SurfaceRecreated") != IntPtr.Zero;
+    }
+
+    // Sample only the Flutter child, on a separate thread while synchronous
+    // WM_SIZE is in flight. A settled-window snapshot alone misses a flash.
+    public sealed class ResizeProbe : IDisposable {
+        private readonly IntPtr child;
+        private readonly System.Threading.Thread thread;
+        private volatile bool stop;
+        public int White, Content, Samples;
+        public ResizeProbe(IntPtr view) {
+            child = view;
+            thread = new System.Threading.Thread(Observe);
+            thread.IsBackground = true;
+            thread.Start();
+        }
+        private void Observe() {
+            var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+            try {
+                while (!stop) {
+                    if (DwmFlush() != 0) System.Threading.Thread.Sleep(16);
+                    else System.Threading.Thread.Sleep(1);
+                    if (!IsWindowVisible(child)) continue;
+                    var extent = Extent(child);
+                    if (extent[0] < 300 || extent[1] < 220) continue;
+                    var dc = GetDC(child);
+                    if (dc == IntPtr.Zero) continue;
+                    try {
+                        int valid = 0, white = 0, colored = 0;
+                        // Fixed points stay in the overlap of old and new sizes.
+                        foreach (int x in new int[] { 20, 60, 110, 150, 240, 280 }) {
+                            foreach (int y in new int[] { 50, 92, 143, 200 }) {
+                                if (!PtVisible(dc, x, y)) continue;
+                                uint c = GetPixel(dc, x, y);
+                                if (c == 0xffffffff) continue;
+                                valid++;
+                                if (c == 0x00ffffff) white++;
+                                else if (c != 0) colored++;
+                            }
+                        }
+                        if (valid >= 18) {
+                            Samples++;
+                            if (white == valid) White++;
+                            if (colored >= 3) Content++;
+                        }
+                    } finally { ReleaseDC(child, dc); }
+                }
+            } finally { SetThreadDpiAwarenessContext(previous); }
+        }
+        public void Dispose() {
+            stop = true;
+            if (!thread.Join(3000)) throw new TimeoutException("Resize probe did not stop");
+        }
+    }
     public static void Resize(IntPtr window, int dx, int dy) {
         Rect r;
         if (!GetWindowRect(window, out r) ||
@@ -231,6 +288,47 @@ try {
                         $size[0] -eq ($original[0]+73*$factor) -and $size[1] -eq ($original[1]+31*$factor) -and
                             [MainWindowRedraw]::Fits($mainWindow, $surface) -and (Test-WindowPixels $mainWindow)
                     } "$role did not repaint after an asymmetric resize."
+                }
+                $probe = [MainWindowRedraw+ResizeProbe]::new($surface)
+                try {
+                    foreach ($iteration in 1..3) {
+                        $null = [MainWindowRedraw]::ShowWindow($mainWindow, 3)
+                        Wait-For {
+                            [MainWindowRedraw]::IsZoomed($mainWindow) -and
+                                [MainWindowRedraw]::Fits($mainWindow, $surface)
+                        } 'Maximized window dimensions did not settle.'
+                        $null = [MainWindowRedraw]::ShowWindow($mainWindow, 9)
+                        Wait-For {
+                            ![MainWindowRedraw]::IsZoomed($mainWindow) -and
+                                [MainWindowRedraw]::Fits($mainWindow, $surface)
+                        } 'Restored window dimensions did not settle.'
+                    }
+                    # Change only one dimension and immediately reverse it.
+                    foreach ($step in 1..4) {
+                        [MainWindowRedraw]::Resize($mainWindow, 37, 0)
+                        [MainWindowRedraw]::Resize($mainWindow, -37, 0)
+                        [MainWindowRedraw]::Resize($mainWindow, 0, 23)
+                        [MainWindowRedraw]::Resize($mainWindow, 0, -23)
+                    }
+                    foreach ($step in 1, -1) {
+                        foreach ($tick in 1..12) {
+                            [MainWindowRedraw]::Resize($mainWindow, (7*$step), (3*$step))
+                            Start-Sleep -Milliseconds 12
+                        }
+                    }
+                    Wait-For {
+                        $size = [MainWindowRedraw]::Extent($mainWindow)
+                        $size[0] -eq $original[0] -and $size[1] -eq $original[1] -and
+                            [MainWindowRedraw]::Fits($mainWindow, $surface) -and (Test-WindowPixels $mainWindow)
+                    } 'Window size or content did not recover after continuous resize.'
+                } finally { $probe.Dispose() }
+                Write-Output "Resize $Renderer samples=$($probe.Samples), content=$($probe.Content), white=$($probe.White)"
+                if ([MainWindowRedraw]::Recreated($surface)) {
+                    throw 'Normal resize destroyed the DirectComposition surface.'
+                }
+                if ($probe.White -gt 0) { throw 'Blank white frame during resize.' }
+                if ($probe.Content -lt 3) {
+                    throw 'Too few visible samples to verify the resize transition.'
                 }
             }
             # Let the startup watchdog expire so it cannot satisfy the reopen check.
