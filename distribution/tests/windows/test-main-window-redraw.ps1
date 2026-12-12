@@ -58,6 +58,17 @@ public static class MainWindowRedraw {
             return false;
         } finally { ReleaseDC(child, dc); }
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point { public int X, Y; }
+    [DllImport("user32")] private static extern bool ClientToScreen(IntPtr window, ref Point point);
+    [DllImport("user32")] private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("gdi32")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32")] private static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
+    [DllImport("gdi32")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32")] private static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32")] private static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32")] private static extern bool BitBlt(IntPtr dst, int dx, int dy, int w, int h,
+        IntPtr src, int sx, int sy, uint rop);
     [DllImport("dwmapi")] private static extern int DwmFlush();
     [DllImport("user32")] public static extern bool IsZoomed(IntPtr window);
     public static bool Recreated(IntPtr child) {
@@ -79,36 +90,52 @@ public static class MainWindowRedraw {
         }
         private void Observe() {
             var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+            var dc = GetDC(IntPtr.Zero);
+            var memory = CreateCompatibleDC(dc);
+            var bitmap = CreateCompatibleBitmap(dc, 281, 201);
+            var saved = SelectObject(memory, bitmap);
             try {
+                if (dc == IntPtr.Zero || memory == IntPtr.Zero || bitmap == IntPtr.Zero ||
+                    saved == IntPtr.Zero) return;
                 while (!stop) {
                     if (DwmFlush() != 0) System.Threading.Thread.Sleep(16);
                     else System.Threading.Thread.Sleep(1);
                     if (!IsWindowVisible(child)) continue;
                     var extent = Extent(child);
                     if (extent[0] < 300 || extent[1] < 220) continue;
-                    var dc = GetDC(child);
-                    if (dc == IntPtr.Zero) continue;
-                    try {
-                        int valid = 0, white = 0, colored = 0;
-                        // Fixed points stay in the overlap of old and new sizes.
-                        foreach (int x in new int[] { 20, 60, 110, 150, 240, 280 }) {
-                            foreach (int y in new int[] { 50, 92, 143, 200 }) {
-                                if (!PtVisible(dc, x, y)) continue;
-                                uint c = GetPixel(dc, x, y);
-                                if (c == 0xffffffff) continue;
-                                valid++;
-                                if (c == 0x00ffffff) white++;
-                                else if (c != 0) colored++;
-                            }
+                    // The child DC can expose only the white GDI backing store.
+                    // Read the composed result at visible client points on the
+                    // disposable runner. Never store or export a screenshot.
+                    var origin = new Point();
+                    if (!ClientToScreen(child, ref origin)) continue;
+                    // One small readback per refresh avoids mixing different frames.
+                    if (!BitBlt(memory, 0, 0, 281, 201, dc, origin.X, origin.Y, 0x00CC0020)) continue;
+                    int valid = 0, white = 0, colored = 0;
+                    // Fixed points stay in the overlap of old and new sizes.
+                    foreach (int x in new int[] { 20, 60, 110, 150, 240, 280 }) {
+                        foreach (int y in new int[] { 50, 92, 143, 200 }) {
+                            var pt = new Point { X = origin.X+x, Y = origin.Y+y };
+                            if (WindowFromPoint(pt) != child) continue;
+                            uint c = GetPixel(memory, x, y);
+                            if (c == 0xffffffff) continue;
+                            valid++;
+                            if (c == 0x00ffffff) white++;
+                            else if (c != 0) colored++;
                         }
-                        if (valid >= 18) {
-                            Samples++;
-                            if (white == valid) White++;
-                            if (colored >= 3) Content++;
-                        }
-                    } finally { ReleaseDC(child, dc); }
+                    }
+                    if (valid >= 18) {
+                        Samples++;
+                        if (white == valid) White++;
+                        if (colored >= 3) Content++;
+                    }
                 }
-            } finally { SetThreadDpiAwarenessContext(previous); }
+            } finally {
+                if (saved != IntPtr.Zero) SelectObject(memory, saved);
+                if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+                if (memory != IntPtr.Zero) DeleteDC(memory);
+                if (dc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, dc);
+                SetThreadDpiAwarenessContext(previous);
+            }
         }
         public void Dispose() {
             stop = true;
@@ -288,6 +315,14 @@ try {
                         $size[0] -eq ($original[0]+73*$factor) -and $size[1] -eq ($original[1]+31*$factor) -and
                             [MainWindowRedraw]::Fits($mainWindow, $surface) -and (Test-WindowPixels $mainWindow)
                     } "$role did not repaint after an asymmetric resize."
+                }
+                $baseline = [MainWindowRedraw+ResizeProbe]::new($surface)
+                try {
+                    Wait-For { $baseline.Samples -ge 8 } 'Unable to sample the stationary client.'
+                } finally { $baseline.Dispose() }
+                Write-Output "Baseline $Renderer samples=$($baseline.Samples), content=$($baseline.Content), white=$($baseline.White)"
+                if ($baseline.Content -lt 3 -or $baseline.White -gt 0) {
+                    throw 'Could not establish a visible, non-blank baseline before resize.'
                 }
                 $probe = [MainWindowRedraw+ResizeProbe]::new($surface)
                 try {
