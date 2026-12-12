@@ -2204,16 +2204,34 @@ mod tests {
         CONNECT_TIMEOUT, MANUAL_RESTARTED, MANUAL_RESTART_NOTIFY, MAX_WEBRTC_ANSWERERS,
         SHOULD_EXIT, TCP_PUNCHES, UDP_PUNCHES,
     };
-    use hbb_common::protobuf::Message as _;
+    use hbb_common::{protobuf::Message as _, tokio::net::{TcpListener, UdpSocket}};
 
     static REGISTRATION_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn bind_registration_broker() -> std::io::Result<(TcpListener, UdpSocket)> {
+        // TCP's ephemeral port may be occupied or reserved separately for UDP.
+        let mut retries = 15;
+        loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").await?;
+            match UdpSocket::bind(tcp.local_addr()?).await {
+                Ok(udp) => return Ok((tcp, udp)),
+                Err(e) => {
+                    let unavailable = e.kind() == std::io::ErrorKind::AddrInUse
+                        || (cfg!(windows) && e.raw_os_error() == Some(10013));
+                    if !unavailable || retries == 0 {
+                        return Err(e);
+                    }
+                    retries -= 1;
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn unanswered_udp_registration_uses_tcp() {
         let _guard = REGISTRATION_TEST_LOCK.lock().await;
-        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tcp, udp) = bind_registration_broker().await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let udp = tokio::net::UdpSocket::bind(addr).await.unwrap();
 
         let broker = async {
             let mut buffer = [0; 2048];
