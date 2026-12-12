@@ -1,0 +1,86 @@
+name: Windows presentation fixture and SDK compatibility
+on:
+  push:
+    branches: [upgrade/rustdesk-1.5.5]
+    paths: ['.github/workflows/check-presentation.yml']
+permissions:
+  contents: read
+jobs:
+  sdk:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        with:
+          flutter-version: '3.50.3'
+      - name: Check release SDK against the existing Flutter plugin set
+        working-directory: source/flutter
+        run: |
+          flutter --version
+          if flutter pub get --enforce-lockfile; then
+            echo "Existing lockfile compatible"
+          elif flutter pub get; then
+            echo "Requires lockfile changes"
+            git diff --stat -- pubspec.lock
+          else
+            echo "Existing dependency constraints exclude this SDK"
+            exit 1
+          fi
+  fixture:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        with:
+          flutter-version: '3.24.5'
+          cache: true
+      - name: Compile an isolated Flutter surface with known test colors
+        run: |
+          flutter create --no-pub --platforms=windows --empty paint_probe
+          if ($LASTEXITCODE) { throw 'Unable to generate isolated fixture' }
+          Set-Location paint_probe
+          @'
+          name: paint_probe
+          environment:
+            sdk: '^3.5.0'
+          dependencies:
+            flutter:
+              sdk: flutter
+          '@ | Set-Content pubspec.yaml
+          @'
+          import 'dart:ui' as ui;
+          void main() {
+            final d = ui.PlatformDispatcher.instance;
+            final v = d.implicitView!;
+            d.onBeginFrame = (time) {
+              final size = v.physicalSize;
+              if (size.isEmpty) return;
+              final rec = ui.PictureRecorder();
+              final canvas = ui.Canvas(rec);
+              final swap = size.width > 300;
+              canvas.drawColor(ui.Color(swap ? 0xff20ce58 : 0xff384ce4), ui.BlendMode.src);
+              canvas.drawRect(ui.Rect.fromLTWH(0, 0, size.width / 2, size.height),
+                  ui.Paint()..color = ui.Color(swap ? 0xffb03adc : 0xffe45624));
+              final picture = rec.endRecording();
+              final scene = (ui.SceneBuilder()..addPicture(ui.Offset.zero, picture)).build();
+              v.render(scene);
+              scene.dispose();
+              picture.dispose();
+            };
+            d.onMetricsChanged = d.scheduleFrame;
+            d.scheduleFrame();
+          }
+          '@ | Set-Content lib/main.dart
+          flutter build windows --release
+          if ($LASTEXITCODE) { throw 'Flutter surface build failed' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: presentation-fixture
+          path: |
+            paint_probe/build/windows/x64/runner/Release/data
+            paint_probe/build/windows/x64/runner/Release/flutter_windows.dll
+          if-no-files-found: error
+          retention-days: 1
