@@ -53,6 +53,8 @@ jobs:
           }
           Get-PinnedSource depot_tools 'https://chromium.googlesource.com/chromium/tools/depot_tools.git' $env:DEPOT_TOOLS_REV
           Get-PinnedSource src/flutter 'https://github.com/flutter/engine.git' $env:FLUTTER_ENGINE_REV
+          # Older Flutter GN invokes git.bat explicitly. Current depot_tools uses Git for Windows.
+          '@git.exe %*' | Set-Content 'depot_tools/git.bat' -Encoding ascii
           $env:PATH = "$root\depot_tools;$env:PATH"
           "$root\depot_tools" >> $env:GITHUB_PATH
           'solutions = [{"name":"src/flutter", "url":"https://github.com/flutter/engine.git", "deps_file":"DEPS", "managed":False, "custom_vars":{"download_android_deps":False, "download_esbuild":False, "setup_githooks":False}}]' | Set-Content .gclient -Encoding ascii
