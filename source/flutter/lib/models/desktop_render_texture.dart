@@ -123,7 +123,6 @@ class TextureModel {
       }
     }
   }
-  }
 
   RxInt getTextureId(int display) {
     ensureControl(display);
