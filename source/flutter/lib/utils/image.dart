@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 
 import 'package:flutter_hbb/common.dart';
@@ -95,14 +96,19 @@ bool isNativePixelScale(double scale, double devicePixelRatio) =>
 
 class ImagePainter extends CustomPainter {
   ImagePainter({
-    required this.image,
+    this.image,
+    this.frames,
     required this.x,
     required this.y,
     required this.scale,
     this.devicePixelRatio,
-  });
+  })  : assert(image == null || frames == null),
+        super(repaint: frames);
 
+  // Cursors use a single image. For video, fetch the newest frame at paint
+  // time so decoding never rebuilds the pointer, scrollbars or canvas layout.
   final ui.Image? image;
+  final ValueListenable<ui.Image?>? frames;
   final double? devicePixelRatio;
   final double x;
   final double y;
@@ -120,7 +126,8 @@ class ImagePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (image == null || !x.isFinite || !y.isFinite ||
+    final frame = frames?.value ?? image;
+    if (frame == null || !x.isFinite || !y.isFinite ||
         !scale.isFinite || scale <= 0) {
       return;
     }
@@ -129,12 +136,13 @@ class ImagePainter extends CustomPainter {
     final offset = devicePixelRatio == null
         ? Offset(x.toInt().toDouble(), y.toInt().toDouble())
         : Offset(x, y);
-    canvas.drawImage(image!, offset, paint);
+    canvas.drawImage(frame, offset, paint);
   }
 
   @override
   bool shouldRepaint(ImagePainter oldDelegate) =>
       !identical(image, oldDelegate.image) ||
+      !identical(frames, oldDelegate.frames) ||
       x != oldDelegate.x ||
       y != oldDelegate.y ||
       scale != oldDelegate.scale ||

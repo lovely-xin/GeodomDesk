@@ -32,7 +32,6 @@ use hbb_common::{
         self, decode_permanent_password_h1_from_storage,
         local_permanent_password_storage_is_usable_for_auth, Config,
     },
-    futures::{SinkExt, StreamExt},
     get_time, get_version_number,
     password_security::{self as password, ApproveMode},
     sha2::{Digest, Sha256},
@@ -42,7 +41,6 @@ use hbb_common::{
         sync::mpsc,
         time::{self, Duration, Instant},
     },
-    tokio_util::codec::{BytesCodec, Framed},
 };
 use base::{
     config::keys,
@@ -73,6 +71,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 #[cfg(windows)]
 use crate::virtual_display_manager;
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
+type VideoSender = mpsc::UnboundedSender<(Option<video_service::FrameReceipt>, Arc<Message>)>;
 
 #[cfg(target_os = "linux")]
 mod linux_terminal;
@@ -267,7 +266,7 @@ pub static MOUSE_MOVE_TIME: AtomicI64 = AtomicI64::new(0);
 pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
-    tx_video: Option<Sender>,
+    tx_video: Option<VideoSender>,
 }
 
 struct InputMouse {
@@ -403,7 +402,7 @@ pub struct Connection<'a> {
     file_transfer: Option<(String, bool)>,
     view_camera: bool,
     terminal: bool,
-    port_forward_socket: Option<Framed<TcpStream, BytesCodec>>,
+    port_forward_socket: Option<TcpStream>,
     port_forward_mux: Option<super::port_forward_mux::PortForwardMux>,
     mux_ctrl_rx: Option<mpsc::UnboundedReceiver<Message>>,
     mux_data_rx: Option<mpsc::Receiver<Message>>,
@@ -454,6 +453,7 @@ pub struct Connection<'a> {
     tx_input: std_mpsc::Sender<MessageInput>,
     // handle input messages
     video_ack_required: bool,
+    video_receipts: HashMap<usize, video_service::FrameReceipt>,
     server_audit_conn: String,
     server_audit_file: String,
     controlled_context: Option<ControlledContext>,
@@ -517,8 +517,18 @@ pub struct Connection<'a> {
 }
 
 impl ConnInner {
-    pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
+    pub(crate) fn new(id: i32, tx: Option<Sender>, tx_video: Option<VideoSender>) -> Self {
         Self { id, tx, tx_video }
+    }
+
+    pub(super) fn send_video(
+        &self,
+        msg: Arc<Message>,
+        receipt: Option<video_service::FrameReceipt>,
+    ) {
+        if let Some(tx) = &self.tx_video {
+            let _ = tx.send((receipt, msg));
+        }
     }
 }
 
@@ -539,14 +549,11 @@ impl Subscriber for ConnInner {
             },
             _ => false,
         };
-        let tx = if tx_by_video {
-            self.tx_video.as_mut()
-        } else {
-            self.tx.as_mut()
-        };
-        tx.map(|tx| {
+        if tx_by_video {
+            self.send_video(msg, None);
+        } else if let Some(tx) = &self.tx {
             allow_err!(tx.send((Instant::now(), msg)));
-        });
+        }
     }
 }
 
@@ -624,7 +631,7 @@ impl Connection<'_> {
         let tx_from_cm = tx_from_cm_holder.clone();
         let (tx_to_cm, rx_to_cm) = mpsc::unbounded_channel::<ipc::Data>();
         let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
-        let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
+        let (tx_video, mut rx_video) = mpsc::unbounded_channel();
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
@@ -693,6 +700,7 @@ impl Connection<'_> {
             show_my_cursor: false,
             tx_input,
             video_ack_required: false,
+            video_receipts: HashMap::new(),
             server_audit_conn: "".to_owned(),
             server_audit_file: "".to_owned(),
             controlled_context,
@@ -1184,11 +1192,15 @@ impl Connection<'_> {
                         break;
                     }
                 }
-                Some((instant, value)) = rx_video.recv() => {
-                    if !conn.video_ack_required {
-                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                Some((receipt, value)) = rx_video.recv() => {
+                    if conn.video_ack_required {
+                        // Unnumbered web ACKs apply only to frames handed to this
+                        // connection. A timed-out display keeps one receipt at most.
+                        if let (Some(receipt), Some(message::Union::VideoFrame(vf))) = (receipt, &value.union) {
+                            conn.video_receipts.insert(vf.display as usize, receipt);
                         }
+                    } else {
+                        drop(receipt);
                     }
                     if let Err(err) = conn.stream.send(&value as &Message).await {
                         conn.on_close(&err.to_string(), false).await;
@@ -1409,7 +1421,7 @@ impl Connection<'_> {
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
             }
         }
-        video_service::notify_video_frame_fetched_by_conn_id(id, None);
+        conn.video_receipts.clear();
         if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
             conn.on_close(&err.to_string(), false).await;
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
@@ -1525,11 +1537,19 @@ impl Connection<'_> {
         &mut self,
         rx_from_cm: &mut mpsc::UnboundedReceiver<Data>,
     ) -> ResultType<()> {
-        let mut last_recv_time = Instant::now();
-        if let Some(mut forward) = self.port_forward_socket.take() {
+        if let Some(forward) = self.port_forward_socket.take() {
             log::info!("Running port forwarding loop");
-            self.stream.set_raw();
             let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
+            let started = Instant::now();
+            let last_active = std::sync::atomic::AtomicU64::new(0);
+            let transfer = crate::port_forward_mux::forward_raw(
+                forward,
+                self.stream,
+                Vec::new(),
+                SEND_TIMEOUT_OTHER,
+                || last_active.store(started.elapsed().as_secs(), Ordering::Relaxed),
+            );
+            tokio::pin!(transfer);
             loop {
                 tokio::select! {
                     Some(data) = rx_from_cm.recv() => {
@@ -1551,24 +1571,14 @@ impl Connection<'_> {
                             _ => {}
                         }
                     }
-                    res = forward.next() => {
-                        if let Some(res) = res {
-                            last_recv_time = Instant::now();
-                            self.stream.send_bytes(res?.into()).await?;
-                        } else {
-                            bail!("Forward reset by the peer");
-                        }
-                    },
-                    res = self.stream.next() => {
-                        if let Some(res) = res {
-                            last_recv_time = Instant::now();
-                            timeout(SEND_TIMEOUT_OTHER, forward.send(res?)).await??;
-                        } else {
-                            bail!("Stream reset by the peer");
-                        }
-                    },
+                    result = &mut transfer => {
+                        result?;
+                        bail!("Port forwarding stream closed");
+                    }
                     _ = self.timer.tick() => {
-                        if last_recv_time.elapsed() >= H1 {
+                        let idle = started.elapsed().as_secs()
+                            .saturating_sub(last_active.load(Ordering::Relaxed));
+                        if idle >= H1.as_secs() {
                             bail!("Timeout");
                         }
                     }
@@ -2018,7 +2028,7 @@ impl Connection<'_> {
         match timeout(3000, TcpStream::connect(&addr)).await {
             Ok(Ok(sock)) => {
                 sock.set_nodelay(true).ok();
-                self.port_forward_socket = Some(Framed::new(sock, BytesCodec::new()));
+                self.port_forward_socket = Some(sock);
                 true
             }
             Ok(Err(e)) => {
@@ -4193,10 +4203,7 @@ impl Connection<'_> {
                         }
                     }
                     Some(misc::Union::VideoReceived(_)) => {
-                        video_service::notify_video_frame_fetched_by_conn_id(
-                            self.inner.id,
-                            Some(Instant::now().into()),
-                        );
+                        self.video_receipts.clear();
                     }
                     Some(misc::Union::RestartRemoteDevice(_)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -7645,7 +7652,10 @@ mod test {
 
     #[tokio::test]
     async fn tcp_upload_receives_manual_disconnect_reason() {
-        use hbb_common::{bytes::Bytes, futures::stream};
+        use hbb_common::{
+            bytes::Bytes,
+            futures::{stream, StreamExt},
+        };
 
         let reason = "Closed manually by the peer";
         let block = fs::new_block(FileTransferBlock {

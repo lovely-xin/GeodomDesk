@@ -1,7 +1,7 @@
 use super::connection::{Connection, Sender};
 use crate::port_forward_mux::{
-    charge, close_msg, effective_window, opened_msg, run_channel, FrameSink, Inbound, RecvWindow,
-    SendCredit, CHANNEL_WINDOW, INITIAL_WINDOW, MAX_CHANNELS,
+    charge, close_msg, effective_window, opened_msg, run_channel, while_tunnel_open, FrameSink,
+    Inbound, RecvWindow, SendCredit, CHANNEL_WINDOW, INITIAL_WINDOW, MAX_CHANNELS,
 };
 use hbb_common::{
     bytes::Bytes,
@@ -154,15 +154,17 @@ impl PortForwardMux {
                 window: window.clone(),
             },
         );
-        tokio::spawn(run_controlled_channel(
-            id,
-            addr,
-            is_rdp,
-            credit,
-            window,
-            inbound_rx,
-            self.sink.clone(),
+        tokio::spawn(while_tunnel_open(
             self.teardown.subscribe(),
+            run_controlled_channel(
+                id,
+                addr,
+                is_rdp,
+                credit,
+                window,
+                inbound_rx,
+                self.sink.clone(),
+            ),
         ));
     }
 
@@ -196,7 +198,6 @@ async fn run_controlled_channel(
     window: Arc<Mutex<RecvWindow>>,
     mut inbound: mpsc::UnboundedReceiver<Inbound>,
     sink: FrameSink,
-    teardown: watch::Receiver<bool>,
 ) {
     let mut pending: Vec<Bytes> = Vec::new();
     let mut pending_len = 0usize;
@@ -246,7 +247,18 @@ async fn run_controlled_channel(
         return;
     }
     let (reader, writer) = socket.into_split();
-    run_channel(id, reader, writer, Vec::new(), pending, credit, window, inbound, sink, teardown).await;
+    run_channel(
+        id,
+        reader,
+        writer,
+        Vec::new(),
+        pending,
+        credit,
+        window,
+        inbound,
+        sink,
+    )
+    .await;
 }
 
 /// The same words the raw pipe puts in its login error, so one problem reads

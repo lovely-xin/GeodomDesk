@@ -32,10 +32,10 @@ fn stable_path_change_recovers_without_reconnecting() {
             let second = |qos: &mut VideoQoS, delay| {
                 qos.advance_ms(1000);
                 let bitrate = (6000.0 * qos.ratio()) as u32;
-                qos.store_bitrate(bitrate);
+                qos.store_bitrate("baseline", bitrate);
                 qos.user_network_delay(1, delay);
                 let bitrate = (6000.0 * qos.ratio()) as u32;
-                qos.store_bitrate(bitrate);
+                qos.store_bitrate("baseline", bitrate);
                 qos.update_display_data("baseline", qos.fps() as usize);
             };
             for _ in 0..90 {

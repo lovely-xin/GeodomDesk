@@ -6,8 +6,9 @@ use crate::{
     client::{
         self,
         connection_diagnostics::{ConnectionDiagnostics, FirstFrameTimer},
-        new_voice_call_request, Client, Data, Interface, MediaData, MediaSender,
-        QualityStatus, MILLI1, SEC30,
+        new_voice_call_request,
+        video_queue::{VideoData, VideoQueue},
+        Client, Data, Interface, MediaData, MediaSender, QualityStatus, MILLI1, SEC30,
     },
     common::get_default_sound_input,
     ui_session_interface::{InvokeUiSession, Session},
@@ -42,7 +43,6 @@ use base::{
     all(target_os = "macos", feature = "unix-file-copy-paste")
 ))]
 use clipboard::ContextSend;
-use crossbeam_queue::ArrayQueue;
 #[cfg(not(target_os = "ios"))]
 use hbb_common::tokio::sync::mpsc::error::TryRecvError;
 use hbb_common::{
@@ -412,21 +412,21 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             fps_instant = Instant::now();
                             let mut speed = self.data_count.swap(0, Ordering::Relaxed);
-                            speed = speed * 1000 / elapsed as usize;
+                            speed = (speed as u128 * 1000 / elapsed) as usize;
                             let speed = format!("{:.2}kB/s", speed as f32 / 1024 as f32);
 
                             let mut fps = HashMap::with_capacity(self.video_threads.len());
                             let mut frame_sizes = HashMap::new();
                             for (&display, thread) in &self.video_threads {
                                 let mut stats = thread.frame_stats.write().unwrap();
-                                let count = std::mem::take(&mut stats.count) as i32;
-                                fps.insert(display, count * 1000 / elapsed as i32);
+                                let count = std::mem::take(&mut stats.count) as u128;
+                                fps.insert(display, ((count * 1000 + elapsed / 2) / elapsed) as i32);
                                 let (width, height) = stats.size;
                                 if width > 0 && height > 0 {
                                     frame_sizes.insert(display, (width, height));
                                 }
                             }
-                            self.fps_control(direct, fps.clone(), &mut peer).await;
+                            self.fps_control(direct, &fps, &mut peer).await;
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
                                 Some(Chroma::I444) => "4:4:4",
@@ -879,13 +879,13 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(misc::Union::RefreshVideo(_)) => {
-                            self.video_threads.iter().for_each(|(_, v)| {
-                                *v.discard_queue.write().unwrap() = true;
-                            });
+                            for thread in self.video_threads.values_mut() {
+                                thread.expect_key_frame();
+                            }
                         }
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
-                                *v.discard_queue.write().unwrap() = true;
+                                v.expect_key_frame();
                             }
                         }
                         _ => {}
@@ -1407,12 +1407,12 @@ impl<T: InvokeUiSession> Remote<T> {
             Data::ResetDecoder(display) => match display {
                 Some(display) => {
                     if let Some(v) = self.video_threads.get_mut(&display) {
-                        v.video_sender.send(MediaData::Reset).ok();
+                        v.video_queue.control(VideoData::Reset);
                     }
                 }
                 None => {
                     for (_, v) in self.video_threads.iter_mut() {
-                        v.video_sender.send(MediaData::Reset).ok();
+                        v.video_queue.control(VideoData::Reset);
                     }
                 }
             },
@@ -1571,133 +1571,98 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    fn contains_key_frame(vf: &VideoFrame) -> bool {
-        use video_frame::Union::*;
-        match &vf.union {
-            Some(vf) => match vf {
-                Vp8s(f) | Vp9s(f) | Av1s(f) | H264s(f) | H265s(f) => f.frames.iter().any(|e| e.key),
-                _ => false,
-            },
-            None => false,
-        }
-    }
-
     // Currently, this function only considers decoding speed and queue length, not network delay.
     // The controlled end can consider auto fps as the maximum decoding fps.
     #[inline]
     async fn fps_control(
         &mut self,
         direct: bool,
-        real_fps_map: HashMap<usize, i32>,
+        real_fps_map: &HashMap<usize, i32>,
         peer: &mut Stream,
     ) {
-        self.video_threads.iter_mut().for_each(|(k, v)| {
-            let real_fps = real_fps_map.get(k).cloned().unwrap_or_default();
-            if real_fps == 0 {
-                v.fps_control.inactive_counter += 1;
-            } else {
-                v.fps_control.inactive_counter = 0;
-            }
-        });
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
-        let custom_fps = custom_fps.lock().unwrap().clone();
-        let mut custom_fps = custom_fps.unwrap_or(30);
-        if custom_fps < 5 || custom_fps > 120 {
-            custom_fps = 30;
-        }
-        let inactive_threshold = 15;
-        let max_queue_len = self
-            .video_threads
-            .iter()
-            .map(|v| v.1.video_queue.read().unwrap().len())
-            .max()
-            .unwrap_or_default();
-        let min_decode_fps = self
-            .video_threads
-            .iter()
-            .filter(|v| v.1.fps_control.inactive_counter < inactive_threshold)
-            .map(|v| *v.1.decode_fps.read().unwrap())
-            .min()
-            .flatten();
-        let Some(min_decode_fps) = min_decode_fps else {
-            return;
-        };
-        let mut limited_fps = if direct {
-            min_decode_fps * 9 / 10 // 30 got 27
-        } else {
-            min_decode_fps * 4 / 5 // 30 got 24
-        };
-        if limited_fps > custom_fps {
-            limited_fps = custom_fps;
-        }
-        let last_auto_fps = self.last_auto_fps;
-        let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
-        let mut fps_trending = |display: usize| {
-            let thread = self.video_threads.get_mut(&display)?;
+        let custom_fps = (*custom_fps.lock().unwrap())
+            .filter(|n| (1..=120).contains(n))
+            .unwrap_or(30);
+        let previous = self.last_auto_fps.unwrap_or(custom_fps);
+        let mut limit = custom_fps;
+        let mut sampled = false;
+        let mut all_idle = true;
+        let mut max_queue = 0;
+        let mut overloaded = false;
+        for (&display, thread) in &mut self.video_threads {
             let ctl = &mut thread.fps_control;
-            let len = thread.video_queue.read().unwrap().len();
-            let decode_fps = thread.decode_fps.read().unwrap().clone()?;
-            let last_auto_fps = last_auto_fps.clone().unwrap_or(custom_fps as _);
-            if ctl.inactive_counter > inactive_threshold {
-                return None;
+            if real_fps_map.get(&display).copied().unwrap_or_default() == 0 {
+                ctl.inactive_counter = ctl.inactive_counter.saturating_add(1);
+            } else {
+                ctl.inactive_counter = 0;
             }
-            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+            if ctl.inactive_counter >= 15 {
                 ctl.idle_counter = 0;
-                return Some(false);
+                continue;
             }
-            if len <= 1 {
-                ctl.idle_counter += 1;
-                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
-                    return Some(true);
-                }
-            }
-            if len > 1 {
-                ctl.idle_counter = 0;
-            }
-            None
-        };
-        let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
-        let should_decrease = trendings.iter().any(|v| *v == Some(false));
-        let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
-        if last_auto_fps.is_none() || should_decrease || should_increase {
-            // limited_fps to ensure decoding is faster than encoding
-            let mut auto_fps = limited_fps;
-            if should_decrease && limited_fps < max_queue_len {
-                auto_fps = limited_fps / 2;
-            }
-            if auto_fps < 1 {
-                auto_fps = 1;
-            }
-            if Some(auto_fps) != last_auto_fps {
-                let mut misc = Misc::new();
-                misc.set_option(OptionMessage {
-                    custom_fps: auto_fps as _,
-                    ..Default::default()
-                });
-                let mut msg = Message::new();
-                msg.set_misc(misc);
-                // Send inline so a queued manual FPS update is applied after this decision.
-                allow_err!(peer.send(&msg).await);
-                log::info!("Set fps to {}", auto_fps);
-                self.last_auto_fps = Some(auto_fps);
-            }
-        }
-        // send refresh
-        for (display, thread) in self.video_threads.iter_mut() {
-            let ctl = &mut thread.fps_control;
-            let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
-            if ctl.refresh_times < 20 // enough
-                    && (video_queue.len() > tolerable
-                            && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 10).unwrap_or(false)))
+            // An unmeasured display must not suspend feedback for the other displays.
+            let Some(decode_fps) = *thread.decode_fps.read().unwrap() else {
+                continue;
+            };
+            sampled = true;
+            let budget = if direct {
+                decode_fps * 9 / 10
+            } else {
+                decode_fps * 4 / 5
+            };
+            limit = limit.min(budget.max(1));
+            let len = thread.video_queue.len();
+            max_queue = max_queue.max(len);
+            overloaded |= len > (decode_fps / 2).max(1);
+            ctl.idle_counter = if len <= 1 {
+                ctl.idle_counter.saturating_add(1)
+            } else {
+                0
+            };
+            all_idle &= ctl.idle_counter > 3;
+
+            let tolerable = decode_fps.min(client::VIDEO_QUEUE_SIZE / 2).max(1);
+            if len > tolerable
+                && ctl.refresh_times < 20
+                && ctl
+                    .last_refresh_instant
+                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(10))
             {
-                // Refresh causes client set_display, left frames cause flickering.
-                drop(video_queue);
-                self.handler.refresh_video(*display as _);
-                log::info!("Refresh display {} to reduce delay", display);
                 ctl.refresh_times += 1;
-                ctl.last_refresh_instant = Some(Instant::now());
+                thread.expect_key_frame();
+                self.handler.refresh_video(display as _);
             }
+        }
+        if !sampled {
+            return;
+        }
+        let decrease = overloaded || (max_queue > 1 && previous > limit);
+        let increase = all_idle && previous + 3 <= limit;
+        if self.last_auto_fps.is_some() && !decrease && !increase {
+            return;
+        }
+        let mut target = limit;
+        if decrease {
+            target = target.min(previous);
+            if max_queue > limit {
+                target = (target / 2).max(1);
+            }
+        }
+        if Some(target) == self.last_auto_fps {
+            return;
+        }
+        let mut misc = Misc::new();
+        misc.set_option(OptionMessage {
+            custom_fps: target as _,
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        // Send inline so a queued manual FPS update is applied after this decision.
+        match peer.send(&msg).await {
+            Ok(_) => self.last_auto_fps = Some(target),
+            Err(error) => log::trace!("Failed to send FPS limit: {error}"),
         }
     }
 
@@ -1759,19 +1724,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
                     };
-                    if Self::contains_key_frame(&vf) {
-                        thread
-                            .video_sender
-                            .send(MediaData::VideoFrame(Box::new(vf)))
-                            .ok();
-                    } else {
-                        let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
-                            drop(video_queue);
-                            self.handler.refresh_video(display as _);
-                        } else {
-                            thread.video_sender.send(MediaData::VideoQueue).ok();
-                        }
+                    if thread.video_queue.push_frame(vf) {
+                        self.handler.refresh_video(display as _);
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
@@ -2387,7 +2341,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::SwitchDisplay(s)) => {
                         self.handler.handle_peer_switch_display(&s);
                         if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {
-                            thread.video_sender.send(MediaData::Reset).ok();
+                            thread.video_queue.control(VideoData::Reset);
                         }
 
                         let mut scale = 1.0;
@@ -2943,18 +2897,14 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn new_video_thread(&mut self, display: usize) {
-        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
-        let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
+        let video_queue = Arc::new(VideoQueue::default());
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_stats = Arc::new(RwLock::new(VideoFrameStats::default()));
-        let discard_queue = Arc::new(RwLock::new(false));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
-            video_sender,
             decode_fps: decode_fps.clone(),
             frame_stats: frame_stats.clone(),
             fps_control: Default::default(),
-            discard_queue: discard_queue.clone(),
         };
         let handler = self.handler.ui_handler.clone();
         let first_frame_timer = self.first_frame_timer.clone();
@@ -2962,11 +2912,9 @@ impl<T: InvokeUiSession> Remote<T> {
         crate::client::start_video_thread(
             self.handler.clone(),
             display,
-            video_receiver,
             video_queue,
             decode_fps,
             self.chroma.clone(),
-            discard_queue,
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   texture: &scrap::ImageTexture,
@@ -3022,7 +2970,7 @@ impl<T: InvokeUiSession> Remote<T> {
         log::info!("record screen start: {start}");
         // update local
         for (_, v) in self.video_threads.iter_mut() {
-            v.video_sender.send(MediaData::RecordScreen(start)).ok();
+            v.video_queue.control(VideoData::RecordScreen(start));
         }
         self.handler.update_record_status(start);
         // update remote
@@ -3226,18 +3174,22 @@ struct VideoFrameStats {
 }
 
 struct VideoThread {
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
-    video_sender: MediaSender,
+    video_queue: Arc<VideoQueue>,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_stats: Arc<RwLock<VideoFrameStats>>,
-    discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
+}
+
+impl VideoThread {
+    fn expect_key_frame(&mut self) {
+        self.video_queue.expect_key();
+        self.fps_control.last_refresh_instant = Some(Instant::now());
+    }
 }
 
 impl Drop for VideoThread {
     fn drop(&mut self) {
-        // since channels are buffered, messages sent before the disconnect will still be properly received.
-        *self.discard_queue.write().unwrap() = true;
+        self.video_queue.close();
     }
 }
 
@@ -3312,18 +3264,17 @@ mod tests {
     #[tokio::test]
     async fn manual_fps_update_allows_the_same_automatic_limit_again() {
         let (mut remote, mut peer, mut far) = remote_and_peer().await;
-        let (video_sender, _video_receiver) = std::sync::mpsc::channel();
-        remote.video_threads.insert(
-            0,
-            VideoThread {
-                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
-                video_sender,
-                decode_fps: Arc::new(RwLock::new(Some(23))),
-                frame_stats: Default::default(),
-                discard_queue: Default::default(),
-                fps_control: Default::default(),
-            },
-        );
+        for (display, measured) in [(0, Some(23)), (1, None)] {
+            remote.video_threads.insert(
+                display,
+                VideoThread {
+                    video_queue: Default::default(),
+                    decode_fps: Arc::new(RwLock::new(measured)),
+                    frame_stats: Default::default(),
+                    fps_control: Default::default(),
+                },
+            );
+        }
 
         for (manual_fps, expected) in [(None, 20), (Some(90), 90), (None, 20)] {
             if let Some(fps) = manual_fps {
@@ -3334,7 +3285,7 @@ mod tests {
                     .await;
             } else {
                 remote
-                    .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
+                    .fps_control(true, &HashMap::from([(0, 20)]), &mut peer)
                     .await;
             }
             let bytes = timeout(1000, far.next())

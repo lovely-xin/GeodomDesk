@@ -569,13 +569,13 @@ class _ViewCameraPageState extends State<ViewCameraPage>
 class ImagePaint extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
-    final m = Provider.of<ImageModel>(context);
+    final m = Provider.of<ImageModel>(context, listen: false);
     final c = Provider.of<CanvasModel>(context);
     var s = c.scale;
     final adjust = c.getAdjustY();
     return CustomPaint(
       painter: ImagePainter(
-          image: m.image,
+          frames: m,
           x: c.x / s,
           y: (c.y + adjust) / s,
           scale: s,

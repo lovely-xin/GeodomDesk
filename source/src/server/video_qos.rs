@@ -252,7 +252,8 @@ impl UserDelay {
         if self.delay_history.is_empty() {
             return DELAY_THRESHOLD_150MS;
         }
-        let avg_delay = self.delay_history.iter().sum::<u32>() / self.delay_history.len() as u32;
+        let sum: u64 = self.delay_history.iter().map(|&v| u64::from(v)).sum();
+        let avg_delay = (sum / self.delay_history.len() as u64) as u32;
         avg_delay.saturating_sub(self.rtt_calculator.get_rtt().unwrap_or_default())
     }
 }
@@ -262,7 +263,7 @@ impl UserDelay {
 struct UserData {
     auto_adjust_fps: Option<u32>, // reserve for compatibility
     custom_fps: Option<u32>,
-    quality: Option<(i64, Quality)>, // (time, quality)
+    quality: Option<(u64, Quality)>, // request order, quality
     delay: UserDelay,
     record: bool,
     joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
@@ -284,6 +285,7 @@ impl UserData {
 #[derive(Default, Debug, Clone)]
 struct DisplayData {
     send_counter: usize, // Number of times encode during period
+    bitrate: u32,
     support_changing_quality: bool,
 }
 
@@ -293,7 +295,6 @@ pub struct VideoQoS {
     ratio: f32,
     users: HashMap<i32, UserData>,
     displays: HashMap<String, DisplayData>,
-    bitrate_store: u32,
     adjust_ratio_instant: Instant,
     abr_config: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
@@ -308,7 +309,6 @@ impl Default for VideoQoS {
             ratio: BR_BALANCED,
             users: Default::default(),
             displays: Default::default(),
-            bitrate_store: 0,
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
@@ -355,14 +355,17 @@ impl VideoQoS {
         }
     }
 
-    // Store bitrate for later use
-    pub fn store_bitrate(&mut self, bitrate: u32) {
-        self.bitrate_store = bitrate;
+    pub fn store_bitrate(&mut self, name: &str, bitrate: u32) {
+        if let Some(display) = self.displays.get_mut(name) {
+            display.bitrate = bitrate;
+        }
     }
 
-    // Get stored bitrate
+    // All active encoders share the same adjustment budget.
     pub fn bitrate(&self) -> u32 {
-        self.bitrate_store
+        self.displays
+            .values()
+            .fold(0u32, |sum, d| sum.saturating_add(d.bitrate))
     }
 
     // Get current bitrate ratio with bounds checking
@@ -404,13 +407,21 @@ impl VideoQoS {
 
     // Clean up user session
     pub fn on_connection_close(&mut self, id: i32) {
-        self.users.remove(&id);
+        let previous = self.latest_quality().ratio();
+        if self.users.remove(&id).is_none() {
+            return;
+        }
         if self.users.is_empty() {
             *self = Default::default();
             return;
         }
-        // The stream follows the remaining viewers at once; a departed viewer's
-        // start-up guard left with its entry.
+        // Restore the remaining preference without undoing a congestion cut.
+        let target = self.latest_quality().ratio();
+        self.ratio = if self.ratio >= previous {
+            target
+        } else {
+            self.ratio.min(target)
+        };
         self.adjust_fps();
     }
 
@@ -420,6 +431,7 @@ impl VideoQoS {
         }
         if let Some(user) = self.users.get_mut(&id) {
             user.custom_fps = Some(fps);
+            self.adjust_fps();
         }
     }
 
@@ -429,6 +441,7 @@ impl VideoQoS {
         }
         if let Some(user) = self.users.get_mut(&id) {
             user.auto_adjust_fps = Some(fps);
+            self.adjust_fps();
         }
     }
 
@@ -446,11 +459,18 @@ impl VideoQoS {
             }
         };
 
-        let quality = Some((hbb_common::get_time(), convert_quality(image_quality)));
+        // Two viewers can change quality within the same clock tick.
+        let order = self
+            .users
+            .values()
+            .filter_map(|u| u.quality)
+            .map(|v| v.0)
+            .max()
+            .unwrap_or(0);
         if let Some(user) = self.users.get_mut(&id) {
-            user.quality = quality;
-            // update ratio directly
-            self.ratio = self.latest_quality().ratio();
+            let quality = convert_quality(image_quality);
+            user.quality = Some((order + 1, quality));
+            self.ratio = quality.ratio();
         }
     }
 
@@ -605,7 +625,7 @@ impl VideoQoS {
             return;
         }
         user.delay.stall_ticks = user.delay.stall_ticks.saturating_add(1);
-        user.delay.add_delay(elapsed as u32);
+        user.delay.add_delay(elapsed.min(u32::MAX as u128) as u32);
         // Halve for every second the probe stays out beyond the first: two seconds
         // halve, three quarter, and so on down to the floor.
         let reference = match user.delay.stall_reference_fps {
@@ -617,7 +637,7 @@ impl VideoQoS {
                 reference
             }
         };
-        let divisor = 1u32 << ((elapsed / 1000) as u32).saturating_sub(1).min(5);
+        let divisor = 1u32 << ((elapsed / 1000).saturating_sub(1).min(5) as u32);
         let user_cap = user.fps_cap();
         // The floor is a floor, not a lift: a target already below it stays.
         let current = user.delay.fps.unwrap_or(reference);
@@ -676,13 +696,10 @@ impl VideoQoS {
     // Get latest quality settings from all users
     pub fn latest_quality(&self) -> Quality {
         self.users
-            .iter()
-            .map(|(_, u)| u.quality)
-            .filter(|q| *q != None)
-            .max_by(|a, b| a.unwrap_or_default().0.cmp(&b.unwrap_or_default().0))
-            .flatten()
-            .unwrap_or((0, Quality::Balanced))
-            .1
+            .values()
+            .filter_map(|u| u.quality)
+            .max_by_key(|q| q.0)
+            .map_or(Quality::Balanced, |q| q.1)
     }
 
     // Lowest ratio the latest quality allows: keeps about 1Mbps at high resolutions.
@@ -757,7 +774,9 @@ impl VideoQoS {
 
         // Calculate ratio for adding 150kbps bandwidth
         let ratio_add_150kbps = if current_bitrate > 0 {
-            Some((current_bitrate + 150) as f32 * current_ratio / current_bitrate as f32)
+            Some(
+                current_bitrate.saturating_add(150) as f32 * current_ratio / current_bitrate as f32,
+            )
         } else {
             None
         };
@@ -967,6 +986,35 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    #[test]
+    fn remaining_viewer_recovers_quality_and_rate_without_another_frame() {
+        let mut qos = stable_qos();
+        qos.users.insert(2, UserData::default());
+        qos.user_image_quality(1, ImageQuality::Best.value());
+        qos.user_image_quality(2, ImageQuality::Low.value());
+        qos.user_custom_fps(2, 8);
+        assert_eq!(qos.fps(), 8);
+        assert_eq!(qos.ratio(), BR_SPEED);
+        qos.on_connection_close(2);
+        assert_eq!(qos.fps(), FPS);
+        assert_eq!(qos.ratio(), BR_BEST);
+        qos.user_auto_adjust_fps(1, 12);
+        assert_eq!(qos.fps(), 12);
+    }
+
+    #[test]
+    fn bitrate_tracks_each_active_encoder_once() {
+        let mut qos = VideoQoS::default();
+        for name in ["monitor0", "camera0"] {
+            qos.new_display(name.to_owned());
+            qos.store_bitrate(name, 2000);
+        }
+        qos.store_bitrate("camera0", 800);
+        assert_eq!(qos.bitrate(), 2800);
+        qos.remove_display("monitor0");
+        assert_eq!(qos.bitrate(), 800);
     }
 
     mod adaptation;

@@ -13,7 +13,7 @@ fn session(abr: bool) -> VideoQoS {
 
 fn sync_bitrate(qos: &mut VideoQoS) {
     let bitrate = (6000.0 * qos.ratio()) as u32;
-    qos.store_bitrate(bitrate);
+    qos.store_bitrate(DISPLAY, bitrate);
 }
 
 fn second(qos: &mut VideoQoS, delay: u32, dynamic: bool) {

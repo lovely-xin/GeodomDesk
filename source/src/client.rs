@@ -7,7 +7,6 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     Device, Host, StreamConfig,
 };
-use crossbeam_queue::ArrayQueue;
 use magnum_opus::{Channels::*, Decoder as AudioDecoder};
 #[cfg(not(target_os = "linux"))]
 use ringbuf::{ring_buffer::RbBase, Rb};
@@ -106,6 +105,9 @@ pub mod helper;
 pub mod connection_diagnostics;
 pub mod io_loop;
 pub mod screenshot;
+mod video_queue;
+
+use self::video_queue::{VideoData, VideoQueue};
 
 pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
@@ -422,14 +424,25 @@ impl Client {
             },
             async {
                 if allow_webrtc {
-                    // The transport race bounds establishment. Writes have the normal session budget.
-                    Some(WebRTCStream::new("", interface.is_policy_relay(), CONNECT_TIMEOUT).await)
+                    // Guard the result inside join!: cancellation while TCP or a probe is
+                    // pending must also release an already-created offerer's ICE sockets.
+                    Some(
+                        WebRTCStream::new("", interface.is_policy_relay(), CONNECT_TIMEOUT)
+                            .await
+                            .map(OffererGuard::new),
+                    )
                 } else {
                     None
                 }
             },
             connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT),
-            crate::get_nat_type(100),
+            async {
+                if interface.is_force_relay() {
+                    NatType::SYMMETRIC as i32
+                } else {
+                    crate::get_nat_type(100).await
+                }
+            },
         );
         let probe_started_at = udp_sent_at.unwrap_or(probe_started_at);
         let has_udp_probe = udp.0.is_some();
@@ -691,7 +704,7 @@ impl Client {
         interface: impl Interface,
         mut udp: (Option<Arc<UdpSocket>>, Option<oneshot::Receiver<UdpMapping>>),
         mut ipv6: Option<(Arc<UdpSocket>, bytes::Bytes)>,
-        webrtc_offerer: Option<WebRTCStream>,
+        mut webrtc_offerer: Option<OffererGuard>,
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
@@ -700,18 +713,19 @@ impl Client {
         preconnected: Option<ResultType<Stream>>,
         my_nat_type: i32,
     ) -> ResultType<ConnectionAttempt> {
-        // Wrap the offerer so any early return below (?/bail) or cancellation of this future by
-        // the outer select_ok closes its pc instead of leaking it in SESSIONS. Disarmed via
-        // into_inner() once the stream is adopted into a connection attempt.
-        let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
         let mut start = Instant::now();
         let mut socket = match preconnected {
             Some(res) => res,
-            None => connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await,
+            None => {
+                let socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
+                log::debug!(
+                    "TCP connection establishment time used: {:?}",
+                    start.elapsed()
+                );
+                socket
+            }
         };
         debug_assert!(!servers.contains(&rendezvous_server));
-        let rtt = start.elapsed();
-        log::debug!("TCP connection establishment time used: {:?}", rtt);
         if socket.is_err() && !servers.is_empty() {
             log::info!("try the other servers: {:?}", servers);
             for server in servers {
@@ -2637,12 +2651,14 @@ impl VideoHandler {
                 } else {
                     if self.fail_counter < usize::MAX {
                         if self.first_frame && self.fail_counter < MAX_DECODE_FAIL_COUNTER {
-                            log::error!("decode first frame failed");
+                            log::trace!("decode first frame failed");
                             self.fail_counter = MAX_DECODE_FAIL_COUNTER;
                         } else {
                             self.fail_counter += 1;
                         }
-                        log::error!(
+                        hbb_common::throttled_log!(
+                            Duration::from_secs(5),
+                            warn,
                             "Failed to handle video frame, fail counter: {}",
                             self.fail_counter
                         );
@@ -3916,14 +3932,10 @@ impl LoginConfigHandler {
     }
 }
 
-/// Media data.
+/// Audio data sent to the playback thread.
 pub enum MediaData {
-    VideoQueue,
-    VideoFrame(Box<VideoFrame>),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
-    Reset,
-    RecordScreen(bool),
 }
 
 pub type MediaSender = mpsc::Sender<MediaData>;
@@ -3933,14 +3945,12 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 /// # Arguments
 ///
 /// * `video_callback` - The callback for video frame. Being called when a video frame is ready.
-pub fn start_video_thread<F, T>(
+fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
-    video_receiver: mpsc::Receiver<MediaData>,
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<VideoQueue>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
-    discard_queue: Arc<RwLock<bool>>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, &scrap::ImageTexture, bool) + Send,
@@ -3958,127 +3968,105 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
-        loop {
-            if let Ok(data) = video_receiver.recv() {
-                match data {
-                    MediaData::VideoFrame(_) | MediaData::VideoQueue => {
-                        let vf = match data {
-                            MediaData::VideoFrame(vf) => {
-                                *discard_queue.write().unwrap() = false;
-                                *vf
-                            }
-                            MediaData::VideoQueue => {
-                                if let Some(vf) = video_queue.read().unwrap().pop() {
-                                    if discard_queue.read().unwrap().clone() {
-                                        continue;
-                                    }
-                                    vf
-                                } else {
-                                    continue;
-                                }
-                            }
-                            _ => {
-                                // unreachable!();
-                                continue;
-                            }
-                        };
-                        let display = vf.display as usize;
-                        let start = std::time::Instant::now();
-                        let format = CodecFormat::from(&vf);
-                        if video_handler.is_none() {
-                            let mut handler = VideoHandler::new(format, display);
-                            let record_state = session.lc.read().unwrap().record_state;
-                            let record_permission = session.lc.read().unwrap().record_permission;
-                            let id = session.lc.read().unwrap().id.clone();
-                            if record_state && record_permission {
-                                handler.record_screen(true, id, display, is_view_camera);
-                            }
-                            video_handler = Some(handler);
+        while let Some(data) = video_queue.recv() {
+            match data {
+                VideoData::Frame(vf, _) => {
+                    let display = vf.display as usize;
+                    let start = std::time::Instant::now();
+                    let format = CodecFormat::from(&vf);
+                    if video_handler.is_none() {
+                        let mut handler = VideoHandler::new(format, display);
+                        let record_state = session.lc.read().unwrap().record_state;
+                        let record_permission = session.lc.read().unwrap().record_permission;
+                        let id = session.lc.read().unwrap().id.clone();
+                        if record_state && record_permission {
+                            handler.record_screen(true, id, display, is_view_camera);
                         }
-                        if let Some(handler) = video_handler.as_mut() {
-                            let mut pixelbuffer = true;
-                            let mut tmp_chroma = None;
-                            let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
-                                Ok(true) => {
-                                    video_callback(
-                                        display,
-                                        &mut handler.rgb,
-                                        &handler.texture,
-                                        pixelbuffer,
-                                    );
+                        video_handler = Some(handler);
+                    }
+                    if let Some(handler) = video_handler.as_mut() {
+                        let mut pixelbuffer = true;
+                        let mut tmp_chroma = None;
+                        if handler.decoder.format() != format {
+                            *fps.write().unwrap() = None;
+                            skip_beginning = 0;
+                            count = 0;
+                            duration = Duration::ZERO;
+                        }
+                        match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            Ok(true) => {
+                                video_callback(
+                                    display,
+                                    &mut handler.rgb,
+                                    &handler.texture,
+                                    pixelbuffer,
+                                );
 
-                                    // chroma
-                                    if tmp_chroma.is_some() && last_chroma != tmp_chroma {
-                                        last_chroma = tmp_chroma;
-                                        *chroma.write().unwrap() = tmp_chroma;
-                                    }
-
-                                    // fps calculation
-                                    fps_calculate(
-                                        &mut skip_beginning,
-                                        &fps,
-                                        format_changed,
-                                        start.elapsed(),
-                                        &mut count,
-                                        &mut duration,
-                                    );
+                                // chroma
+                                if tmp_chroma.is_some() && last_chroma != tmp_chroma {
+                                    last_chroma = tmp_chroma;
+                                    *chroma.write().unwrap() = tmp_chroma;
                                 }
-                                Err(e) => {
-                                    // This is a simple workaround.
-                                    //
-                                    // I only see the following error:
-                                    // FailedCall("errcode=1 scrap::common::vpxcodec:libs\\scrap\\src\\common\\vpxcodec.rs:433:9")
-                                    // When switching from all displays to one display, the error occurs.
-                                    // eg:
-                                    // 1. Connect to a device with two displays (A and B).
-                                    // 2. Switch to display A. The error occurs.
-                                    // 3. If the error does not occur. Switch from A to display B. The error occurs.
-                                    //
-                                    // to-do: fix the error
-                                    log::error!("handle video frame error, {}", e);
+
+                                // fps calculation
+                                fps_calculate(
+                                    &mut skip_beginning,
+                                    &fps,
+                                    start.elapsed(),
+                                    &mut count,
+                                    &mut duration,
+                                );
+                            }
+                            Err(e) => {
+                                hbb_common::throttled_log!(
+                                    Duration::from_secs(5),
+                                    warn,
+                                    "Failed to decode display {display}: {e}"
+                                );
+                                if video_queue.expect_key() {
                                     session.refresh_video(display as _);
                                 }
-                                _ => {}
                             }
+                            _ => {}
                         }
+                    }
 
-                        // check invalid decoders
-                        let mut should_update_supported = false;
-                        if let Some(handler) = video_handler.as_mut() {
-                            if !handler.decoder.valid()
-                                || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
-                            {
-                                let mut lc = session.lc.write().unwrap();
-                                let format = handler.decoder.format();
-                                if !lc.mark_unsupported.contains(&format) {
-                                    lc.mark_unsupported.push(format);
-                                    should_update_supported = true;
-                                    log::info!("mark {format:?} decoder as unsupported, valid:{}, fail_counter:{}, all unsupported:{:?}", handler.decoder.valid(), handler.fail_counter, lc.mark_unsupported);
-                                }
+                    // check invalid decoders
+                    let mut should_update_supported = false;
+                    if let Some(handler) = video_handler.as_mut() {
+                        if !handler.decoder.valid()
+                            || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
+                        {
+                            let mut lc = session.lc.write().unwrap();
+                            let format = handler.decoder.format();
+                            if !lc.mark_unsupported.contains(&format) {
+                                lc.mark_unsupported.push(format);
+                                should_update_supported = true;
+                                log::info!("mark {format:?} decoder as unsupported, valid:{}, fail_counter:{}, all unsupported:{:?}", handler.decoder.valid(), handler.fail_counter, lc.mark_unsupported);
                             }
                         }
-                        if should_update_supported {
-                            session.send(Data::Message(
-                                session.lc.read().unwrap().update_supported_decodings(),
-                            ));
-                        }
                     }
-                    MediaData::Reset => {
-                        if let Some(handler) = video_handler.as_mut() {
-                            handler.reset(None);
-                        }
+                    if should_update_supported {
+                        session.send(Data::Message(
+                            session.lc.read().unwrap().update_supported_decodings(),
+                        ));
                     }
-                    MediaData::RecordScreen(start) => {
-                        let id = session.lc.read().unwrap().id.clone();
-                        if let Some(handler) = video_handler.as_mut() {
-                            handler.record_screen(start, id, display, is_view_camera);
-                        }
-                    }
-                    _ => {}
                 }
-            } else {
-                break;
+                VideoData::Reset => {
+                    if let Some(handler) = video_handler.as_mut() {
+                        handler.reset(None);
+                        *fps.write().unwrap() = None;
+                        skip_beginning = 0;
+                        count = 0;
+                        duration = Duration::ZERO;
+                    }
+                }
+                VideoData::RecordScreen(start) => {
+                    let id = session.lc.read().unwrap().id.clone();
+                    if let Some(handler) = video_handler.as_mut() {
+                        handler.record_screen(start, id, display, is_view_camera);
+                    }
+                }
             }
         }
         log::info!("Video decoder loop exits");
@@ -4105,7 +4093,6 @@ pub fn start_audio_thread() -> MediaSender {
                         log::debug!("recved audio format, sample rate={}", f.sample_rate);
                         audio_handler.handle_format(f);
                     }
-                    _ => {}
                 }
             } else {
                 break;
@@ -4120,17 +4107,11 @@ pub fn start_audio_thread() -> MediaSender {
 fn fps_calculate(
     skip_beginning: &mut usize,
     fps: &Arc<RwLock<Option<usize>>>,
-    format_changed: bool,
     elapsed: std::time::Duration,
     count: &mut usize,
     duration: &mut std::time::Duration,
 ) {
-    if format_changed {
-        *count = 0;
-        *duration = std::time::Duration::ZERO;
-        *skip_beginning = 0;
-    }
-    // // The first frame will be very slow
+    // Exclude decoder warm-up from the throughput estimate.
     if *skip_beginning < 3 {
         *skip_beginning += 1;
         return;
@@ -4139,7 +4120,7 @@ fn fps_calculate(
     *count += 1;
     let ms = duration.as_millis();
     if *count % 10 == 0 && ms > 0 {
-        *fps.write().unwrap() = Some((*count as usize) * 1000 / (ms as usize));
+        *fps.write().unwrap() = Some((*count * 1000 / ms as usize).max(1));
     }
     // Clear to get real-time fps
     if *count >= 30 {
@@ -5278,114 +5259,68 @@ pub mod peer_online {
         config::{Config, CONNECT_TIMEOUT, READ_TIMEOUT},
         log,
         rendezvous_proto::*,
-        sleep,
-        socket_client::connect_tcp,
+        socket_client::{connect_tcp, split_host_port},
         ResultType, Stream,
     };
 
-    pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {
-        let test = false;
-        if test {
-            sleep(1.5).await;
-            let mut onlines = ids;
-            let offlines = onlines.drain((onlines.len() / 2)..).collect();
-            f(onlines, offlines)
-        } else {
-            let query_timeout = std::time::Duration::from_millis(3_000);
-            match query_online_states_(&ids, query_timeout, false).await {
-                Ok((onlines, offlines)) => {
-                    f(onlines, offlines);
-                }
+    pub(crate) const PRESENCE_BATCH: usize = 1_000;
+
+    pub async fn query_online_states<F: Fn(Vec<String>, Vec<String>)>(mut ids: Vec<String>, f: F) {
+        // Apply completed batches immediately. A failed lookup tells us
+        // nothing about the peers in that batch or subsequent batches.
+        while !ids.is_empty() {
+            let tail = (ids.len() > PRESENCE_BATCH).then(|| ids.split_off(PRESENCE_BATCH));
+            match lookup_online_states(ids).await {
+                Ok((onlines, offlines)) => f(onlines, offlines),
                 Err(e) => {
-                    log::debug!("query onlines, {}", &e);
+                    log::trace!("query onlines, {}", &e);
+                    break;
                 }
             }
+            let Some(next) = tail else { break };
+            ids = next;
+        }
+    }
+
+    fn online_endpoint(server: &str) -> ResultType<String> {
+        match split_host_port(server) {
+            Some((host, port)) if !host.is_empty() && (2..=65535).contains(&port) => {
+                Ok(format!("{}:{}", host, port - 1))
+            }
+            _ => bail!("Invalid server address: {}", server),
         }
     }
 
     async fn create_online_stream() -> ResultType<Stream> {
-        let (rendezvous_server, _servers, _contained) =
-            crate::get_rendezvous_server(READ_TIMEOUT).await;
-        let tmp: Vec<&str> = rendezvous_server.split(":").collect();
-        if tmp.len() != 2 {
-            bail!("Invalid server address: {}", rendezvous_server);
-        }
-        let port: u16 = tmp[1].parse()?;
-        if port == 0 {
-            bail!("Invalid server address: {}", rendezvous_server);
-        }
-        let online_server = format!("{}:{}", tmp[0], port - 1);
-        connect_tcp(online_server, CONNECT_TIMEOUT).await
+        let (server, _, _) = crate::get_rendezvous_server(READ_TIMEOUT).await;
+        connect_tcp(online_endpoint(&server)?, CONNECT_TIMEOUT).await
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) async fn query_cli_online_states(ids: &[String]) -> ResultType<(Vec<String>, Vec<String>)> {
-        query_online_states_(ids, std::time::Duration::from_secs(3), true).await
-    }
-
-    async fn query_online_states_(
-        ids: &[String],
-        timeout: std::time::Duration,
-        strict: bool,
+    pub(crate) async fn lookup_online_states(
+        ids: Vec<String>,
     ) -> ResultType<(Vec<String>, Vec<String>)> {
+        if ids.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_online_request(OnlineRequest {
             id: Config::get_id(),
-            peers: ids.to_vec(),
+            peers: ids,
             ..Default::default()
         });
 
-        let mut socket = match create_online_stream().await {
-            Ok(s) => s,
-            Err(e) => {
-                if strict {
-                    return Err(e);
-                }
-                log::debug!("Failed to create peers online stream, {e}");
-                return Ok((vec![], ids.to_vec()));
-            }
-        };
-        // TODO: Use long connections to avoid socket creation
-        // If we use a Arc<Mutex<Option<FramedStream>>> to hold and reuse the previous socket,
-        // we may face the following error:
-        // An established connection was aborted by the software in your host machine. (os error 10053)
-        if let Err(e) = socket.send(&msg_out).await {
-            if strict {
-                return Err(e);
-            }
-            log::debug!("Failed to send peers online states query, {e}");
-            return Ok((vec![], ids.to_vec()));
-        }
+        let mut socket = create_online_stream().await?;
+        socket.send(&msg_out).await?;
         // Retry for 2 times to get the online response
         for _ in 0..2 {
-            if let Some(msg_in) =
-                crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout.as_millis() as _))
-                    .await
+            if let Some(msg_in) = crate::get_next_nonkeyexchange_msg(&mut socket, Some(3_000)).await
             {
                 match msg_in.union {
                     Some(rendezvous_message::Union::OnlineResponse(online_response)) => {
-                        let states = online_response.states;
-                        // One bit per ID, rounded up to whole bytes:
-                        // 0 IDs -> 0 bytes; 1..=8 -> 1; 9..=16 -> 2; 17..=24 -> 3.
-                        let required_len = ids.len().div_ceil(u8::BITS as usize);
-                        if states.len() < required_len {
-                            bail!(
-                                "Invalid online response: expected at least {required_len} state bytes, got {}",
-                                states.len()
-                            );
-                        }
-                        let mut onlines = Vec::new();
-                        let mut offlines = Vec::new();
-                        for i in 0..ids.len() {
-                            // bytes index from left to right
-                            let bit_value = 0x01 << (7 - i % 8);
-                            if (states[i / 8] & bit_value) == bit_value {
-                                onlines.push(ids[i].clone());
-                            } else {
-                                offlines.push(ids[i].clone());
-                            }
-                        }
-                        return Ok((onlines, offlines));
+                        return split_states(
+                            msg_out.take_online_request().peers,
+                            &online_response.states,
+                        );
                     }
                     _ => {
                         // ignore
@@ -5400,10 +5335,52 @@ pub mod peer_online {
         bail!("Failed to query online states, no online response");
     }
 
+    fn split_states(ids: Vec<String>, states: &[u8]) -> ResultType<(Vec<String>, Vec<String>)> {
+        let required_len = ids.len().div_ceil(u8::BITS as usize);
+        if states.len() < required_len {
+            bail!(
+                "Invalid online response: expected at least {required_len} state bytes, got {}",
+                states.len()
+            );
+        }
+        let mut onlines = Vec::new();
+        let mut offlines = Vec::new();
+        for (i, id) in ids.into_iter().enumerate() {
+            if states[i / 8] & (0x80 >> (i % 8)) != 0 {
+                onlines.push(id);
+            } else {
+                offlines.push(id);
+            }
+        }
+        Ok((onlines, offlines))
+    }
+
     #[cfg(test)]
     mod tests {
         use crate::client::Client;
         use hbb_common::rendezvous_proto::IceCandidate;
+
+        #[test]
+        fn partial_presence_byte_preserves_order_and_rejects_missing_states() {
+            let ids = || (0..10).map(|id| id.to_string()).collect();
+            let (online, offline) = super::split_states(ids(), &[0x81, 0x7f]).unwrap();
+            assert_eq!(online, ["0", "7", "9"]);
+            assert_eq!(offline, ["1", "2", "3", "4", "5", "6", "8"]);
+            assert!(super::split_states(ids(), &[0x81]).is_err());
+        }
+
+        #[test]
+        fn online_endpoint_handles_dns_ipv4_and_bracketed_ipv6() {
+            for host in ["example.org", "192.0.2.1", "[2001:db8::1]", "[::1]"] {
+                assert_eq!(
+                    super::online_endpoint(&format!("{host}:21116")).unwrap(),
+                    format!("{host}:21115")
+                );
+            }
+            for addr in ["example.org:1", "example.org:65536", "[::1]", ":21116"] {
+                assert!(super::online_endpoint(addr).is_err());
+            }
+        }
 
         #[test]
         fn accepts_webrtc_ice_by_session_key_only() {

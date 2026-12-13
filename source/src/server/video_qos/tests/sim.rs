@@ -372,7 +372,7 @@ pub fn run(sc: &Scenario) -> Report {
         let fps = qos.fps();
         let ratio = qos.ratio();
         let bitrate_kbps = BASE_KBPS * ratio as f64;
-        qos.store_bitrate(bitrate_kbps as u32);
+        qos.store_bitrate("sim", bitrate_kbps as u32);
         let produce_rate = match sc.content {
             Content::Video => fps as f64,
             Content::Office => (fps as f64).min(2.0),

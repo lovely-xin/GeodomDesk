@@ -226,10 +226,15 @@ impl DerefMut for DynTcpStream {
     }
 }
 
-fn order_happy_eyeballs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+fn order_happy_eyeballs(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     if addrs.len() <= 2 {
+        addrs.dedup();
         return addrs;
     }
+    // Preserve resolver priority. Repeating a candidate consumes a dial slot and
+    // can otherwise delay the only reachable address until the deadline.
+    let mut seen = std::collections::HashSet::with_capacity(addrs.len());
+    addrs.retain(|addr| seen.insert(*addr));
     let first_is_v4 = addrs[0].is_ipv4();
     let (mut primary, mut secondary): (Vec<SocketAddr>, Vec<SocketAddr>) =
         addrs.into_iter().partition(|a| a.is_ipv4() == first_is_v4);
@@ -417,12 +422,15 @@ impl FramedStream {
                 0,
             ));
         }
-        let stagger = std::time::Duration::from_millis(250);
+        // DNS uses the same deadline. Leave time for the other address family
+        // even when resolution consumed most of a short connection budget.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let stagger = std::time::Duration::from_millis(250).min(remaining / 2);
         let mut iter = ordered.into_iter();
         let mut inflight = futures::stream::FuturesUnordered::new();
         let mut next_dial_at = None;
         if let Some(first) = iter.next() {
-            inflight.push(Box::pin(dial_tcp_candidate(first, local_addr)));
+            inflight.push(dial_tcp_candidate(first, local_addr));
             if iter.len() > 0 {
                 next_dial_at = Some(tokio::time::Instant::now() + stagger);
             }
@@ -439,7 +447,7 @@ impl FramedStream {
                         break;
                     }
                     if let Some(next_addr) = iter.next() {
-                        inflight.push(Box::pin(dial_tcp_candidate(next_addr, local_addr)));
+                        inflight.push(dial_tcp_candidate(next_addr, local_addr));
                         next_dial_at = (iter.len() > 0).then(|| tokio::time::Instant::now() + stagger);
                     } else {
                         next_dial_at = None;
@@ -459,7 +467,7 @@ impl FramedStream {
                         }
                         Some(Err(error)) => {
                             if let Some(next_addr) = iter.next() {
-                                inflight.push(Box::pin(dial_tcp_candidate(next_addr, local_addr)));
+                                inflight.push(dial_tcp_candidate(next_addr, local_addr));
                                 next_dial_at = (iter.len() > 0).then(|| tokio::time::Instant::now() + stagger);
                             } else if inflight.is_empty() {
                                 return Err(with_destination(error));
@@ -786,6 +794,15 @@ impl Encrypt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dial_candidates_interleave_families_without_repeating_records() {
+        let a: SocketAddr = "[::1]:8080".parse().unwrap();
+        let b = "127.0.0.1:8080".parse().unwrap();
+        let c = "[::1]:8081".parse().unwrap();
+        assert_eq!(order_happy_eyeballs(vec![a, a]), vec![a]);
+        assert_eq!(order_happy_eyeballs(vec![a, a, c, b, a, b]), vec![a, b, c]);
+    }
 
     #[tokio::test]
     async fn refused_connection_preserves_the_os_error_and_destination() {

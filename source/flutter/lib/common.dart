@@ -1680,8 +1680,7 @@ bool mainGetPeerBoolOptionSync(String id, String key) {
 // Use `sessionGetToggleOption()` and `sessionToggleOption()` instead.
 // Because all session options use `Y` and `<Empty>` as values.
 
-Future<bool> matchPeer(
-    String searchText, Peer peer, PeerTabIndex peerTabIndex) async {
+bool matchPeer(String searchText, Peer peer, PeerTabIndex peerTabIndex) {
   if (searchText.isEmpty) {
     return true;
   }

@@ -181,6 +181,16 @@ impl StreamWriter {
     }
 
     #[inline]
+    pub async fn send_bytes(&mut self, bytes: bytes::Bytes) -> ResultType<()> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Self::WebRTC(s) => s.send_bytes(bytes).await,
+            Self::WebSocket(s) => s.send_bytes(bytes).await,
+            Self::Tcp(s) => s.send_bytes(bytes).await,
+        }
+    }
+
+    #[inline]
     pub async fn send_raw(&mut self, bytes: Vec<u8>) -> ResultType<()> {
         match self {
             #[cfg(feature = "webrtc")]

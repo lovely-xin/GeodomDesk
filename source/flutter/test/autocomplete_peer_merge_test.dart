@@ -1,5 +1,7 @@
 import 'package:flutter_hbb/common/widgets/autocomplete.dart';
+import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 Peer _peer({
@@ -30,6 +32,36 @@ Peer _peer({
 }
 
 void main() {
+  test('search preserves recent order, source data and equal status groups', () {
+    final peers = [
+      _peer(id: '4', hostname: 'H'),
+      _peer(id: '2', alias: 'H', online: true),
+      _peer(id: '1', username: 'h', online: true),
+      _peer(id: '3')..note = 'H',
+    ];
+    Iterable<String> ids(PeerTabIndex tab, String sort) =>
+        matchPeers(peers, tab, ' h ', sort, null).map((p) => p.id);
+    expect(ids(PeerTabIndex.ab, PeerSortType.status), ['2', '1', '4', '3']);
+    expect(ids(PeerTabIndex.ab, PeerSortType.remoteId), ['1', '3', '4', '2']);
+    expect(ids(PeerTabIndex.recent, PeerSortType.status), ['4', '2', '1']);
+    expect(peers.map((p) => p.id), ['4', '2', '1', '3']);
+  });
+
+  test('partial status updates are idempotent and keep unqueried peers', () {
+    final peers = [
+      _peer(id: '1'),
+      _peer(id: '1'),
+      _peer(id: '2', online: true),
+      _peer(id: '3', online: true),
+      _peer(id: ''),
+    ];
+    final batch = peerOnlineUpdates({'onlines': '1,2,1,', 'offlines': '2'});
+    expect(applyPeerOnlineUpdates(peers, batch), isTrue);
+    expect(peers.map((p) => p.online), [true, true, false, true, false]);
+    expect(applyPeerOnlineUpdates(peers, batch), isFalse);
+    expect(applyPeerOnlineUpdates(peers, peerOnlineUpdates({})), isFalse);
+  });
+
   test('merged autocomplete peers keep address book metadata and online state',
       () {
     final peers = mergeAutocompletePeers(

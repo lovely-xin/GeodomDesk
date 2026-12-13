@@ -196,13 +196,14 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
     if options.online && !peers.is_empty() {
         cli::sync_local_service_config().await;
         let lookup = tokio::time::timeout(Duration::from_secs(12), async {
-            for batch in peers.chunks(128) {
+            // Each presence request opens a TCP connection. Bound request size
+            // as the desktop does, and stop after the requested matches.
+            for batch in peers.chunks(crate::client::peer_online::PRESENCE_BATCH) {
                 let ids: Vec<_> = batch
                     .iter()
                     .filter_map(|peer| peer.get("id").cloned())
                     .collect();
-                let (available, _) =
-                    crate::client::peer_online::query_cli_online_states(&ids).await?;
+                let (available, _) = crate::client::peer_online::lookup_online_states(ids).await?;
                 online_ids.extend(available);
                 if online_ids.len() >= limit {
                     break;

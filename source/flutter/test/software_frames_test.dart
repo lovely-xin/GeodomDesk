@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -5,7 +6,9 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/utils/image.dart' show ImagePainter;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart' show ChangeNotifierProvider;
 import 'package:uuid/uuid.dart';
 
 class _Canvas extends Fake implements CanvasModel {
@@ -58,10 +61,123 @@ class _View extends Fake implements FFI {
   late final imageModel = ImageModel(WeakReference<FFI>(this));
 }
 
+class _VideoPainter extends ImagePainter {
+  final List<ui.Image?> painted;
+  _VideoPainter(ImageModel model, this.painted)
+      : super(frames: model, x: 0, y: 0, scale: 1);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    super.paint(canvas, size);
+    painted.add(frames!.value);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('closing during texture setup cannot attach to the next display', () async {
+    for (final waitForHandle in [false, true]) {
+      final created = Completer<int>();
+      final resolving = Completer<void>();
+      final output = Completer<int>();
+      final events = <String>[];
+      final texture = DisplayTexture(
+        create: () => created.future,
+        handle: (id) {
+          resolving.complete();
+          return output.future;
+        },
+        register: (ptr) => events.add('register $ptr'),
+        publish: (id) => events.add('publish $id'),
+        release: (id) async { events.add('release $id'); },
+      );
+      if (waitForHandle) {
+        created.complete(42);
+        await resolving.future;
+      }
+      final closing = texture.close(true);
+      if (!waitForHandle) created.complete(42);
+      output.complete(23);
+      await closing;
+      await texture.close(true);
+      expect(events, ['release 42']);
+    }
+  });
+
+  testWidgets('display teardown detaches immediately and releases once',
+      (tester) async {
+    final events = <int>[];
+    final texture = DisplayTexture(
+      create: () async => 7,
+      handle: (id) async => 77,
+      register: events.add,
+      publish: events.add,
+      release: (id) async { events.add(-id); },
+    );
+    await texture.ready;
+    final closing = texture.close(true);
+    expect(events, [77, 7, 0]);
+    await tester.pump(const Duration(milliseconds: 100));
+    await closing;
+    await texture.close(true);
+    expect(events, [77, 7, 0, -7]);
+  });
+
   final red = Uint8List.fromList([255, 0, 0, 255]);
   final blue = Uint8List.fromList([0, 0, 255, 255]);
+
+  testWidgets('video redraws the latest frame without rebuilding the view',
+      (tester) async {
+    final view = _View();
+    view.ffiModel.pi.currentDisplay = 0;
+    final model = view.imageModel;
+    addTearDown(model.disposeImage);
+    final painted = <ui.Image?>[];
+    var builds = 0;
+    await tester.pumpWidget(Builder(builder: (_) {
+      builds++;
+      return CustomPaint(painter: _VideoPainter(model, painted));
+    }));
+    for (final pixels in [red, blue]) {
+      expect(await tester.runAsync(() => model.decodeAndUpdate(0, pixels)), isTrue);
+      await tester.pump();
+      expect(painted.last, same(model.image));
+    }
+    expect(builds, 1);
+  });
+
+  testWidgets('software updates leave the other monitor widget intact',
+      (tester) async {
+    final view = _View();
+    final image = view.imageModel;
+    final texture = TextureModel(WeakReference<FFI>(view));
+    addTearDown(image.disposeImage);
+    Future<bool?> show(int index, Uint8List data) => tester.runAsync(
+        () => image.onSoftwareFrame(index, 1, 1, data));
+
+    await tester.pumpWidget(ChangeNotifierProvider.value(
+      value: image,
+      child: Stack(textDirection: TextDirection.ltr, children: [
+        texture.watchDisplayFrame(0, FilterQuality.none),
+        texture.watchDisplayFrame(1, FilterQuality.none),
+      ]),
+    ));
+    expect(find.byType(Texture), findsNWidgets(2));
+    expect(await show(0, red), isTrue);
+    await tester.pump();
+    expect(find.byType(Texture), findsNothing);
+    expect(find.byType(RawImage), findsNWidgets(2));
+    expect(tester.widget<RawImage>(find.byType(RawImage).last).image, isNull);
+    expect(await show(1, blue), isTrue);
+    await tester.pump();
+    final other = tester.widget<RawImage>(find.byType(RawImage).last);
+    expect(other.image, same(image.softwareFrames[1]));
+    expect(await show(0, blue), isTrue);
+    await tester.pump();
+    expect(tester.widget<RawImage>(find.byType(RawImage).first).image,
+        same(image.softwareFrames[0]));
+    expect(tester.widget<RawImage>(find.byType(RawImage).last), same(other));
+  });
 
   testWidgets('explicit original zoom wins over pinch and keyboard restore',
       (tester) async {

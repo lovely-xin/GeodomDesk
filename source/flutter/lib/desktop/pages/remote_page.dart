@@ -1130,7 +1130,10 @@ class _ImagePaintState extends State<ImagePaint> {
 
   @override
   Widget build(BuildContext context) {
-    final m = Provider.of<ImageModel>(context);
+    final m = Provider.of<ImageModel>(context, listen: false);
+    final useTexture = context.select<ImageModel, bool>(
+            (model) => model.useTextureRender) ||
+        widget.ffi.ffiModel.pi.forceTextureRender;
     var c = Provider.of<CanvasModel>(context);
     final s = c.scale;
     final dpr = c.devicePixelRatio;
@@ -1177,12 +1180,9 @@ class _ImagePaintState extends State<ImagePaint> {
       final paintWidth = c.getDisplayWidth() * s;
       final paintHeight = c.getDisplayHeight() * s;
       final paintSize = Size(paintWidth, paintHeight);
-      final paintWidget =
-          m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
-              ? _BuildPaintTextureRender(
-                  c, s, Offset.zero, paintSize)
-              : _buildScrollbarNonTextureRender(
-                  m, paintSize, s, dpr);
+      final paintWidget = useTexture
+          ? _BuildPaintTextureRender(c, s, Offset.zero, paintSize)
+          : _buildScrollbarNonTextureRender(m, paintSize, s, dpr);
       return NotificationListener<ScrollNotification>(
           onNotification: (notification) {
             c.updateScrollPercent();
@@ -1200,18 +1200,16 @@ class _ImagePaintState extends State<ImagePaint> {
           ));
     } else {
       if (c.size.width > 0 && c.size.height > 0) {
-        final paintWidget =
-            m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
-                ? _BuildPaintTextureRender(
-                    c,
-                    s,
-                    Offset(
-                      isLinux && !isViewOriginal ? c.x.toInt().toDouble() : c.x,
-                      isLinux && !isViewOriginal ? c.y.toInt().toDouble() : c.y,
-                    ),
-                    c.size)
-                : _buildScrollAutoNonTextureRender(
-                    m, c, s, dpr);
+        final paintWidget = useTexture
+            ? _BuildPaintTextureRender(
+                c,
+                s,
+                Offset(
+                  isLinux && !isViewOriginal ? c.x.toInt().toDouble() : c.x,
+                  isLinux && !isViewOriginal ? c.y.toInt().toDouble() : c.y,
+                ),
+                c.size)
+            : _buildScrollAutoNonTextureRender(m, c, s, dpr);
         return mouseRegion(child: _buildListener(paintWidget));
       } else {
         return Container();
@@ -1283,7 +1281,7 @@ class _ImagePaintState extends State<ImagePaint> {
     return CustomPaint(
       size: imageSize,
       painter: ImagePainter(
-          image: m.image,
+          frames: m,
           x: 0,
           y: 0,
           scale: sizeScale,
@@ -1303,7 +1301,7 @@ class _ImagePaintState extends State<ImagePaint> {
     return CustomPaint(
       size: Size(c.size.width, c.size.height),
       painter: ImagePainter(
-          image: m.image,
+          frames: m,
           x: c.x / sizeScale,
           y: c.y / sizeScale,
           scale: sizeScale,
@@ -1332,7 +1330,7 @@ class _ImagePaintState extends State<ImagePaint> {
         width: displays[i].width * sizeScale,
         height: displays[i].height * sizeScale,
         child: _trackCursorDisplay(
-          widget.ffi.textureModel.displayFrame(
+          widget.ffi.textureModel.watchDisplayFrame(
               index, pixelPerfect ? FilterQuality.none : FilterQuality.low),
           displays[i],
         ),

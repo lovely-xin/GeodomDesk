@@ -1,6 +1,6 @@
 use hbb_common::{
     anyhow,
-    bytes::{Bytes, BytesMut},
+    bytes::{BufMut, Bytes, BytesMut},
     bytes_codec::BytesCodec,
     config, log,
     tcp::{DynTcpStream, FramedStream},
@@ -236,8 +236,16 @@ impl KcpStream {
         let mut recv_stop = stop_rx.clone();
         let recv_stop_tx = stop_tx;
         tokio::spawn(async move {
-            let mut buf = vec![0; 1500];
+            // Split a receive slab into independent packets instead of allocating and
+            // copying every datagram. A spare byte distinguishes oversized datagrams.
+            const MAX_PACKET: usize = 1500;
+            const SLAB: usize = 16 * 1024;
+            let mut buf = BytesMut::with_capacity(SLAB);
             loop {
+                if buf.capacity() <= MAX_PACKET {
+                    buf = BytesMut::with_capacity(SLAB);
+                }
+                let mut datagram = (&mut buf).limit(MAX_PACKET + 1);
                 tokio::select! {
                     _ = recv_stop.changed() => {
                         if *recv_stop.borrow() {
@@ -245,15 +253,17 @@ impl KcpStream {
                             break;
                         }
                     }
-                    result = recv_udp.recv(&mut buf) => {
+                    result = recv_udp.recv_buf(&mut datagram) => {
                         match result {
                             Ok(size) => {
-                                if size < std::mem::size_of::<KcpPacketHeader>() {
+                                if size < std::mem::size_of::<KcpPacketHeader>() || size > MAX_PACKET {
+                                    buf.clear();
                                     continue;
                                 }
+                                let packet = buf.split().into();
                                 let queued = tokio::select! {
                                     _ = recv_stop.changed() => break,
-                                    queued = input.send(BytesMut::from(&buf[..size]).into()) => queued,
+                                    queued = input.send(packet) => queued,
                                 };
                                 if queued.is_err() {
                                     let _ = recv_stop_tx.send(true);
@@ -306,6 +316,30 @@ pub(crate) mod tests {
             connect_res.expect("connect over loopback"),
             accept_res.expect("accept over loopback"),
         )
+    }
+
+    #[tokio::test]
+    async fn receive_slab_preserves_datagram_boundaries_across_rollovers() {
+        let (sender, receiver) = connected_pair().await;
+        let (input, mut packets) = mpsc::channel(64);
+        let (_output, output_rx) = mpsc::channel(1);
+        let (stop, stopped) = oneshot::channel();
+        let _io = KcpStream::kcp_io(receiver, input, output_rx, stopped).await;
+        sender.send(b"short").await.unwrap();
+        let mut held = Vec::new();
+        for n in 1..=32u8 {
+            let data = vec![n; 997 + n as usize];
+            sender.send(&data).await.unwrap();
+            let packet = tokio::time::timeout(Duration::from_secs(2), packets.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            held.push((packet, data));
+        }
+        for (packet, data) in held {
+            assert_eq!(&packet.inner()[..], &data[..]);
+        }
+        stop.send(()).unwrap();
     }
 
     #[tokio::test]

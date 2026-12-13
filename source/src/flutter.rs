@@ -2674,16 +2674,17 @@ pub mod sessions {
 }
 
 pub(super) mod async_tasks {
-    use hbb_common::{bail, tokio, ResultType};
+    use hbb_common::{
+        bail,
+        tokio::{self, sync::mpsc},
+        ResultType,
+    };
     use std::{
         collections::HashMap,
-        sync::{
-            mpsc::{sync_channel, SyncSender},
-            Arc, Mutex,
-        },
+        sync::{Arc, Mutex},
     };
 
-    type TxQueryOnlines = SyncSender<Vec<String>>;
+    type TxQueryOnlines = mpsc::Sender<Vec<String>>;
     lazy_static::lazy_static! {
         static ref TX_QUERY_ONLINES: Arc<Mutex<Option<TxQueryOnlines>>> = Default::default();
     }
@@ -2700,27 +2701,47 @@ pub(super) mod async_tasks {
 
     #[tokio::main(flavor = "current_thread")]
     async fn start_flutter_async_runner_() {
-        // Only one task is allowed to run at the same time.
-        let (tx_onlines, rx_onlines) = sync_channel::<Vec<String>>(1);
+        // Keep a single lookup in flight. Search suggestions and the visible
+        // cards can refresh together, especially after restoring the window.
+        const PENDING: usize = 4;
+        let (tx_onlines, mut rx_onlines) = mpsc::channel::<Vec<String>>(PENDING);
         TX_QUERY_ONLINES.lock().unwrap().replace(tx_onlines);
+        let mut requests = Vec::with_capacity(PENDING);
+        while rx_onlines.recv_many(&mut requests, PENDING).await != 0 {
+            let ids = merge_online_queries(&mut requests);
+            crate::client::peer_online::query_online_states(ids, handle_query_onlines).await;
+        }
+    }
 
-        loop {
-            match rx_onlines.recv() {
-                Ok(ids) => {
-                    crate::client::peer_online::query_online_states(ids, handle_query_onlines).await
-                }
-                _ => {
-                    // unreachable!
-                    break;
-                }
-            }
+    fn merge_online_queries(requests: &mut Vec<Vec<String>>) -> Vec<String> {
+        let mut ids = requests.pop().unwrap_or_default();
+        if !requests.is_empty() {
+            ids.extend(requests.drain(..).flatten());
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        ids
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::merge_online_queries;
+
+        #[test]
+        fn online_queries_coalesce_pending_views_without_reordering_single_requests() {
+            let mut requests = vec![vec!["b".into(), "a".into()]];
+            assert_eq!(merge_online_queries(&mut requests), ["b", "a"]);
+            assert!(requests.is_empty());
+            requests.extend([vec!["c".into(), "b".into()], vec!["a".into(), "b".into()]]);
+            assert_eq!(merge_online_queries(&mut requests), ["a", "b", "c"]);
+            assert!(requests.is_empty());
         }
     }
 
     pub fn query_onlines(ids: Vec<String>) -> ResultType<()> {
         if let Some(tx) = TX_QUERY_ONLINES.lock().unwrap().as_ref() {
             // Ignore if the channel is full.
-            let _ = tx.try_send(ids)?;
+            tx.try_send(ids)?;
         } else {
             bail!("No tx_query_onlines");
         }

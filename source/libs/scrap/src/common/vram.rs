@@ -170,10 +170,11 @@ impl EncoderApi for VRamEncoder {
             self.ctx.d.height as _,
             ratio,
         );
-        if bitrate > 0 {
-            if self.encoder.set_bitrate((bitrate) as _).is_ok() {
-                self.bitrate = bitrate;
-            }
+        if bitrate > 0 && bitrate != self.bitrate {
+            self.encoder
+                .set_bitrate(bitrate as _)
+                .map_err(|code| anyhow!("VRAM encoder bitrate update failed: {code:?}"))?;
+            self.bitrate = bitrate;
         }
         Ok(())
     }

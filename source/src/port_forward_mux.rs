@@ -50,6 +50,75 @@ pub fn cap_packet_size(stream: &mut hbb_common::Stream) {
     }
 }
 
+/// Legacy peers use a raw byte stream after login. Keep the negotiated
+/// transport and wire mode, but never block reads behind the opposite write.
+/// On EOF finish the already accepted write before dropping either half.
+pub(crate) async fn forward_raw(
+    socket: impl AsyncRead + AsyncWrite + Unpin,
+    stream: &mut hbb_common::Stream,
+    prebuf: Vec<u8>,
+    write_timeout_ms: u64,
+    active: impl Fn() + Sync,
+) -> ResultType<()> {
+    use hbb_common::{
+        anyhow::Context,
+        futures::StreamExt,
+        tokio_util::{
+            codec::{BytesCodec, FramedRead},
+            sync::CancellationToken,
+        },
+    };
+
+    stream.set_raw();
+    let (mut writer, _raw) = stream
+        .detach_writer()
+        .context("Port forward writer already detached")?;
+    writer.set_send_timeout(write_timeout_ms);
+    let (read, mut write) = tokio::io::split(socket);
+    let mut read = FramedRead::with_capacity(
+        std::io::Cursor::new(prebuf).chain(read),
+        BytesCodec::new(),
+        64 * 1024,
+    );
+    let stopped = CancellationToken::new();
+    let upload = async {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = stopped.cancelled() => break,
+                result = read.next() => match result {
+                    Some(data) => data?,
+                    None => break,
+                },
+            };
+            active();
+            writer.send_bytes(chunk.freeze()).await?;
+        }
+        stopped.cancel();
+        Ok::<_, hbb_common::anyhow::Error>(())
+    };
+    let download = async {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = stopped.cancelled() => break,
+                result = stream.next() => match result {
+                    Some(data) => data?,
+                    None => break,
+                },
+            };
+            active();
+            hbb_common::timeout(write_timeout_ms, write.write_all(&chunk))
+                .await
+                .context("Local TCP reader stalled")??;
+        }
+        stopped.cancel();
+        Ok::<_, hbb_common::anyhow::Error>(())
+    };
+    tokio::try_join!(upload, download)?;
+    Ok(())
+}
+
 pub(crate) type MuxWriter = AbortOnDropHandle<ResultType<()>>;
 
 /// Detaches the write half of any transport (`Tcp`/Relay/KCP, `WebSocket`, `WebRTC`)
@@ -332,11 +401,10 @@ pub enum Inbound {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum RelayEnd {
+enum RelayEnd {
     LocalEof,
     PeerClosed,
     Violation,
-    Cancelled,
     TunnelGone,
 }
 
@@ -347,8 +415,7 @@ async fn relay_socket_to_tunnel<R: AsyncRead + Unpin>(
     reader: R,
     prebuf: Vec<u8>,
     credit: Arc<SendCredit>,
-    sink: FrameSink,
-    mut cancel: watch::Receiver<bool>,
+    sink: &FrameSink,
 ) -> RelayEnd {
     let mut reader = std::io::Cursor::new(prebuf).chain(reader);
     // One scratch buffer per channel and an exact-size copy per frame: a frame
@@ -356,17 +423,8 @@ async fn relay_socket_to_tunnel<R: AsyncRead + Unpin>(
     // whatever its length, and interactive traffic is mostly tiny frames.
     let mut scratch = vec![0u8; MAX_FRAME];
     loop {
-        let allow = tokio::select! {
-            n = credit.take(MAX_FRAME) => n,
-            _ = cancel.changed() => return RelayEnd::Cancelled,
-        };
-        let got = tokio::select! {
-            r = reader.read(&mut scratch[..allow]) => r.unwrap_or(0),
-            _ = cancel.changed() => {
-                credit.add(allow as u32);
-                return RelayEnd::Cancelled;
-            }
-        };
+        let allow = credit.take(MAX_FRAME).await;
+        let got = reader.read(&mut scratch[..allow]).await.unwrap_or(0);
         let spent = if got == 0 { 0 } else { charge(got) };
         if (spent as usize) < allow {
             credit.add(allow as u32 - spent);
@@ -389,31 +447,20 @@ async fn relay_tunnel_to_socket<W: AsyncWrite + Unpin>(
     initial: Vec<Bytes>,
     mut inbound: mpsc::UnboundedReceiver<Inbound>,
     window: Arc<Mutex<RecvWindow>>,
-    sink: FrameSink,
-    mut cancel: watch::Receiver<bool>,
+    sink: &FrameSink,
 ) -> RelayEnd {
-    let mut pending: std::collections::VecDeque<Bytes> = initial.into();
+    let mut pending = initial.into_iter();
     loop {
-        let chunk = match pending.pop_front() {
+        let chunk = match pending.next() {
             Some(c) => c,
-            None => {
-                let next = tokio::select! {
-                    n = inbound.recv() => n,
-                    _ = cancel.changed() => return RelayEnd::Cancelled,
-                };
-                match next {
-                    Some(Inbound::Data(c)) => c,
-                    Some(Inbound::Close) => return RelayEnd::PeerClosed,
-                    Some(Inbound::Violation) => return RelayEnd::Violation,
-                    None => return RelayEnd::TunnelGone,
-                }
-            }
+            None => match inbound.recv().await {
+                Some(Inbound::Data(c)) => c,
+                Some(Inbound::Close) => return RelayEnd::PeerClosed,
+                Some(Inbound::Violation) => return RelayEnd::Violation,
+                None => return RelayEnd::TunnelGone,
+            },
         };
-        let written = tokio::select! {
-            r = writer.write_all(&chunk) => r.is_ok(),
-            _ = cancel.changed() => return RelayEnd::Cancelled,
-        };
-        if !written {
+        if writer.write_all(&chunk).await.is_err() {
             return RelayEnd::LocalEof;
         }
         let update = window.lock().unwrap().drained(chunk.len());
@@ -425,14 +472,22 @@ async fn relay_tunnel_to_socket<W: AsyncWrite + Unpin>(
     }
 }
 
-/// Runs both halves as independent tasks; whichever ends first cancels the
-/// other. Sends `close` once, after the last data, and only when the channel
-/// ended for a local reason — the peer's own `close` is never echoed.
-/// `teardown` is the tunnel closing under the channel: it cancels both halves
-/// even when they are parked on the socket, where dropping the inbound sender
-/// reaches neither. It is a level, so a channel opened as the tunnel closes,
-/// subscribing after the signal went out, still sees it.
-pub async fn run_channel<R, W>(
+/// Cancellation covers connection setup, both socket halves and the ordered
+/// close. A full data queue must not hold a closed tunnel or socket alive.
+pub(crate) async fn while_tunnel_open(
+    mut teardown: watch::Receiver<bool>,
+    channel: impl std::future::Future<Output = ()>,
+) {
+    tokio::select! {
+        biased;
+        _ = async { teardown.wait_for(|down| *down).await.is_ok() } => {}
+        _ = channel => {}
+    }
+}
+
+/// Poll both directions independently in the owning channel task. Dropping
+/// that task now also drops pending reads, writes and queue reservations.
+pub(crate) async fn run_channel<R, W>(
     id: i32,
     reader: R,
     writer: W,
@@ -442,44 +497,20 @@ pub async fn run_channel<R, W>(
     window: Arc<Mutex<RecvWindow>>,
     inbound: mpsc::UnboundedReceiver<Inbound>,
     sink: FrameSink,
-    mut teardown: watch::Receiver<bool>,
 ) where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let mut to_tunnel = tokio::spawn(relay_socket_to_tunnel(
-        id, reader, prebuf, credit, sink.clone(), cancel_rx.clone(),
-    ));
-    let mut to_socket = tokio::spawn(relay_tunnel_to_socket(
-        id, writer, initial_out, inbound, window, sink.clone(), cancel_rx,
-    ));
-    let (first, second) = tokio::select! {
-        r = &mut to_tunnel => {
-            let _ = cancel_tx.send(true);
-            (r.unwrap_or(RelayEnd::Cancelled), to_socket.await.unwrap_or(RelayEnd::Cancelled))
-        }
-        r = &mut to_socket => {
-            let _ = cancel_tx.send(true);
-            (r.unwrap_or(RelayEnd::Cancelled), to_tunnel.await.unwrap_or(RelayEnd::Cancelled))
-        }
-        // Wrapped so `select!` keeps a `bool`, not the `Ref` (a read guard,
-        // not `Send`) it would otherwise hold across the joins.
-        _ = async { teardown.wait_for(|down| *down).await.is_ok() } => {
-            let _ = cancel_tx.send(true);
-            (to_tunnel.await.unwrap_or(RelayEnd::Cancelled), to_socket.await.unwrap_or(RelayEnd::Cancelled))
-        }
+    let reason = tokio::select! {
+        r = relay_socket_to_tunnel(id, reader, prebuf, credit, &sink) => r,
+        r = relay_tunnel_to_socket(id, writer, initial_out, inbound, window, &sink) => r,
     };
-    let peer_closed = first == RelayEnd::PeerClosed || second == RelayEnd::PeerClosed;
-    let tunnel_gone = first == RelayEnd::TunnelGone || second == RelayEnd::TunnelGone;
-    let local_reason = matches!(first, RelayEnd::LocalEof | RelayEnd::Violation)
-        || matches!(second, RelayEnd::LocalEof | RelayEnd::Violation);
-    if !peer_closed && !tunnel_gone && local_reason {
+    if matches!(reason, RelayEnd::LocalEof | RelayEnd::Violation) {
         if let Err(e) = sink.send_ordered(close_msg(id)).await {
-            log::debug!("port forward channel {} close not sent: {}", id, e);
+            log::trace!("port forward channel {} close not sent: {}", id, e);
         }
     }
-    log::debug!("port forward channel {} ended: {:?} / {:?}", id, first, second);
+    log::trace!("port forward channel {} ended: {:?}", id, reason);
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -667,9 +698,23 @@ mod tunnel {
             let teardown = self.teardown.subscribe();
             let handle = self.clone();
             tokio::spawn(async move {
-                if sink.send_ordered(open).await.is_ok() {
-                    run_channel(id, reader, writer, prebuf, Vec::new(), credit, window, inbound_rx, sink, teardown).await;
-                }
+                while_tunnel_open(teardown, async move {
+                    if sink.send_ordered(open).await.is_ok() {
+                        run_channel(
+                            id,
+                            reader,
+                            writer,
+                            prebuf,
+                            Vec::new(),
+                            credit,
+                            window,
+                            inbound_rx,
+                            sink,
+                        )
+                        .await;
+                    }
+                })
+                .await;
                 handle.channels.lock().unwrap().remove(&id);
             });
             Ok(())
@@ -1273,11 +1318,23 @@ mod tests {
     /// A channel whose "local socket" is one end of a duplex pipe and whose
     /// "tunnel" is a pair of queues the test reads directly.
     fn harness(id: i32, prebuf: Vec<u8>, initial_out: Vec<Bytes>) -> Harness {
-        harness_on(id, prebuf, initial_out, watch::channel(false).0)
+        harness_on(
+            id,
+            prebuf,
+            initial_out,
+            watch::channel(false).0,
+            DATA_QUEUE_FRAMES,
+        )
     }
 
-    fn harness_on(id: i32, prebuf: Vec<u8>, initial_out: Vec<Bytes>, teardown: watch::Sender<bool>) -> Harness {
-        let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_FRAMES);
+    fn harness_on(
+        id: i32,
+        prebuf: Vec<u8>,
+        initial_out: Vec<Bytes>,
+        teardown: watch::Sender<bool>,
+        queue_size: usize,
+    ) -> Harness {
+        let (data_tx, data_rx) = mpsc::channel(queue_size);
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (local, remote) = tokio::io::duplex(1 << 20);
@@ -1286,8 +1343,19 @@ mod tests {
         let window = Arc::new(Mutex::new(RecvWindow::new(CHANNEL_WINDOW)));
         let sink = FrameSink::Queued { data: data_tx, control: control_tx };
         let teardown_rx = teardown.subscribe();
-        let task = tokio::spawn(run_channel(
-            id, r, w, prebuf, initial_out, credit.clone(), window, inbound_rx, sink, teardown_rx,
+        let task = tokio::spawn(while_tunnel_open(
+            teardown_rx,
+            run_channel(
+                id,
+                r,
+                w,
+                prebuf,
+                initial_out,
+                credit.clone(),
+                window,
+                inbound_rx,
+                sink,
+            ),
         ));
         Harness { data_rx, _control_rx: control_rx, _inbound_tx: inbound_tx, credit, local, _teardown: teardown, task }
     }
@@ -1335,6 +1403,27 @@ mod tests {
             // One minimum charge is enough to send the 5-byte tail.
             h.credit.add(MIN_FRAME_CHARGE);
             assert_eq!(frame_kind(&h.data_rx.recv().await.unwrap()).2.len(), 5);
+        });
+    }
+
+    #[test]
+    fn teardown_releases_a_full_queue_during_data_and_close() {
+        rt().block_on(async {
+            for len in [1, MAX_FRAME + 1] {
+                let h = harness_on(9, vec![1; len], Vec::new(), watch::channel(false).0, 1);
+                drop(h.local);
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while h.data_rx.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(!h.task.is_finished());
+                    h._teardown.send_replace(true);
+                    h.task.await.unwrap();
+                    assert!(h.data_rx.is_closed());
+                })
+                .await
+                .expect("teardown must not depend on draining the writer");
+            }
         });
     }
 

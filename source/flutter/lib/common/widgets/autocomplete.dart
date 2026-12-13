@@ -52,29 +52,6 @@ List<Peer> mergeAutocompletePeers({
 }
 
 @visibleForTesting
-bool updateAutocompletePeerOnlineStates(
-  List<Peer> peers, {
-  required Set<String> onlines,
-  required Set<String> offlines,
-}) {
-  var changed = false;
-  for (final peer in peers) {
-    if (onlines.contains(peer.id)) {
-      if (!peer.online) {
-        peer.online = true;
-        changed = true;
-      }
-    } else if (offlines.contains(peer.id)) {
-      if (peer.online) {
-        peer.online = false;
-        changed = true;
-      }
-    }
-  }
-  return changed;
-}
-
-@visibleForTesting
 List<String> autocompleteOnlineQueryIds(
   Iterable<Peer> options, {
   required int limit,
@@ -103,8 +80,7 @@ class AllPeersLoader {
   DateTime _lastQueryOnlineTime = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _queryOnlineTimer;
   List<Peer> _lastQueryOnlineOptions = const [];
-  Set<String> _lastOnlineIds = {};
-  Set<String> _lastOfflineIds = {};
+  Map<String, bool> _lastOnlineUpdates = const {};
   final Future<void> Function(List<String> ids) _queryOnlines;
   final Duration _queryOnlineDebounce;
   void Function(VoidCallback)? _setState;
@@ -130,8 +106,8 @@ class AllPeersLoader {
   void init(void Function(VoidCallback) setState) {
     _setState = setState;
     _isCleared = false;
-    gFFI.recentPeersModel.addListener(_mergeAllPeers);
-    gFFI.lanPeersModel.addListener(_mergeAllPeers);
+    gFFI.recentPeersModel.addListener(_recentChanged);
+    gFFI.lanPeersModel.addListener(_lanChanged);
     gFFI.abModel.addPeerUpdateListener(_listenerKey, _mergeAllPeers);
     gFFI.groupModel.addPeerUpdateListener(_listenerKey, _mergeAllPeers);
     platformFFI.registerEventHandler(_cbQueryOnlines, _listenerKey,
@@ -141,8 +117,8 @@ class AllPeersLoader {
   }
 
   void clear() {
-    gFFI.recentPeersModel.removeListener(_mergeAllPeers);
-    gFFI.lanPeersModel.removeListener(_mergeAllPeers);
+    gFFI.recentPeersModel.removeListener(_recentChanged);
+    gFFI.lanPeersModel.removeListener(_lanChanged);
     gFFI.abModel.removePeerUpdateListener(_listenerKey);
     gFFI.groupModel.removePeerUpdateListener(_listenerKey);
     platformFFI.unregisterEventHandler(_cbQueryOnlines, _listenerKey);
@@ -175,6 +151,16 @@ class AllPeersLoader {
     }
   }
 
+  // The online callback below already patches the displayed options.
+  // Re-copying every address book entry here also discards other batches.
+  void _recentChanged() {
+    if (gFFI.recentPeersModel.event == UpdateEvent.load) _mergeAllPeers();
+  }
+
+  void _lanChanged() {
+    if (gFFI.lanPeersModel.event == UpdateEvent.load) _mergeAllPeers();
+  }
+
   void _mergeAllPeers() {
     if (_isCleared) {
       return;
@@ -186,7 +172,7 @@ class AllPeersLoader {
       recentPeers: gFFI.recentPeersModel.peers,
       restRecentPeerIds: gFFI.recentPeersModel.restPeerIds,
     );
-    _applyLastOnlineState(peers);
+    applyPeerOnlineUpdates(peers, _lastOnlineUpdates);
     _scheduleSetState(() {
       _isPeersLoading = false;
       _isPeersLoaded = true;
@@ -197,10 +183,10 @@ class AllPeersLoader {
     if (_isCleared) {
       return;
     }
-    _lastOnlineIds = _splitPeerIds(evt['onlines']);
-    _lastOfflineIds = _splitPeerIds(evt['offlines']);
-    final peersChanged = _applyLastOnlineState(peers);
-    final optionsChanged = _applyLastOnlineState(_lastQueryOnlineOptions);
+    _lastOnlineUpdates = peerOnlineUpdates(evt);
+    final peersChanged = applyPeerOnlineUpdates(peers, _lastOnlineUpdates);
+    final optionsChanged =
+        applyPeerOnlineUpdates(_lastQueryOnlineOptions, _lastOnlineUpdates);
     if (peersChanged || optionsChanged) {
       _scheduleSetState(() {});
     }
@@ -216,21 +202,6 @@ class AllPeersLoader {
     } else {
       setState(callback);
     }
-  }
-
-  bool _applyLastOnlineState(List<Peer> peers) {
-    return updateAutocompletePeerOnlineStates(
-      peers,
-      onlines: _lastOnlineIds,
-      offlines: _lastOfflineIds,
-    );
-  }
-
-  Set<String> _splitPeerIds(dynamic ids) {
-    if (ids is! String || ids.isEmpty) {
-      return {};
-    }
-    return ids.split(',').where((id) => id.isNotEmpty).toSet();
   }
 
   void queryOnlines(Iterable<Peer> options) {

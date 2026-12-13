@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -1982,7 +1983,10 @@ class VirtualMouseMode with ChangeNotifier {
   }
 }
 
-class ImageModel with ChangeNotifier {
+class ImageModel with ChangeNotifier implements ValueListenable<ui.Image?> {
+  @override
+  ui.Image? get value => image;
+
   ui.Image? _image;
   final softwareFrames = SoftwareFrames();
 
@@ -2006,7 +2010,7 @@ class ImageModel with ChangeNotifier {
     sessionId = parent.target!.sessionId;
   }
 
-  get useTextureRender => _useTextureRender;
+  bool get useTextureRender => _useTextureRender;
 
   addCallbackOnFirstImage(Function(String) cb) => callbacksOnFirstImage.add(cb);
 

@@ -1,4 +1,7 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart' show Selector;
 import 'package:flutter_gpu_texture_renderer/flutter_gpu_texture_renderer.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -11,104 +14,61 @@ import './platform_model.dart';
 import 'package:texture_rgba_renderer/texture_rgba_renderer.dart'
     if (dart.library.html) 'package:flutter_hbb/web/texture_rgba_renderer.dart';
 
-class _PixelbufferTexture {
-  int _textureKey = -1;
-  int _display = 0;
-  SessionID? _sessionId;
-  bool _destroying = false;
+/// One allocation per display and renderer. A tab can disappear during either
+/// plugin call. Finish that allocation before releasing it, never publish it
+/// into a replacement view, and detach a live pointer before the first await.
+class DisplayTexture {
+  final void Function(int) _register;
+  final Future<void> Function(int) _release;
+  late final Future<void> ready;
+  Future<void>? _closing;
   int? _id;
+  bool _attached = false;
+  bool _closed = false;
 
-  final textureRenderer = TextureRgbaRenderer();
+  DisplayTexture({
+    required Future<int?> Function() create,
+    required Future<int?> Function(int) handle,
+    required void Function(int) register,
+    required void Function(int) publish,
+    required Future<void> Function(int) release,
+  })  : _register = register,
+        _release = release {
+    ready = _open(create, handle, publish);
+  }
 
-  int get display => _display;
-
-  create(int d, SessionID sessionId, FFI ffi) {
-    _display = d;
-    _textureKey = bind.getNextTextureKey();
-    _sessionId = sessionId;
-
-    textureRenderer.createTexture(_textureKey).then((id) async {
+  Future<void> _open(Future<int?> Function() create,
+      Future<int?> Function(int) handle, void Function(int) publish) async {
+    try {
+      final id = await create();
+      if (id == null || id < 0) return;
       _id = id;
-      if (id != -1) {
-        ffi.textureModel.setRgbaTextureId(display: d, id: id);
-        final ptr = await textureRenderer.getTexturePtr(_textureKey);
-        platformFFI.registerPixelbufferTexture(sessionId, display, ptr);
-        debugPrint(
-            "create pixelbuffer texture: peerId: ${ffi.id} display:$_display, textureId:$id, texturePtr:$ptr");
-      }
-    });
-  }
-
-  destroy(bool unregisterTexture, FFI ffi) async {
-    if (!_destroying && _textureKey != -1 && _sessionId != null) {
-      _destroying = true;
-      if (unregisterTexture) {
-        platformFFI.registerPixelbufferTexture(_sessionId!, display, 0);
-        // sleep for a while to avoid the texture is used after it's unregistered.
-        await Future.delayed(Duration(milliseconds: 100));
-      }
-      await textureRenderer.closeTexture(_textureKey);
-      _textureKey = -1;
-      _destroying = false;
-      debugPrint(
-          "destroy pixelbuffer texture: peerId: ${ffi.id} display:$_display, textureId:$_id");
-    }
-  }
-}
-
-class _GpuTexture {
-  int _textureId = -1;
-  SessionID? _sessionId;
-  final support = bind.mainHasGpuTextureRender();
-  bool _destroying = false;
-  int _display = 0;
-  int? _id;
-  int? _output;
-
-  int get display => _display;
-
-  final gpuTextureRenderer = FlutterGpuTextureRenderer();
-
-  _GpuTexture();
-
-  create(int d, SessionID sessionId, FFI ffi) {
-    if (support) {
-      _sessionId = sessionId;
-      _display = d;
-
-      gpuTextureRenderer.registerTexture().then((id) async {
-        _id = id;
-        if (id != null) {
-          _textureId = id;
-          ffi.textureModel.setGpuTextureId(display: d, id: id);
-          final output = await gpuTextureRenderer.output(id);
-          _output = output;
-          if (output != null) {
-            platformFFI.registerGpuTexture(sessionId, d, output);
-          }
-          debugPrint(
-              "create gpu texture: peerId: ${ffi.id} display:$_display, textureId:$id, output:$output");
-        }
-      }, onError: (err) {
-        debugPrint("Failed to register gpu texture:$err");
-      });
+      if (_closed) return;
+      final ptr = await handle(id);
+      if (_closed || ptr == null || ptr == 0) return;
+      _register(ptr);
+      _attached = true;
+      publish(id);
+    } catch (error) {
+      debugPrint('Failed to initialize display texture: $error');
     }
   }
 
-  destroy(bool unregisterTexture, FFI ffi) async {
-    // must stop texture render, render unregistered texture cause crash
-    if (!_destroying && support && _sessionId != null && _textureId != -1) {
-      _destroying = true;
-      if (unregisterTexture) {
-        platformFFI.registerGpuTexture(_sessionId!, _display, 0);
-        // sleep for a while to avoid the texture is used after it's unregistered.
-        await Future.delayed(Duration(milliseconds: 100));
+  Future<void> close(bool detach) => _closing ??= _close(detach);
+
+  Future<void> _close(bool detach) async {
+    _closed = true;
+    try {
+      // A tab transfer keeps the session and its new renderer alive.
+      if (detach && _attached) {
+        _register(0);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
       }
-      await gpuTextureRenderer.unregisterTexture(_textureId);
-      _textureId = -1;
-      _destroying = false;
-      debugPrint(
-          "destroy gpu texture: peerId: ${ffi.id} display:$_display, textureId:$_id, output:$_output");
+      await ready;
+      final id = _id;
+      if (id != null) await _release(id);
+    } catch (error) {
+      debugPrint('Failed to release display texture: $error');
     }
   }
 }
@@ -142,8 +102,7 @@ class _Control {
 class TextureModel {
   final WeakReference<FFI> parent;
   final Map<int, _Control> _control = {};
-  final Map<int, _PixelbufferTexture> _pixelbufferRenderTextures = {};
-  final Map<int, _GpuTexture> _gpuRenderTextures = {};
+  final _textures = <int, List<DisplayTexture>>{};
 
   TextureModel(this.parent);
 
@@ -164,20 +123,20 @@ class TextureModel {
       }
     }
   }
-
-  setRgbaTextureId({required int display, required int id}) {
-    ensureControl(display);
-    _control[display]?.setRgbaTextureId(id);
-  }
-
-  setGpuTextureId({required int display, required int id}) {
-    ensureControl(display);
-    _control[display]?.setGpuTextureId(id);
   }
 
   RxInt getTextureId(int display) {
     ensureControl(display);
     return _control[display]!.textureID;
+  }
+
+  // In the multi-monitor software path, a new frame belongs to one tile.
+  Widget watchDisplayFrame(int display, FilterQuality quality) {
+    return Selector<ImageModel, (bool, ui.Image?)>(
+      selector: (_, model) =>
+          (model.softwareFrames.isEmpty, model.softwareFrames[display]),
+      builder: (_, __, ___) => displayFrame(display, quality),
+    );
   }
 
   Widget displayFrame(int display, FilterQuality quality) {
@@ -191,71 +150,68 @@ class TextureModel {
         Texture(textureId: textureId.value, filterQuality: quality));
   }
 
-  updateCurrentDisplay(int curDisplay) {
+  List<DisplayTexture> _createTextures(FFI ffi, int display) {
+    final session = ffi.sessionId;
+    final key = bind.getNextTextureKey();
+    final rgba = TextureRgbaRenderer();
+    final textures = [
+      DisplayTexture(
+        create: () => rgba.createTexture(key),
+        handle: (_) => rgba.getTexturePtr(key),
+        register: (ptr) =>
+            platformFFI.registerPixelbufferTexture(session, display, ptr),
+        publish: (id) => _control[display]?.setRgbaTextureId(id),
+        release: (_) async {
+          await rgba.closeTexture(key);
+        },
+      ),
+    ];
+    if (bind.mainHasGpuTextureRender()) {
+      final gpu = FlutterGpuTextureRenderer();
+      textures.add(DisplayTexture(
+        create: () => gpu.registerTexture(),
+        handle: (id) => gpu.output(id),
+        register: (ptr) => platformFFI.registerGpuTexture(session, display, ptr),
+        publish: (id) => _control[display]?.setGpuTextureId(id),
+        release: (id) async {
+          await gpu.unregisterTexture(id);
+        },
+      ));
+    }
+    return textures;
+  }
+
+  void updateCurrentDisplay(int curDisplay) {
     if (isWeb || (isWindows && !bind.mainSupportsExternalTextures())) return;
     final ffi = parent.target;
-    if (ffi == null) return;
-    tryCreateTexture(int idx) {
-      if (!_pixelbufferRenderTextures.containsKey(idx)) {
-        final renderTexture = _PixelbufferTexture();
-        _pixelbufferRenderTextures[idx] = renderTexture;
-        renderTexture.create(idx, ffi.sessionId, ffi);
-      }
-      if (!_gpuRenderTextures.containsKey(idx)) {
-        final renderTexture = _GpuTexture();
-        _gpuRenderTextures[idx] = renderTexture;
-        renderTexture.create(idx, ffi.sessionId, ffi);
-      }
+    if (ffi == null || ffi.closed) return;
+    final all = curDisplay == kAllDisplayValue;
+    final count = ffi.ffiModel.pi.displays.length;
+    if (all && count == 0) return;
+    for (var i = 0; i < (all ? count : 1); i++) {
+      final display = all ? i : curDisplay;
+      ensureControl(display);
+      _textures.putIfAbsent(display, () => _createTextures(ffi, display));
     }
-
-    tryRemoveTexture(int idx) {
-      _control.remove(idx);
-      if (_pixelbufferRenderTextures.containsKey(idx)) {
-        _pixelbufferRenderTextures[idx]!.destroy(true, ffi);
-        _pixelbufferRenderTextures.remove(idx);
+    _textures.removeWhere((display, textures) {
+      if (all ? display < count : display == curDisplay) return false;
+      _control.remove(display);
+      for (final texture in textures) {
+        texture.close(true);
       }
-      if (_gpuRenderTextures.containsKey(idx)) {
-        _gpuRenderTextures[idx]!.destroy(true, ffi);
-        _gpuRenderTextures.remove(idx);
-      }
-    }
-
-    if (curDisplay == kAllDisplayValue) {
-      final displays = ffi.ffiModel.pi.getCurDisplays();
-      for (var i = 0; i < displays.length; i++) {
-        tryCreateTexture(i);
-      }
-    } else {
-      tryCreateTexture(curDisplay);
-      for (var i = 0; i < ffi.ffiModel.pi.displays.length; i++) {
-        if (i != curDisplay) {
-          tryRemoveTexture(i);
-        }
-      }
-    }
+      return true;
+    });
   }
 
-  onRemotePageDispose(bool closeSession) async {
-    final ffi = parent.target;
-    if (ffi == null) return;
-    for (final texture in _pixelbufferRenderTextures.values) {
-      await texture.destroy(closeSession, ffi);
-    }
-    for (final texture in _gpuRenderTextures.values) {
-      await texture.destroy(closeSession, ffi);
-    }
+  Future<void> onRemotePageDispose(bool closeSession) async {
+    final textures = _textures.values.expand((items) => items).toList();
+    _textures.clear();
+    _control.clear();
+    await Future.wait(textures.map((texture) => texture.close(closeSession)));
   }
 
-  onViewCameraPageDispose(bool closeSession) async {
-    final ffi = parent.target;
-    if (ffi == null) return;
-    for (final texture in _pixelbufferRenderTextures.values) {
-      await texture.destroy(closeSession, ffi);
-    }
-    for (final texture in _gpuRenderTextures.values) {
-      await texture.destroy(closeSession, ffi);
-    }
-  }
+  Future<void> onViewCameraPageDispose(bool closeSession) =>
+      onRemotePageDispose(closeSession);
 
   ensureControl(int display) {
     var ctl = _control[display];

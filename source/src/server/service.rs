@@ -1,6 +1,5 @@
 use super::*;
 use std::{
-    collections::HashSet,
     ops::{Deref, DerefMut},
     thread::{self, JoinHandle},
     time,
@@ -28,6 +27,7 @@ pub struct ServiceInner<T: Subscriber + From<ConnInner>> {
     handle: Option<JoinHandle<()>>,
     subscribes: HashMap<i32, T>,
     new_subscribes: HashMap<i32, T>,
+    video: std::sync::OnceLock<Arc<super::video_service::VideoFrameController>>,
     active: bool,
     need_snapshot: bool,
     options: HashMap<String, String>,
@@ -118,8 +118,10 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
 
     fn on_unsubscribe(&self, id: i32) {
         let mut lock = self.0.write().unwrap();
-        if let None = lock.subscribes.remove(&id) {
+        if lock.subscribes.remove(&id).is_none() {
             lock.new_subscribes.remove(&id);
+        } else if let Some(controller) = lock.video.get() {
+            controller.acknowledge(id, None);
         }
     }
 
@@ -155,6 +157,31 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
 impl<T: Subscriber + From<ConnInner>> Clone for ServiceTmpl<T> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
+    }
+}
+
+impl ServiceTmpl<ConnInner> {
+    pub(super) fn frame_controller(&self) -> Arc<super::video_service::VideoFrameController> {
+        self.0
+            .read()
+            .unwrap()
+            .video
+            .get_or_init(Default::default)
+            .clone()
+    }
+
+    pub(super) fn send_video_frame(&self, msg: Message) -> bool {
+        let lock = self.0.read().unwrap();
+        if lock.subscribes.is_empty() {
+            return false;
+        }
+        let controller = lock.video.get_or_init(Default::default);
+        let generation = controller.begin(lock.subscribes.keys().copied());
+        let msg = Arc::new(msg);
+        for (&id, subscriber) in &lock.subscribes {
+            subscriber.send_video(msg.clone(), Some(controller.receipt(generation, id)));
+        }
+        true
     }
 }
 
@@ -226,20 +253,6 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         for s in lock.subscribes.values_mut() {
             s.send(msg.clone());
         }
-    }
-
-    pub fn send_video_frame(&self, msg: Message) -> HashSet<i32> {
-        self.send_video_frame_shared(Arc::new(msg))
-    }
-
-    pub fn send_video_frame_shared(&self, msg: Arc<Message>) -> HashSet<i32> {
-        let mut conn_ids = HashSet::new();
-        let mut lock = self.0.write().unwrap();
-        for s in lock.subscribes.values_mut() {
-            s.send(msg.clone());
-            conn_ids.insert(s.id());
-        }
-        conn_ids
     }
 
     pub fn send_without(&self, msg: Message, sub: i32) {

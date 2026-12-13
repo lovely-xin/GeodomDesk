@@ -1,4 +1,4 @@
-use super::{GenericService, VideoFrameController, VideoSource};
+use super::{GenericService, VideoSource};
 use base::message_proto::Message;
 use hbb_common::{bail, ResultType};
 use scrap::{
@@ -7,7 +7,6 @@ use scrap::{
     CodecFormat, EncodeInput,
 };
 use std::{
-    collections::HashSet,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -64,7 +63,7 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
 
 #[derive(Debug)]
 pub(super) struct FrameEncodeResult {
-    pub(super) send_conn_ids: HashSet<i32>,
+    pub(super) sent: bool,
     pub(super) vpx_no_output: bool,
 }
 
@@ -160,10 +159,18 @@ impl<'a> StaticRefresh<'a> {
         // The latest input is still cached, so allow repeats even without output;
         // otherwise the final update may never be sent once capture becomes idle.
         self.on_encoded(
-            !result.send_conn_ids.is_empty()
+            result.sent
                 || (matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
                     && result.vpx_no_output),
         );
+    }
+
+    pub(super) fn on_quality_increase(&mut self) {
+        // A still desktop may never produce another capture after the user selects Best.
+        // Reuse the last good frame for at most two refinements, retaining failure limits.
+        if self.source_ready && self.repeat_output_counter >= self.repeat_output_limit {
+            self.repeat_output_counter = self.repeat_output_counter.saturating_sub(2);
+        }
     }
 
     pub(super) fn on_encoded(&mut self, success: bool) {
@@ -186,8 +193,7 @@ impl<'a> StaticRefresh<'a> {
         now: Instant,
         ms: i64,
         encoder: &mut Encoder,
-        frame_controller: &mut VideoFrameController,
-    ) -> ResultType<()> {
+    ) -> ResultType<bool> {
         let spf = spf.max(Duration::from_secs(1) / MAX_REPEAT_FPS);
         self.repeat_output_limit = self.repeat_output_limit.max(max_repeat_frames(
             self.codec_format,
@@ -219,7 +225,7 @@ impl<'a> StaticRefresh<'a> {
                 elapsed < interval
             }
         {
-            return Ok(());
+            return Ok(false);
         }
         let frame = if yuv.is_empty() {
             None
@@ -250,7 +256,7 @@ impl<'a> StaticRefresh<'a> {
             let mut vf = match result {
                 Ok(vf) if vf.union.is_none() => {
                     self.repeat_no_outputs += 1;
-                    return Ok(());
+                    return Ok(false);
                 }
                 Ok(vf) => vf,
                 Err(error) => {
@@ -270,7 +276,7 @@ impl<'a> StaticRefresh<'a> {
                             self.repeat_failures
                         );
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
             };
             self.repeat_output_counter += 1;
@@ -283,11 +289,10 @@ impl<'a> StaticRefresh<'a> {
                 .unwrap()
                 .as_mut()
                 .map(|r| r.write_message(&msg, self.width, self.height));
-            let send_conn_ids = self.sp.send_video_frame(msg);
-            frame_controller.set_send(now, send_conn_ids);
             // Static refinement must not count as motion for adaptive bitrate.
+            return Ok(self.sp.send_video_frame(msg));
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -404,7 +409,6 @@ mod tests {
                 Instant::now(),
                 0,
                 &mut encoder,
-                &mut VideoFrameController::new(0),
             )
             .unwrap();
     }
@@ -437,11 +441,18 @@ mod tests {
         attempt(&mut refresh, &calls, &[1], spf);
         assert_eq!(calls.get(), limit);
 
+        refresh.on_quality_increase();
+        for _ in 0..4 {
+            refresh.elapsed_since_encode = Duration::from_secs(1);
+            attempt(&mut refresh, &calls, &[1], spf);
+        }
+        assert_eq!(calls.get(), limit + 2);
+
         refresh.on_frame(&EncodeInput::YUV(&[1]));
         refresh.on_encoded(true);
         refresh.elapsed_since_encode = Duration::from_secs(1);
         attempt(&mut refresh, &calls, &[1], spf);
-        assert_eq!(calls.get(), limit + 1);
+        assert_eq!(calls.get(), limit + 3);
     }
 
     #[test]
@@ -589,7 +600,6 @@ mod tests {
                     Instant::now(),
                     0,
                     &mut encoder,
-                    &mut VideoFrameController::new(0),
                 )
                 .unwrap();
         }
@@ -638,7 +648,6 @@ mod tests {
                         Instant::now(),
                         0,
                         &mut encoder,
-                        &mut VideoFrameController::new(0),
                     )
                     .unwrap();
             }

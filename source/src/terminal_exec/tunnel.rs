@@ -1269,85 +1269,14 @@ async fn forward(
     local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     mut connection: cli::Connection,
 ) -> ResultType<()> {
-    connection.terminal_stream()?.set_raw();
-    let (mut local_read, mut local_write) = tokio::io::split(local);
-    let (write_tx, mut write_rx) = mpsc::channel::<hbb_common::bytes::Bytes>(16);
-    let mut writer = tokio::spawn(async move {
-        while let Some(chunk) = write_rx.recv().await {
-            tokio::time::timeout(Duration::from_secs(30), local_write.write_all(&chunk))
-                .await
-                .context("Local TCP reader stalled")??;
-        }
-        Ok::<(), hbb_common::anyhow::Error>(())
-    });
-    struct AbortWriter(tokio::task::AbortHandle);
-    impl Drop for AbortWriter {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let _writer_guard = AbortWriter(writer.abort_handle());
-    let mut bytes = vec![0u8; 64 * 1024];
-    let mut writer_done = false;
-    let mut write_permit: Option<mpsc::OwnedPermit<hbb_common::bytes::Bytes>> = None;
-    let res = loop {
-        tokio::select! {
-            permit = write_tx.clone().reserve_owned(), if write_permit.is_none() => {
-                match permit {
-                    Ok(permit) => write_permit = Some(permit),
-                    Err(_) => break Err(hbb_common::anyhow::anyhow!("Local TCP reader stopped")),
-                }
-            }
-            result = local_read.read(&mut bytes) => {
-                let n = match result {
-                    Ok(n) => n,
-                    Err(e) => break Err(e.into()),
-                };
-                if n == 0 {
-                    break Ok(());
-                }
-                match tokio::time::timeout(
-                    Duration::from_secs(30),
-                    connection.terminal_stream()?.send_bytes(hbb_common::bytes::Bytes::copy_from_slice(&bytes[..n])),
-                ).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => break Err(e.into()),
-                    Err(_) => break Err(hbb_common::anyhow::anyhow!("TCP peer write stalled")),
-                }
-            }
-            result = connection.terminal_stream()?.next(), if write_permit.is_some() => {
-                match result {
-                    Some(Ok(chunk)) => {
-                        if let Some(permit) = write_permit.take() {
-                            permit.send(chunk.freeze());
-                        }
-                    }
-                    Some(Err(error)) => break Err(error.into()),
-                    None => break Ok(()),
-                }
-            }
-            joined = &mut writer => {
-                writer_done = true;
-                match joined {
-                    Ok(Ok(())) => break Ok(()),
-                    Ok(Err(e)) => break Err(e),
-                    Err(e) => break Err(e.into()),
-                }
-            }
-        }
-    };
-    drop(write_permit);
-    drop(write_tx);
-    if !writer_done {
-        if res.is_ok() {
-            if let Err(e) = writer.await.unwrap_or_else(|e| Err(e.into())) {
-                return Err(e);
-            }
-        } else {
-            writer.abort();
-        }
-    }
-    res
+    port_forward_mux::forward_raw(
+        local,
+        connection.terminal_stream()?,
+        Vec::new(),
+        30_000,
+        || {},
+    )
+    .await
 }
 
 pub(super) async fn manage(op: &str, mut args: impl Iterator<Item = String>) -> ResultType<i32> {

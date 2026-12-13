@@ -4,7 +4,7 @@ fn abr_session() -> VideoQoS {
     let mut qos = stable_qos();
     qos.new_display("test".to_owned());
     qos.set_support_changing_quality("test", true);
-    qos.store_bitrate(4000);
+    qos.store_bitrate("test", 4000);
     // Linux skips the first-reply adjustment; exercise it on every platform.
     qos.first_reply_adjusts_ratio = true;
     qos.advance_ms(4000);

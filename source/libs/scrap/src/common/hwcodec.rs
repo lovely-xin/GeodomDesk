@@ -182,8 +182,12 @@ impl EncoderApi for HwRamEncoder {
         );
         if bitrate > 0 {
             bitrate = Self::check_bitrate_range(&self.config, bitrate);
-            self.encoder.set_bitrate(bitrate as _).ok();
-            self.bitrate = bitrate;
+            if bitrate != self.bitrate {
+                self.encoder
+                    .set_bitrate(bitrate as _)
+                    .map_err(|code| anyhow!("RAM encoder bitrate update failed: {code:?}"))?;
+                self.bitrate = bitrate;
+            }
         }
         self.config.quality = ratio;
         Ok(())

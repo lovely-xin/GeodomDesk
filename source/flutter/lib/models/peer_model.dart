@@ -178,6 +178,35 @@ class Peer {
   }
 }
 
+// Only IDs present in this batch have a new state. A conflicting offline
+// entry wins, as in the original two-pass list update.
+Map<String, bool> peerOnlineUpdates(Map<String, dynamic> event) {
+  final updates = <String, bool>{};
+  void add(Object? value, bool online) {
+    if (value is! String || value.isEmpty) return;
+    for (final id in value.split(',')) {
+      if (id.isNotEmpty) updates[id] = online;
+    }
+  }
+
+  add(event['onlines'], true);
+  add(event['offlines'], false);
+  return updates;
+}
+
+bool applyPeerOnlineUpdates(Iterable<Peer> peers, Map<String, bool> updates) {
+  if (updates.isEmpty) return false;
+  var changed = false;
+  for (final peer in peers) {
+    final online = updates[peer.id];
+    if (online != null && peer.online != online) {
+      peer.online = online;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 enum UpdateEvent { online, load }
 
 typedef GetInitPeers = RxList<Peer> Function();
@@ -228,30 +257,8 @@ class Peers extends ChangeNotifier {
   }
 
   void _updateOnlineState(Map<String, dynamic> evt) {
-    int changedCount = 0;
-    evt['onlines'].split(',').forEach((online) {
-      for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == online) {
-          if (!peers[i].online) {
-            changedCount += 1;
-            peers[i].online = true;
-          }
-        }
-      }
-    });
-
-    evt['offlines'].split(',').forEach((offline) {
-      for (var i = 0; i < peers.length; i++) {
-        if (peers[i].id == offline) {
-          if (peers[i].online) {
-            changedCount += 1;
-            peers[i].online = false;
-          }
-        }
-      }
-    });
-
-    if (changedCount > 0) {
+    if (peers.isNotEmpty &&
+        applyPeerOnlineUpdates(peers, peerOnlineUpdates(evt))) {
       event = UpdateEvent.online;
       notifyListeners();
     }

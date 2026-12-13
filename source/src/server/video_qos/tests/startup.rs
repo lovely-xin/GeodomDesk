@@ -13,7 +13,7 @@ fn session(cap: u32, abr: bool) -> VideoQoS {
 fn reply(qos: &mut VideoQoS, delay: u32) {
     qos.user_network_delay(1, delay);
     let ratio = qos.ratio();
-    qos.store_bitrate((6000.0 * ratio) as u32);
+    qos.store_bitrate("startup", (6000.0 * ratio) as u32);
     qos.update_display_data("startup", qos.fps() as usize);
     qos.advance_ms(1000);
 }

@@ -259,9 +259,12 @@ where
 }
 
 pub fn is_valid_custom_id(id: &str) -> bool {
-    regex::Regex::new(r"^[a-zA-Z][\w-]{5,15}$")
-        .unwrap()
-        .is_match(id)
+    static PATTERN: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(r"^[a-zA-Z][\w-]{5,15}$").ok()
+    })
+    .as_ref()
+    .is_some_and(|pattern| pattern.is_match(id))
 }
 
 // Support 1.1.10-1, the number after - is a patch version.
@@ -389,24 +392,32 @@ pub fn get_time() -> i64 {
 
 #[inline]
 pub fn is_ipv4_str(id: &str) -> bool {
-    if let Ok(reg) = regex::Regex::new(
-        r"^(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(:\d+)?$",
-    ) {
-        reg.is_match(id)
-    } else {
-        false
-    }
+    static PATTERN: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(r"^(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(:\d+)?$").ok()
+    })
+    .as_ref()
+    .is_some_and(|pattern| pattern.is_match(id))
 }
 
 #[inline]
 pub fn is_ipv6_str(id: &str) -> bool {
-    if let Ok(reg) = regex::Regex::new(
-        r"^((([a-fA-F0-9]{1,4}:{1,2})+[a-fA-F0-9]{1,4})|(\[([a-fA-F0-9]{1,4}:{1,2})+[a-fA-F0-9]{1,4}\]:\d+))$",
-    ) {
-        reg.is_match(id)
-    } else {
-        false
+    if !id.contains(':') {
+        return false;
     }
+    // Keep the legacy short forms, but also accept compressed and mapped
+    // IPv6 endpoints that the legacy expression cannot represent.
+    if id.parse::<std::net::Ipv6Addr>().is_ok()
+        || (id.starts_with('[') && id.parse::<std::net::SocketAddrV6>().is_ok())
+    {
+        return true;
+    }
+    static PATTERN: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(r"^((([a-fA-F0-9]{1,4}:{1,2})+[a-fA-F0-9]{1,4})|(\[([a-fA-F0-9]{1,4}:{1,2})+[a-fA-F0-9]{1,4}\]:\d+))$").ok()
+    })
+    .as_ref()
+    .is_some_and(|pattern| pattern.is_match(id))
 }
 
 #[inline]
@@ -419,13 +430,15 @@ pub fn is_domain_port_str(id: &str) -> bool {
     // modified regex for RFC1123 hostname. check https://stackoverflow.com/a/106223 for original version for hostname.
     // according to [TLD List](https://data.iana.org/TLD/tlds-alpha-by-domain.txt) version 2023011700,
     // there is no digits in TLD, and length is 2~63.
-    if let Ok(reg) = regex::Regex::new(
-        r"(?i)^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z-]{0,61}[a-z]:\d{1,5}$",
-    ) {
-        reg.is_match(id)
-    } else {
-        false
-    }
+    static PATTERN: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z-]{0,61}[a-z]:\d{1,5}$",
+        )
+        .ok()
+    })
+    .as_ref()
+    .is_some_and(|pattern| pattern.is_match(id))
 }
 
 pub fn init_log(_is_async: bool, _name: &str) -> Option<flexi_logger::LoggerHandle> {
@@ -575,6 +588,9 @@ mod test {
 
     #[test]
     fn test_ipv6() {
+        assert!(is_ipv6_str("::1"));
+        assert!(is_ipv6_str("[::1]:21116"));
+        assert!(is_ipv6_str("[::ffff:192.0.2.1]:21116"));
         assert!(is_ipv6_str("1:2:3"));
         assert!(is_ipv6_str("[ab:2:3]:12"));
         assert!(is_ipv6_str("[ABEF:2a:3]:12"));

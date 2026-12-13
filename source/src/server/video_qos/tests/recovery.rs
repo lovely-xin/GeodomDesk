@@ -35,7 +35,7 @@ fn automatic_floor_preserves_lower_custom_limits() {
                 }
                 assert_eq!(qos.fps(), limit);
                 qos.ratio = BR_MIN_HIGH_RESOLUTION;
-                qos.store_bitrate(600);
+                qos.store_bitrate("test", 600);
                 let floor = 5.min(limit);
                 if timeout {
                     for elapsed in [2001, 3001, 4001, 5001, 10_000, 30_000] {

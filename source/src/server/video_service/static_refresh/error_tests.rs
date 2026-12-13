@@ -98,7 +98,6 @@ fn attempt(refresh: &mut StaticRefresh<'_>, encoder: &mut Encoder) {
             Instant::now(),
             0,
             encoder,
-            &mut VideoFrameController::new(0),
         )
         .unwrap();
 }
@@ -131,7 +130,6 @@ fn failures_pause_refresh_until_a_real_frame_succeeds() {
             Instant::now(),
             0,
             &mut encoder,
-            &mut VideoFrameController::new(0),
         )
         .unwrap();
     assert_eq!(
@@ -244,7 +242,7 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
             1,
         )
         .unwrap();
-        assert!(result.send_conn_ids.is_empty());
+        assert!(!result.sent);
         assert!(result.vpx_no_output);
         refresh.on_frame_encoded(&result);
         assert_eq!(rx.len(), 0);
@@ -260,7 +258,6 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
                     Instant::now(),
                     expected_calls as i64 * 100,
                     &mut encoder,
-                    &mut VideoFrameController::new(0),
                 )
                 .unwrap();
             assert_eq!(state.borrow().calls, expected_calls, "{codec:?}");
@@ -303,7 +300,7 @@ fn captured_frame_errors_do_not_enable_repeat() {
             1,
         )
         .unwrap();
-        assert!(result.send_conn_ids.is_empty());
+        assert!(!result.sent);
         assert_eq!(result.vpx_no_output, vpx_no_output);
         refresh.on_frame_encoded(&result);
         attempt(&mut refresh, &mut encoder);
@@ -384,7 +381,6 @@ fn repeat_intervals_are_codec_specific_after_the_first_attempt() {
                         Instant::now(),
                         0,
                         &mut encoder,
-                        &mut VideoFrameController::new(0),
                     )
                     .unwrap();
                 assert_eq!(state.borrow().calls, expected_calls, "{codec:?}");
@@ -436,7 +432,6 @@ fn repeat_timing_uses_the_capture_loop_start() {
                     loop_start,
                     0,
                     &mut encoder,
-                    &mut VideoFrameController::new(0),
                 )
                 .unwrap();
             assert_eq!(state.borrow().calls, index + 1);

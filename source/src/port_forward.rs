@@ -5,7 +5,7 @@ use crate::port_forward_mux::{Claim, Tunnel, CHANNEL_WINDOW};
 use hbb_common::{
     allow_err, bail,
     config::READ_TIMEOUT,
-    futures::{SinkExt, StreamExt},
+    futures::StreamExt,
     log,
     protobuf::Message as _,
     rendezvous_proto::ConnType,
@@ -122,11 +122,11 @@ pub async fn listen(
                 let mut forward = Framed::new(forward, BytesCodec::new());
                 let mut close_port_forward = false;
                 match connect_and_login(&id, &password, &mut ui_receiver, interface.clone(), &mut forward, key, &token, is_rdp, &mut close_port_forward, &remote_host, remote_port).await {
-                    Ok(Some((stream, keep_alive, kcp))) => {
+                    Ok(Some((stream, keep_alive, kcp, prebuf))) => {
                         let interface = interface.clone();
                         tokio::spawn(async move {
                             let _retainer = (keep_alive, kcp);
-                            if let Err(err) = run_forward(forward, stream).await {
+                            if let Err(err) = run_forward(forward, stream, prebuf).await {
                                 interface.msgbox("error", "Error", &err.to_string(), "");
                             }
                             log::info!("connection from {:?} closed", addr);
@@ -170,7 +170,12 @@ async fn connect_and_login(
     close_port_forward: &mut bool,
     remote_host: &str,
     remote_port: i32,
-) -> ResultType<Option<(Stream, Option<mpsc::UnboundedSender<()>>, Option<crate::kcp_stream::KcpStream>)>> {
+) -> ResultType<Option<(
+    Stream,
+    Option<mpsc::UnboundedSender<()>>,
+    Option<crate::kcp_stream::KcpStream>,
+    Vec<u8>,
+)>> {
     let conn_type = if is_rdp {
         ConnType::RDP
     } else {
@@ -257,7 +262,7 @@ async fn connect_and_login(
                     _ => {}
                 }
             },
-            res = forward.next() => {
+            res = forward.next(), if buffer.len() < CHANNEL_WINDOW as usize => {
                 if let Some(Ok(bytes)) = res {
                     buffer.extend(bytes);
                 } else {
@@ -266,11 +271,7 @@ async fn connect_and_login(
             },
         }
     }
-    stream.set_raw();
-    if !buffer.is_empty() {
-        allow_err!(stream.send_bytes(buffer.into()).await);
-    }
-    Ok(Some((stream, keep_alive, kcp)))
+    Ok(Some((stream, keep_alive, kcp, buffer)))
 }
 
 
@@ -405,12 +406,8 @@ async fn establish_tunnel(
     false
 }
 
-/// `connect_and_login` for a mapping that wants the tunnel: the pre-read
-/// stops at one window rather than growing without bound, and a local EOF
-/// no longer ends the login, since the tunnel may still be wanted. It
-/// reports what the peer answered rather than a raw stream, because the
-/// caller's next step depends on it. The login itself is the raw pipe's,
-/// told to ask for the tunnel.
+/// Like the raw login, buffer at most one window while negotiating. A local
+/// EOF does not cancel this login: other sockets may still need the tunnel.
 async fn connect_and_login_mux(
     id: &str,
     password: &str,
@@ -542,16 +539,13 @@ fn run_legacy(
     addr: std::net::SocketAddr,
     interface: impl Interface,
 ) {
-    let mut stream = outcome.stream;
+    let stream = outcome.stream;
     let prebuf = outcome.prebuf;
     let retainer = (outcome.keep_alive, outcome.kcp);
     tokio::spawn(async move {
         let _retainer = retainer;
-        stream.set_raw();
-        if !prebuf.is_empty() {
-            allow_err!(stream.send_bytes(prebuf.into()).await);
-        }
-        if let Err(err) = run_forward(forward, stream).await {
+
+        if let Err(err) = run_forward(forward, stream, prebuf).await {
             interface.msgbox("error", "Error", &err.to_string(), "");
         }
         log::info!("connection from {:?} closed", addr);
@@ -608,30 +602,14 @@ pub async fn wait_for_tunnel_close_reasons() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 }
 
-async fn run_forward(forward: Framed<TcpStream, BytesCodec>, stream: Stream) -> ResultType<()> {
+async fn run_forward(
+    forward: Framed<TcpStream, BytesCodec>,
+    mut stream: Stream,
+    prebuf: Vec<u8>,
+) -> ResultType<()> {
     log::info!("new port forwarding connection started");
-    let mut forward = forward;
-    let mut stream = stream;
-    loop {
-        tokio::select! {
-            res = forward.next() => {
-                if let Some(Ok(bytes)) = res {
-                    allow_err!(stream.send_bytes(bytes.into()).await);
-                } else {
-                    break;
-                }
-            },
-            res = stream.next() => {
-                if let Some(Ok(bytes)) = res {
-                    allow_err!(forward.send(bytes).await);
-                } else {
-                    break;
-                }
-            },
-        }
-    }
-    stream.close_webrtc();
-    Ok(())
+    let (socket, prebuf) = take_socket(forward, prebuf);
+    crate::port_forward_mux::forward_raw(socket, &mut stream, prebuf, 30_000, || {}).await
 }
 
 #[cfg(test)]
@@ -710,6 +688,45 @@ mod login_tests {
             Stream::Tcp(FramedStream::from(client, addr)),
             Stream::Tcp(FramedStream::from(server, addr)),
         )
+    }
+
+    #[tokio::test]
+    async fn raw_pipe_keeps_upload_live_during_a_blocked_download_and_drains_the_tail() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, mut peer) = loopback().await;
+            peer.set_raw();
+            let (mut local, forward) = tokio::io::duplex(32);
+            let relay = tokio::spawn(async move {
+                crate::port_forward_mux::forward_raw(
+                    forward,
+                    &mut stream,
+                    b"pre".to_vec(),
+                    3_000,
+                    || {},
+                )
+                .await
+            });
+
+            let payload = vec![0x5a; 64 * 1024 + 7];
+            peer.send_bytes(payload.clone().into()).await.unwrap();
+            let mut first = [0; 1];
+            local.read_exact(&mut first).await.unwrap();
+            // The 32-byte local pipe cannot drain until the upload completes.
+            local.write_all(b"live").await.unwrap();
+            let mut uploaded = Vec::new();
+            while uploaded.len() < 7 {
+                uploaded.extend_from_slice(&peer.next().await.unwrap().unwrap());
+            }
+            assert_eq!(uploaded.as_slice(), b"prelive");
+            drop(peer);
+            let mut received = first.to_vec();
+            local.read_to_end(&mut received).await.unwrap();
+            relay.await.unwrap().unwrap();
+            assert_eq!(received, payload);
+        })
+        .await
+        .expect("raw transfer stalled");
     }
 
     async fn login_at(peer: &mut Stream) -> LoginRequest {

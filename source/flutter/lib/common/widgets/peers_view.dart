@@ -97,39 +97,42 @@ class _PeersViewState extends State<_PeersView>
   });
   final space = (isDesktop || isWebDesktop) ? 12.0 : 8.0;
   final _curPeers = <String>{};
-  var _lastChangeTime = DateTime.now();
-  var _lastQueryPeers = <String>{};
-  var _lastQueryTime = DateTime.now();
+  Set<String>? _statusPeers;
+  Timer? _onlineTimer;
   var _lastWindowRestoreTime = DateTime.now();
   var _queryCount = 0;
-  var _exit = false;
   bool _isActive = true;
+  bool? _publicServer;
 
   final _scrollController = ScrollController();
 
-  _PeersViewState() {
-    _startCheckOnlines();
-  }
-
   @override
   void initState() {
+    super.initState();
     windowManager.addListener(this);
     WidgetsBinding.instance.addObserver(this);
-    super.initState();
+    bind.mainIsUsingPublicServer().then((value) {
+      if (!mounted) return;
+      _publicServer = value;
+      _scheduleOnlineCheck();
+    });
   }
 
   @override
   void dispose() {
     windowManager.removeListener(this);
     WidgetsBinding.instance.removeObserver(this);
-    _exit = true;
+    _onlineTimer?.cancel();
+    _scrollController.dispose();
     super.dispose();
   }
 
   @override
   void onWindowFocus() {
-    _queryCount = 0;
-    _isActive = true;
+    if (!_isActive || _queryCount >= _maxQueryCount) {
+      _isActive = true;
+      _scheduleOnlineCheck();
+    }
   }
 
   @override
@@ -144,8 +147,8 @@ class _PeersViewState extends State<_PeersView>
             const Duration(milliseconds: 300)) {
       return;
     }
-    _queryCount = _maxQueryCount;
     _isActive = false;
+    _onlineTimer?.cancel();
   }
 
   @override
@@ -153,14 +156,14 @@ class _PeersViewState extends State<_PeersView>
     // Window restore (on MacOS and Linux) also triggers `onWindowFocus()`.
     // But on Windows, it triggers `onWindowBlur()`, maybe it's a bug of the window manager.
     if (!isWindows) return;
-    _queryCount = 0;
-    _isActive = true;
+    onWindowFocus();
     _lastWindowRestoreTime = DateTime.now();
   }
 
   @override
   void onWindowMinimize() {
-    // Window minimize also triggers `onWindowBlur()`.
+    _isActive = false;
+    _onlineTimer?.cancel();
   }
 
   // This function is required for mobile.
@@ -170,10 +173,10 @@ class _PeersViewState extends State<_PeersView>
     super.didChangeAppLifecycleState(state);
     if (isDesktop || isWebDesktop) return;
     if (state == AppLifecycleState.resumed) {
-      _isActive = true;
-      _queryCount = 0;
-    } else if (state == AppLifecycleState.inactive) {
+      onWindowFocus();
+    } else {
       _isActive = false;
+      _onlineTimer?.cancel();
     }
   }
 
@@ -186,6 +189,9 @@ class _PeersViewState extends State<_PeersView>
       value: widget.peers,
       child: Consumer<Peers>(builder: (context, peers, child) {
         if (peers.peers.isEmpty) {
+          _curPeers.clear();
+          _statusPeers = null;
+          _onlineTimer?.cancel();
           gFFI.peerTabModel.setCurrentTabCachedPeers([]);
           return Center(
             child: Column(
@@ -215,199 +221,157 @@ class _PeersViewState extends State<_PeersView>
     );
   }
 
-  onVisibilityChanged(VisibilityInfo info) {
-    final peerId = _peerId((info.key as ValueKey).value);
-    if (info.visibleFraction > 0.00001) {
-      _curPeers.add(peerId);
-    } else {
-      _curPeers.remove(peerId);
-    }
-    _lastChangeTime = DateTime.now();
+  void onVisibilityChanged(VisibilityInfo info) {
+    if (!mounted) return;
+    final key = (info.key as ValueKey<String>).value;
+    if (!key.startsWith(widget.peers.name)) return;
+    final id = key.substring(widget.peers.name.length);
+    final changed = info.visibleFraction > 0.00001
+        ? _curPeers.add(id)
+        : _curPeers.remove(id);
+    if (changed && _statusPeers == null) _scheduleOnlineCheck();
   }
 
   String _cardId(String id) => widget.peers.name + id;
-  String _peerId(String cardId) => cardId.replaceAll(widget.peers.name, '');
 
-  Widget _buildPeersView(Peers peers) {
-    final updateEvent = peers.event;
-    final body = ObxValue<RxList>((filters) {
-      return FutureBuilder<List<Peer>>(
-        builder: (context, snapshot) {
-          if (snapshot.hasData) {
-            var peers = snapshot.data!;
-            if (peers.length > 1000) peers = peers.sublist(0, 1000);
-            gFFI.peerTabModel.setCurrentTabCachedPeers(peers);
-            buildOnePeer(Peer peer, bool isPortrait) {
-              final visibilityChild = VisibilityDetector(
-                key: ValueKey(_cardId(peer.id)),
-                onVisibilityChanged: onVisibilityChanged,
-                child: widget.peerCardBuilder(peer),
-              );
-              // `Provider.of<PeerTabModel>(context)` will causes infinete loop.
-              // Because `gFFI.peerTabModel.setCurrentTabCachedPeers(peers)` will trigger `notifyListeners()`.
-              //
-              // No need to listen the currentTab change event.
-              // Because the currentTab change event will trigger the peers change event,
-              // and the peers change event will trigger _buildPeersView().
-              return !isPortrait
-                  ? Obx(() => peerCardUiType.value == PeerUiType.list
-                      ? Container(height: 45, child: visibilityChild)
-                      : peerCardUiType.value == PeerUiType.grid
-                          ? SizedBox(
-                              width: 220, height: 140, child: visibilityChild)
-                          : SizedBox(
-                              width: 220, height: 42, child: visibilityChild))
-                  : Container(child: visibilityChild);
-            }
-
-            // We should avoid too many rebuilds. Win10(Some machines) on Flutter 3.19.6.
-            // Continuous rebuilds of `ListView.builder` will cause memory leak.
-            // Simple demo can reproduce this issue.
-            final Widget child = Obx(() => stateGlobal.isPortrait.isTrue
-                ? ListView.builder(
-                    itemCount: peers.length,
-                    itemBuilder: (BuildContext context, int index) {
-                      return buildOnePeer(peers[index], true).marginOnly(
-                          top: index == 0 ? 0 : space / 2, bottom: space / 2);
-                    },
-                  )
-                : peerCardUiType.value == PeerUiType.list
-                    ? ListView.builder(
-                        controller: _scrollController,
-                        itemCount: peers.length,
-                        itemBuilder: (BuildContext context, int index) {
-                          return buildOnePeer(peers[index], false).marginOnly(
-                              right: space,
-                              top: index == 0 ? 0 : space / 2,
-                              bottom: space / 2);
-                        },
-                      )
-                    : DynamicGridView.builder(
-                        gridDelegate: SliverGridDelegateWithWrapping(
-                            mainAxisSpacing: space / 2,
-                            crossAxisSpacing: space),
-                        itemCount: peers.length,
-                        itemBuilder: (BuildContext context, int index) {
-                          return buildOnePeer(peers[index], false);
-                        }));
-
-            if (updateEvent == UpdateEvent.load) {
-              _curPeers.clear();
-              _curPeers.addAll(peers.map((e) => e.id));
-              _queryOnlines(true);
-            }
-            return child;
-          } else {
-            return const Center(
-              child: CircularProgressIndicator(),
-            );
-          }
-        },
-        future: matchPeers(filters[0].value, filters[1].value, peers.peers),
+  Widget _buildPeersView(Peers model) {
+    return ObxValue<RxList>((filters) {
+      final sortedBy = filters[1].value as String;
+      if (!PeerSortType.values.contains(sortedBy)) {
+        bind.setLocalFlutterOption(k: kOptionPeerSorting, v: PeerSortType.remoteId);
+      }
+      final peers = matchPeers(
+        model.peers,
+        widget.peerTabIndex,
+        filters[0].value,
+        sortedBy,
+        widget.peerFilter,
       );
+      // Status sort needs off-screen entries too. Other views poll just the
+      // visible cards and coalesce the callbacks from a scroll or resize.
+      final all = sortedBy == PeerSortType.status &&
+              widget.peerTabIndex != PeerTabIndex.recent
+          ? peers.map((p) => p.id).toSet()
+          : null;
+      if (!setEquals(_statusPeers, all)) {
+        _statusPeers = all;
+        _scheduleOnlineCheck();
+      }
+      gFFI.peerTabModel.setCurrentTabCachedPeers(peers);
+      buildOnePeer(Peer peer, bool isPortrait) {
+        final visibilityChild = VisibilityDetector(
+          key: ValueKey(_cardId(peer.id)),
+          onVisibilityChanged: onVisibilityChanged,
+          child: widget.peerCardBuilder(peer),
+        );
+        // `Provider.of<PeerTabModel>(context)` will causes infinete loop.
+        // Because `gFFI.peerTabModel.setCurrentTabCachedPeers(peers)` will trigger `notifyListeners()`.
+        //
+        // No need to listen the currentTab change event.
+        // Because the currentTab change event will trigger the peers change event,
+        // and the peers change event will trigger _buildPeersView().
+        return !isPortrait
+            ? Obx(() => peerCardUiType.value == PeerUiType.list
+                ? Container(height: 45, child: visibilityChild)
+                : peerCardUiType.value == PeerUiType.grid
+                    ? SizedBox(
+                        width: 220, height: 140, child: visibilityChild)
+                    : SizedBox(
+                        width: 220, height: 42, child: visibilityChild))
+            : Container(child: visibilityChild);
+      }
+
+      // We should avoid too many rebuilds. Win10(Some machines) on Flutter 3.19.6.
+      // Continuous rebuilds of `ListView.builder` will cause memory leak.
+      // Simple demo can reproduce this issue.
+      final Widget child = Obx(() => stateGlobal.isPortrait.isTrue
+          ? ListView.builder(
+              itemCount: peers.length,
+              itemBuilder: (BuildContext context, int index) {
+                return buildOnePeer(peers[index], true).marginOnly(
+                    top: index == 0 ? 0 : space / 2, bottom: space / 2);
+              },
+            )
+          : peerCardUiType.value == PeerUiType.list
+              ? ListView.builder(
+                  controller: _scrollController,
+                  itemCount: peers.length,
+                  itemBuilder: (BuildContext context, int index) {
+                    return buildOnePeer(peers[index], false).marginOnly(
+                        right: space,
+                        top: index == 0 ? 0 : space / 2,
+                        bottom: space / 2);
+                  },
+                )
+              : DynamicGridView.builder(
+                  gridDelegate: SliverGridDelegateWithWrapping(
+                      mainAxisSpacing: space / 2,
+                      crossAxisSpacing: space),
+                  itemCount: peers.length,
+                  itemBuilder: (BuildContext context, int index) {
+                    return buildOnePeer(peers[index], false);
+                  }));
+      return child;
     }, obslist);
-
-    return body;
   }
 
-  var _queryInterval = const Duration(seconds: 20);
-
-  void _startCheckOnlines() {
-    () async {
-      final p = await bind.mainIsUsingPublicServer();
-      if (!p) {
-        _queryInterval = const Duration(seconds: 6);
-      }
-      while (!_exit) {
-        final now = DateTime.now();
-        if (!setEquals(_curPeers, _lastQueryPeers)) {
-          if (now.difference(_lastChangeTime) > const Duration(seconds: 1)) {
-            _queryOnlines(false);
-          }
-        } else {
-          final skipIfIsWeb =
-              isWeb && !(stateGlobal.isWebVisible && stateGlobal.isInMainPage);
-          final skipIfMobile =
-              (isAndroid || isIOS) && !stateGlobal.isInMainPage;
-          final skipIfNotActive = skipIfIsWeb || skipIfMobile || !_isActive;
-          if (!skipIfNotActive && (_queryCount < _maxQueryCount || !p)) {
-            if (now.difference(_lastQueryTime) >= _queryInterval) {
-              if (_curPeers.isNotEmpty) {
-                bind.queryOnlines(ids: _curPeers.toList(growable: false));
-                _lastQueryTime = DateTime.now();
-                _queryCount += 1;
-              }
-            }
-          }
-        }
-        await Future.delayed(const Duration(milliseconds: 300));
-      }
-    }();
+  void _scheduleOnlineCheck() {
+    _onlineTimer?.cancel();
+    _queryCount = 0;
+    if (_publicServer == null || !_isActive || (_statusPeers ?? _curPeers).isEmpty) {
+      return;
+    }
+    _onlineTimer = Timer(const Duration(milliseconds: 200), _queryOnlines);
   }
 
-  _queryOnlines(bool isLoadEvent) {
-    if (_curPeers.isNotEmpty) {
-      bind.queryOnlines(ids: _curPeers.toList(growable: false));
-      _queryCount = 0;
-    }
-    _lastQueryPeers = {..._curPeers};
-    if (isLoadEvent) {
-      _lastChangeTime = DateTime.now();
-    } else {
-      _lastQueryTime = DateTime.now().subtract(_queryInterval);
-    }
-  }
-
-  Future<List<Peer>>? matchPeers(
-      String searchText, String sortedBy, List<Peer> peers) async {
-    if (widget.peerFilter != null) {
-      peers = peers.where((peer) => widget.peerFilter!(peer)).toList();
-    }
-
-    // fallback to id sorting
-    if (!PeerSortType.values.contains(sortedBy)) {
-      sortedBy = PeerSortType.remoteId;
-      bind.setLocalFlutterOption(
-        k: kOptionPeerSorting,
-        v: sortedBy,
-      );
-    }
-
-    if (widget.peers.loadEvent != LoadEvent.recent) {
-      switch (sortedBy) {
-        case PeerSortType.remoteId:
-          peers.sort((p1, p2) => p1.getId().compareTo(p2.getId()));
-          break;
-        case PeerSortType.remoteHost:
-          peers.sort((p1, p2) =>
-              p1.hostname.toLowerCase().compareTo(p2.hostname.toLowerCase()));
-          break;
-        case PeerSortType.username:
-          peers.sort((p1, p2) =>
-              p1.username.toLowerCase().compareTo(p2.username.toLowerCase()));
-          break;
-        case PeerSortType.status:
-          peers.sort((p1, p2) => p1.online ? -1 : 1);
-          break;
+  void _queryOnlines() {
+    final ids = _statusPeers ?? _curPeers;
+    if (!mounted || !_isActive || ids.isEmpty) return;
+    final hidden = isWeb && !stateGlobal.isWebVisible ||
+        (isWeb || isAndroid || isIOS) && !stateGlobal.isInMainPage;
+    if (!hidden) {
+      bind.queryOnlines(ids: ids.toList(growable: false));
+      if (_publicServer == true) {
+        _queryCount++;
+        if (_queryCount >= _maxQueryCount) return;
       }
     }
-
-    searchText = searchText.trim();
-    if (searchText.isEmpty) {
-      return peers;
-    }
-    searchText = searchText.toLowerCase();
-    final matches = await Future.wait(
-        peers.map((peer) => matchPeer(searchText, peer, widget.peerTabIndex)));
-    final filteredList = List<Peer>.empty(growable: true);
-    for (var i = 0; i < peers.length; i++) {
-      if (matches[i]) {
-        filteredList.add(peers[i]);
-      }
-    }
-
-    return filteredList;
+    _onlineTimer = Timer(
+        Duration(seconds: _publicServer == true ? 20 : 6), _queryOnlines);
   }
+}
+
+List<Peer> matchPeers(List<Peer> source, PeerTabIndex tab, String search,
+    String sortedBy, PeerFilter? filter) {
+  final query = search.trim().toLowerCase();
+  final matches = source.where((p) =>
+      (filter == null || filter(p)) &&
+      (query.isEmpty || matchPeer(query, p, tab)));
+  const limit = 1000;
+  if (tab == PeerTabIndex.recent) {
+    return matches.take(limit).toList(growable: false);
+  }
+
+  // Sort a filtered copy, never the address book or its observable list.
+  final peers = matches.toList();
+  switch (sortedBy) {
+    case PeerSortType.status:
+      return peers.where((p) => p.online)
+          .followedBy(peers.where((p) => !p.online))
+          .take(limit)
+          .toList(growable: false);
+    case PeerSortType.remoteHost:
+      peers.sort((a, b) =>
+          a.hostname.toLowerCase().compareTo(b.hostname.toLowerCase()));
+      break;
+    case PeerSortType.username:
+      peers.sort((a, b) =>
+          a.username.toLowerCase().compareTo(b.username.toLowerCase()));
+      break;
+    default:
+      peers.sort((a, b) => a.getId().compareTo(b.getId()));
+  }
+  return peers.length > limit ? peers.sublist(0, limit) : peers;
 }
 
 abstract class BasePeersView extends StatelessWidget {
