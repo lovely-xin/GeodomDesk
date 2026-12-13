@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -13,6 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:image/image.dart' as img;
 import 'package:provider/provider.dart';
+import 'package:uuid/uuid.dart';
 
 class _Canvas extends ChangeNotifier implements CanvasModel {
   _Canvas(String style)
@@ -42,15 +42,6 @@ class _Canvas extends ChangeNotifier implements CanvasModel {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-class _Image extends ChangeNotifier implements ImageModel {
-  @override
-  bool get useTextureRender => false;
-  @override
-  ui.Image? get image => null;
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
-
 class _Input extends Fake implements InputModel {
   @override
   final relativeMouseMode = false.obs;
@@ -72,6 +63,8 @@ class _Peer extends Fake implements FfiModel {
 
 class _FFI extends Fake implements FFI {
   _FFI(this.canvasModel);
+  @override
+  var sessionId = const Uuid().v4obj();
   @override
   final CanvasModel canvasModel;
   @override
@@ -307,7 +300,8 @@ Future<void> _checkView(WidgetTester tester, (String, bool) mode,
       data: MediaQueryData(devicePixelRatio: dpr),
       child: MultiProvider(
         providers: [
-          ChangeNotifierProvider<ImageModel>(create: (_) => _Image()),
+          ChangeNotifierProvider<ImageModel>(
+              create: (_) => ImageModel(WeakReference<FFI>(ffi))),
           ChangeNotifierProvider<CanvasModel>.value(value: canvas),
           ChangeNotifierProvider<CursorModel>.value(value: cursor),
         ],
@@ -323,6 +317,7 @@ Future<void> _checkView(WidgetTester tester, (String, bool) mode,
     ));
     final video = tester.widget<CustomPaint>(find.byType(CustomPaint)).painter
         as ImagePainter;
+    expect(video.frames, isA<ImageModel>());
     final scale = video.scale * (mode.$2 ? 1.0 : 1.0 / (canvas.scale * dpr));
     final size = sourceSize * (peer == kPeerPlatformMacOS ? peerScale : 1.0);
     final w = peer == kPeerPlatformMacOS &&
