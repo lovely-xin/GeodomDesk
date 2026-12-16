@@ -135,6 +135,38 @@ void main() {
       expect(CmAttention().taskbarTarget([first]), isNull);
     });
 
+    test('an outstanding approval stays ahead of later authorized tabs', () {
+      expect(attention.hasPendingApproval, isFalse);
+      attention.update([pending]);
+      expect(attention.hasPendingApproval, isTrue);
+      for (final tab in [first, remote, connection(6)]) {
+        expect(attention.selectOnArrival(tab), isFalse);
+        expect(attention.update([pending, tab]), (level: none, clientId: null));
+        expect(attention.hasPendingApproval, isTrue);
+      }
+      expect(attention.update([pending, remote]).level, none);
+      attention.update([remote]);
+      expect(attention.hasPendingApproval, isFalse);
+      expect(attention.selectOnArrival(remote), isTrue);
+    });
+
+    test('only the last completed decision releases the approval window', () {
+      final other = connection(5, authorized: false);
+      final accepted = connection(pending.id, kind: terminal);
+      final expired = connection(other.id, authorized: false, disconnected: true);
+      attention.update([pending]);
+      expect(attention.update([pending, other]),
+          (level: CmAttentionLevel.approval, clientId: other.id));
+      attention.update([accepted, other]);
+      expect(attention.hasPendingApproval, isTrue);
+      attention.update([accepted, expired]);
+      expect(attention.hasPendingApproval, isFalse);
+      attention.update([accepted, other]);
+      expect(attention.hasPendingApproval, isTrue);
+      attention.update([]);
+      expect(attention.hasPendingApproval, isFalse);
+    });
+
     test('accepting one request keeps other approvals actionable', () {
       final other = connection(5, authorized: false);
       final accepted = connection(pending.id, kind: terminal);

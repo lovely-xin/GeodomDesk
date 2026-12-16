@@ -203,7 +203,20 @@ bool FlutterWindow::OnCreate() {
   channel.SetMethodCallHandler(
     [window = GetHandle()](const flutter::MethodCall<>& call,
                            std::unique_ptr<flutter::MethodResult<>> result) {
-      if (call.method_name() == "presentTerminalInTaskbar") {
+      if (call.method_name() == "setCmApprovalTopmost") {
+        // Unlike the window plugin, never activate on a Z-order change. In
+        // particular, dismissing a request must not reactivate a hidden CM.
+        const bool* pending = call.arguments()
+                                  ? std::get_if<bool>(call.arguments())
+                                  : nullptr;
+        if (!pending || !SetWindowPos(window, *pending ? HWND_TOPMOST : HWND_NOTOPMOST,
+                                      0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE |
+                                          SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
+          result->Error("cm_topmost", "Failed to update approval window order");
+          return;
+        }
+        result->Success();
+      } else if (call.method_name() == "presentTerminalInTaskbar") {
         result->Success(PresentTerminalInTaskbar(window, call.arguments()));
       } else if (call.method_name() == "bumpMouse") {
         auto arguments = call.arguments();

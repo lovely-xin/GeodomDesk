@@ -341,9 +341,17 @@ Future<void> ensureCmTitleBar() async {
   }
 }
 
-Future<void> showCmWindow({bool taskbarOnly = false}) =>
+// Re-read after any queued show/minimize. A request can end or be replaced
+// while the platform processes a previous window operation.
+Future<void> syncCmApprovalTopmost() => _updateCmWindow(() =>
+    RdPlatformChannel.instance
+        .setCmApprovalTopmost(gFFI.serverModel.hasPendingApproval));
+
+Future<void> showCmWindow(
+        {bool taskbarOnly = false, bool approvalOnly = false}) =>
     _updateCmWindow(() async {
       final hidden = await windowManager.getOpacity() != 1;
+      if (approvalOnly && !gFFI.serverModel.hasPendingApproval) return;
       if (taskbarOnly && isWindows) {
         // A command may have finished or an approval arrived while queued.
         final terminalId = gFFI.serverModel.taskbarTerminalId;
