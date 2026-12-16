@@ -41,13 +41,8 @@ class CmAttention {
     return CmAttentionLevel.connection;
   }
 
-  bool get hasPendingApproval => _authorization.containsValue(false);
-
-  bool selectOnArrival(CmConnectionState connection) {
-    final level = presentation(connection);
-    return level == CmAttentionLevel.approval ||
-        (level == CmAttentionLevel.connection && !hasPendingApproval);
-  }
+  bool selectOnArrival(CmConnectionState connection) =>
+      presentation(connection).index >= CmAttentionLevel.connection.index;
 
   int? pendingApproval(Iterable<CmConnectionState> connections) {
     for (final connection in connections) {
@@ -95,10 +90,6 @@ class CmAttention {
       ..clear()
       ..addAll(current);
     _terminalActive = terminalActive;
-    // A later authorized session must not replace an outstanding decision.
-    if (hasPendingApproval && level != CmAttentionLevel.approval) {
-      return (level: CmAttentionLevel.none, clientId: null);
-    }
     return (level: level, clientId: clientId);
   }
 }

@@ -606,7 +606,6 @@ class ServerModel with ChangeNotifier {
   Iterable<CmConnectionState> get _cmConnections => _clients.map(_cmConnection);
 
   int? get taskbarTerminalId => _cmAttention.taskbarTarget(_cmConnections);
-  bool get hasPendingApproval => _cmAttention.hasPendingApproval;
   int? get _pendingApprovalId => _cmAttention.pendingApproval(_cmConnections);
 
   bool focusNextApproval() {
@@ -625,11 +624,7 @@ class ServerModel with ChangeNotifier {
 
   void _updateCmAttention() {
     if (desktopType != DesktopType.cm || !_cmWindowReady) return;
-    final hadApproval = hasPendingApproval;
     final attention = _cmAttention.update(_cmConnections);
-    if (isWindows && hadApproval != hasPendingApproval) {
-      unawaited(syncCmApprovalTopmost());
-    }
     final clientId = attention.clientId;
     if (_cmOpenRequested) {
       _cmOpenRequested = false;
@@ -645,8 +640,7 @@ class ServerModel with ChangeNotifier {
       unawaited(hideCmWindow());
       return;
     }
-    final approval = attention.level == CmAttentionLevel.approval;
-    if (clientId == null || (hideCm && !approval)) return;
+    if (hideCm || clientId == null) return;
     if (attention.level == CmAttentionLevel.taskbar) {
       // Keep the current tab, any outstanding approval and the user's focus.
       unawaited(showCmWindow(taskbarOnly: true));
@@ -655,9 +649,9 @@ class ServerModel with ChangeNotifier {
 
     _cancelCmMinimize();
     jumpTo(clientId);
-    unawaited(showCmWindow(approvalOnly: approval));
+    unawaited(showCmWindow());
     if (attention.level == CmAttentionLevel.connection &&
-        !hasPendingApproval) {
+        _pendingApprovalId == null) {
       cmHiddenTimer = Timer(const Duration(seconds: 3), () {
         cmHiddenTimer = null;
         unawaited(minimizeCmWindow());
@@ -767,7 +761,6 @@ class ServerModel with ChangeNotifier {
       final index = _clients.indexOf(client);
       tabController.remove(index);
       _clients.remove(client);
-      if (desktopType == DesktopType.cm) focusNextApproval();
       _updateCmAttention();
       if (isAndroid) androidUpdatekeepScreenOn();
     }
@@ -812,7 +805,6 @@ class ServerModel with ChangeNotifier {
         : bind.cmCloseConnectionWindow(connId: client.id)));
     _clients.clear();
     tabController.state.value.tabs.clear();
-    _updateCmAttention();
     if (isAndroid) androidUpdatekeepScreenOn();
   }
 

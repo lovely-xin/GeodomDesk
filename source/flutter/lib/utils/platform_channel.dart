@@ -43,12 +43,6 @@ class RdPlatformChannel {
       await _hostMethodChannel.invokeMethod<bool>("presentConnectionManager") ??
       false;
 
-  Future<void> setCmApprovalTopmost(bool pending) async {
-    await _hostMethodChannel
-        .invokeMethod<void>('setCmApprovalTopmost', pending)
-        .timeout(const Duration(seconds: 1));
-  }
-
   Future<bool> presentTerminalInTaskbar(Size size) async =>
       await _hostMethodChannel
           .invokeMethod<bool>('presentTerminalInTaskbar',
