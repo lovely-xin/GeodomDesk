@@ -324,8 +324,26 @@ Future<void> _updateCmWindow(Future<void> Function() update) {
   return _cmWindowOperation;
 }
 
-Future<void> showCmWindow() => _updateCmWindow(() async {
-      if (await windowManager.getOpacity() != 1) {
+Future<void> showCmWindow({bool taskbarOnly = false}) =>
+    _updateCmWindow(() async {
+      final hidden = await windowManager.getOpacity() != 1;
+      if (taskbarOnly && isWindows) {
+        // A command may have finished or an approval arrived while queued.
+        final terminalId = gFFI.serverModel.taskbarTerminalId;
+        if (!hidden || terminalId == null) return;
+        gFFI.serverModel.jumpTo(terminalId);
+        try {
+          if (await RdPlatformChannel.instance.presentTerminalInTaskbar()) {
+            await windowManager.setOpacity(1);
+            return;
+          }
+        } catch (error) {
+          debugPrint('Could not present the terminal in the taskbar: $error');
+        }
+        // No usable taskbar entry. Keep the disconnect control reachable.
+        if (gFFI.serverModel.taskbarTerminalId == null) return;
+      }
+      if (hidden) {
         await windowManager.setSizeAlignment(
             kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
         await windowManager.setOpacity(1);
@@ -335,6 +353,13 @@ Future<void> showCmWindow() => _updateCmWindow(() async {
       } else {
         await windowOnTop(null);
       }
+    });
+
+Future<void> minimizeCmWindow() => _updateCmWindow(() async {
+      // Another request may already be waiting when the operator accepts.
+      final model = gFFI.serverModel;
+      if (model.clients.isEmpty || model.focusNextApproval()) return;
+      await windowManager.minimize();
     });
 
 Future<void> hideCmWindow() => _updateCmWindow(() async {

@@ -52,7 +52,7 @@ class ServerModel with ChangeNotifier {
   final List<Client> _clients = [];
 
   Timer? cmHiddenTimer;
-  final _cmAttention = CmAttention();
+  final _cmAttention = CmAttention(terminalInTaskbar: isWindows);
   bool _cmWindowReady = false;
   bool _cmOpenRequested = false;
   int _clientRevision = 0;
@@ -531,7 +531,12 @@ class ServerModel with ChangeNotifier {
       } else {
         final index = _clients.indexWhere((c) => c.id == client.id);
         if (index >= 0) {
-          _clients[index].privacyMode = client.privacyMode;
+          final existing = _clients[index];
+          existing.privacyMode = client.privacyMode;
+          if (desktopType == DesktopType.cm && existing.authorized) {
+            existing.authorized = false;
+            _updateCmAttention();
+          }
           notifyListeners();
           return;
         }
@@ -564,8 +569,7 @@ class ServerModel with ChangeNotifier {
         onTap: () {},
         page: desktop.buildConnectionCard(client),
       ),
-      select: select ??
-          (!client.authorized || client.type_() != ClientType.portForward),
+      select: select ?? _cmAttention.selectOnArrival(_cmConnection(client)),
     );
     parent.target?.chatModel
         .updateConnIdOfKey(MessageKey(client.peerId, client.id));
@@ -588,12 +592,28 @@ class ServerModel with ChangeNotifier {
     cmHiddenTimer = null;
   }
 
-  Iterable<CmConnectionState> get _cmConnections => _clients.map((client) => (
+  CmConnectionState _cmConnection(Client client) => (
         id: client.id,
         authorized: client.authorized,
-        portForward: client.type_() == ClientType.portForward,
+        kind: switch (client.type_()) {
+          ClientType.portForward => CmSessionKind.tunnel,
+          ClientType.terminal => CmSessionKind.terminal,
+          _ => CmSessionKind.interactive,
+        },
         disconnected: client.disconnected,
-      ));
+      );
+
+  Iterable<CmConnectionState> get _cmConnections => _clients.map(_cmConnection);
+
+  int? get taskbarTerminalId => _cmAttention.taskbarTarget(_cmConnections);
+  int? get _pendingApprovalId => _cmAttention.pendingApproval(_cmConnections);
+
+  bool focusNextApproval() {
+    final pending = _pendingApprovalId;
+    if (pending == null) return false;
+    jumpTo(pending);
+    return true;
+  }
 
   bool get hasOnlyAuthorizedTunnels => hasOnlyAuthorizedCmTunnels(_cmConnections);
 
@@ -621,15 +641,20 @@ class ServerModel with ChangeNotifier {
       return;
     }
     if (hideCm || clientId == null) return;
+    if (attention.level == CmAttentionLevel.taskbar) {
+      // Keep the current tab, any outstanding approval and the user's focus.
+      unawaited(showCmWindow(taskbarOnly: true));
+      return;
+    }
 
     _cancelCmMinimize();
     jumpTo(clientId);
     unawaited(showCmWindow());
     if (attention.level == CmAttentionLevel.connection &&
-        !_clients.any((client) => !client.authorized && !client.disconnected)) {
+        _pendingApprovalId == null) {
       cmHiddenTimer = Timer(const Duration(seconds: 3), () {
         cmHiddenTimer = null;
-        unawaited(windowManager.minimize());
+        unawaited(minimizeCmWindow());
       });
     }
   }
@@ -728,6 +753,7 @@ class ServerModel with ChangeNotifier {
       }
       parent.target?.invokeMethod("cancel_notification", client.id);
       client.authorized = true;
+      _updateCmAttention();
       notifyListeners();
     } else {
       bind.cmLoginRes(connId: client.id, res: res);
@@ -748,12 +774,16 @@ class ServerModel with ChangeNotifier {
       if (_clients.any((c) => c.id == id)) {
         final index = _clients.indexWhere((client) => client.id == id);
         if (index >= 0) {
+          final wasApproving = desktopType == DesktopType.cm &&
+              !_clients[index].authorized &&
+              index == tabController.state.value.selected;
           if (close) {
             _clients.removeAt(index);
             tabController.remove(index);
           } else {
             _clients[index].disconnected = true;
           }
+          if (wasApproving) focusNextApproval();
         }
         parent.target?.dialogManager.dismissByTag(getLoginDialogTag(id));
         parent.target?.invokeMethod("cancel_notification", id);

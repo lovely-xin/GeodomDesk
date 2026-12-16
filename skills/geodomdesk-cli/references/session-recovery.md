@@ -4,18 +4,16 @@
 
 ## 交互和退出
 
-由运行器持有子进程并保持 stdin 打开。等 `ready` 后，每次发送一行带换行的 JSON，再读对应 `id` 的结果。
+启动 `session` 时按目标指定 `--shell`，或在每条命令中指定 `shell`。下例已设置默认 Shell。保持同一进程的 stdin 打开，收到 `ready` 后逐条发送 JSON，每次等到对应 `id` 的结果再继续。
 
 ```jsonl
 {"id":"check","script":"hostname"}
-{"id":"fresh","connection":"fresh","script":"hostname"}
+{"id":"identity","script":"whoami"}
 {"id":"status","op":"status"}
-{"id":"reconnect","op":"reconnect"}
-{"id":"cancel","op":"cancel"}
 {"id":"exit","op":"exit"}
 ```
 
-- `connection: "fresh"` 给下一条待执行请求换连接。需要立即放弃卡住的连接时用 `reconnect`，等待新的 `ready`。`cancel` 取消当前和未开始请求，保留 CLI 进程。
+- 连接健康时连续发送请求。只有连接失效或需要隔离时才用 `"connection":"fresh"` 为下一条命令新建连接。需要立即放弃卡住的连接时用 `reconnect`，等待新的 `ready`。`cancel` 取消当前和未开始请求，保留 CLI 进程。
 - `close` 释放连接，进程仍可接收新请求。结束会话用 `exit` 或关闭 stdin 并等待进程退出。旧版若不识别 `exit`，使用 stdin EOF。收尾时核对退出状态并释放该进程持有的隧道。
 - 解码 Base64 的 `stdout`/`stderr`，同时检查 `ok`、`exit_code` 和 `execution_state`。`not_started` 表示尚未开始执行。`unknown` 时先只读核对远端状态，再判断是否重试。
 

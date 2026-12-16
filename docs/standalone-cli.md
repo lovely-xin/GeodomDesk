@@ -73,13 +73,13 @@ geodomdesk-cli exec --id RELAY_DEVICE_ID --expect-hostname RELAY_HOSTNAME --tran
 geodomdesk-cli session --id DEVICE_ID --shell powershell --expect-hostname HOSTNAME --non-interactive
 ```
 
-保持标准输入打开，每行发送一个 JSON 请求。会话逐条执行并返回 JSON，`stdout` 和 `stderr` 为 Base64。
+保持同一进程的标准输入打开，收到 `ready` 后逐条发送 JSON，每次等到对应结果再继续。会话逐条执行并返回 JSON，`stdout` 和 `stderr` 为 Base64。
 
 ```json
 {"id":"first","script":"hostname"}
 {"id":"check","op":"status"}
-{"id":"fresh","connection":"fresh","script":"hostname"}
-{"id":"close","op":"close"}
+{"id":"identity","script":"whoami"}
+{"id":"exit","op":"exit"}
 ```
 
 健康连接优先复用。每条新命令发出前都会重新校验 GeodomDesk 账号。`connection: "fresh"` 或 `op: "reconnect"` 重新建立连接。启动时可用 Ctrl+C 退出凭据输入。收到 `ready` 后，`op: "cancel"` 可中断当前请求并清理本次连接。结果为 `execution_state: "unknown"` 时，先用只读操作核对远端状态，再决定是否重新提交。关闭输入或结束进程会释放会话和所属隧道。

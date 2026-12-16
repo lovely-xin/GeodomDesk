@@ -14,6 +14,7 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <shobjidl_core.h>
 
 #include <cstring>
 #include <optional>
@@ -22,6 +23,37 @@
 #include "win32_desktop.h"
 
 namespace {
+
+// Never change a visible manager (including a pending approval or a window
+// the user has minimized). The usual Flutter show/position path takes focus.
+bool PresentTerminalInTaskbar(HWND window) {
+  if (!IsWindow(window)) return false;
+  if (IsWindowVisible(window)) return true;
+
+  RECT bounds{};
+  MONITORINFO monitor{};
+  monitor.cbSize = sizeof(monitor);
+  if (GetWindowRect(window, &bounds) &&
+      GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                      &monitor)) {
+    const int left = monitor.rcWork.right - (bounds.right - bounds.left);
+    SetWindowPos(window, nullptr, left, monitor.rcWork.top, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+  ShowWindow(window, SW_SHOWMINNOACTIVE);
+  if (!IsWindowVisible(window) || !IsIconic(window)) return false;
+
+  // The CM is initially removed from the taskbar in CreateAndShow.
+  ITaskbarList* taskbar = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&taskbar)))) {
+    return false;
+  }
+  const bool added = SUCCEEDED(taskbar->HrInit()) &&
+                     SUCCEEDED(taskbar->AddTab(window));
+  taskbar->Release();
+  return added;
+}
 
 // The engine owns presentation, including windows created by plugins. A
 // software Flutter view cannot sample GPU or pixel-buffer textures. Inform
@@ -158,8 +190,11 @@ bool FlutterWindow::OnCreate() {
     &flutter::StandardMethodCodec::GetInstance());
 
   channel.SetMethodCallHandler(
-    [](const flutter::MethodCall<>& call, std::unique_ptr<flutter::MethodResult<>> result) {
-      if (call.method_name() == "bumpMouse") {
+    [window = GetHandle()](const flutter::MethodCall<>& call,
+                           std::unique_ptr<flutter::MethodResult<>> result) {
+      if (call.method_name() == "presentTerminalInTaskbar") {
+        result->Success(PresentTerminalInTaskbar(window));
+      } else if (call.method_name() == "bumpMouse") {
         auto arguments = call.arguments();
 
         int dx = 0, dy = 0;
@@ -190,6 +225,8 @@ bool FlutterWindow::OnCreate() {
         bool succeeded = Win32Desktop::BumpMouse(dx, dy);
 
         result->Success(succeeded);
+      } else {
+        result->NotImplemented();
       }
     });
 

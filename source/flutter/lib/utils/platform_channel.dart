@@ -41,6 +41,12 @@ class RdPlatformChannel {
       await _hostMethodChannel.invokeMethod<bool>("presentConnectionManager") ??
       false;
 
+  Future<bool> presentTerminalInTaskbar() async =>
+      await _hostMethodChannel
+          .invokeMethod<bool>('presentTerminalInTaskbar')
+          .timeout(const Duration(seconds: 1)) ??
+      false;
+
   /// Terminate .app manually.
   Future<void> terminate() {
     assert(isMacOS);

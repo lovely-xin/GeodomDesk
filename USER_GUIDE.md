@@ -12,6 +12,8 @@ Windows 10 / 11 与 Windows Server 2016+ x64 使用 **Windows 标准版**（随�
 
 ## 命令行远程终端
 
+Windows 被控端将已授权的终端连接显示在任务栏。并发命令共用一个连接管理窗口，每个连接保留独立的标签。点击任务栏或从托盘打开「连接管理器」即可查看和断开。最小化窗口可继续运行终端。需要本机批准的请求仍会弹出。
+
 Windows 安装目录和 Ubuntu 安装包都提供 `geodomdesk-cli`。按所选通道开启目标终端或 TCP 转发权限后，用设备 ID 执行脚本。
 
 ```text
@@ -39,14 +41,15 @@ geodomdesk-cli.exe exec --id DEVICE_ID --prelogin-user Administrator --command "
 连续命令可使用常驻会话，共用一次账号验证和一条加密连接，兼容只支持旧终端的设备：
 
 ```text
-geodomdesk-cli session --id DEVICE_ID --non-interactive --timeout 120
+geodomdesk-cli session --id DEVICE_ID --shell powershell --non-interactive --timeout 120
 ```
 
-保持这个进程的标准输入打开，每行发送一条 JSON：
+上例使用 Windows PowerShell。Linux 目标可按连接方式选用 Bash。保持进程的标准输入打开，收到 `ready` 后逐条发送请求，每次等到结果再发送下一条。
 
 ```json
-{"shell":"bash","script":"printf '你好\\n'","timeout":60}
-{"shell":"powershell","script":"Get-Process | Select-Object -First 3"}
+{"id":"host","script":"hostname"}
+{"id":"identity","script":"whoami"}
+{"id":"exit","op":"exit"}
 ```
 
 先返回 `event: ready`，之后每条命令返回一行 `event: result`。`stdout`、`stderr` 使用 Base64 编码，`exit_code` 是远端退出码；旧终端的错误输出合并到 `stdout`。逐条提交并等待结果即可复用连接，命令使用独立进程，不保留上一条命令的工作目录和变量。关闭标准输入会在已提交命令执行完成后退出。分别启动的 `exec` 进程仍各自建立连接。
