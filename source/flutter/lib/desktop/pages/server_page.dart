@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
-import 'package:flutter_hbb/main.dart' show minimizeCmWindow;
+import 'package:flutter_hbb/main.dart' show ensureCmTitleBar, minimizeCmWindow;
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
@@ -60,6 +60,12 @@ class _DesktopServerPageState extends State<DesktopServerPage>
   void dispose() {
     windowManager.removeListener(this);
     super.dispose();
+  }
+
+  @override
+  void onWindowRestore() {
+    // A terminal may have started minimized and been opened from the taskbar.
+    unawaited(ensureCmTitleBar());
   }
 
   @override

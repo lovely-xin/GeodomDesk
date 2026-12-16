@@ -150,6 +150,7 @@ pub(super) async fn execute_with_setup_recovery_stage(
     };
     let (_, phase, state) = stage::describe(&error);
     if options.credential_bound()
+        || connection.required_approval
         || phase != "prepare"
         || state != "not_started"
         || !stage::transient_setup_error(&error)

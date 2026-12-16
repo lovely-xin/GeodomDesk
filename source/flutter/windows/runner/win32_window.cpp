@@ -278,7 +278,8 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_ACTIVATE:
-      if (child_content_ != nullptr) {
+      if (LOWORD(wparam) != WA_INACTIVE && !HIWORD(wparam) &&
+          child_content_ != nullptr) {
         SetFocus(child_content_);
       }
       return 0;
@@ -312,7 +313,12 @@ void Win32Window::SetChildContent(HWND content) {
   MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
              frame.bottom - frame.top, true);
 
-  SetFocus(child_content_);
+  // Attaching a Flutter view must not activate its hidden host. In particular,
+  // the manager does not know whether an approval is needed at this point.
+  if (IsWindowVisible(window_handle_) && GetActiveWindow() == window_handle_ &&
+      !IsIconic(window_handle_)) {
+    SetFocus(child_content_);
+  }
 }
 
 RECT Win32Window::GetClientArea() {

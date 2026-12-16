@@ -295,8 +295,12 @@ void runConnectionManagerScreen() async {
   );
 
   await _updateCmWindow(() async {
-    final options = getHiddenTitleBarWindowOptions(
-        size: kConnectionManagerWindowSizeClosedChat);
+    // The Windows plugin's setSize and setTitleBarStyle can both activate a
+    // hidden window. Leave layout to the first presentation, once authorized.
+    final options = isWindows
+        ? WindowOptions(backgroundColor: Colors.transparent, skipTaskbar: false)
+        : getHiddenTitleBarWindowOptions(
+            size: kConnectionManagerWindowSizeClosedChat);
     await windowManager.setOpacity(0);
     await windowManager.waitUntilReadyToShow(options, null);
     bind.mainHideDock();
@@ -324,6 +328,19 @@ Future<void> _updateCmWindow(Future<void> Function() update) {
   return _cmWindowOperation;
 }
 
+Future<void>? _cmTitleBarSetup;
+
+Future<void> ensureCmTitleBar() async {
+  if (!isWindows || kUseCompatibleUiMode) return;
+  try {
+    await (_cmTitleBarSetup ??=
+        windowManager.setTitleBarStyle(TitleBarStyle.hidden));
+  } catch (error) {
+    _cmTitleBarSetup = null;
+    debugPrint('Could not apply the connection manager title bar: $error');
+  }
+}
+
 Future<void> showCmWindow({bool taskbarOnly = false}) =>
     _updateCmWindow(() async {
       final hidden = await windowManager.getOpacity() != 1;
@@ -333,7 +350,8 @@ Future<void> showCmWindow({bool taskbarOnly = false}) =>
         if (!hidden || terminalId == null) return;
         gFFI.serverModel.jumpTo(terminalId);
         try {
-          if (await RdPlatformChannel.instance.presentTerminalInTaskbar()) {
+          if (await RdPlatformChannel.instance
+              .presentTerminalInTaskbar(kConnectionManagerWindowSizeClosedChat)) {
             await windowManager.setOpacity(1);
             return;
           }
@@ -343,6 +361,7 @@ Future<void> showCmWindow({bool taskbarOnly = false}) =>
         // No usable taskbar entry. Keep the disconnect control reachable.
         if (gFFI.serverModel.taskbarTerminalId == null) return;
       }
+      await ensureCmTitleBar();
       if (hidden) {
         await windowManager.setSizeAlignment(
             kConnectionManagerWindowSizeClosedChat, Alignment.topRight);

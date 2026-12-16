@@ -12,6 +12,7 @@
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
 
+#include <flutter_windows.h>
 #include <windows.h>
 #include <commctrl.h>
 #include <shobjidl_core.h>
@@ -26,19 +27,29 @@ namespace {
 
 // Never change a visible manager (including a pending approval or a window
 // the user has minimized). The usual Flutter show/position path takes focus.
-bool PresentTerminalInTaskbar(HWND window) {
+bool PresentTerminalInTaskbar(HWND window, const flutter::EncodableValue* args) {
   if (!IsWindow(window)) return false;
   if (IsWindowVisible(window)) return true;
 
-  RECT bounds{};
+  if (!args || !std::holds_alternative<flutter::EncodableList>(*args)) return false;
+  const auto& size = std::get<flutter::EncodableList>(*args);
+  if (size.size() != 2 || !std::holds_alternative<int>(size[0]) ||
+      !std::holds_alternative<int>(size[1])) {
+    return false;
+  }
+
+  const HMONITOR display = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
   MONITORINFO monitor{};
   monitor.cbSize = sizeof(monitor);
-  if (GetWindowRect(window, &bounds) &&
-      GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
-                      &monitor)) {
-    const int left = monitor.rcWork.right - (bounds.right - bounds.left);
-    SetWindowPos(window, nullptr, left, monitor.rcWork.top, 0, 0,
-                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  if (!GetMonitorInfoW(display, &monitor)) return false;
+  const int dpi = static_cast<int>(FlutterDesktopGetDpiForMonitor(display));
+  const int width = MulDiv(std::get<int>(size[0]), dpi, 96);
+  const int height = MulDiv(std::get<int>(size[1]), dpi, 96);
+  if (width <= 0 || height <= 0 ||
+      !SetWindowPos(window, nullptr, monitor.rcWork.right - width,
+                    monitor.rcWork.top, width, height,
+                    SWP_NOZORDER | SWP_NOACTIVATE)) {
+    return false;
   }
   ShowWindow(window, SW_SHOWMINNOACTIVE);
   if (!IsWindowVisible(window) || !IsIconic(window)) return false;
@@ -193,7 +204,7 @@ bool FlutterWindow::OnCreate() {
     [window = GetHandle()](const flutter::MethodCall<>& call,
                            std::unique_ptr<flutter::MethodResult<>> result) {
       if (call.method_name() == "presentTerminalInTaskbar") {
-        result->Success(PresentTerminalInTaskbar(window));
+        result->Success(PresentTerminalInTaskbar(window, call.arguments()));
       } else if (call.method_name() == "bumpMouse") {
         auto arguments = call.arguments();
 

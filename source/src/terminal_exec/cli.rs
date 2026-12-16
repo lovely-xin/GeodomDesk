@@ -17,10 +17,7 @@ use hbb_common::{
 };
 use std::{
     io::{IsTerminal, Write},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, RwLock,
-    },
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
@@ -101,6 +98,7 @@ pub(super) struct Connection {
     // The framed stream alone does not retain KCP's UDP pump.
     _kcp: Option<crate::kcp_stream::KcpStream>,
     pub(super) setup_errors: Vec<super::stage::SetupError>,
+    pub(super) required_approval: bool,
     connect_elapsed: Duration,
 }
 impl Drop for Connection {
@@ -116,7 +114,7 @@ impl Connection {
         let direct = session.tunnel.direct();
         let transport = session.tunnel.transport();
         Self{id:uuid::Uuid::new_v4().to_string(),peer:session.tunnel.peer.clone(),
-            setup_errors:session.tunnel.setup_errors.clone(),
+            setup_errors:session.tunnel.setup_errors.clone(), required_approval:false,
             backend:Backend::Ssh(session),direct,transport,_keep_alive:None,_kcp:None,
             connect_elapsed:elapsed}
     }
@@ -347,8 +345,9 @@ impl ConnectOptions {
         let (mut connection, history) = super::stage::connect_with_recovery(
             Duration::from_secs(self.timeout.into()),
             self.credential_bound(),
-            || {
+            |progress| {
                 connect_for(
+                    progress,
                     self.connect_id.clone(),
                     self.relay,
                     token.clone(),
@@ -411,8 +410,9 @@ impl ConnectOptions {
         let (mut connection, history) = super::stage::connect_with_recovery(
             remaining,
             self.credential_bound(),
-            || {
+            |progress| {
                 connect_for(
+                    progress,
                     self.connect_id.clone(),
                     self.relay,
                     token.clone(),
@@ -467,14 +467,14 @@ pub(super) fn connection_info(
 #[derive(Clone)]
 struct TerminalClient {
     lch: Arc<RwLock<LoginConfigHandler>>,
-    prompted_password: Arc<AtomicBool>,
+    progress: Arc<super::stage::LoginProgress>,
 }
 
 impl TerminalClient {
-    fn new(login: LoginConfigHandler) -> Self {
+    fn new(login: LoginConfigHandler, progress: Arc<super::stage::LoginProgress>) -> Self {
         Self {
             lch: Arc::new(RwLock::new(login)),
-            prompted_password: Arc::new(AtomicBool::new(false)),
+            progress,
         }
     }
 }
@@ -484,7 +484,7 @@ impl Interface for TerminalClient {
     fn send(&self, _: Data) {}
     fn msgbox(&self, kind: &str, title: &str, text: &str, _: &str) {
         if kind == "input-password" {
-            self.prompted_password.store(true, Ordering::Release);
+            self.progress.request_approval();
         } else if kind == "error" {
             eprintln!("{title}: {text}");
         }
@@ -557,6 +557,7 @@ fn forward_unavailable(error: &str, host: &str, port: u16) -> bool {
 }
 
 async fn connect_for(
+    progress: Arc<super::stage::LoginProgress>,
     id: String,
     relay: bool,
     token: String,
@@ -578,7 +579,7 @@ async fn connect_for(
     }
     login.terminal_one_shot = true;
     login.is_terminal_admin = admin.is_some();
-    let interface = TerminalClient::new(login);
+    let interface = TerminalClient::new(login, progress.clone());
     let id = interface.get_id();
     let key = crate::get_key(true).await;
     let ((stream, direct, pk, kcp, transport), (feedback, rendezvous)) =
@@ -607,6 +608,7 @@ async fn connect_for(
         _keep_alive: keep_alive,
         _kcp: kcp,
         setup_errors: Vec::new(),
+        required_approval: progress.awaiting_approval(),
         connect_elapsed: Duration::ZERO,
     })
 }
@@ -632,48 +634,21 @@ async fn authenticate_stream(
         Session::new(&login, true, pk.as_deref())?
     };
     let mut sent_device_code = false;
-    let mut credentials_sent = false;
     loop {
-        let msg = if interface.prompted_password.load(Ordering::Acquire)
-            && !is_admin
-            && device_password.is_empty()
-        {
-            eprintln!("Waiting for device authentication...");
-            match tokio::time::timeout(Duration::from_secs(10), receive(&mut stream)).await {
-                Ok(res) => res.map_err(|err| {
-                    super::stage::wrap(
-                        anyhow!("{err} (No saved device password; use --ask-device-password or set GEODOMDESK_DEVICE_PASSWORD)"),
-                        "authentication",
-                        "not_started",
-                    )
-                })?,
-                Err(_) => {
-                    return Err(super::stage::wrap(
-                        anyhow!("No saved device password; use --ask-device-password or set GEODOMDESK_DEVICE_PASSWORD"),
-                        "authentication",
-                        "not_started",
-                    ));
-                }
-            }
-        } else {
-            receive(&mut stream).await.map_err(|err| {
-                let phase = if credentials_sent { "authentication" } else { "connect" };
-                super::stage::wrap(err, phase, "not_started")
-            })?
-        };
+        // The outer connection deadline covers approval as well as transport.
+        // Keep processing heartbeats on this stream while the operator decides.
+        let msg = receive(&mut stream).await.map_err(|err| {
+            let phase = if interface.progress.started() { "authentication" } else { "connect" };
+            super::stage::wrap(err, phase, "not_started")
+        })?;
         match msg.union {
             Some(message::Union::Hash(hash)) => {
-                if !device_password.is_empty() || is_admin {
-                    credentials_sent = true;
-                }
+                interface.progress.begin();
                 if !interface
                     .handle_hash(device_password, hash, &mut trust, &mut stream)
                     .await
                 {
                     return Err(super::stage::wrap(anyhow!("Device authentication could not be started"), "authentication", "not_started"));
-                }
-                if !interface.prompted_password.load(Ordering::Acquire) {
-                    credentials_sent = true;
                 }
                 if is_admin {
                     let login = admin.take().context("Administrator login was rejected")?;
@@ -696,8 +671,7 @@ async fn authenticate_stream(
                     }
                     Some(login_response::Union::Error(error)) => match error.as_str() {
                         _ if forward.is_none() && is_missing_windows_session(&error) => {
-                            let challenged = credentials_sent
-                                || interface.prompted_password.load(Ordering::Acquire);
+                            let challenged = interface.progress.started();
                             let error = if is_admin {
                                 anyhow!("The peer did not accept pre-login terminal access. Sign in on the Windows console first.")
                             } else if let Some(peer_key) = pk.filter(|key| {
@@ -717,8 +691,12 @@ async fn authenticate_stream(
                             };
                             return Err(super::stage::wrap(error, "windows_session", "not_started"));
                         }
+                        client::LOGIN_MSG_NO_PASSWORD_ACCESS if !is_admin && interface.progress.started() => {
+                            // Click-only peers send this while waiting for the local operator.
+                            interface.progress.request_approval();
+                        }
                         client::REQUIRE_2FA if !sent_device_code => {
-                            credentials_sent = true;
+                            interface.progress.begin();
                             let mut message = Message::new();
                             message.set_auth_2fa(Auth2FA {
                                 code: auth::device_code().map_err(|error| super::stage::wrap(error,"authentication","not_started"))?,
@@ -1704,6 +1682,13 @@ mod tests {
         admin: Option<WindowsAdmin>,
         response: login_response::Union,
     ) -> (base::message_proto::LoginRequest, ResultType<(Stream, PeerInfo)>) {
+        terminal_login_sequence(admin, vec![response]).await
+    }
+
+    async fn terminal_login_sequence(
+        admin: Option<WindowsAdmin>,
+        responses: Vec<login_response::Union>,
+    ) -> (base::message_proto::LoginRequest, ResultType<(Stream, PeerInfo)>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(addr).await.unwrap();
@@ -1727,7 +1712,7 @@ mod tests {
         );
         login.is_terminal_admin = admin.is_some();
         login.terminal_one_shot = true;
-        let interface = TerminalClient::new(login);
+        let interface = TerminalClient::new(login, Arc::default());
         let hash = Hash {
             salt: "salt".into(),
             challenge: "challenge".into(),
@@ -1740,12 +1725,14 @@ mod tests {
             let Some(message::Union::LoginRequest(request)) = receive(&mut server).await.unwrap().union else {
                 panic!("Expected a terminal login before any command");
             };
-            let mut reply = Message::new();
-            reply.set_login_response(base::message_proto::LoginResponse {
-                union: Some(response),
-                ..Default::default()
-            });
-            server.send(&reply).await.unwrap();
+            for response in responses {
+                let mut reply = Message::new();
+                reply.set_login_response(base::message_proto::LoginResponse {
+                    union: Some(response),
+                    ..Default::default()
+                });
+                server.send(&reply).await.unwrap();
+            }
             request
         };
         let login = Box::pin(authenticate_stream(
@@ -1754,6 +1741,22 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(remote, login) })
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn click_only_terminals_require_a_final_approval_on_the_same_stream() {
+        let pending = || login_response::Union::Error(client::LOGIN_MSG_NO_PASSWORD_ACCESS.into());
+        let peer = PeerInfo { platform: "Windows".into(), ..Default::default() };
+        let (_, accepted) = terminal_login_sequence(
+            None, vec![pending(), login_response::Union::PeerInfo(peer)],
+        ).await;
+        assert_eq!(accepted.unwrap().1.platform, "Windows");
+        let (_, refused) = terminal_login_sequence(
+            None, vec![pending(), login_response::Union::Error("Request denied".into())],
+        ).await;
+        let err = refused.err().unwrap();
+        assert!(format!("{err:#}").contains("Request denied"));
+        assert!(!super::super::stage::transient_setup_error(&err));
     }
 
     #[tokio::test]

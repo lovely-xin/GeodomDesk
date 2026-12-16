@@ -64,7 +64,7 @@ geodomdesk-cli.exe exec --id DEVICE_ID --shell powershell --command "Get-Locatio
 geodomdesk-cli session --id DEVICE_ID --shell bash --timeout 120 --non-interactive
 ```
 
-`probe` 不执行用户业务脚本；`probe --transport ssh` 会启动内部 Bash 工作进程检查 SSH 通道和所需命令。默认终端 probe 只连接和认证；返回设备平台、版本、加密状态、直连/中继、传输类型及新旧终端能力。`--connect-timeout` 单独设置连接及设备认证时限（默认 60 秒，1–300 秒），与脚本执行时限分开。`--command` 支持内联脚本，与 `--script` 二选一。旧用法保持可用。
+`probe` 不执行用户业务脚本；`probe --transport ssh` 会启动内部 Bash 工作进程检查 SSH 通道和所需命令。默认终端 probe 只连接和认证；返回设备平台、版本、加密状态、直连/中继、传输类型及新旧终端能力。`--connect-timeout` 单独设置连接及设备认证时限（默认 60 秒，1–300 秒），与脚本执行时限分开。等待设备确认时，CLI 保持当前连接。超时、被拒绝或被对端断开后，请先确认原因再重试。`--command` 支持内联脚本，与 `--script` 二选一。旧用法保持可用。
 
 `exec --json` 返回单行 JSON，包括成功或失败、远端退出码、Base64 编码的 stdout/stderr、耗时和连接信息；连接或参数错误也返回 JSON，诊断信息仍可能写入 stderr。`session` 始终使用 JSON Lines，无需 `--json`。会话的 `--shell` 为后续命令提供默认 Shell，终端会话可逐条覆盖，SSH 会话只接受 Bash：
 

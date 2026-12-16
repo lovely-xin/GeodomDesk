@@ -1,3 +1,5 @@
+import 'dart:ui' show Size;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/main.dart';
@@ -41,9 +43,10 @@ class RdPlatformChannel {
       await _hostMethodChannel.invokeMethod<bool>("presentConnectionManager") ??
       false;
 
-  Future<bool> presentTerminalInTaskbar() async =>
+  Future<bool> presentTerminalInTaskbar(Size size) async =>
       await _hostMethodChannel
-          .invokeMethod<bool>('presentTerminalInTaskbar')
+          .invokeMethod<bool>('presentTerminalInTaskbar',
+              [size.width.round(), size.height.round()])
           .timeout(const Duration(seconds: 1)) ??
       false;
 
