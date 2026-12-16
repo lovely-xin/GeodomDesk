@@ -16,6 +16,6 @@ description: "使用 GeodomDesk CLI 操作已授权的设备。区分随包版�
 - [CLI 发现和版本区别](references/cli-discovery.md)
 - [SSH、账号和主机信任](references/embedded-ssh.md)
 - [TCP 隧道、原生工具和中转](references/tcp-tunnels.md)
-- [Windows PowerShell 和 WinRM](references/windows-powershell.md)
+- [Windows PowerShell、WinRM 和无人登录时的管理员认证](references/windows-powershell.md)
 - [会话控制和故障恢复](references/session-recovery.md)
 - [实测和清理验证](references/verification.md)
