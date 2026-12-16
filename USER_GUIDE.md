@@ -18,6 +18,7 @@ Windows 安装目录和 Ubuntu 安装包都提供 `geodomdesk-cli`。按所选�
 geodomdesk-cli exec --id DEVICE_ID --shell bash --script check.sh
 geodomdesk-cli.exe exec --id DEVICE_ID --shell powershell --script check.ps1
 geodomdesk-cli.exe exec --id DEVICE_ID --shell pwsh --script check.ps1 --admin-user "DOMAIN\Administrator" --ask-device-password
+geodomdesk-cli.exe exec --id DEVICE_ID --prelogin-user Administrator --command "whoami"
 ```
 
 新版 `exec --shell bash` 和 `session --shell bash` 默认通过 CLI 管理的 TCP 中继使用 SSH，目标需开启 SSH 服务并允许 TCP 转发，发起端需有 OpenSSH Client。SSH 用户默认取目标 username，可用 `--ssh-user LOGIN` 指定；跳板机中继场景可用 `--ssh-host HOST` 指定远端 SSH 主机（默认 `127.0.0.1`）；密码用 `--ask-ssh-password` 无回显输入或受控环境提供 `GEODOMDESK_SSH_PASSWORD`，私钥用 `--ssh-identity PATH`。这些凭据与 GeodomDesk 账号、设备密码分别验证。
@@ -28,7 +29,9 @@ geodomdesk-cli.exe exec --id DEVICE_ID --shell pwsh --script check.ps1 --admin-u
 
 - GeodomDesk 账号默认沿用发起端的登录状态。无界面时可用 `--account-user` 登录，令牌仅供本次调用使用。账号若需要二次验证，请先在客户端完成登录。
 - 设备密码默认沿用已保存的连接密码。可用 `--ask-device-password` 无回显输入，或者设置 `GEODOMDESK_DEVICE_PASSWORD`。目标设备要求二次验证时，使用 `GEODOMDESK_DEVICE_CODE` 提供当次验证码。
-- Windows 管理员终端使用 `--admin-user` 指定目标机的本地或域管理员账号。目标机需安装客户端并运行后台服务，同时通过设备密码和 Windows 管理员验证。密码可在终端无回显输入。
+- Windows 开机停在登录界面时，已安装并运行 GeodomDesk 服务、已开放终端且允许密码访问的设备可直接执行命令。需要设备密码和目标机 Windows 管理员密码。命令在后台服务中执行，不会解锁桌面。
+- 用 `--admin-user USER` 直接验证管理员。用 `--prelogin-user USER` 先尝试连接普通终端，仅在系统报告无人登录时验证管理员。两种参数用于 `exec` 时默认选择 Windows PowerShell。账号可填本机用户名、`.\用户名` 或 `域名\用户名`。
+- 交互式 PowerShell 命令遇到无人登录时会询问管理员账号，按回车可取消。JSON 输出、重定向、从标准输入读脚本或非交互运行时请显式选择参数。设备验证失败不会触发管理员登录。
 - 自动化可使用 `--non-interactive`，由运行环境注入 `GEODOMDESK_ACCOUNT_PASSWORD` 和 `GEODOMDESK_ADMIN_PASSWORD` 等对应凭据。脚本从标准输入读取时，凭据仍通过终端或环境变量提供。
 
 选择终端方式时，遇到只支持旧终端协议的 Windows 或 Linux 设备，CLI 会在认证后使用独立的加密终端会话执行命令。这种模式会将远端的标准输出和错误输出合并返回，并报告命令退出码。

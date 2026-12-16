@@ -41,7 +41,7 @@ try {
   $appRoot=Split-Path -Parent $installed
   $cli=Join-Path $appRoot 'geodomdesk-cli.exe'
   $helpText=(& $cli --help | Out-String)
-  if($LASTEXITCODE -ne 0 -or $helpText -notmatch 'geodomdesk-cli exec' -or $helpText -notmatch '--admin-user'){throw 'Installed terminal CLI did not return the expected help'}
+  if($LASTEXITCODE -ne 0 -or $helpText -notmatch 'geodomdesk-cli exec' -or $helpText -notmatch '--admin-user' -or $helpText -notmatch '--prelogin-user'){throw 'Installed terminal CLI did not return the expected help'}
   $remoteConfigOption='allow-remote-config-modification'
   if((Read-Option $remoteConfigOption) -cne 'Y'){throw 'Remote configuration permission is not enabled by default'}
   $null=Invoke-Client -ClientArgs @('--option',$remoteConfigOption,'N')

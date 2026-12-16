@@ -26,6 +26,19 @@ Bash 默认先通过托管 TCP 隧道尝试 SSH。PowerShell 指定 `--transport
 
 CLI 优先复用独立 CLI 的账号登录和已保存的设备凭据。需要设备密码时加 `--ask-device-password`。SSH 服务按目标操作系统账号认证，支持 `--ssh-user USER`、`--ssh-identity FILE` 和 `--ask-ssh-password`。交互密码和私钥口令在建连前无回显输入，同一 CLI 进程会复用已读入的 SSH 凭据。自动化可通过进程环境传入对应凭据并加 `--non-interactive`。将账号密码、设备密码、目标 SSH 密码和私钥口令分别保管。
 
+### Windows 无人登录
+
+目标机需运行已安装的 GeodomDesk 服务，开放终端且允许密码访问。后台执行不会解锁桌面，执行身份可用 `whoami` 确认。
+
+```text
+geodomdesk-cli exec --id DEVICE_ID --transport terminal --admin-user ".\Administrator" --ask-device-password --command "whoami"
+geodomdesk-cli exec --id DEVICE_ID --transport terminal --prelogin-user "DOMAIN\Admin" --non-interactive --json --command "whoami"
+```
+
+第一条直接验证管理员，适合确认无人登录的设备。第二条先尝试普通终端，仅在设备明确报告无人登录时重新认证一次。两次连接必须属于同一账号和设备。成功切换后 JSON 中的 `connection.windows_prelogin` 为 `true`。已登录时不会读取管理员密码。
+
+交互式 PowerShell 命令可在提示时输入管理员账号和密码，账号留空取消。自动化通过受控环境提供 `GEODOMDESK_ADMIN_PASSWORD` 和未保存的 `GEODOMDESK_DEVICE_PASSWORD`。长会话需要管理员时直接使用 `session --admin-user USER`。SSH 和 TCP 隧道沿用各自的认证方式。
+
 ## 查找设备和验证 TCP 链路
 
 ```text

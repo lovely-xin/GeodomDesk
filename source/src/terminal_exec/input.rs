@@ -58,6 +58,7 @@ pub(super) const VALUE_FLAGS: &[&str] = &[
     "--timeout",
     "--account-user",
     "--admin-user",
+    "--prelogin-user",
     "--expect-platform",
     "--expect-hostname",
     "--tunnel-id",

@@ -16,7 +16,7 @@ use hbb_common::{
     tokio, ResultType, Stream,
 };
 use std::{
-    io::Write,
+    io::{IsTerminal, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, RwLock,
@@ -70,7 +70,11 @@ pub(super) const USAGE: &str =
   probe                   Authenticate and report capabilities; no user script is run
   --relay                 Use a relay instead of trying a direct connection
   --account-user USER     Sign in to GeodomDesk for this invocation
-  --admin-user USER       Authenticate to the target Windows administrator terminal
+  --admin-user USER       Windows administrator terminal (also before console sign-in)
+                          Requires device and Windows credentials. Defaults exec to powershell.
+  --prelogin-user USER    PowerShell exec: use this admin only if Windows has no console user
+                          Local name or DOMAIN\\user. Without this option, interactive exec
+                          asks for consent and credentials before changing privileges.
   --ask-device-password   Prompt for a device access password if absent from the environment
   --non-interactive       Read credentials from the environment or saved session, never prompt
 
@@ -223,13 +227,72 @@ pub(super) fn normalize_device_id(raw: &str) -> (String, String, bool) {
 }
 
 #[derive(Clone)]
+pub(super) struct WindowsAdmin {
+    credentials: auth::Credentials,
+    prelogin: Option<PreloginRequired>,
+}
+
+// Only a terminal login response on the original encrypted connection can
+// authorize offering the user a second, explicit Windows authentication.
+#[derive(Clone, Debug)]
+struct PreloginRequired {
+    peer_key: Vec<u8>,
+    account: [u8; 32],
+    needs_device_password: bool,
+}
+
+impl std::fmt::Display for PreloginRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No active Windows console user")
+    }
+}
+
+impl PreloginRequired {
+    fn authorize(
+        &self,
+        options: &mut ConnectOptions,
+        username: Option<String>,
+        interactive: bool,
+    ) -> ResultType<Option<WindowsAdmin>> {
+        let credentials = match username {
+            Some(name) => auth::admin_credentials(name, !interactive)?,
+            None if interactive => match auth::prompt_prelogin_admin(&options.id)? {
+                Some(credentials) => credentials,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
+        };
+        if self.needs_device_password {
+            options.device_password = auth::device_password(true, !interactive)?;
+            if options.device_password.is_empty() {
+                bail!("Windows administrator terminal requires a device access password");
+            }
+        }
+        Ok(Some(WindowsAdmin { credentials, prelogin: Some(self.clone()) }))
+    }
+
+    fn verify(&self, token: &str, peer_key: Option<&[u8]>) -> ResultType<()> {
+        if auth::account_digest(token) != self.account
+            || peer_key != Some(self.peer_key.as_slice())
+        {
+            return Err(super::stage::wrap(
+                anyhow!("Account or device identity changed before Windows sign-in"),
+                "security",
+                "not_started",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct ConnectOptions {
     pub(super) connect_id: String,
     pub(super) id: String,
     pub(super) relay: bool,
     pub(super) token_override: Option<String>,
     pub(super) device_password: String,
-    pub(super) admin: Option<auth::Credentials>,
+    pub(super) admin: Option<WindowsAdmin>,
     pub(super) timeout: u32,
     pub(super) expected_platform: Option<String>,
     pub(super) expected_hostname: Option<String>,
@@ -498,7 +561,7 @@ async fn connect_for(
     relay: bool,
     token: String,
     device_password: String,
-    mut admin: Option<auth::Credentials>,
+    admin: Option<WindowsAdmin>,
     forward: Option<(&str, u16, bool)>,
     keep_alive: bool,
 ) -> ResultType<Connection> {
@@ -515,11 +578,10 @@ async fn connect_for(
     }
     login.terminal_one_shot = true;
     login.is_terminal_admin = admin.is_some();
-    let is_admin = login.is_terminal_admin;
     let interface = TerminalClient::new(login);
     let id = interface.get_id();
     let key = crate::get_key(true).await;
-    let ((mut stream, direct, pk, kcp, transport), (feedback, rendezvous)) =
+    let ((stream, direct, pk, kcp, transport), (feedback, rendezvous)) =
         Client::start(&id, &key, &token, conn_type, interface.clone())
             .await
             .map_err(|err| super::stage::wrap(err, "connect", "not_started"))?;
@@ -527,17 +589,47 @@ async fn connect_for(
         return Err(super::stage::wrap(anyhow!("Remote command execution requires an encrypted peer connection"), "security", "not_started"));
     }
     interface.update_direct(Some(direct));
+    let keep_alive = if keep_alive {
+        client::hc_connection(feedback, rendezvous, &token).await
+    } else {
+        None
+    };
+    let (mut stream, peer) = authenticate_stream(
+        interface, stream, pk, &token, &device_password, admin, forward,
+    ).await?;
+    stream.set_max_packet_length(1024 * 1024);
+    Ok(Connection {
+        id: uuid::Uuid::new_v4().to_string(),
+        backend: Backend::Terminal(stream),
+        peer,
+        direct,
+        transport,
+        _keep_alive: keep_alive,
+        _kcp: kcp,
+        setup_errors: Vec::new(),
+        connect_elapsed: Duration::ZERO,
+    })
+}
+
+async fn authenticate_stream(
+    interface: TerminalClient,
+    mut stream: Stream,
+    pk: Option<Vec<u8>>,
+    token: &str,
+    device_password: &str,
+    mut admin: Option<WindowsAdmin>,
+    forward: Option<(&str, u16, bool)>,
+) -> ResultType<(Stream, PeerInfo)> {
+    let is_admin = admin.is_some();
+    if let Some(binding) = admin.as_ref().and_then(|a| a.prelogin.as_ref()) {
+        binding.verify(token, pk.as_deref())?;
+    }
     let mut trust = {
         let login = interface
             .lch
             .read()
             .map_err(|_| anyhow!("Login state unavailable"))?;
         Session::new(&login, true, pk.as_deref())?
-    };
-    let keep_alive = if keep_alive {
-        client::hc_connection(feedback, rendezvous, &token).await
-    } else {
-        None
     };
     let mut sent_device_code = false;
     let mut credentials_sent = false;
@@ -575,7 +667,7 @@ async fn connect_for(
                     credentials_sent = true;
                 }
                 if !interface
-                    .handle_hash(&device_password, hash, &mut trust, &mut stream)
+                    .handle_hash(device_password, hash, &mut trust, &mut stream)
                     .await
                 {
                     return Err(super::stage::wrap(anyhow!("Device authentication could not be started"), "authentication", "not_started"));
@@ -584,9 +676,10 @@ async fn connect_for(
                     credentials_sent = true;
                 }
                 if is_admin {
-                    let credentials = admin.take().context("Administrator login was rejected")?;
-                    auth::send_admin_login(&interface, credentials, &mut trust, &mut stream)
-                        .await?;
+                    let login = admin.take().context("Administrator login was rejected")?;
+                    auth::send_admin_login(&interface, login.credentials, &mut trust, &mut stream)
+                        .await
+                        .map_err(|err| super::stage::wrap(err, "authentication", "not_started"))?;
                 }
             }
             Some(message::Union::LoginResponse(response)) => {
@@ -599,20 +692,31 @@ async fn connect_for(
                                 "not_started",
                             ));
                         }
-                        stream.set_max_packet_length(1024 * 1024);
-                        return Ok(Connection {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            backend:Backend::Terminal(stream),
-                            peer: info,
-                            direct,
-                            transport,
-                            _keep_alive: keep_alive,
-                            _kcp: kcp,
-                            setup_errors: Vec::new(),
-                            connect_elapsed: Duration::ZERO,
-                        });
+                        return Ok((stream, info));
                     }
                     Some(login_response::Union::Error(error)) => match error.as_str() {
+                        _ if forward.is_none() && is_missing_windows_session(&error) => {
+                            let challenged = credentials_sent
+                                || interface.prompted_password.load(Ordering::Acquire);
+                            let error = if is_admin {
+                                anyhow!("The peer did not accept pre-login terminal access. Sign in on the Windows console first.")
+                            } else if let Some(peer_key) = pk.filter(|key| {
+                                !key.is_empty() && challenged && !sent_device_code
+                            }) {
+                                let needs_device_password = !interface.lch.read()
+                                    .map_err(|_| anyhow!("Login state unavailable"))?
+                                    .has_terminal_device_password();
+                                anyhow!("Sign in on the Windows console or use --admin-user USER with a device password.")
+                                    .context(PreloginRequired {
+                                        peer_key,
+                                        account: auth::account_digest(token),
+                                        needs_device_password,
+                                    })
+                            } else {
+                                anyhow!("No active Windows console user. Use --admin-user USER with a device password.")
+                            };
+                            return Err(super::stage::wrap(error, "windows_session", "not_started"));
+                        }
                         client::REQUIRE_2FA if !sent_device_code => {
                             credentials_sent = true;
                             let mut message = Message::new();
@@ -769,6 +873,7 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
     let mut expected_hostname = None;
     let mut continue_on_error = false;
     let (mut account_user, mut admin_user) = (None, None);
+    let mut prelogin_user = None;
     let mut timeout = None;
     let mut local_port = None;
     let mut remote_port = None;
@@ -967,7 +1072,13 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
                         if admin_user.is_some() {
                             bail!("Specify --admin-user only once");
                         }
-                        admin_user = Some(value);
+                        admin_user = Some(auth::windows_admin_name(&value)?);
+                    }
+                    "--prelogin-user" => {
+                        if prelogin_user.is_some() {
+                            bail!("Specify --prelogin-user only once");
+                        }
+                        prelogin_user = Some(auth::windows_admin_name(&value)?);
                     }
                     _ => bail!("Unknown option: {flag}"),
                 }
@@ -1050,6 +1161,16 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
             bail!("Expected target properties must not be empty");
         }
     }
+    let windows_exec = !session && !probe && !tunnel && admin_user.is_none()
+        && shell != Some(ExecShell::BASH)
+        && expected_platform.as_deref().is_none_or(|p| p.eq_ignore_ascii_case("Windows"));
+    if prelogin_user.is_some() {
+        if !windows_exec || command_transport == "ssh" {
+            bail!("--prelogin-user requires Windows terminal exec without --admin-user");
+        }
+        shell.get_or_insert(ExecShell::WINDOWS_POWERSHELL);
+        expected_platform.get_or_insert_with(|| "Windows".to_owned());
+    }
     #[cfg(not(feature = "embedded-ssh"))]
     let (use_ssh, ssh_fallback_to_terminal) = {
         let use_ssh=!tunnel && (command_transport=="ssh" || (command_transport=="auto" && shell==Some(ExecShell::BASH)));
@@ -1092,7 +1213,20 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         }
         use_ssh
     };
+    if use_ssh && prelogin_user.is_some() {
+        bail!("--prelogin-user cannot be combined with SSH options");
+    }
+    let interactive = !non_interactive
+        && !json
+        && script.as_deref() != Some("-")
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal();
+    let offer_prelogin = windows_exec && !use_ssh && (interactive || prelogin_user.is_some());
     let is_admin = admin_user.is_some();
+    if is_admin && !probe && !session && shell.is_none() {
+        shell = Some(ExecShell::WINDOWS_POWERSHELL);
+    }
     if is_admin && shell == Some(ExecShell::BASH) {
         bail!("--admin-user requires powershell or pwsh");
     }
@@ -1124,7 +1258,10 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         .map_err(|error| super::stage::wrap(error, "account_auth", "not_started"))?;
     let token_override = explicit_account.then_some(account_token);
     let device_password = auth::device_password(ask_device_password, non_interactive)?;
-    let admin = auth::admin_credentials(admin_user, non_interactive)?;
+    let admin = admin_user
+        .map(|name| auth::admin_credentials(name, non_interactive))
+        .transpose()?
+        .map(|credentials| WindowsAdmin { credentials, prelogin: None });
     #[cfg(not(feature = "embedded-ssh"))]
     let ssh=if use_ssh {
         let password=match std::env::var("GEODOMDESK_SSH_PASSWORD") {
@@ -1169,7 +1306,7 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         None
     };
     let connecting = Instant::now();
-    let options = ConnectOptions {
+    let mut options = ConnectOptions {
         connect_id,
         id,
         relay,
@@ -1220,8 +1357,34 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
     };
     let initial = launch_session.as_ref().map(|(_, pinned)| pinned).unwrap_or(&options);
     let keep_alive = session || options.ssh.is_some();
-    let mut connection =
-        wait_or_interrupt(Box::pin(initial.open_with_keep_alive(keep_alive))).await?;
+    let opened = wait_or_interrupt(Box::pin(initial.open_with_keep_alive(keep_alive))).await;
+    let mut connection = match opened {
+        Err(error) if offer_prelogin => {
+            let Some(binding) = error.downcast_ref::<PreloginRequired>() else {
+                return Err(error);
+            };
+            let remaining = Duration::from_secs(connect_timeout.into())
+                .checked_sub(connecting.elapsed())
+                .context("Connection budget exhausted before Windows sign-in")?;
+            let Some(admin) = binding
+                .authorize(&mut options, prelogin_user, interactive)
+                .map_err(|err| super::stage::wrap(err, "authentication", "not_started"))?
+            else {
+                return Err(error);
+            };
+            auth::session_account(options.current_token(), binding.account)?;
+            options.admin = Some(admin);
+            // Retry login only, before any command is sent. Never retry a rejected admin login.
+            let mut connected = wait_or_interrupt(Box::pin(async {
+                tokio::time::timeout(remaining, options.open_with_keep_alive(false))
+                    .await
+                    .map_err(|err| super::stage::wrap(err.into(), "authentication", "not_started"))?
+            })).await?;
+            connected.connect_elapsed = connecting.elapsed();
+            connected
+        }
+        result => result?,
+    };
     let setup_elapsed = started.elapsed();
     let info = connection_info(&connection, timeout, connecting.elapsed(), setup_elapsed);
     connection.setup_errors.clear();
@@ -1281,6 +1444,9 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
             connection.connect_elapsed,
             setup_elapsed,
         );
+        if options.admin.as_ref().is_some_and(|a| a.prelogin.is_some()) {
+            value["connection"]["windows_prelogin"] = serde_json::json!(true);
+        }
         if pretty {
             output::write_pretty(value)?;
         } else {
@@ -1308,6 +1474,12 @@ fn read_local_command(mut args: impl Iterator<Item = String>) -> ResultType<(Str
     Ok((program, args.collect()))
 }
 
+fn is_missing_windows_session(message: &str) -> bool {
+    let message = message.trim();
+    message.strip_suffix('.').unwrap_or(message)
+        == "No active console user logged on, please connect and logon first"
+}
+
 fn add_diagnostic(info: &mut serde_json::Value, ok: bool) {
     info["event"] = serde_json::json!("diagnostic");
     info["ok"] = serde_json::json!(ok);
@@ -1320,6 +1492,7 @@ fn add_diagnostic(info: &mut serde_json::Value, ok: bool) {
     } else {
         match info["phase"].as_str() {
             Some("account_auth") => "check_geodomdesk_login",
+            Some("windows_session") => "sign_in_to_windows_or_use_authorized_admin_terminal",
             Some("authentication") => "check_device_approval_or_credentials",
             Some("target" | "security") => "verify_target_identity",
             Some("capability") => "verify_terminal_or_forwarding_permission",
@@ -1400,6 +1573,20 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     #[test]
+    fn windows_console_error_is_distinct_from_bad_credentials() {
+        let legacy = "No active console user logged on, please connect and logon first";
+        assert!(is_missing_windows_session(legacy));
+        assert!(is_missing_windows_session(&format!("{legacy}.")));
+        assert!(!is_missing_windows_session(client::LOGIN_MSG_PASSWORD_WRONG));
+        let mut item = serde_json::json!({"phase":"windows_session"});
+        add_diagnostic(&mut item, false);
+        assert_eq!(item["next_step"], "sign_in_to_windows_or_use_authorized_admin_terminal");
+        item["phase"] = serde_json::json!("authentication");
+        add_diagnostic(&mut item, false);
+        assert_eq!(item["next_step"], "check_device_approval_or_credentials");
+    }
+
+    #[test]
     fn tunnel_program_arguments_are_kept_verbatim() {
         let args = ["ssh", "--", "user@127.0.0.1", "command with spaces"]
             .map(str::to_owned);
@@ -1412,6 +1599,12 @@ mod tests {
     #[tokio::test]
     async fn diagnostic_and_tunnel_argument_errors_precede_authentication() {
         for (args, reason) in [
+            (vec!["exec", "--id", "1", "--admin-user", "a", "--prelogin-user", "a"], "--prelogin-user requires"),
+            (vec!["exec", "--id", "1", "--prelogin-user", "a", "--transport", "ssh"], "--prelogin-user requires"),
+            (vec!["exec", "--id", "1", "--prelogin-user", "a", "--shell", "bash"], "--prelogin-user requires"),
+            (vec!["exec", "--id", "1", "--prelogin-user", "a", "--expect-platform", "Linux"], "--prelogin-user requires"),
+            (vec!["session", "--id", "1", "--prelogin-user", "a"], "--prelogin-user requires"),
+            (vec!["exec", "--id", "1", "--admin-user", r"DOMAIN\user\extra"], "Use a local Windows"),
             (vec!["doctor", "--id", "1", "--remote-host", "localhost"], "--remote-host requires --remote-port"),
             (vec!["doctor", "--id", "1", "--remote-port", "0"], "Specify a valid --remote-host"),
             (vec!["doctor", "--id", "1", "--remote-port", "22", "--transport", "ssh"], "TCP diagnostics do not use --transport"),
@@ -1507,8 +1700,10 @@ mod tests {
         assert!(error.to_string().contains("Terminal permission denied"));
     }
 
-    #[tokio::test]
-    async fn admin_challenge_sends_windows_login_and_device_hash() {
+    async fn terminal_login(
+        admin: Option<WindowsAdmin>,
+        response: login_response::Union,
+    ) -> (base::message_proto::LoginRequest, ResultType<(Stream, PeerInfo)>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(addr).await.unwrap();
@@ -1530,41 +1725,81 @@ mod tests {
             None,
             "",
         );
-        login.is_terminal_admin = true;
+        login.is_terminal_admin = admin.is_some();
         login.terminal_one_shot = true;
         let interface = TerminalClient::new(login);
-        let mut trust = Session::default();
         let hash = Hash {
             salt: "salt".into(),
             challenge: "challenge".into(),
             ..Default::default()
         };
-        assert!(
-            interface
-                .handle_hash("device-secret", hash, &mut trust, &mut client)
-                .await
-        );
-        let admin = auth::Credentials {
-            username: "DOMAIN\\Admin".into(),
-            password: "windows-secret".into(),
+        let mut challenge = Message::new();
+        challenge.set_hash(hash);
+        server.send(&challenge).await.unwrap();
+        let remote = async {
+            let Some(message::Union::LoginRequest(request)) = receive(&mut server).await.unwrap().union else {
+                panic!("Expected a terminal login before any command");
+            };
+            let mut reply = Message::new();
+            reply.set_login_response(base::message_proto::LoginResponse {
+                union: Some(response),
+                ..Default::default()
+            });
+            server.send(&reply).await.unwrap();
+            request
         };
-        auth::send_admin_login(&interface, admin, &mut trust, &mut client)
-            .await
-            .unwrap();
-        let response = tokio::time::timeout(Duration::from_secs(2), receive(&mut server))
+        let login = Box::pin(authenticate_stream(
+            interface, client, Some(vec![7; 32]), "account", "device-secret", admin, None,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(remote, login) })
             .await
             .unwrap()
-            .unwrap();
-        let Some(message::Union::LoginRequest(request)) = response.union else {
-            panic!("Expected administrator login request");
+    }
+
+    #[tokio::test]
+    async fn admin_challenge_sends_windows_login_and_device_hash() {
+        let missing = || login_response::Union::Error(
+            "No active console user logged on, please connect and logon first.".into(),
+        );
+        let (plain, result) = terminal_login(None, missing()).await;
+        assert!(plain.os_login.username.is_empty());
+        assert!(plain.os_login.password.is_empty());
+        let error = result.err().unwrap().context(super::super::stage::SetupHistory(vec![]));
+        assert_eq!(super::super::stage::describe(&error).1, "windows_session");
+        assert!(!super::super::stage::transient_setup_error(&error));
+        let binding = error.downcast_ref::<PreloginRequired>().unwrap();
+        assert!(!binding.needs_device_password);
+        assert!(binding.verify("account", None).is_err());
+        assert!(binding.verify("account", Some(&[8; 32])).is_err());
+        assert!(binding.verify("different-account", Some(&[7; 32])).is_err());
+
+        let admin = WindowsAdmin {
+            credentials: auth::Credentials {
+                username: auth::windows_admin_name("Administrator").unwrap(),
+                password: "windows-secret".into(),
+            },
+            prelogin: Some(binding.clone()),
         };
+        let peer = PeerInfo { platform: "Windows".into(), ..Default::default() };
+        let (request, result) = terminal_login(
+            Some(admin.clone()), login_response::Union::PeerInfo(peer),
+        ).await;
+        assert!(result.is_ok());
         let mut challenge = Sha256::new();
         challenge.update(Sha256::digest(b"device-secretsalt"));
         challenge.update(b"challenge");
         assert_eq!(&request.password[..], &challenge.finalize()[..]);
-        assert_eq!(request.os_login.username, "DOMAIN\\Admin");
+        assert_eq!(request.os_login.username, r".\Administrator");
         assert_eq!(request.os_login.password, "windows-secret");
         assert!(request.has_terminal());
         assert!(request.terminal().service_id.is_empty());
+
+        let (_, rejected) = terminal_login(Some(admin), missing()).await;
+        assert!(!rejected.err().unwrap().is::<PreloginRequired>());
+        let wrong = login_response::Union::Error(client::LOGIN_MSG_PASSWORD_WRONG.into());
+        let (_, rejected) = terminal_login(None, wrong).await;
+        assert!(!rejected.err().unwrap().is::<PreloginRequired>());
+        assert_eq!(auth::windows_admin_name(r"DOMAIN\Admin").unwrap(), r"DOMAIN\Admin");
+        assert_eq!(auth::windows_admin_name(r".\Admin").unwrap(), r".\Admin");
     }
 }

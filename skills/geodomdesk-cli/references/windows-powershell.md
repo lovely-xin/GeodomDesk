@@ -4,6 +4,8 @@
 2. **先查明失败。** 条件不明时，用已授权的其他方式只读检查 `Get-Service sshd,WinRM`、`Get-NetTCPConnection -State Listen` 或 `winrm enumerate winrm/config/listener`，核对实际地址、端口、转发权限和认证。旧系统可用已有工具查看监听。凭据不足时，仅询问缺少的凭据或权限。
 3. **确认无法建立隧道才回落。** 目标确实没有可用的 SSH/WinRM 服务或转发不可用，且 GeodomDesk 终端独立获授权时，用 `--transport terminal --shell powershell`。必须使用 `--admin-user` 完成 GeodomDesk 管理员终端认证时，选择其专用终端协议。通过 SSH 或 WinRM 的权限由相应目标账号决定。
 
+Windows 无人登录时，先确认目标已安装服务、允许密码访问和终端，且有管理员授权。按本机帮助选择 `--transport terminal --admin-user ".\用户名"` 直接认证，或在支持 `--prelogin-user` 的版本用该参数按需认证。优先用 `whoami` 确认后台执行身份。设备密码和 Windows 密码分别无回显输入，凭据被拒绝时停止。
+
 ```text
 geodomdesk-cli exec --id DEVICE_ID --expect-platform Windows --expect-hostname HOSTNAME --transport ssh --shell powershell --command hostname --json
 ```

@@ -9,7 +9,7 @@ use hbb_common::{
     config::LocalConfig,
     tokio, ResultType, Stream,
 };
-use std::{env, time::Duration};
+use std::{env, io::Write, time::Duration};
 
 const ACCOUNT_PASSWORD: &str = "GEODOMDESK_ACCOUNT_PASSWORD";
 const DEVICE_PASSWORD: &str = "GEODOMDESK_DEVICE_PASSWORD";
@@ -75,20 +75,56 @@ pub(super) fn device_code() -> ResultType<String> {
         })
 }
 
+// Older Windows peers split the logon name at '\' and otherwise use
+// the entire unqualified name as the domain as well as the username.
+pub(super) fn windows_admin_name(raw: &str) -> ResultType<String> {
+    let name = raw.trim();
+    let (domain, user) = name.split_once('\\').unwrap_or((".", name));
+    if domain.trim().is_empty()
+        || user.trim().is_empty()
+        || user.contains('\\')
+        || name.chars().any(char::is_control)
+        || (!name.contains('\\') && name.contains('@'))
+    {
+        bail!(r"Use a local Windows administrator name or DOMAIN\user");
+    }
+    Ok(format!(r"{domain}\{user}"))
+}
+
 pub(super) fn admin_credentials(
-    username: Option<String>,
+    username: String,
     non_interactive: bool,
-) -> ResultType<Option<Credentials>> {
-    username
-        .map(|name| {
-            credentials(
-                name,
-                ADMIN_PASSWORD,
-                "Windows administrator password: ",
-                non_interactive,
-            )
-        })
-        .transpose()
+) -> ResultType<Credentials> {
+    let admin = credentials(
+        username,
+        ADMIN_PASSWORD,
+        "Windows administrator password: ",
+        non_interactive,
+    )?;
+    if admin.password.is_empty() {
+        bail!("A Windows administrator password is required");
+    }
+    Ok(admin)
+}
+
+// A peer's request must never cause an implicit read of ADMIN_PASSWORD.
+pub(super) fn prompt_prelogin_admin(id: &str) -> ResultType<Option<Credentials>> {
+    eprint!(
+        "No Windows user signed in on {id:?}. Run this command with administrator privileges?\n\
+         Windows administrator name (Enter to cancel): "
+    );
+    std::io::stderr().flush()?;
+    let mut name = String::new();
+    std::io::stdin().read_line(&mut name)?;
+    if name.trim().is_empty() {
+        return Ok(None);
+    }
+    let username = windows_admin_name(&name)?;
+    let password = prompt_password(ADMIN_PASSWORD, "Windows administrator password: ", false)?;
+    if password.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Credentials { username, password }))
 }
 
 pub(super) async fn account_token(
