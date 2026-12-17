@@ -230,7 +230,9 @@ Widget _buildChangelogContent(BuildContext context, String rawChangelog) {
     if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
       final item = trimmed.substring(2).trim();
       final isDark = Theme.of(context).brightness == Brightness.dark;
-      final bulletColor = isDark ? const Color(0xFF58A6FF) : MyTheme.accent;
+      final bulletColor = MyTheme.usesAndroidControls(context)
+          ? Theme.of(context).colorScheme.primary
+          : isDark ? const Color(0xFF58A6FF) : MyTheme.accent;
       widgets.add(Padding(
         padding: const EdgeInsets.only(bottom: 4),
         child: Row(
@@ -357,48 +359,71 @@ Future<bool> showGeodomUpdateDialog(
       (setState, close, context) {
         final theme = Theme.of(context);
         final isDark = theme.brightness == Brightness.dark;
-        final accentColor = isDark ? const Color(0xFF58A6FF) : MyTheme.accent;
+        final android = MyTheme.usesAndroidControls(context);
+        final accentColor = android
+            ? theme.colorScheme.primary
+            : isDark
+                ? const Color(0xFF58A6FF)
+                : MyTheme.accent;
 
         void closeDialog() {
           close();
         }
 
+        Future<void> skipVersion() async {
+          await bind.mainSetLocalOption(
+            key: _kSkippedUpdateReleaseOption,
+            value: dedupKey,
+          );
+          stateGlobal.updateUrl.value = '';
+          closeDialog();
+        }
+
+        final canSkip = !isManual && dedupKey.isNotEmpty;
+        final canInstall = info.canInAppInstall;
+        Future<void> confirm() async {
+          closeDialog();
+          await _confirmInstallUpdate(info);
+        }
+
         return CustomAlertDialog(
           contentBoxConstraints: BoxConstraints(
-            maxWidth: isDesktop ? 520 : 380,
+            maxWidth: android || !isDesktop ? 380 : 520,
           ),
-          title: Row(
-            children: [
-              Icon(
-                Icons.system_update_alt_rounded,
-                color: accentColor,
-                size: 22,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  translate('New version available'),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              if (targetVersion.isNotEmpty)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: accentColor.withOpacity(0.14),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(
-                    'v$targetVersion',
-                    style: TextStyle(
+          title: android
+              ? Text(translate('New version available'))
+              : Row(
+                  children: [
+                    Icon(
+                      Icons.system_update_alt_rounded,
                       color: accentColor,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
+                      size: 22,
                     ),
-                  ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        translate('New version available'),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (targetVersion.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: accentColor.withOpacity(0.14),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          'v$targetVersion',
+                          style: TextStyle(
+                            color: accentColor,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
-            ],
-          ),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -426,6 +451,8 @@ Future<bool> showGeodomUpdateDialog(
                         ],
                       ),
                     )
+                  else if (android && targetVersion.isNotEmpty)
+                    Text(targetVersion, style: theme.textTheme.bodyMedium)
                   else if (currentVersion.isNotEmpty)
                     Text(
                       '${translate('Current version')}: $currentVersion',
@@ -447,34 +474,30 @@ Future<bool> showGeodomUpdateDialog(
                 ),
               ),
               const SizedBox(height: 6),
-              _GeodomChangelogBox(
-                changelog: info.changelog,
-                isDesktopLayout: isDesktop,
-              ),
+              if (android)
+                _buildChangelogContent(context, info.changelog)
+              else
+                _GeodomChangelogBox(
+                  changelog: info.changelog,
+                  isDesktopLayout: isDesktop,
+                ),
               const SizedBox(height: 10),
               Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   Expanded(
                     child: Text(
-                      info.canInAppInstall
+                      canInstall
                           ? translate('Confirm to verify and install this update now?')
                           : translate('Confirm to open the download page for this version?'),
                       style: theme.textTheme.bodySmall,
                     ),
                   ),
-                  if (!isManual && dedupKey.isNotEmpty) ...[
+                  if (!android && canSkip) ...[
                     const SizedBox(width: 8),
                     InkWell(
                       borderRadius: BorderRadius.circular(6),
-                      onTap: () async {
-                        await bind.mainSetLocalOption(
-                          key: _kSkippedUpdateReleaseOption,
-                          value: dedupKey,
-                        );
-                        stateGlobal.updateUrl.value = '';
-                        closeDialog();
-                      },
+                      onTap: skipVersion,
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
                           vertical: 4,
@@ -495,19 +518,25 @@ Future<bool> showGeodomUpdateDialog(
             ],
           ),
           actions: [
-            dialogButton(
-              'Later',
-              onPressed: closeDialog,
-              isOutline: true,
-            ),
-            dialogButton(
-              info.canInAppInstall ? 'Install update' : 'Download',
-              onPressed: () async {
-                closeDialog();
-                await _confirmInstallUpdate(info);
-              },
-              isOutline: false,
-            ),
+            if (android && canSkip)
+              TextButton(
+                onPressed: skipVersion,
+                child: Text(translate('Skip this version')),
+              ),
+            if (android) ...[
+              TextButton(
+                onPressed: closeDialog,
+                child: Text(translate('Later')),
+              ),
+              TextButton(
+                onPressed: confirm,
+                child: Text(translate('Download')),
+              ),
+            ] else ...[
+              dialogButton('Later', onPressed: closeDialog, isOutline: true),
+              dialogButton(canInstall ? 'Install update' : 'Download',
+                  onPressed: confirm),
+            ],
           ],
           onCancel: closeDialog,
         );

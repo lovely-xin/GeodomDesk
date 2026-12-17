@@ -72,39 +72,38 @@ class _ConnectionPageState extends State<ConnectionPage> {
     if (id.isNotEmpty) connect(context, id);
   }
 
-  /// UI for software update.
-  /// If _updateUrl] is not empty, shows a button to update the software.
   Widget _buildUpdateUI(String updateUrl) {
-    return updateUrl.isEmpty
-        ? const SizedBox(height: 0)
-        : InkWell(
-            onTap: () async {
-              final url = updateUrl;
-              // https://pub.dev/packages/url_launcher#configuration
-              // https://developer.android.com/training/package-visibility/use-cases#open-urls-custom-tabs
-              //
-              // `await launchUrl(Uri.parse(url))` can also run if skip
-              // 1. The following check
-              // 2. `<action android:name="android.support.customtabs.action.CustomTabsService" />` in AndroidManifest.xml
-              //
-              // But it is better to add the check.
-              await showGeodomUpdateDialogFromCurrent(url);
-            },
-            child: Container(
-                alignment: AlignmentDirectional.center,
-                width: double.infinity,
-                color: Colors.pinkAccent,
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(translate('Download new version'),
-                    style: const TextStyle(
-                        color: Colors.white, fontWeight: FontWeight.bold))));
+    if (updateUrl.isEmpty) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: kMobilePageConstraints,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(2, 8, 2, 0),
+          child: Material(
+            color: theme.cardColor,
+            borderRadius: BorderRadius.circular(13),
+            clipBehavior: Clip.antiAlias,
+            child: ListTile(
+              leading: Icon(Icons.system_update, color: theme.colorScheme.primary),
+              title: Text(translate('Download new version')),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => showGeodomUpdateDialogFromCurrent(updateUrl),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   /// UI for the remote ID TextField.
   /// Search for a peer and connect to it if the id exists.
   Widget _buildRemoteIDTextField() {
+    final android = MyTheme.usesAndroidControls(context);
+    final scaled = MediaQuery.textScalerOf(context).scale(30);
     final w = SizedBox(
-      height: 84,
+      height: android ? 84.0 + (scaled - 30).clamp(0.0, 60.0) : 84,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 2),
         child: Ink(
@@ -145,11 +144,16 @@ class _ConnectionPageState extends State<ConnectionPage> {
                             fontSize: 16,
                             color: MyTheme.darkGray,
                           ),
-                          labelStyle: const TextStyle(
+                          labelStyle: TextStyle(
                             fontWeight: FontWeight.w600,
                             fontSize: 16,
                             letterSpacing: 0.2,
-                            color: MyTheme.darkGray,
+                            color: android
+                                ? Theme.of(context)
+                                    .colorScheme
+                                    .onSurface
+                                    .withOpacity(.7)
+                                : MyTheme.darkGray,
                           ),
                         ),
                         inputFormatters: [IDTextInputFormatter()],

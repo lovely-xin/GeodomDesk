@@ -163,6 +163,44 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('Android login keeps cancel and submit accessible on narrow screens',
+      (tester) async {
+    final mobile = isMobile;
+    isMobile = true;
+    addTearDown(() {
+      isMobile = mobile;
+      return tester.binding.setSurfaceSize(null);
+    });
+    await tester.binding.setSurfaceSize(const Size(320, 600));
+    await openLogin(tester);
+    final login = find.widgetWithText(TextButton, 'Login');
+    final cancel = find.widgetWithText(TextButton, 'Cancel');
+    expect(find.byIcon(Icons.close), findsNothing);
+    expect(login, findsOneWidget);
+    expect(cancel, findsOneWidget);
+    expect(find.text('Continue with Microsoft'), findsOneWidget);
+    await tester.enterText(find.byType(TextField).first, 'account');
+    await tester.enterText(find.byType(TextField).last, 'fixture');
+    await tester.tap(login);
+    await tester.pump();
+    expect(tester.widget<TextButton>(login).onPressed, isNull);
+    expect(binding.requests, hasLength(1));
+    await tester.tap(cancel);
+    binding.requests.single.complete(response({'error': 'expired'}));
+    await tester.pumpAndSettle();
+    expect(find.byType(CustomAlertDialog), findsNothing);
+    expect(binding.writes, isEmpty);
+
+    binding.hidePasswordLogin = 'Y';
+    await openLogin(tester);
+    expect(login, findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.text('Continue with Microsoft'), findsOneWidget);
+    await tester.tap(cancel);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
   testWidgets('cancel and immediate retry isolate two logins to the same URL',
       (tester) async {
     Future<void> submit() async {

@@ -1037,15 +1037,17 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
           title: Text(translate("About")),
           tiles: [
             SettingsTile(
-                leading: const SizedBox(width: 24),
-                title: Padding(
-                  padding: const EdgeInsets.only(top: 4, bottom: 4),
-                  child: Image.asset('assets/geodom-logo.png', height: 24,
-                      fit: BoxFit.contain, alignment: Alignment.centerLeft,
-                      semanticLabel: 'Geodom',
-                      color: Theme.of(context).brightness == Brightness.dark
-                          ? Colors.white : null),
-                ),
+                leading: isAndroid ? loadIcon(24) : const SizedBox(width: 24),
+                title: isAndroid
+                    ? const Text('GeodomDesk')
+                    : Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Image.asset('assets/geodom-logo.png', height: 24,
+                            fit: BoxFit.contain, alignment: Alignment.centerLeft,
+                            semanticLabel: 'Geodom',
+                            color: Theme.of(context).brightness == Brightness.dark
+                                ? Colors.white : null),
+                      ),
                 value: Text(
                     translate('GeodomDesk is customized from the %upstream% open-source project.').replaceAll('%upstream%', 'RustDesk'),
                     style: Theme.of(context).textTheme.bodySmall)),
@@ -1054,16 +1056,18 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                   await launchUrl(Uri.parse(url));
                 },
                 title: Text('${translate("Version")}: $_version'),
-                value: Padding(
-                  padding: EdgeInsets.symmetric(vertical: 6),
-                  child: Text('www.geodom.cn',
-                      style: TextStyle(
-                        color: Theme.of(context).brightness == Brightness.dark
-                            ? const Color(0xFF58A6FF)
-                            : MyTheme.accent,
-                      )),
-                ),
-                leading: Icon(Icons.info)),
+                value: isAndroid
+                    ? const Text('www.geodom.cn')
+                    : Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        child: Text('www.geodom.cn',
+                            style: TextStyle(
+                              color: Theme.of(context).brightness == Brightness.dark
+                                  ? const Color(0xFF58A6FF)
+                                  : MyTheme.accent,
+                            )),
+                      ),
+                leading: const Icon(Icons.info)),
             if (!isIOS && !isWeb)
               SettingsTile(
                 onPressed: (context) => checkGeodomUpdateManually(),

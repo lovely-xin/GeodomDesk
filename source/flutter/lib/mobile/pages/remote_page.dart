@@ -1414,7 +1414,9 @@ void showOptions(
                 : null)),
       ListTile(
         contentPadding: EdgeInsets.zero,
-        leading: const Icon(Icons.text_fields),
+        visualDensity: isAndroid ? VisualDensity.compact : null,
+        leading: isAndroid ? null : const Icon(Icons.text_fields),
+        trailing: isAndroid ? const Icon(Icons.text_fields) : null,
         title: Text(translate('Text clarity')),
         onTap: () async {
           final session = gFFI;

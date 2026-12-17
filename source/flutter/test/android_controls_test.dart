@@ -1,0 +1,137 @@
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/geodom_update_dialog.dart';
+import 'package:flutter_hbb/common/widgets/peer_card.dart';
+import 'package:flutter_hbb/common/widgets/peer_tab_page.dart';
+import 'package:flutter_hbb/common/widgets/peers_view.dart';
+import 'package:flutter_hbb/mobile/pages/connection_page.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:visibility_detector/visibility_detector.dart';
+
+import 'fixtures/client_binding.dart';
+import 'fixtures/ui_preview.dart';
+
+void main() {
+  final binding = ClientBinding()..visibleTabs = '[true,true,true,true,true]';
+  final android = TargetPlatformVariant.only(TargetPlatform.android);
+
+  setUpAll(() async {
+    isTest = true;
+    platformFFI.setBindingForTesting(binding);
+    await initGlobalFFI();
+  });
+
+  setUp(() {
+    final mobile = isMobile;
+    final portrait = stateGlobal.isPortrait.value;
+    final visibility = VisibilityDetectorController.instance;
+    final interval = visibility.updateInterval;
+    visibility.updateInterval = Duration.zero;
+    isMobile = true;
+    stateGlobal.isPortrait.value = true;
+    addTearDown(() {
+      gFFI.dialogManager.dismissAll();
+      stateGlobal.updateUrl.value = '';
+      stateGlobal.isPortrait.value = portrait;
+      isMobile = mobile;
+      visibility.updateInterval = interval;
+    });
+  });
+
+  testWidgets('Android device search and view controls stay touch sized',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await preparePreviews(tester, binding);
+    binding.lastId.complete('');
+    stateGlobal.updateUrl.value = 'https://example.invalid/update';
+    final page = MultiProvider(
+      providers: [
+        ChangeNotifierProvider.value(value: gFFI.ffiModel),
+        ChangeNotifierProvider.value(value: gFFI.peerTabModel),
+      ],
+      child: ConnectionPage(appBarActions: const []),
+    );
+    await renderFixture(tester, page, const Size(320, 640), MyTheme.lightTheme,
+        scale: 1.3);
+    await platformFFI.tryHandle({
+      'name': LoadEvent.recent,
+      'peers': jsonEncode([
+        {'id': '100000001', 'platform': 'Windows', 'alias': 'Design Lab'},
+        {'id': '100000002', 'platform': 'Linux', 'alias': 'Studio'},
+      ]),
+    });
+    await tester.pumpAndSettle();
+    final update = find.widgetWithText(ListTile, translate('Download new version'));
+    final search = find.byTooltip(translate('Search'));
+    expect(tester.getSize(update).height, greaterThanOrEqualTo(48));
+    expect(tester.getSize(search), const Size.square(48));
+    await captureFixture(tester, 'android-devices');
+    await tester.tap(search);
+    await tester.pumpAndSettle();
+    final field = find.descendant(
+        of: find.byType(PeerSearchBar), matching: find.byType(TextField));
+    await tester.enterText(field, 'Lab');
+    await tester.pumpAndSettle();
+    expect(find.byType(RecentPeerCard), findsOneWidget);
+    await tester.tap(find.descendant(
+        of: find.byType(PeerSearchBar), matching: find.byIcon(Icons.close)));
+    await tester.pumpAndSettle();
+    expect(find.byType(RecentPeerCard), findsNWidgets(2));
+
+    stateGlobal.isPortrait.value = false;
+    stateGlobal.updateUrl.value = '';
+    await renderFixture(tester, page, const Size(720, 360), MyTheme.darkTheme);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip(translate('Change view')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(translate('List')));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.view_list_rounded), findsOneWidget);
+    await captureFixture(tester, 'android-devices-landscape-dark');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.takeException(), isNull);
+  }, variant: android);
+
+  testWidgets('Android update actions stay reachable with a long changelog',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await preparePreviews(tester, binding);
+    final overlay = OverlayKeyState();
+    gFFI.dialogManager.setOverlayState(overlay);
+    await renderFixture(tester, Overlay(key: overlay.key),
+        const Size(360, 600), MyTheme.darkTheme, scale: 1.3);
+    final info = GeodomUpdateInfo(
+      url: 'https://example.invalid/update',
+      releaseId: '1.5.5-r12345',
+      version: '1.5.5',
+      changelog: [
+        '- 设备列表支持按名称和设备 ID 搜索。',
+        '- 窄屏时，常用操作会自动分行显示。',
+        '- 支持在深色模式下查看更新说明。',
+        '- 调整画质菜单中的文字清晰选项。',
+        '- 改善横屏时设备列表的显示效果。',
+        '- 调整大字体下的按钮与标题间距。',
+      ].join('\n'),
+      publishedAt: '2026-01-01',
+    );
+    for (final manual in [false, true]) {
+      final shown = showGeodomUpdateDialog(info, isManual: manual);
+      await tester.pumpAndSettle();
+      expect(find.text(translate('New version available')), findsOneWidget);
+      expect(find.text(translate('Skip this version')),
+          manual ? findsNothing : findsOneWidget);
+      expect(find.text(translate('Download')).hitTestable(), findsOneWidget);
+      if (!manual) await captureFixture(tester, 'android-update-dark');
+      await tester.tap(find.text(translate('Later')));
+      await tester.pumpAndSettle();
+      expect(await shown, isTrue);
+      expect(find.byType(CustomAlertDialog), findsNothing);
+    }
+  }, variant: android);
+}

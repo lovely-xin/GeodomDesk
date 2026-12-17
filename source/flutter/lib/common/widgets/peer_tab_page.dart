@@ -107,7 +107,12 @@ class _PeerTabPageState extends State<PeerTabPage> {
         LayoutBuilder(builder: (context, bounds) {
           return Obx(() {
             final portrait = stateGlobal.isPortrait.isTrue;
-            final height = portrait ? 36.0 : 40.0;
+            final android = MyTheme.usesAndroidControls(context);
+            final height = android
+                ? kMinInteractiveDimension
+                : portrait
+                    ? 36.0
+                    : 40.0;
             final end = portrait ? 2.0 : 12.0;
             Widget toolbar;
             if (model.multiSelectionMode) {
@@ -116,13 +121,17 @@ class _PeerTabPageState extends State<PeerTabPage> {
               final width = bounds.maxWidth - end;
               final tabs =
                   visibleContextMenuListener(_createSwitchBar(context));
+              final controls = portrait
+                  ? _portraitRightActions(context)
+                  : _landscapeRightActions(context, width);
               final actions = Row(
-                mainAxisSize: MainAxisSize.min,
-                children: portrait
-                    ? _portraitRightActions(context)
-                    : _landscapeRightActions(context, width),
-              );
-              if (!portrait && width < 440 && bounds.maxHeight >= 200) {
+                  mainAxisSize: MainAxisSize.min, children: controls);
+              final split = android
+                  ? (model.visibleEnabledOrderedIndexs.length + controls.length) *
+                          kMinInteractiveDimension >
+                      width - (portrait ? 2 : 8)
+                  : !portrait && width < 440;
+              if (split && bounds.maxHeight >= 200) {
                 return Padding(
                   padding: EdgeInsetsDirectional.only(end: end),
                   child: Column(
@@ -172,12 +181,15 @@ class _PeerTabPageState extends State<PeerTabPage> {
     if (visible.isEmpty) return const SizedBox.expand();
     final fixed = isOptionFixed(kOptionPeerTabIndex);
     final theme = Theme.of(context);
-    final selectedColor = theme.brightness == Brightness.dark
-        ? const Color(0xFF8CBEFF)
-        : const Color(0xFF0866D6);
+    final android = MyTheme.usesAndroidControls(context);
+    final selectedColor = android
+        ? theme.colorScheme.secondary
+        : theme.brightness == Brightness.dark
+            ? const Color(0xFF8CBEFF)
+            : const Color(0xFF0866D6);
     return LayoutBuilder(builder: (context, constraints) {
       final width = constraints.maxWidth / visible.length;
-      final labels = (isDesktop || isWebDesktop) && width >= 100;
+      final labels = !android && (isDesktop || isWebDesktop) && width >= 100;
       return ReorderableListView(
         buildDefaultDragHandles: false,
         onReorder: model.reorder,
@@ -209,9 +221,11 @@ class _PeerTabPageState extends State<PeerTabPage> {
                               k: kOptionPeerTabIndex, v: t.toString());
                         },
                   child: Container(
-                    width: labels
-                        ? width.clamp(100, 128).toDouble()
-                        : width.clamp(32, 44).toDouble(),
+                    width: android
+                        ? width.clamp(kMinInteractiveDimension, 72.0).toDouble()
+                        : labels
+                            ? width.clamp(100, 128).toDouble()
+                            : width.clamp(32, 44).toDouble(),
                     alignment: Alignment.center,
                     decoration: BoxDecoration(
                       border: Border(
@@ -222,7 +236,8 @@ class _PeerTabPageState extends State<PeerTabPage> {
                     child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          Icon(model.tabIcon(t), size: 19, color: color),
+                          Icon(model.tabIcon(t),
+                              size: android ? 22 : 19, color: color),
                           if (labels) ...[
                             const SizedBox(width: 6),
                             Flexible(
@@ -309,7 +324,9 @@ class _PeerTabPageState extends State<PeerTabPage> {
       context: context,
       onTap: () {
         model.setMultiSelectionMode(true);
-        if (isMobile && Navigator.canPop(context)) {
+        if (isMobile &&
+            !MyTheme.usesAndroidControls(context) &&
+            Navigator.canPop(context)) {
           Navigator.pop(context);
         }
       },
@@ -328,7 +345,9 @@ class _PeerTabPageState extends State<PeerTabPage> {
     for (int i = 0; i < PeerTabModel.maxTabCount; i++) {
       if (!model.isEnabled[i]) continue;
       items.add(PopupMenuItem(
-        height: kMinInteractiveDimension * 0.8,
+        height: MyTheme.usesAndroidControls(context)
+            ? kMinInteractiveDimension
+            : kMinInteractiveDimension * 0.8,
         onTap: isOptVisiableFixed
             ? null
             : () => model.setTabVisible(i, !model.isVisibleEnabled[i]),
@@ -741,6 +760,9 @@ class _PeerTabPageState extends State<PeerTabPage> {
       if (_showWebConsole(model)) _openWebConsole(),
       if (model.currentTab == PeerTabIndex.ab.index) _toggleTags()
     ];
+    if (MyTheme.usesAndroidControls(context)) {
+      return [...actions, ...dynamicActions];
+    }
     final rightWidth = availableWidth -
         searchWidth -
         (actions.length == 2 ? otherActionWidth : 0);
@@ -818,8 +840,17 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
     }
     final theme = Theme.of(context);
     final color = theme.colorScheme.onSurface.withOpacity(.65);
-    final width = widget.expanded ? 192.0 : (isMobile ? 120.0 : 148.0);
-    final height = max(32.0, MediaQuery.textScalerOf(context).scale(14) + 16);
+    final android = MyTheme.usesAndroidControls(context);
+    final width = widget.expanded
+        ? 192.0
+        : android
+            ? 168.0
+            : isMobile
+                ? 120.0
+                : 148.0;
+    final height = android
+        ? kMinInteractiveDimension
+        : max(32.0, MediaQuery.textScalerOf(context).scale(14) + 16);
     return SizedBox(
       width: width,
       height: height,
@@ -832,7 +863,7 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
           textAlignVertical: TextAlignVertical.center,
           maxLines: 1,
           style: const TextStyle(fontSize: 14),
-          cursorHeight: 17,
+          cursorHeight: android ? null : 17,
           decoration: InputDecoration(
             contentPadding: const EdgeInsets.symmetric(vertical: 6),
             hintText: translate('Search'),
@@ -847,10 +878,11 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
                 borderRadius: BorderRadius.circular(7),
                 borderSide: const BorderSide(color: MyTheme.accent)),
             prefixIconConstraints:
-                BoxConstraints.tightFor(width: 30, height: height),
-            prefixIcon: Icon(Icons.search_rounded, size: 18, color: color),
-            suffixIconConstraints:
-                BoxConstraints.tightFor(width: 28, height: height),
+                BoxConstraints.tightFor(width: android ? 40 : 30, height: height),
+            prefixIcon: Icon(Icons.search_rounded,
+                size: android ? 22 : 18, color: color),
+            suffixIconConstraints: BoxConstraints.tightFor(
+                width: android ? kMinInteractiveDimension : 28, height: height),
             suffixIcon: ValueListenableBuilder<TextEditingValue>(
               valueListenable: peerSearchTextController,
               builder: (context, value, _) =>
@@ -859,7 +891,8 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
                       : IconButton(
                           padding: EdgeInsets.zero,
                           tooltip: translate('Clear'),
-                          icon: Icon(Icons.close, size: 16, color: color),
+                          icon: Icon(Icons.close,
+                              size: android ? 20 : 16, color: color),
                           onPressed: _close,
                         ),
             ),
@@ -878,13 +911,43 @@ class PeerViewDropdown extends StatefulWidget {
 }
 
 class _PeerViewDropdownState extends State<PeerViewDropdown> {
+  IconData _viewIcon(PeerUiType type) => switch (type) {
+        PeerUiType.grid => Icons.grid_view_rounded,
+        PeerUiType.tile => Icons.view_agenda_rounded,
+        PeerUiType.list => Icons.view_list_rounded,
+      };
+
+  String _viewTitle(PeerUiType type) => switch (type) {
+        PeerUiType.grid => translate('Big tiles'),
+        PeerUiType.tile => translate('Small tiles'),
+        PeerUiType.list => translate('List'),
+      };
+
+  Future<void> _selectView(PeerUiType type) async {
+    if (!mounted) return;
+    setState(() => peerCardUiType.value = type);
+    await bind.setLocalFlutterOption(
+        k: kOptionPeerCardUiType, v: type.index.toString());
+  }
+
   @override
   Widget build(BuildContext context) {
-    final List<PeerUiType> types = [
-      PeerUiType.grid,
-      PeerUiType.tile,
-      PeerUiType.list
-    ];
+    if (MyTheme.usesAndroidControls(context)) {
+      return Obx(() => PopupMenuButton<PeerUiType>(
+            enabled: !isOptionFixed(kOptionPeerCardUiType),
+            tooltip: translate('Change view'),
+            icon: Icon(_viewIcon(peerCardUiType.value)),
+            onSelected: _selectView,
+            itemBuilder: (_) => [
+              for (final type in PeerUiType.values)
+                CheckedPopupMenuItem(
+                  value: type,
+                  checked: peerCardUiType.value == type,
+                  child: Text(_viewTitle(type)),
+                ),
+            ],
+          ));
+    }
     final style = TextStyle(
         color: Theme.of(context).textTheme.titleLarge?.color,
         fontSize: MenuConfig.fontSize,
@@ -902,19 +965,8 @@ class _PeerViewDropdownState extends State<PeerViewDropdown> {
                   height: 36,
                   child: getRadio<PeerUiType>(
                       Tooltip(
-                          message: translate(types.indexOf(e) == 0
-                              ? 'Big tiles'
-                              : types.indexOf(e) == 1
-                                  ? 'Small tiles'
-                                  : 'List'),
-                          child: Icon(
-                            e == PeerUiType.grid
-                                ? Icons.grid_view_rounded
-                                : e == PeerUiType.list
-                                    ? Icons.view_list_rounded
-                                    : Icons.view_agenda_rounded,
-                            size: 18,
-                          )),
+                          message: _viewTitle(e),
+                          child: Icon(_viewIcon(e), size: 18)),
                       e,
                       peerCardUiType.value,
                       dense: true,
@@ -922,13 +974,8 @@ class _PeerViewDropdownState extends State<PeerViewDropdown> {
                           ? null
                           : (PeerUiType? v) async {
                               if (v != null) {
-                                peerCardUiType.value = v;
-                                setState(() {});
-                                await bind.setLocalFlutterOption(
-                                  k: kOptionPeerCardUiType,
-                                  v: peerCardUiType.value.index.toString(),
-                                );
-                                if (Navigator.canPop(context)) {
+                                await _selectView(v);
+                                if (mounted && Navigator.canPop(context)) {
                                   Navigator.pop(context);
                                 }
                               }
@@ -942,11 +989,7 @@ class _PeerViewDropdownState extends State<PeerViewDropdown> {
         context: context,
         toolTip: translate('Change view'),
         child: Icon(
-          peerCardUiType.value == PeerUiType.grid
-              ? Icons.grid_view_rounded
-              : peerCardUiType.value == PeerUiType.list
-                  ? Icons.view_list_rounded
-                  : Icons.view_agenda_rounded,
+          _viewIcon(peerCardUiType.value),
           size: 18,
         ),
         onTapDown: (details) {
@@ -985,8 +1028,28 @@ class _PeerSortDropdownState extends State<PeerSortDropdown> {
     );
   }
 
+  Future<void> _selectSort(String value) async {
+    peerSort.value = value;
+    await bind.setLocalFlutterOption(k: kOptionPeerSorting, v: value);
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (MyTheme.usesAndroidControls(context)) {
+      return PopupMenuButton<String>(
+        tooltip: translate('Sort by'),
+        icon: const Icon(Icons.sort_rounded),
+        onSelected: _selectSort,
+        itemBuilder: (_) => [
+          for (final option in PeerSortType.values)
+            CheckedPopupMenuItem(
+              value: option,
+              checked: peerSort.value == option,
+              child: Text(translate(option)),
+            ),
+        ],
+      );
+    }
     final style = TextStyle(
         color: Theme.of(context).textTheme.titleLarge?.color,
         fontSize: MenuConfig.fontSize,
@@ -1005,13 +1068,7 @@ class _PeerSortDropdownState extends State<PeerSortDropdown> {
                   child: getRadio(
                       Text(translate(e), style: style), e, peerSort.value,
                       dense: true, (String? v) async {
-                    if (v != null) {
-                      peerSort.value = v;
-                      await bind.setLocalFlutterOption(
-                        k: kOptionPeerSorting,
-                        v: peerSort.value,
-                      );
-                    }
+                    if (v != null) await _selectSort(v);
                   }),
                 ),
               ))));
@@ -1091,6 +1148,7 @@ class RefreshWidgetState extends State<RefreshWidget> {
       color: Theme.of(context).colorScheme.background,
       borderRadius: BorderRadius.circular(6),
     );
+    final android = MyTheme.usesAndroidControls(context);
     return AnimatedRotation(
         turns: turns,
         duration: const Duration(milliseconds: 200),
@@ -1100,8 +1158,10 @@ class RefreshWidgetState extends State<RefreshWidget> {
           }
         },
         child: Container(
-          padding: EdgeInsets.all(4.0),
-          margin: EdgeInsets.symmetric(horizontal: 1),
+          padding: android ? EdgeInsets.zero : const EdgeInsets.all(4),
+          margin: android
+              ? EdgeInsets.zero
+              : const EdgeInsets.symmetric(horizontal: 1),
           decoration: hover ? deco : null,
           child: InkWell(
               onTap: () {
@@ -1115,7 +1175,12 @@ class RefreshWidgetState extends State<RefreshWidget> {
                   });
                 }
               },
-              child: widget.child),
+              child: android
+                  ? SizedBox.square(
+                      dimension: kMinInteractiveDimension,
+                      child: Center(child: widget.child),
+                    )
+                  : widget.child),
         ));
   }
 }
@@ -1128,6 +1193,7 @@ Widget _hoverAction(
     GestureTapDownCallback? onTapDown,
     RxBool? hoverableWhenfalse,
     EdgeInsetsGeometry padding = const EdgeInsets.all(4.0)}) {
+  final android = MyTheme.usesAndroidControls(context);
   final hover = false.obs;
   final deco = BoxDecoration(
     color: Theme.of(context).colorScheme.background,
@@ -1137,14 +1203,21 @@ Widget _hoverAction(
     message: toolTip,
     child: Obx(
       () => Container(
-          margin: EdgeInsets.symmetric(horizontal: 1),
+          margin: android
+              ? EdgeInsets.zero
+              : const EdgeInsets.symmetric(horizontal: 1),
           decoration:
               (hover.value || hoverableWhenfalse?.value == false) ? deco : null,
           child: InkWell(
               onHover: (value) => hover.value = value,
               onTap: onTap,
               onTapDown: onTapDown,
-              child: Container(padding: padding, child: child))),
+              child: android
+                  ? SizedBox.square(
+                      dimension: kMinInteractiveDimension,
+                      child: Center(child: child),
+                    )
+                  : Padding(padding: padding, child: child))),
     ),
   );
 }

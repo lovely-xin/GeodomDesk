@@ -112,36 +112,36 @@ class ButtonOP extends StatelessWidget {
   Widget build(BuildContext context) {
     final branding = _oidcProviderBranding(op);
     final buttonLabel = translate("Continue with {${branding.label}}");
-    return Row(children: [
-      Container(
-        height: height,
-        width: 200,
-        child: Obx(() => ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: primaryColor,
-            ).copyWith(elevation: ButtonStyleButton.allOrNull(0.0)),
-            onPressed:
-                curOP.value == 'rustdesk' || !canStartAuth() ? null : onTap,
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 30,
-                  child: _IconOP(
-                    op: branding.iconKey,
-                    icon: icon,
-                    margin: EdgeInsets.only(right: 5),
-                  ),
+    return SizedBox(
+      height: MyTheme.usesAndroidControls(context)
+          ? kMinInteractiveDimension
+          : height,
+      width: 200,
+      child: Obx(() => ElevatedButton(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: primaryColor,
+          ).copyWith(elevation: ButtonStyleButton.allOrNull(0.0)),
+          onPressed:
+              curOP.value == 'rustdesk' || !canStartAuth() ? null : onTap,
+          child: Row(
+            children: [
+              SizedBox(
+                width: 30,
+                child: _IconOP(
+                  op: branding.iconKey,
+                  icon: icon,
+                  margin: EdgeInsets.only(right: 5),
                 ),
-                Expanded(
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Center(child: Text(buttonLabel)),
-                  ),
+              ),
+              Expanded(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Center(child: Text(buttonLabel)),
                 ),
-              ],
-            ))),
-      ),
-    ]);
+              ),
+            ],
+          ))),
+    );
   }
 }
 
@@ -638,9 +638,11 @@ class LoginWidgetUserPass extends StatelessWidget {
   final RxString curOP;
   final Function() onLogin;
   final FocusNode? userFocusNode;
+  final bool showLoginButton;
   const LoginWidgetUserPass({
     Key? key,
     this.userFocusNode,
+    this.showLoginButton = true,
     required this.username,
     required this.pass,
     required this.usernameMsg,
@@ -674,26 +676,22 @@ class LoginWidgetUserPass extends StatelessWidget {
               height: 4,
               child: isInProgress ? const LinearProgressIndicator() : null,
             ),
-            const SizedBox(height: 12),
-            FittedBox(
-                child:
-                    Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-              Container(
-                height: 38,
-                width: 200,
-                child: Obx(() => ElevatedButton(
-                      child: Text(
-                        translate('Login'),
-                        style: TextStyle(fontSize: 16),
-                      ),
-                      onPressed: curOP.value.isEmpty && !isInProgress
-                          ? () {
-                              onLogin();
-                            }
-                          : null,
-                    )),
+            if (showLoginButton) ...[
+              const SizedBox(height: 12),
+              FittedBox(
+                child: SizedBox(
+                  height: 38,
+                  width: 200,
+                  child: Obx(() => ElevatedButton(
+                        onPressed: curOP.value.isEmpty && !isInProgress
+                            ? () => onLogin()
+                            : null,
+                        child: Text(translate('Login'),
+                            style: const TextStyle(fontSize: 16)),
+                      )),
+                ),
               ),
-            ])),
+            ],
           ],
         ));
   }
@@ -972,7 +970,8 @@ Future<bool?> _openLoginDialog() async {
           );
         });
 
-    final title = Row(
+    final android = MyTheme.usesAndroidControls(context);
+    Widget desktopTitle() => Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1006,15 +1005,15 @@ Future<bool?> _openLoginDialog() async {
     final titlePadding = EdgeInsets.fromLTRB(MyTheme.dialogPadding, 0, 0, 0);
 
     return CustomAlertDialog(
-      title: title,
-      titlePadding: titlePadding,
-      contentBoxConstraints: BoxConstraints(minWidth: 400),
+      title: android ? Text(translate('Login')) : desktopTitle(),
+      titlePadding: android ? null : titlePadding,
+      contentBoxConstraints: android
+          ? const BoxConstraints(maxWidth: 380)
+          : const BoxConstraints(minWidth: 400),
       content: Column(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          const SizedBox(
-            height: 8.0,
-          ),
+          if (!android) const SizedBox(height: 8),
           if (!hideAccountPasswordLogin)
             LoginWidgetUserPass(
               username: username,
@@ -1025,10 +1024,26 @@ Future<bool?> _openLoginDialog() async {
               curOP: curOP,
               onLogin: onLogin,
               userFocusNode: userFocusNode,
+              showLoginButton: !android,
             ),
           thirdAuthWidget(),
         ],
       ),
+      actions: android
+          ? [
+              TextButton(
+                onPressed: onDialogCancel,
+                child: Text(translate('Cancel')),
+              ),
+              if (!hideAccountPasswordLogin)
+                Obx(() => TextButton(
+                      onPressed: curOP.value.isEmpty && !isInProgress
+                          ? onLogin
+                          : null,
+                      child: Text(translate('Login')),
+                    )),
+            ]
+          : null,
       onCancel: onDialogCancel,
       onSubmit: hideAccountPasswordLogin ? null : onLogin,
     );
