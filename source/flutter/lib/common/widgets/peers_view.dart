@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 
-import 'package:dynamic_layouts/dynamic_layouts.dart';
+import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -61,11 +61,13 @@ RxString get peerSort {
   return _peerSort!;
 }
 
-// list for listener
-RxList<RxString> get obslist => [peerSearchText, peerSort].obs;
-
 final peerSearchTextController =
     TextEditingController(text: peerSearchText.value);
+
+void clearPeerSearch() {
+  peerSearchTextController.clear();
+  peerSearchText.value = '';
+}
 
 class _PeersView extends StatefulWidget {
   final Peers peers;
@@ -111,6 +113,21 @@ class _PeersViewState extends State<_PeersView>
     super.initState();
     windowManager.addListener(this);
     WidgetsBinding.instance.addObserver(this);
+    switch (widget.peerTabIndex) {
+      case PeerTabIndex.recent:
+        bind.mainLoadRecentPeers();
+        break;
+      case PeerTabIndex.fav:
+        bind.mainLoadFavPeers();
+        break;
+      case PeerTabIndex.lan:
+        bind.mainLoadLanPeers();
+        bind.mainDiscover();
+        break;
+      case PeerTabIndex.ab:
+      case PeerTabIndex.group:
+        break;
+    }
     bind.mainIsUsingPublicServer().then((value) {
       if (!mounted) return;
       _publicServer = value;
@@ -194,24 +211,28 @@ class _PeersViewState extends State<_PeersView>
           _onlineTimer?.cancel();
           gFFI.peerTabModel.setCurrentTabCachedPeers([]);
           return Center(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  Icons.sentiment_very_dissatisfied_rounded,
-                  color: Theme.of(context).tabBarTheme.labelColor,
-                  size: 40,
-                ).paddingOnly(bottom: 10),
-                Text(
-                  translate(
-                    _emptyMessages[widget.peers.loadEvent] ?? 'Empty',
-                  ),
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
+            child: SingleChildScrollView(
+              primary: false,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    Icons.sentiment_very_dissatisfied_rounded,
                     color: Theme.of(context).tabBarTheme.labelColor,
+                    size: 40,
+                  ).paddingOnly(bottom: 10),
+                  Text(
+                    translate(
+                      _emptyMessages[widget.peers.loadEvent] ?? 'Empty',
+                    ),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Theme.of(context).tabBarTheme.labelColor,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           );
         } else {
@@ -235,15 +256,12 @@ class _PeersViewState extends State<_PeersView>
   String _cardId(String id) => widget.peers.name + id;
 
   Widget _buildPeersView(Peers model) {
-    return ObxValue<RxList>((filters) {
-      final sortedBy = filters[1].value as String;
-      if (!PeerSortType.values.contains(sortedBy)) {
-        bind.setLocalFlutterOption(k: kOptionPeerSorting, v: PeerSortType.remoteId);
-      }
+    return Obx(() {
+      final sortedBy = peerSort.value;
       final peers = matchPeers(
         model.peers,
         widget.peerTabIndex,
-        filters[0].value,
+        peerSearchText.value,
         sortedBy,
         widget.peerFilter,
       );
@@ -258,67 +276,66 @@ class _PeersViewState extends State<_PeersView>
         _scheduleOnlineCheck();
       }
       gFFI.peerTabModel.setCurrentTabCachedPeers(peers);
-      buildOnePeer(Peer peer, bool isPortrait) {
-        final visibilityChild = VisibilityDetector(
+      Widget card(BuildContext context, int index) {
+        final peer = peers[index];
+        return VisibilityDetector(
           key: ValueKey(_cardId(peer.id)),
           onVisibilityChanged: onVisibilityChanged,
           child: widget.peerCardBuilder(peer),
         );
-        // `Provider.of<PeerTabModel>(context)` will causes infinete loop.
-        // Because `gFFI.peerTabModel.setCurrentTabCachedPeers(peers)` will trigger `notifyListeners()`.
-        //
-        // No need to listen the currentTab change event.
-        // Because the currentTab change event will trigger the peers change event,
-        // and the peers change event will trigger _buildPeersView().
-        return !isPortrait
-            ? Obx(() => peerCardUiType.value == PeerUiType.list
-                ? Container(height: 45, child: visibilityChild)
-                : peerCardUiType.value == PeerUiType.grid
-                    ? SizedBox(
-                        width: 220, height: 140, child: visibilityChild)
-                    : SizedBox(
-                        width: 220, height: 42, child: visibilityChild))
-            : Container(child: visibilityChild);
       }
 
-      // We should avoid too many rebuilds. Win10(Some machines) on Flutter 3.19.6.
-      // Continuous rebuilds of `ListView.builder` will cause memory leak.
-      // Simple demo can reproduce this issue.
-      final Widget child = Obx(() => stateGlobal.isPortrait.isTrue
-          ? ListView.builder(
-              itemCount: peers.length,
-              itemBuilder: (BuildContext context, int index) {
-                return buildOnePeer(peers[index], true).marginOnly(
-                    top: index == 0 ? 0 : space / 2, bottom: space / 2);
-              },
-            )
-          : peerCardUiType.value == PeerUiType.list
-              ? ListView.builder(
-                  controller: _scrollController,
-                  itemCount: peers.length,
-                  itemBuilder: (BuildContext context, int index) {
-                    return buildOnePeer(peers[index], false).marginOnly(
-                        right: space,
-                        top: index == 0 ? 0 : space / 2,
-                        bottom: space / 2);
-                  },
-                )
-              : DynamicGridView.builder(
-                  gridDelegate: SliverGridDelegateWithWrapping(
-                      mainAxisSpacing: space / 2,
-                      crossAxisSpacing: space),
-                  itemCount: peers.length,
-                  itemBuilder: (BuildContext context, int index) {
-                    return buildOnePeer(peers[index], false);
-                  }));
-      return child;
-    }, obslist);
+      if (peers.isEmpty) {
+        _curPeers.clear();
+        _onlineTimer?.cancel();
+        return Center(
+          child: SingleChildScrollView(
+            primary: false,
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.search_off_rounded,
+                  size: 32, color: Theme.of(context).hintColor),
+              const SizedBox(height: 8),
+              Text(translate('Empty')),
+              if (peerSearchText.isNotEmpty)
+                TextButton(
+                  onPressed: clearPeerSearch,
+                  child: Text(translate('Clear')),
+                ),
+            ]),
+          ),
+        );
+      }
+      return Obx(() {
+        final portrait = stateGlobal.isPortrait.isTrue;
+        final view = peerCardUiType.value;
+        if (portrait || view == PeerUiType.list) {
+          return ListView.builder(
+            controller: _scrollController,
+            padding: EdgeInsetsDirectional.only(end: portrait ? 0 : space),
+            itemCount: peers.length,
+            itemExtent: portrait ? null : peerTileHeight(context) + space,
+            itemBuilder: (context, index) => Padding(
+              padding: EdgeInsets.only(bottom: space),
+              child: card(context, index),
+            ),
+          );
+        }
+        return PeerGrid(
+          compact: view == PeerUiType.tile,
+          spacing: space,
+          itemCount: peers.length,
+          itemBuilder: card,
+        );
+      });
+    });
   }
 
   void _scheduleOnlineCheck() {
     _onlineTimer?.cancel();
     _queryCount = 0;
-    if (_publicServer == null || !_isActive || (_statusPeers ?? _curPeers).isEmpty) {
+    if (_publicServer == null ||
+        !_isActive ||
+        (_statusPeers ?? _curPeers).isEmpty) {
       return;
     }
     _onlineTimer = Timer(const Duration(milliseconds: 200), _queryOnlines);
@@ -330,20 +347,71 @@ class _PeersViewState extends State<_PeersView>
     final hidden = isWeb && !stateGlobal.isWebVisible ||
         (isWeb || isAndroid || isIOS) && !stateGlobal.isInMainPage;
     if (!hidden) {
-      bind.queryOnlines(ids: ids.toList(growable: false));
+      unawaited(bind
+          .queryOnlines(ids: ids.toList(growable: false))
+          .catchError((Object error) {
+        debugPrint('Peer status query failed: ${error.runtimeType}');
+      }));
       if (_publicServer == true) {
         _queryCount++;
         if (_queryCount >= _maxQueryCount) return;
       }
     }
-    _onlineTimer = Timer(
-        Duration(seconds: _publicServer == true ? 20 : 6), _queryOnlines);
+    _onlineTimer =
+        Timer(Duration(seconds: _publicServer == true ? 20 : 6), _queryOnlines);
+  }
+}
+
+double peerTileHeight(BuildContext context) =>
+    56 + _textHeightExtra(context, 2);
+
+double _textHeightExtra(BuildContext context, int lines) {
+  final scaled = MediaQuery.textScalerOf(context).scale(14);
+  return (scaled - 14).clamp(0.0, double.infinity) * 1.35 * lines;
+}
+
+// Fixed extents let the viewport skip offscreen cards during scroll and resize.
+class PeerGrid extends StatelessWidget {
+  const PeerGrid({
+    super.key,
+    required this.compact,
+    required this.spacing,
+    required this.itemCount,
+    required this.itemBuilder,
+  });
+
+  final bool compact;
+  final double spacing;
+  final int itemCount;
+  final IndexedWidgetBuilder itemBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    final extent = compact
+        ? peerTileHeight(context)
+        : 116.0 + _textHeightExtra(context, 4);
+    return LayoutBuilder(builder: (context, constraints) {
+      final minWidth = compact ? 210.0 : 224.0;
+      final columns = (constraints.maxWidth / (minWidth + spacing)).floor();
+      return GridView.builder(
+        primary: false,
+        padding: EdgeInsetsDirectional.only(end: spacing, bottom: spacing),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: columns < 1 ? 1 : columns,
+          mainAxisExtent: extent,
+          mainAxisSpacing: spacing,
+          crossAxisSpacing: spacing,
+        ),
+        itemCount: itemCount,
+        itemBuilder: itemBuilder,
+      );
+    });
   }
 }
 
 List<Peer> matchPeers(List<Peer> source, PeerTabIndex tab, String search,
     String sortedBy, PeerFilter? filter) {
-  final query = search.trim().toLowerCase();
+  final query = peerSearchQuery(search);
   final matches = source.where((p) =>
       (filter == null || filter(p)) &&
       (query.isEmpty || matchPeer(query, p, tab)));
@@ -356,7 +424,8 @@ List<Peer> matchPeers(List<Peer> source, PeerTabIndex tab, String search,
   final peers = matches.toList();
   switch (sortedBy) {
     case PeerSortType.status:
-      return peers.where((p) => p.online)
+      return peers
+          .where((p) => p.online)
           .followedBy(peers.where((p) => !p.online))
           .take(limit)
           .toList(growable: false);
@@ -407,6 +476,7 @@ abstract class BasePeersView extends StatelessWidget {
         break;
     }
     return _PeersView(
+        key: ValueKey(peerTabIndex),
         peers: peers,
         peerFilter: peerFilter,
         peerCardBuilder: peerCardBuilder,
@@ -425,13 +495,6 @@ class RecentPeersView extends BasePeersView {
             menuPadding: menuPadding,
           ),
         );
-
-  @override
-  Widget build(BuildContext context) {
-    final widget = super.build(context);
-    bind.mainLoadRecentPeers();
-    return widget;
-  }
 }
 
 class FavoritePeersView extends BasePeersView {
@@ -445,13 +508,6 @@ class FavoritePeersView extends BasePeersView {
             menuPadding: menuPadding,
           ),
         );
-
-  @override
-  Widget build(BuildContext context) {
-    final widget = super.build(context);
-    bind.mainLoadFavPeers();
-    return widget;
-  }
 }
 
 class DiscoveredPeersView extends BasePeersView {
@@ -465,14 +521,6 @@ class DiscoveredPeersView extends BasePeersView {
             menuPadding: menuPadding,
           ),
         );
-
-  @override
-  Widget build(BuildContext context) {
-    final widget = super.build(context);
-    bind.mainLoadLanPeers();
-    bind.mainDiscover();
-    return widget;
-  }
 }
 
 class AddressBookPeersView extends BasePeersView {

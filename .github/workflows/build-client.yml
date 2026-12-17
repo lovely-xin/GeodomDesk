@@ -163,12 +163,25 @@ jobs:
             cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
           fi
           flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+      - name: Prepare fonts for UI previews
+        if: inputs.validation_only
+        run: sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei fonts-dejavu-core
       - name: Validate the customized UI before native compilation
+        env:
+          GEODOM_UI_PREVIEW: ${{ inputs.validation_only && '1' || '' }}
         run: |
           python3 -c 'import build; build.ffi_bindgen_function_refactor()'
           cd flutter
           flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib
           flutter test --no-pub
+      - name: Save UI previews from synthetic test data
+        if: always() && inputs.validation_only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: geodomdesk-ui-previews
+          path: source/flutter/build/ui-previews/*.png
+          if-no-files-found: warn
+          retention-days: 2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: geodomdesk-bridge

@@ -502,6 +502,8 @@ class DialogTextField extends StatelessWidget {
   final TextInputType? keyboardType;
   final List<TextInputFormatter>? inputFormatters;
   final int? maxLength;
+  final bool autoFocus;
+  final bool sensitive;
 
   static const kUsernameTitle = 'Username';
   static const kUsernameIcon = Icon(Icons.account_circle_outlined);
@@ -511,6 +513,8 @@ class DialogTextField extends StatelessWidget {
   DialogTextField(
       {Key? key,
       this.focusNode,
+      this.autoFocus = true,
+      this.sensitive = false,
       this.obscureText = false,
       this.errorText,
       this.helperText,
@@ -542,8 +546,10 @@ class DialogTextField extends StatelessWidget {
                 ),
                 controller: controller,
                 focusNode: focusNode,
-                autofocus: true,
+                autofocus: autoFocus,
                 obscureText: obscureText,
+                autocorrect: !sensitive && !obscureText,
+                enableSuggestions: !sensitive && !obscureText,
                 keyboardType: keyboardType,
                 inputFormatters: inputFormatters,
                 maxLength: maxLength,
@@ -762,16 +768,9 @@ class _DialogVerificationCodeField extends State<DialogVerificationCodeField> {
     if (widget.autoFocus) {
       _timer =
           Timer(Duration(milliseconds: 50), () => _focusNode.requestFocus());
-
-      if (widget.onChanged != null) {
-        widget.controller.addListener(() {
-          final text = widget.controller.text.trim();
-          if (text == _preText) return;
-          widget.onChanged!(setState, errorText);
-          _preText = text;
-        });
-      }
     }
+    _preText = widget.controller.text;
+    widget.controller.addListener(_onCodeChanged);
 
     // software secure keyboard will take the focus since flutter 3.13
     // request focus again when android account password obtain focus
@@ -786,8 +785,27 @@ class _DialogVerificationCodeField extends State<DialogVerificationCodeField> {
     }
   }
 
+  void _onCodeChanged() {
+    final text = widget.controller.text;
+    if (text == _preText) return;
+    _preText = text;
+    widget.onChanged?.call(setState, errorText);
+  }
+
+  @override
+  void didUpdateWidget(covariant DialogVerificationCodeField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      oldWidget.controller.removeListener(_onCodeChanged);
+      _preText = widget.controller.text;
+      errorText.value = null;
+      widget.controller.addListener(_onCodeChanged);
+    }
+  }
+
   @override
   void dispose() {
+    widget.controller.removeListener(_onCodeChanged);
     _timer?.cancel();
     _timerReRequestFocus?.cancel();
     _focusNode.unfocus();
@@ -799,6 +817,9 @@ class _DialogVerificationCodeField extends State<DialogVerificationCodeField> {
   Widget build(BuildContext context) {
     return DialogTextField(
       title: widget.title,
+      hintText: widget.hintText,
+      autoFocus: widget.autoFocus,
+      sensitive: true,
       controller: widget.controller,
       errorText: widget.errorText ?? errorText.value,
       focusNode: _focusNode,
@@ -874,14 +895,15 @@ class _PasswordWidgetState extends State<PasswordWidget> {
       title: translate(widget.title ?? DialogTextField.kPasswordTitle),
       hintText: translate(widget.hintText ?? 'Enter your password'),
       controller: widget.controller,
+      autoFocus: widget.autoFocus,
+      sensitive: true,
       prefixIcon: DialogTextField.kPasswordIcon,
       suffixIcon: IconButton(
+        tooltip: translate(_passwordVisible ? 'Hide password' : 'Show password'),
         icon: Icon(
-            // Based on passwordVisible state choose the icon
             _passwordVisible ? Icons.visibility : Icons.visibility_off,
-            color: MyTheme.lightTheme.primaryColor),
+            color: Theme.of(context).colorScheme.primary),
         onPressed: () {
-          // Update the state i.e. toggle the state of passwordVisible variable
           setState(() {
             _passwordVisible = !_passwordVisible;
           });

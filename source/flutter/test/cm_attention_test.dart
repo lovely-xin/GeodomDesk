@@ -135,6 +135,33 @@ void main() {
       expect(CmAttention().taskbarTarget([first]), isNull);
     });
 
+    test('an existing approval keeps focus when other sessions arrive', () {
+      final request = attention.update([pending]);
+      expect(attention.selectOnArrival(remote), isFalse);
+      expect(attention.update([first, pending, remote]).level, none);
+      expect(attention.stillNeedsFocus(request, [pending, remote]), isTrue);
+      expect(attention.stillNeedsFocus(request, [remote, first]), isFalse);
+      expect(attention.stillNeedsFocus(request, []), isFalse);
+      final another = connection(6, authorized: false);
+      expect(attention.update([pending, another, remote]).clientId, another.id);
+      attention.update([remote]);
+      expect(attention.selectOnArrival(remote), isTrue);
+    });
+
+    test('expired and superseded window actions cannot focus a stale tab', () {
+      final request = attention.update([remote]);
+      expect(attention.stillNeedsFocus(request, [remote]), isTrue);
+      expect(attention.stillNeedsFocus(request, [remote, pending]), isFalse);
+      expect(attention.stillNeedsFocus(request, [first]), isFalse);
+      expect(attention.stillNeedsFocus(request, [
+        connection(remote.id, kind: remote.kind, disconnected: true),
+      ]), isFalse);
+      attention.update([]);
+      final terminalRequest = attention.update([first]);
+      expect(attention.stillNeedsFocus(terminalRequest, [first]), isFalse);
+      expect(attention.taskbarTarget([first]), first.id);
+    });
+
     test('accepting one request keeps other approvals actionable', () {
       final other = connection(5, authorized: false);
       final accepted = connection(pending.id, kind: terminal);

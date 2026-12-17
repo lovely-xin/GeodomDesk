@@ -16,6 +16,7 @@ import 'package:flutter_hbb/desktop/screen/desktop_port_forward_screen.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_remote_screen.dart';
 import 'package:flutter_hbb/desktop/screen/desktop_terminal_screen.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
+import 'package:flutter_hbb/models/cm_attention.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
@@ -134,6 +135,7 @@ Future<void> initEnv(String appType) async {
 void runMainApp(bool startService) async {
   // register uni links
   await initEnv(kAppTypeMain);
+  gFFI.serverModel.startPolling();
   checkUpdate();
   // trigger connection status updater
   await bind.mainCheckConnectStatus();
@@ -176,6 +178,7 @@ void runMainApp(bool startService) async {
 
 void runMobileApp() async {
   await initEnv(kAppTypeMain);
+  gFFI.serverModel.startPolling();
   checkUpdate();
   if (isAndroid) androidChannelInit();
   if (isAndroid) platformFFI.syncAndroidServiceAppDirConfigPath();
@@ -287,6 +290,7 @@ void runConnectionManagerScreen() async {
   await initEnv(kAppTypeConnectionManager);
   gFFI.ffiModel.updateEventListener(gFFI.sessionId, "");
   await bind.cmInit();
+  gFFI.serverModel.startPolling();
   gFFI.serverModel.hideCm = await bind.cmGetConfig(name: "hide_cm") == 'true';
   _runApp(
     '',
@@ -341,17 +345,19 @@ Future<void> ensureCmTitleBar() async {
   }
 }
 
-Future<void> showCmWindow({bool taskbarOnly = false}) =>
+Future<void> showCmWindow({CmAttentionRequest? request}) =>
     _updateCmWindow(() async {
+      final model = gFFI.serverModel;
       final hidden = await windowManager.getOpacity() != 1;
-      if (taskbarOnly && isWindows) {
-        // A command may have finished or an approval arrived while queued.
-        final terminalId = gFFI.serverModel.taskbarTerminalId;
-        if (!hidden || terminalId == null) return;
-        gFFI.serverModel.jumpTo(terminalId);
+      // Manual opens always work. Automatic focus only belongs to a live
+      // request. A remaining terminal still needs its taskbar entry.
+      if (request != null && !model.needsFocus(request)) {
+        final terminalId = model.taskbarTerminalId;
+        if (!isWindows || !hidden || terminalId == null) return;
+        model.jumpTo(terminalId);
         try {
-          if (await RdPlatformChannel.instance
-              .presentTerminalInTaskbar(kConnectionManagerWindowSizeClosedChat)) {
+          if (await RdPlatformChannel.instance.presentTerminalInTaskbar(
+              kConnectionManagerWindowSizeClosedChat)) {
             await windowManager.setOpacity(1);
             return;
           }
@@ -359,7 +365,7 @@ Future<void> showCmWindow({bool taskbarOnly = false}) =>
           debugPrint('Could not present the terminal in the taskbar: $error');
         }
         // No usable taskbar entry. Keep the disconnect control reachable.
-        if (gFFI.serverModel.taskbarTerminalId == null) return;
+        if (model.taskbarTerminalId == null) return;
       }
       await ensureCmTitleBar();
       if (hidden) {
@@ -367,7 +373,8 @@ Future<void> showCmWindow({bool taskbarOnly = false}) =>
             kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
         await windowManager.setOpacity(1);
       }
-      if (isLinux && await RdPlatformChannel.instance.presentConnectionManager()) {
+      if (isLinux &&
+          await RdPlatformChannel.instance.presentConnectionManager()) {
         await rustDeskWinManager.registerActiveWindow(kWindowMainId);
       } else {
         await windowOnTop(null);
@@ -612,20 +619,20 @@ _registerEventHandler() {
 }
 
 Widget keyListenerBuilder(BuildContext context, Widget? child) {
-  return RawKeyboardListener(
-    // Keep this keyboard-only wrapper from taking focus away from web inputs.
+  return Focus(
     includeSemantics: !isWeb,
-    // `skipTraversal: isWeb` is to fix "Bad state: RenderBox was not laid out: minified:aeL#c19e4"
-    focusNode: FocusNode(skipTraversal: isWeb),
-    child: child ?? Container(),
-    onKey: (RawKeyEvent event) {
-      if (event.logicalKey == LogicalKeyboardKey.shiftLeft) {
-        if (event is RawKeyDownEvent) {
-          gFFI.peerTabModel.setShiftDown(true);
-        } else if (event is RawKeyUpEvent) {
-          gFFI.peerTabModel.setShiftDown(false);
-        }
-      }
+    skipTraversal: true,
+    onFocusChange: (focused) {
+      if (!focused) gFFI.peerTabModel.setShiftDown(false);
     },
+    onKeyEvent: (_, event) {
+      if (event.logicalKey == LogicalKeyboardKey.shiftLeft ||
+          event.logicalKey == LogicalKeyboardKey.shiftRight) {
+        gFFI.peerTabModel
+            .setShiftDown(HardwareKeyboard.instance.isShiftPressed);
+      }
+      return KeyEventResult.ignored;
+    },
+    child: child ?? const SizedBox.shrink(),
   );
 }

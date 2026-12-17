@@ -4276,19 +4276,25 @@ class FFI {
   // Getter for terminal models
   Map<int, TerminalModel> get terminalModels => _terminalModels;
 
-  FFI(SessionID? sId) {
+  // One registry per Flutter engine. Remote tabs share global models, but
+  // input, rendering, files and terminal state always belong to the session.
+  FFI.global() : this._(null, null);
+
+  FFI(SessionID? sId) : this._(sId, gFFI);
+
+  FFI._(SessionID? sId, FFI? global) {
     sessionId = sId ?? (isDesktop ? Uuid().v4obj() : _constSessionId);
     imageModel = ImageModel(WeakReference(this));
     ffiModel = FfiModel(WeakReference(this));
     cursorModel = CursorModel(WeakReference(this));
     canvasModel = CanvasModel(WeakReference(this));
-    serverModel = ServerModel(WeakReference(this));
+    serverModel = global?.serverModel ?? ServerModel(WeakReference(this));
     chatModel = ChatModel(WeakReference(this));
     fileModel = FileModel(WeakReference(this));
-    userModel = UserModel(WeakReference(this));
-    peerTabModel = PeerTabModel(WeakReference(this));
-    abModel = AbModel(WeakReference(this));
-    groupModel = GroupModel(WeakReference(this));
+    userModel = global?.userModel ?? UserModel(WeakReference(this));
+    peerTabModel = global?.peerTabModel ?? PeerTabModel(WeakReference(this));
+    abModel = global?.abModel ?? AbModel(WeakReference(this));
+    groupModel = global?.groupModel ?? GroupModel(WeakReference(this));
     qualityMonitorModel = QualityMonitorModel(WeakReference(this));
     recordingModel = RecordingModel(WeakReference(this));
     inputModel = InputModel(WeakReference(this));
@@ -4296,16 +4302,21 @@ class FFI {
     cmFileModel = CmFileModel(WeakReference(this));
     textureModel = TextureModel(WeakReference(this));
     shortcutModel = ShortcutModel(WeakReference(this));
-    recentPeersModel = Peers(
-        name: PeersModelName.recent,
-        loadEvent: LoadEvent.recent,
-        getInitPeers: null);
-    favoritePeersModel = Peers(
-        name: PeersModelName.favorite,
-        loadEvent: LoadEvent.favorite,
-        getInitPeers: null);
-    lanPeersModel = Peers(
-        name: PeersModelName.lan, loadEvent: LoadEvent.lan, getInitPeers: null);
+    recentPeersModel = global?.recentPeersModel ??
+        Peers(
+            name: PeersModelName.recent,
+            loadEvent: LoadEvent.recent,
+            getInitPeers: null);
+    favoritePeersModel = global?.favoritePeersModel ??
+        Peers(
+            name: PeersModelName.favorite,
+            loadEvent: LoadEvent.favorite,
+            getInitPeers: null);
+    lanPeersModel = global?.lanPeersModel ??
+        Peers(
+            name: PeersModelName.lan,
+            loadEvent: LoadEvent.lan,
+            getInitPeers: null);
   }
 
   /// Mobile reuse FFI

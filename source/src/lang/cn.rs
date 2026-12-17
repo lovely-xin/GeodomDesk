@@ -1,6 +1,10 @@
 lazy_static::lazy_static! {
 pub static ref T: std::collections::HashMap<&'static str, &'static str> =
     [
+        ("Online", "在线"),
+        ("Offline", "离线"),
+        ("Show password", "显示密码"),
+        ("Hide password", "隐藏密码"),
         ("CLI tunnel", "CLI 隧道"),
         ("Close CLI tunnel", "关闭 CLI 隧道"),
         ("CLI tunnel lifetime", "由 CLI 管理，关闭此窗口不会停止该隧道"),

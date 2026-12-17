@@ -41,8 +41,33 @@ class CmAttention {
     return CmAttentionLevel.connection;
   }
 
-  bool selectOnArrival(CmConnectionState connection) =>
-      presentation(connection).index >= CmAttentionLevel.connection.index;
+  bool get hasPendingApproval => _authorization.containsValue(false);
+
+  void forget(int id) => _authorization.remove(id);
+
+  bool selectOnArrival(CmConnectionState connection) {
+    final level = presentation(connection);
+    return level == CmAttentionLevel.approval ||
+        (level == CmAttentionLevel.connection && !hasPendingApproval);
+  }
+
+  // A request can expire or be answered while a native window call is queued.
+  bool stillNeedsFocus(
+      CmAttentionRequest request, Iterable<CmConnectionState> connections) {
+    if (request.level == CmAttentionLevel.approval) {
+      return pendingApproval(connections) != null;
+    }
+    if (request.level != CmAttentionLevel.connection) return false;
+    var active = false;
+    for (final connection in connections) {
+      final level = presentation(connection);
+      if (level == CmAttentionLevel.approval) return false;
+      if (connection.id == request.clientId) {
+        active = level == CmAttentionLevel.connection;
+      }
+    }
+    return active;
+  }
 
   int? pendingApproval(Iterable<CmConnectionState> connections) {
     for (final connection in connections) {
@@ -90,6 +115,9 @@ class CmAttention {
       ..clear()
       ..addAll(current);
     _terminalActive = terminalActive;
+    if (hasPendingApproval && level != CmAttentionLevel.approval) {
+      return (level: CmAttentionLevel.none, clientId: null);
+    }
     return (level: level, clientId: clientId);
   }
 }

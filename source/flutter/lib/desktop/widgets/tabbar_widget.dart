@@ -98,6 +98,7 @@ class DesktopTabController {
 
   /// index, key
   Function(int, String)? onRemoved;
+  Timer? _pageJump;
   Function(String)? onSelected;
   Future<void> Function()? onCloseWindow;
 
@@ -153,7 +154,9 @@ class DesktopTabController {
     state.update((val) {
       if (val != null) {
         val.selected = index;
-        Future.delayed(const Duration(milliseconds: 100), () {
+        // Only the final selection in a burst should move the viewport.
+        _pageJump?.cancel();
+        _pageJump = Timer(const Duration(milliseconds: 100), () {
           final selected = val.selected;
           val.scrollController.itemCount = val.tabs.length;
           if (selected < 0 || selected >= val.tabs.length) return;
@@ -210,7 +213,10 @@ class DesktopTabController {
   }
 
   void clear() {
+    _pageJump?.cancel();
     state.value.tabs.clear();
+    state.value.selected = 0;
+    state.value.scrollController.itemCount = 0;
     state.refresh();
   }
 

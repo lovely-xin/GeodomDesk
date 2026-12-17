@@ -71,7 +71,7 @@ class AbModel {
 
   var _syncAllFromRecent = true;
   var _syncFromRecentLock = false;
-  var _timerCounter = 0;
+  Timer? _syncTimer;
   var _cacheLoadOnceFlag = false;
   var _pulledOnce = false;
   var listInitialized = false;
@@ -87,17 +87,25 @@ class AbModel {
         name: PeersModelName.addressBook,
         getInitPeers: () => currentAbPeers,
         loadEvent: LoadEvent.addressBook);
-    if (!kIsWeb && (isMobile || desktopType == DesktopType.main)) {
-      Timer.periodic(Duration(milliseconds: 500), (timer) async {
-        if (_timerCounter++ % 6 == 0) {
-          if (!gFFI.userModel.isLogin) return;
-          if (!listInitialized) return;
-          recentDevices.schedule();
-          if (desktopType != DesktopType.main || !current.initialized || !current.canWrite()) return;
-          _syncFromRecent();
-        }
-      });
+    if (!isTest && !kIsWeb && (isMobile || desktopType == DesktopType.main)) {
+      _scheduleSync();
     }
+  }
+
+  void _scheduleSync() {
+    _syncTimer?.cancel();
+    _syncTimer = Timer(const Duration(milliseconds: 500), () {
+      _syncTimer = Timer.periodic(const Duration(seconds: 3), (_) => _checkSync());
+      _checkSync();
+    });
+  }
+
+  void _checkSync() {
+    if (!gFFI.userModel.isLogin || !listInitialized) return;
+    recentDevices.schedule();
+    if (desktopType != DesktopType.main || !current.initialized ||
+        !current.canWrite()) return;
+    unawaited(_syncFromRecent());
   }
 
   reset() async {
@@ -555,9 +563,11 @@ class AbModel {
 
 // #region sync from recent
   Future<void> _syncFromRecent({bool push = true}) async {
-    if (!_syncFromRecentLock) {
-      _syncFromRecentLock = true;
+    if (_syncFromRecentLock) return;
+    _syncFromRecentLock = true;
+    try {
       await _syncFromRecentWithoutLock(push: push);
+    } finally {
       _syncFromRecentLock = false;
     }
   }
@@ -613,7 +623,7 @@ class AbModel {
     await bind.mainSetLocalOption(
         key: syncAbOption, value: v ? 'Y' : defaultOptionNo);
     _syncAllFromRecent = true;
-    _timerCounter = 0;
+    if (_syncTimer != null) _scheduleSync();
   }
 
 // #endregion

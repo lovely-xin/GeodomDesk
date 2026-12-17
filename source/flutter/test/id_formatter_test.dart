@@ -41,4 +41,57 @@ void main() {
     );
     expect(formatted.text, '53 464 938');
   });
+
+  test('active composition waits for a commit, even when text is identical',
+      () {
+    const composing = TextEditingValue(
+      text: '123456',
+      composing: TextRange(start: 0, end: 6),
+      selection: TextSelection.collapsed(offset: 6),
+    );
+    final formatter = IDTextInputFormatter();
+    expect(formatter.formatEditUpdate(TextEditingValue.empty, composing),
+        composing);
+    final committed = composing.copyWith(composing: TextRange.empty);
+    final formatted = formatter.formatEditUpdate(composing, committed);
+    expect(formatted.text, '123 456');
+    expect(formatted.selection.extentOffset, 7);
+  });
+
+  test('selection direction and relay suffix survive a grouped paste', () {
+    const pasted = TextEditingValue(
+      text: ' 12\t345678 /r',
+      selection: TextSelection(baseOffset: 10, extentOffset: 4),
+    );
+    final formatted =
+        IDTextInputFormatter().formatEditUpdate(TextEditingValue.empty, pasted);
+    expect(formatted.text, '12 345 678/r');
+    expect(formatted.selection,
+        const TextSelection(baseOffset: 10, extentOffset: 3));
+    final noSelection = IDTextInputFormatter().formatEditUpdate(
+        TextEditingValue.empty, const TextEditingValue(text: '123456'));
+    expect(noSelection.selection.isValid, isFalse);
+  });
+
+  test('backspace and forward delete move across an automatic separator', () {
+    final formatter = IDTextInputFormatter();
+    TextEditingValue at(String text, int index) => TextEditingValue(
+        text: text, selection: TextSelection.collapsed(offset: index));
+    final deletedSpace = at('123456/r', 3);
+    final left = formatter.formatEditUpdate(at('123 456/r', 4), deletedSpace);
+    expect(left, at('123 456/r', 3));
+    final right = formatter.formatEditUpdate(at('123 456/r', 3), deletedSpace);
+    expect(right, at('123 456/r', 4));
+    expect(
+        formatter.formatEditUpdate(left, at('12 456/r', 2)).text, '12 456/r');
+  });
+
+  test('search normalizes IDs, preserving spaces in names and host strings',
+      () {
+    expect(peerSearchQuery('12\u00a0345\t678'), '12345678');
+    expect(peerSearchQuery('  QA Server  '), 'qa server');
+    expect(peerSearchQuery('研发 01'), '研发 01');
+    expect(formatID('0xABCD'), '0xABCD');
+    expect(formatID('server.example:22'), 'server.example:22');
+  });
 }

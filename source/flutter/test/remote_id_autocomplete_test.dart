@@ -1,66 +1,109 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/autocomplete.dart';
+import 'package:flutter_hbb/common/widgets/peer_card.dart';
+import 'package:flutter_hbb/common/widgets/peer_tab_page.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
-import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
-import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 
-class _OutgoingClient extends Fake implements RustdeskImpl {
-  @override
-  bool isOutgoingOnly({dynamic hint}) => true;
-  @override
-  bool isDisableAb({dynamic hint}) => true;
-  @override
-  bool isDisableGroupPanel({dynamic hint}) => true;
-  @override
-  bool mainIsOptionFixed({required String key, dynamic hint}) => false;
-  @override
-  String mainGetLocalOption({required String key, dynamic hint}) => '';
-  @override
-  String getLocalFlutterOption({required String k, dynamic hint}) =>
-      k == kOptionPeerTabVisible ? '[false,false,false,false,false]' : '';
-  @override
-  Future<void> setLocalFlutterOption(
-      {required String k, required String v, dynamic hint}) async {}
-  @override
-  String translate(
-          {required String name, required String locale, dynamic hint}) =>
-      '';
-  @override
-  Future<String> mainGetLastRemoteId({dynamic hint}) async => '';
-  @override
-  Future<void> mainLoadRecentPeers({dynamic hint}) async {}
-  @override
-  Future<void> mainLoadLanPeers({dynamic hint}) async {}
-}
+import 'fixtures/client_binding.dart';
+import 'fixtures/ui_preview.dart';
 
 void main() {
-  testWidgets('refreshing recent peers keeps the remote ID caret',
+  testWidgets('late history and list refresh preserve the active remote ID',
       (tester) async {
     isTest = true;
-    platformFFI.setBindingForTesting(_OutgoingClient());
+    final binding = ClientBinding();
+    platformFFI.setBindingForTesting(binding);
     await initGlobalFFI();
-    await tester.pumpWidget(MaterialApp(
-      theme: MyTheme.lightTheme,
-      home: ChangeNotifierProvider.value(
-        value: gFFI.peerTabModel,
-        child: const Scaffold(body: ConnectionPage()),
-      ),
-    ));
+    final visibility = VisibilityDetectorController.instance;
+    final previous = visibility.updateInterval;
+    visibility.updateInterval = Duration.zero;
+    addTearDown(() {
+      visibility.updateInterval = previous;
+      return tester.binding.setSurfaceSize(null);
+    });
+    await preparePreviews(tester);
+    final page = ChangeNotifierProvider.value(
+      value: gFFI.peerTabModel,
+      child: const ConnectionPage(),
+    );
+    await renderFixture(tester, page, const Size(980, 640), MyTheme.lightTheme);
     final field = find.descendant(
         of: find.byType(RawAutocomplete<Peer>),
         matching: find.byType(TextField));
+    final controller = tester.widget<TextField>(field).controller!;
     await tester.showKeyboard(field);
     await tester.pumpAndSettle();
-    await tester.enterText(field, 'lhb');
+    await tester.enterText(field, 'lab');
+    binding.lastId.complete('987654321');
     await platformFFI.tryHandle({'name': LoadEvent.recent, 'peers': '[]'});
     await tester.pumpAndSettle();
 
-    expect(tester.widget<TextField>(field).controller!.selection,
-        const TextSelection.collapsed(offset: 3));
+    expect(controller.text, 'lab');
+    expect(controller.selection, const TextSelection.collapsed(offset: 3));
+    final peers = List.generate(
+        1000,
+        (i) => {
+              'id': (100000001 + i).toString(),
+              'platform': ['Windows', 'Linux', 'Mac OS', 'Android'][i % 4],
+              'hostname': 'workstation-${i + 1}',
+              'username': 'team',
+              'alias': i == 0
+                  ? 'Design Lab'
+                  : i == 2
+                      ? 'Engineering and integration workstation'
+                      : 'Studio ${i + 1}',
+            });
+    await platformFFI.tryHandle({
+      'name': LoadEvent.recent,
+      'peers': jsonEncode(peers),
+    });
+    await tester.pumpAndSettle();
+    expect(controller.text, 'lab');
+    expect(controller.selection, const TextSelection.collapsed(offset: 3));
+    expect(find.byType(AutocompletePeerTile), findsOneWidget);
+    await tester.tap(find.byType(AutocompletePeerTile));
+    await tester.pumpAndSettle();
+    expect(controller.text.replaceAll(' ', ''), '100000001');
+    expect(find.byType(AutocompletePeerTile), findsNothing);
+    final cards = find.byType(RecentPeerCard, skipOffstage: false);
+    expect(cards.evaluate().length, inInclusiveRange(1, 60));
+    await captureFixture(tester, 'devices-grid');
+    final search = find.descendant(
+        of: find.byType(PeerSearchBar), matching: find.byType(TextField));
+    await tester.enterText(search, '100 000 003');
+    await tester.pumpAndSettle();
+    expect(cards, findsOneWidget);
+    expect(gFFI.peerTabModel.currentTabCachedPeers.single.id, '100000003');
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(gFFI.peerTabModel.currentTabCachedPeers, hasLength(1000));
+    expect(controller.text.replaceAll(' ', ''), '100000001');
+
+    peerCardUiType.value = PeerUiType.tile;
+    await renderFixture(tester, page, const Size(320, 500), MyTheme.darkTheme,
+        scale: 1.3);
+    await tester.pumpAndSettle();
+    expect(cards.evaluate().length, inInclusiveRange(1, 30));
+    await captureFixture(tester, 'devices-compact-dark');
+    peerCardUiType.value = PeerUiType.list;
+    await renderFixture(tester, page, const Size(660, 480), MyTheme.lightTheme);
+    await tester.pumpAndSettle();
+    await captureFixture(tester, 'devices-list');
+    await tester.drag(find.byType(ListView).last, const Offset(0, -320));
+    await tester.pumpAndSettle();
+    expect(cards.evaluate().length, inInclusiveRange(1, 40));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 }

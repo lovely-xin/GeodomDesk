@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'dart:math';
+import 'dart:ui' show FontFeature;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
@@ -18,6 +19,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../common.dart';
+import '../../common/formatter/id_formatter.dart';
 import '../../common/widgets/chat_page.dart';
 import '../../models/file_model.dart';
 import '../../models/platform_model.dart';
@@ -155,6 +157,8 @@ class ConnectionManagerState extends State<ConnectionManager>
           gFFI.chatModel.changeCurrentKey(MessageKey(client.peerId, client.id));
           if (client.unreadChatMessageCount.value > 0) {
             WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || !gFFI.serverModel.isSelectedClient(client))
+                return;
               client.unreadChatMessageCount.value = 0;
               gFFI.chatModel.showChatPage(MessageKey(client.peerId, client.id));
             });
@@ -186,6 +190,7 @@ class ConnectionManagerState extends State<ConnectionManager>
 
   @override
   void dispose() {
+    gFFI.serverModel.tabController.onSelected = null;
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -193,6 +198,13 @@ class ConnectionManagerState extends State<ConnectionManager>
   @override
   Widget build(BuildContext context) {
     final serverModel = Provider.of<ServerModel>(context);
+    final clientsByKey = <String, Client>{};
+    final peerIds = <String>{};
+    final concurrentPeers = <String>{};
+    for (final client in serverModel.clients) {
+      clientsByKey[client.id.toString()] = client;
+      if (!peerIds.add(client.peerId)) concurrentPeers.add(client.peerId);
+    }
     pointerHandler(PointerEvent e) {
       if (serverModel.cmHiddenTimer != null) {
         serverModel.cmHiddenTimer!.cancel();
@@ -226,18 +238,30 @@ class ConnectionManagerState extends State<ConnectionManager>
               maxLabelWidth: 100,
               tail: null, //buildScrollJumper(),
               tabBuilder: (key, icon, label, themeConf) {
-                final client = serverModel.clients
-                    .firstWhereOrNull((client) => client.id.toString() == key);
-                return Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Tooltip(
-                        message: key,
-                        waitDuration: Duration(seconds: 1),
-                        child: label),
-                    unreadMessageCountBuilder(client?.unreadChatMessageCount)
-                        .marginOnly(left: 4),
-                  ],
+                final client = clientsByKey[key];
+                if (client == null) return label;
+                final (typeIcon, typeLabel) = _connectionType(client.type_());
+                final pending = !client.authorized && !client.disconnected;
+                return Tooltip(
+                  message:
+                      '${translate(typeLabel)} · ${formatID(client.peerId)} · #$key',
+                  waitDuration: const Duration(milliseconds: 400),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(pending ? Icons.schedule_rounded : typeIcon,
+                          size: 15,
+                          color: pending
+                              ? Theme.of(context).colorScheme.primary
+                              : Theme.of(context).hintColor),
+                      const SizedBox(width: 5),
+                      label,
+                      if (concurrentPeers.contains(client.peerId))
+                        _connectionNumber(client.id),
+                      unreadMessageCountBuilder(client.unreadChatMessageCount)
+                          .marginOnly(left: 4),
+                    ],
+                  ),
                 );
               },
               pageViewBuilder: (pageView) => LayoutBuilder(
@@ -254,9 +278,10 @@ class ConnectionManagerState extends State<ConnectionManager>
                   if (borderWidth < 0 || borderWidth > 50) {
                     borderWidth = 0;
                   }
-                  final realClosedWidth =
+                  final realClosedWidth = min(
+                      constrains.maxWidth,
                       kConnectionManagerWindowSizeClosedChat.width -
-                          borderWidth;
+                          borderWidth);
                   final realChatPageWidth =
                       constrains.maxWidth - realClosedWidth;
                   final row = Row(children: [
@@ -273,16 +298,15 @@ class ConnectionManagerState extends State<ConnectionManager>
                                         mask: true),
                               )),
                     SizedBox(
-                        width: realClosedWidth,
-                        child: SizedBox(
-                            width: realClosedWidth,
-                            child: allowRemoteCMModification()
-                                ? pageView
-                                : buildRemoteBlock(
-                                    child: _buildKeyEventBlock(pageView),
-                                    block: _controlPageBlock,
-                                    mask: false,
-                                  ))),
+                      width: realClosedWidth,
+                      child: allowRemoteCMModification()
+                          ? pageView
+                          : buildRemoteBlock(
+                              child: _buildKeyEventBlock(pageView),
+                              block: _controlPageBlock,
+                              mask: false,
+                            ),
+                    ),
                   ]);
                   return Container(
                     color: Theme.of(context).scaffoldBackgroundColor,
@@ -385,66 +409,70 @@ class ConnectionManagerState extends State<ConnectionManager>
 
 Widget buildConnectionCard(Client client) {
   return Consumer<ServerModel>(
-    builder: (context, value, child) => Column(
-      mainAxisAlignment: MainAxisAlignment.start,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      key: ValueKey(client.id),
-      children: [
-        _CmHeader(client: client),
-        if (value.hasOnlyAuthorizedTunnels &&
-            client.authorized &&
-            !client.disconnected &&
-            client.type_() == ClientType.portForward)
-          Builder(builder: (context) {
-            final theme = Theme.of(context);
-            final isDark = theme.brightness == Brightness.dark;
-            final tint = isDark ? const Color(0xFF58A6FF) : MyTheme.accent;
-            return Container(
-              margin:
-                  const EdgeInsets.symmetric(horizontal: 5.0, vertical: 2.0),
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 10.0, vertical: 7.0),
-              decoration: BoxDecoration(
-                color: tint.withOpacity(isDark ? 0.14 : 0.08),
-                borderRadius: BorderRadius.circular(8.0),
-                border:
-                    Border.all(color: tint.withOpacity(isDark ? 0.28 : 0.20)),
-              ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(Icons.info_outline_rounded, size: 14, color: tint)
-                      .marginOnly(right: 6, top: 1.5),
-                  Expanded(
-                    child: Text(
-                      translate(
-                          'Closing this window hides it to the background; active tunnels keep running.'),
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        fontSize: 11.5,
-                        height: 1.35,
-                        color: theme.textTheme.bodyMedium?.color
-                            ?.withOpacity(0.85),
+    key: ValueKey(client.id),
+    builder: (context, value, child) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: SingleChildScrollView(
+              primary: false,
+              child: Column(children: [
+                _CmHeader(client: client),
+                if (value.hasOnlyAuthorizedTunnels &&
+                    client.authorized &&
+                    !client.disconnected &&
+                    client.type_() == ClientType.portForward)
+                  Builder(builder: (context) {
+                    final theme = Theme.of(context);
+                    final isDark = theme.brightness == Brightness.dark;
+                    final tint =
+                        isDark ? const Color(0xFF58A6FF) : MyTheme.accent;
+                    return Container(
+                      margin: const EdgeInsets.symmetric(
+                          horizontal: 5.0, vertical: 2.0),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10.0, vertical: 7.0),
+                      decoration: BoxDecoration(
+                        color: tint.withOpacity(isDark ? 0.14 : 0.08),
+                        borderRadius: BorderRadius.circular(8.0),
+                        border: Border.all(
+                            color: tint.withOpacity(isDark ? 0.28 : 0.20)),
                       ),
-                    ),
-                  ),
-                ],
-              ),
-            );
-          }),
-        client.type_() == ClientType.file ||
-                client.type_() == ClientType.portForward ||
-                client.type_() == ClientType.terminal ||
-                client.disconnected
-            ? Offstage()
-            : _PrivilegeBoard(client: client),
-        Expanded(
-          child: Align(
-            alignment: Alignment.bottomCenter,
-            child: _CmControlPanel(client: client),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(Icons.info_outline_rounded,
+                                  size: 14, color: tint)
+                              .marginOnly(right: 6, top: 1.5),
+                          Expanded(
+                            child: Text(
+                              translate(
+                                  'Closing this window hides it to the background; active tunnels keep running.'),
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontSize: 11.5,
+                                height: 1.35,
+                                color: theme.textTheme.bodyMedium?.color
+                                    ?.withOpacity(0.85),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                if (!client.disconnected &&
+                    (client.type_() == ClientType.remote ||
+                        client.type_() == ClientType.camera))
+                  _PrivilegeBoard(client: client),
+              ]),
+            ),
           ),
-        )
-      ],
-    ).paddingSymmetric(vertical: 4.0, horizontal: 8.0),
+          _CmControlPanel(client: client),
+        ],
+      ),
+    ),
   );
 }
 
@@ -479,201 +507,271 @@ class _CloseButton extends StatelessWidget {
   }
 }
 
+(IconData, String) _connectionType(ClientType type) => switch (type) {
+      ClientType.remote => (
+          Icons.desktop_windows_outlined,
+          'Control Remote Desktop'
+        ),
+      ClientType.file => (Icons.folder_outlined, 'Transfer file'),
+      ClientType.camera => (Icons.videocam_outlined, 'View camera'),
+      ClientType.portForward => (Icons.swap_horiz_rounded, 'TCP tunneling'),
+      ClientType.terminal => (Icons.terminal_rounded, 'Terminal'),
+    };
+
+bool _hasParallelSessions(Client client) => gFFI.serverModel.clients
+    .any((other) => other.id != client.id && other.peerId == client.peerId);
+
+Widget _connectionNumber(int id) => Padding(
+      padding: const EdgeInsetsDirectional.only(start: 5),
+      child: Text('#$id',
+          maxLines: 1,
+          textDirection: TextDirection.ltr,
+          style: const TextStyle(
+            fontSize: 11,
+            fontFeatures: [FontFeature.tabularFigures()],
+          )),
+    );
+
 class _CmHeader extends StatefulWidget {
   final Client client;
 
-  const _CmHeader({Key? key, required this.client}) : super(key: key);
+  const _CmHeader({required this.client});
 
   @override
   State<_CmHeader> createState() => _CmHeaderState();
 }
 
-class _CmHeaderState extends State<_CmHeader>
-    with AutomaticKeepAliveClientMixin {
+class _CmHeaderState extends State<_CmHeader> {
   Client get client => widget.client;
-
-  final _time = 0.obs;
-  Timer? _timer;
 
   @override
   void initState() {
     super.initState();
-    _timer = Timer.periodic(Duration(seconds: 1), (_) {
-      if (client.authorized && !client.disconnected) {
-        _time.value = _time.value + 1;
-      }
-    });
-    // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !gFFI.serverModel.isSelectedClient(client)) return;
       gFFI.serverModel.tabController.onSelected?.call(client.id.toString());
     });
   }
 
   @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    super.build(context);
+    final theme = Theme.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final type = client.type_();
+    final (icon, label) = _connectionType(type);
+    final name = client.name.trim();
+    final peerId = formatID(client.peerId);
+    final active = client.authorized && !client.disconnected;
+    final hasSidePanel = type == ClientType.remote ||
+        type == ClientType.file ||
+        type == ClientType.camera;
+    final color = client.disconnected
+        ? theme.disabledColor
+        : active
+            ? (dark ? const Color(0xFF61D8B3) : const Color(0xFF087458))
+            : (dark ? const Color(0xFFF8C279) : const Color(0xFF8B4C09));
+    final status = client.disconnected
+        ? 'Disconnected'
+        : active
+            ? 'Connected'
+            : 'Request access to your device';
     return Container(
+      margin: const EdgeInsets.fromLTRB(4, 8, 4, 8),
+      clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(10.0),
-        gradient: LinearGradient(
-          begin: Alignment.topRight,
-          end: Alignment.bottomLeft,
-          colors: [
-            Color(0xff00bfe1),
-            Color(0xff0071ff),
-          ],
-        ),
+        border: Border.all(color: theme.dividerColor),
+        color: theme.cardColor,
+        borderRadius: BorderRadius.circular(12),
       ),
-      margin: EdgeInsets.symmetric(horizontal: 5.0, vertical: 10.0),
-      padding: EdgeInsets.only(
-        top: 10.0,
-        bottom: 10.0,
-        left: 10.0,
-        right: 5.0,
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _buildClientAvatar().marginOnly(right: 10.0),
-          Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.start,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                FittedBox(
-                    child: Text(
-                  client.name,
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 20,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  maxLines: 1,
-                )),
-                FittedBox(
-                  child: Text(
-                    "(${client.peerId})",
-                    style: TextStyle(color: Colors.white, fontSize: 14),
-                  ),
-                ),
-                if (client.type_() == ClientType.terminal)
-                  FittedBox(
-                    child: Text(
-                      translate("Terminal"),
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                  ),
-                if (client.type_() == ClientType.file)
-                  FittedBox(
-                    child: Text(
-                      translate("Transfer file"),
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                  ),
-                if (client.type_() == ClientType.camera)
-                  FittedBox(
-                    child: Text(
-                      translate("View camera"),
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                  ),
-                if (client.portForward.isNotEmpty)
-                  FittedBox(
-                    child: Text(
-                      '${translate("TCP tunneling")}: ${client.portForward}',
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                  ),
-                SizedBox(height: 10.0),
-                FittedBox(
-                    child: Row(
+          Container(
+            color: dark ? const Color(0xFF183962) : const Color(0xFF124993),
+            padding: const EdgeInsets.all(12),
+            child: Row(children: [
+              _buildClientAvatar(name),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      client.authorized
-                          ? client.disconnected
-                              ? translate("Disconnected")
-                              : translate("Connected")
-                          : "${translate("Request access to your device")}...",
-                      style: TextStyle(color: Colors.white),
-                    ).marginOnly(right: 8.0),
-                    if (client.authorized)
-                      Obx(
-                        () => Text(
-                          formatDurationToTime(
-                            Duration(seconds: _time.value),
-                          ),
-                          style: TextStyle(color: Colors.white),
-                        ),
-                      )
+                    Tooltip(
+                      message: name.isEmpty ? peerId : name,
+                      child: Text(
+                        name.isEmpty ? peerId : name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    if (name.isNotEmpty)
+                      Tooltip(
+                        message: client.peerId,
+                        child: Text(peerId,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: Color(0xFFE0ECFF), fontSize: 13)),
+                      ),
                   ],
-                ))
-              ],
-            ),
+                ),
+              ),
+              if (client.authorized && hasSidePanel)
+                IconButton(
+                  tooltip: translate(
+                      type == ClientType.file ? 'Transfer file' : 'Chat'),
+                  constraints:
+                      const BoxConstraints.tightFor(width: 32, height: 36),
+                  padding: const EdgeInsets.all(5),
+                  onPressed: () => checkClickTime(client, () {
+                    if (type == ClientType.file) {
+                      gFFI.chatModel.toggleCMFilePage();
+                    } else {
+                      gFFI.chatModel.toggleCMChatPage(
+                          MessageKey(client.peerId, client.id));
+                    }
+                  }),
+                  icon: SvgPicture.asset(type == ClientType.file
+                      ? 'assets/file_transfer.svg'
+                      : 'assets/chat2.svg'),
+                ),
+            ]),
           ),
-          Offstage(
-            offstage: !client.authorized ||
-                (client.type_() != ClientType.remote &&
-                    client.type_() != ClientType.file &&
-                    client.type_() != ClientType.camera),
-            child: IconButton(
-              onPressed: () => checkClickTime(client.id, () {
-                if (client.type_() == ClientType.file) {
-                  gFFI.chatModel.toggleCMFilePage();
-                } else {
-                  gFFI.chatModel
-                      .toggleCMChatPage(MessageKey(client.peerId, client.id));
-                }
-              }),
-              icon: SvgPicture.asset(client.type_() == ClientType.file
-                  ? 'assets/file_transfer.svg'
-                  : 'assets/chat2.svg'),
-              splashRadius: kDesktopIconButtonSplashRadius,
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+            child: Row(children: [
+              Icon(icon, size: 17),
+              const SizedBox(width: 7),
+              Expanded(
+                  child: Text(translate(label),
+                      style: const TextStyle(
+                          fontSize: 13, fontWeight: FontWeight.w600))),
+              if (_hasParallelSessions(client)) _connectionNumber(client.id),
+            ]),
+          ),
+          if (client.portForward.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+              child: Text(client.portForward,
+                  textDirection: TextDirection.ltr,
+                  style: theme.textTheme.bodySmall),
             ),
-          )
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+            child: Row(children: [
+              Icon(
+                  client.disconnected
+                      ? Icons.link_off_rounded
+                      : active
+                          ? Icons.check_circle_outline
+                          : Icons.schedule_rounded,
+                  color: color,
+                  size: 17),
+              const SizedBox(width: 7),
+              Expanded(
+                  child: Text(translate(status),
+                      style: TextStyle(color: color, fontSize: 13))),
+              if (client.authorized) ...[
+                const SizedBox(width: 4),
+                if (active)
+                  _ElapsedTime(client: client)
+                else
+                  Text(formatDurationToTime(client.connectedFor)),
+              ],
+            ]),
+          ),
         ],
       ),
     );
   }
 
-  @override
-  bool get wantKeepAlive => true;
-
-  Widget _buildClientAvatar() {
-    return buildAvatarWidget(
-          avatar: client.avatar,
-          size: 70,
-          borderRadius: 15,
-          fallback: _buildInitialAvatar(),
-        ) ??
-        _buildInitialAvatar();
-  }
-
-  Widget _buildInitialAvatar() {
-    return Container(
-      width: 70,
-      height: 70,
+  Widget _buildClientAvatar(String name) {
+    final fallback = Container(
+      width: 40,
+      height: 40,
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: str2color(client.name),
-        borderRadius: BorderRadius.circular(15.0),
+        color: Colors.white.withOpacity(0.16),
+        borderRadius: BorderRadius.circular(10),
       ),
-      child: Text(
-        client.name.isNotEmpty ? client.name[0] : '?',
-        style: TextStyle(
-          fontWeight: FontWeight.bold,
-          color: Colors.white,
-          fontSize: 55,
-        ),
-      ),
+      child: name.isEmpty
+          ? const Icon(Icons.person_outline, color: Colors.white)
+          : Text(name.characters.first,
+              style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white)),
     );
+    return buildAvatarWidget(
+            avatar: client.avatar,
+            size: 40,
+            borderRadius: 10,
+            fallback: fallback) ??
+        fallback;
   }
+}
+
+// Only the mounted, connected page needs a tick. Off-screen tabs retain their
+// elapsed time on Client without waking the UI every second.
+class _ElapsedTime extends StatefulWidget {
+  final Client client;
+
+  const _ElapsedTime({required this.client});
+
+  @override
+  State<_ElapsedTime> createState() => _ElapsedTimeState();
+}
+
+class _ElapsedTimeState extends State<_ElapsedTime>
+    with WidgetsBindingObserver {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) => _schedule();
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _schedule();
+  }
+
+  void _schedule() {
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (!TickerMode.of(context) ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _timer?.cancel();
+      _timer = null;
+      return;
+    }
+    _timer ??=
+        Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Text(
+        formatDurationToTime(widget.client.connectedFor),
+        textDirection: TextDirection.ltr,
+        style: const TextStyle(
+            fontSize: 13, fontFeatures: [FontFeature.tabularFigures()]),
+      );
 }
 
 class _PrivilegeBoard extends StatefulWidget {
@@ -686,36 +784,45 @@ class _PrivilegeBoard extends StatefulWidget {
 }
 
 class _PrivilegeBoardState extends State<_PrivilegeBoard> {
-  late final client = widget.client;
+  Client get client => widget.client;
+
   Widget buildPermissionIcon(bool enabled, IconData iconData,
       Function(bool)? onTap, String tooltipText,
       {required bool canModify}) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final foreground = enabled
+        ? (dark ? const Color(0xFF92C2FF) : const Color(0xFF125BB8))
+        : Theme.of(context).textTheme.bodySmall?.color ?? Colors.grey;
+    final radius = BorderRadius.circular(8);
     return Tooltip(
       message: "$tooltipText: ${enabled ? "ON" : "OFF"}",
-      waitDuration: Duration.zero,
-      child: Container(
-        decoration: BoxDecoration(
-          color: enabled
-              ? (canModify ? MyTheme.accent : MyTheme.accent.withOpacity(0.6))
-              : Colors.grey[700],
-          borderRadius: BorderRadius.circular(10.0),
-        ),
-        padding: EdgeInsets.all(8.0),
-        child: InkWell(
-          onTap: canModify
-              ? () =>
-                  checkClickTime(widget.client.id, () => onTap?.call(!enabled))
-              : null,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: [
-              Expanded(
-                child: Icon(
-                  iconData,
-                  color: Colors.white,
-                ),
-              ),
-            ],
+      waitDuration: const Duration(milliseconds: 250),
+      child: Semantics(
+        toggled: enabled,
+        enabled: canModify,
+        button: true,
+        child: Material(
+          color: foreground.withOpacity(enabled ? 0.13 : 0.06),
+          borderRadius: radius,
+          child: InkWell(
+            borderRadius: radius,
+            onTap: canModify
+                ? () => checkClickTime(client, () {
+                      if (mounted) onTap?.call(!enabled);
+                    })
+                : null,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Icon(iconData, color: foreground, size: 22),
+                if (enabled)
+                  PositionedDirectional(
+                    end: 4,
+                    bottom: 4,
+                    child: Icon(Icons.check, color: foreground, size: 12),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -731,194 +838,180 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
             'N';
     return Container(
       width: double.infinity,
-      height: 160.0,
-      margin: EdgeInsets.all(5.0),
-      padding: EdgeInsets.all(5.0),
+      margin: const EdgeInsets.all(4),
+      padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(10.0),
-        color: Theme.of(context).colorScheme.background,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.2),
-            spreadRadius: 1,
-            blurRadius: 1,
-            offset: Offset(0, 1.5),
-          ),
-        ],
+        borderRadius: BorderRadius.circular(12),
+        color: Theme.of(context).cardColor,
+        border: Border.all(color: Theme.of(context).dividerColor),
       ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            translate("Permissions"),
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-            textAlign: TextAlign.center,
-          ).marginOnly(left: 4.0, bottom: 8.0),
-          Expanded(
-            child: GridView.count(
-              crossAxisCount: crossAxisCount,
-              padding: EdgeInsets.symmetric(horizontal: spacing),
-              mainAxisSpacing: spacing,
-              crossAxisSpacing: spacing,
-              children: client.type_() == ClientType.camera
-                  ? [
+          Text(translate("Permissions"),
+              style:
+                  const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 10),
+          GridView.count(
+            shrinkWrap: true,
+            primary: false,
+            physics: const NeverScrollableScrollPhysics(),
+            crossAxisCount: crossAxisCount,
+            padding: EdgeInsets.zero,
+            mainAxisSpacing: spacing,
+            crossAxisSpacing: spacing,
+            children: client.type_() == ClientType.camera
+                ? [
+                    buildPermissionIcon(
+                      client.audio,
+                      Icons.volume_up_rounded,
+                      (enabled) {
+                        bind.cmSwitchPermission(
+                            connId: client.id, name: "audio", enabled: enabled);
+                        setState(() {
+                          client.audio = enabled;
+                        });
+                      },
+                      translate('Enable audio'),
+                      canModify: canModifyPermission,
+                    ),
+                    buildPermissionIcon(
+                      client.recording,
+                      Icons.videocam_rounded,
+                      (enabled) {
+                        bind.cmSwitchPermission(
+                            connId: client.id,
+                            name: "recording",
+                            enabled: enabled);
+                        setState(() {
+                          client.recording = enabled;
+                        });
+                      },
+                      translate('Enable recording session'),
+                      canModify: canModifyPermission,
+                    ),
+                  ]
+                : [
+                    buildPermissionIcon(
+                      client.keyboard,
+                      Icons.keyboard,
+                      (enabled) {
+                        bind.cmSwitchPermission(
+                            connId: client.id,
+                            name: "keyboard",
+                            enabled: enabled);
+                        setState(() {
+                          client.keyboard = enabled;
+                        });
+                      },
+                      translate('Enable keyboard/mouse'),
+                      canModify: canModifyPermission,
+                    ),
+                    buildPermissionIcon(
+                      client.clipboard,
+                      Icons.assignment_rounded,
+                      (enabled) {
+                        bind.cmSwitchPermission(
+                            connId: client.id,
+                            name: "clipboard",
+                            enabled: enabled);
+                        setState(() {
+                          client.clipboard = enabled;
+                        });
+                      },
+                      translate('Enable clipboard'),
+                      canModify: canModifyPermission,
+                    ),
+                    buildPermissionIcon(
+                      client.audio,
+                      Icons.volume_up_rounded,
+                      (enabled) {
+                        bind.cmSwitchPermission(
+                            connId: client.id, name: "audio", enabled: enabled);
+                        setState(() {
+                          client.audio = enabled;
+                        });
+                      },
+                      translate('Enable audio'),
+                      canModify: canModifyPermission,
+                    ),
+                    buildPermissionIcon(
+                      client.file,
+                      Icons.upload_file_rounded,
+                      (enabled) {
+                        bind.cmSwitchPermission(
+                            connId: client.id, name: "file", enabled: enabled);
+                        setState(() {
+                          client.file = enabled;
+                        });
+                      },
+                      translate('Enable file copy and paste'),
+                      canModify: canModifyPermission,
+                    ),
+                    buildPermissionIcon(
+                      client.restart,
+                      Icons.restart_alt_rounded,
+                      (enabled) {
+                        bind.cmSwitchPermission(
+                            connId: client.id,
+                            name: "restart",
+                            enabled: enabled);
+                        setState(() {
+                          client.restart = enabled;
+                        });
+                      },
+                      translate('Enable remote restart'),
+                      canModify: canModifyPermission,
+                    ),
+                    buildPermissionIcon(
+                      client.recording,
+                      Icons.videocam_rounded,
+                      (enabled) {
+                        bind.cmSwitchPermission(
+                            connId: client.id,
+                            name: "recording",
+                            enabled: enabled);
+                        setState(() {
+                          client.recording = enabled;
+                        });
+                      },
+                      translate('Enable recording session'),
+                      canModify: canModifyPermission,
+                    ),
+                    // only windows support block input
+                    if (isWindows)
                       buildPermissionIcon(
-                        client.audio,
-                        Icons.volume_up_rounded,
+                        client.blockInput,
+                        Icons.block,
                         (enabled) {
                           bind.cmSwitchPermission(
                               connId: client.id,
-                              name: "audio",
+                              name: "block_input",
                               enabled: enabled);
                           setState(() {
-                            client.audio = enabled;
+                            client.blockInput = enabled;
                           });
                         },
-                        translate('Enable audio'),
+                        translate('Enable blocking user input'),
                         canModify: canModifyPermission,
                       ),
+                    if (bind.mainSupportedPrivacyModeImpls() != '[]')
                       buildPermissionIcon(
-                        client.recording,
-                        Icons.videocam_rounded,
+                        client.privacyMode,
+                        Icons.visibility_off,
                         (enabled) {
                           bind.cmSwitchPermission(
                               connId: client.id,
-                              name: "recording",
+                              name: "privacy_mode",
                               enabled: enabled);
                           setState(() {
-                            client.recording = enabled;
+                            client.privacyMode = enabled;
                           });
                         },
-                        translate('Enable recording session'),
+                        translate('Enable privacy mode'),
                         canModify: canModifyPermission,
-                      ),
-                    ]
-                  : [
-                      buildPermissionIcon(
-                        client.keyboard,
-                        Icons.keyboard,
-                        (enabled) {
-                          bind.cmSwitchPermission(
-                              connId: client.id,
-                              name: "keyboard",
-                              enabled: enabled);
-                          setState(() {
-                            client.keyboard = enabled;
-                          });
-                        },
-                        translate('Enable keyboard/mouse'),
-                        canModify: canModifyPermission,
-                      ),
-                      buildPermissionIcon(
-                        client.clipboard,
-                        Icons.assignment_rounded,
-                        (enabled) {
-                          bind.cmSwitchPermission(
-                              connId: client.id,
-                              name: "clipboard",
-                              enabled: enabled);
-                          setState(() {
-                            client.clipboard = enabled;
-                          });
-                        },
-                        translate('Enable clipboard'),
-                        canModify: canModifyPermission,
-                      ),
-                      buildPermissionIcon(
-                        client.audio,
-                        Icons.volume_up_rounded,
-                        (enabled) {
-                          bind.cmSwitchPermission(
-                              connId: client.id,
-                              name: "audio",
-                              enabled: enabled);
-                          setState(() {
-                            client.audio = enabled;
-                          });
-                        },
-                        translate('Enable audio'),
-                        canModify: canModifyPermission,
-                      ),
-                      buildPermissionIcon(
-                        client.file,
-                        Icons.upload_file_rounded,
-                        (enabled) {
-                          bind.cmSwitchPermission(
-                              connId: client.id,
-                              name: "file",
-                              enabled: enabled);
-                          setState(() {
-                            client.file = enabled;
-                          });
-                        },
-                        translate('Enable file copy and paste'),
-                        canModify: canModifyPermission,
-                      ),
-                      buildPermissionIcon(
-                        client.restart,
-                        Icons.restart_alt_rounded,
-                        (enabled) {
-                          bind.cmSwitchPermission(
-                              connId: client.id,
-                              name: "restart",
-                              enabled: enabled);
-                          setState(() {
-                            client.restart = enabled;
-                          });
-                        },
-                        translate('Enable remote restart'),
-                        canModify: canModifyPermission,
-                      ),
-                      buildPermissionIcon(
-                        client.recording,
-                        Icons.videocam_rounded,
-                        (enabled) {
-                          bind.cmSwitchPermission(
-                              connId: client.id,
-                              name: "recording",
-                              enabled: enabled);
-                          setState(() {
-                            client.recording = enabled;
-                          });
-                        },
-                        translate('Enable recording session'),
-                        canModify: canModifyPermission,
-                      ),
-                      // only windows support block input
-                      if (isWindows)
-                        buildPermissionIcon(
-                          client.blockInput,
-                          Icons.block,
-                          (enabled) {
-                            bind.cmSwitchPermission(
-                                connId: client.id,
-                                name: "block_input",
-                                enabled: enabled);
-                            setState(() {
-                              client.blockInput = enabled;
-                            });
-                          },
-                          translate('Enable blocking user input'),
-                          canModify: canModifyPermission,
-                        ),
-                      if (bind.mainSupportedPrivacyModeImpls() != '[]')
-                        buildPermissionIcon(
-                          client.privacyMode,
-                          Icons.visibility_off,
-                          (enabled) {
-                            bind.cmSwitchPermission(
-                                connId: client.id,
-                                name: "privacy_mode",
-                                enabled: enabled);
-                            setState(() {
-                              client.privacyMode = enabled;
-                            });
-                          },
-                          translate('Enable privacy mode'),
-                          canModify: canModifyPermission,
-                        )
-                    ],
-            ),
+                      )
+                  ],
           ),
         ],
       ),
@@ -935,10 +1028,9 @@ class _CmControlPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (client.disconnected) return buildDisconnected(context);
     return client.authorized
-        ? client.disconnected
-            ? buildDisconnected(context)
-            : buildAuthorized(context)
+        ? buildAuthorized(context)
         : buildUnAuthorized(context);
   }
 
@@ -961,6 +1053,8 @@ class _CmControlPanel extends StatelessWidget {
                     onClick: null, onTapDown: (details) async {
                   final devicesInfo =
                       await AudioInput.getDevicesInfo(true, true);
+                  if (!context.mounted ||
+                      !gFFI.serverModel.isSelectedClient(client)) return;
                   List<String> devices = devicesInfo['devices'] as List<String>;
                   if (devices.isEmpty) {
                     msgBox(
@@ -1086,7 +1180,7 @@ class _CmControlPanel extends StatelessWidget {
             color: MyTheme.accent,
             onClick: () {
               handleElevate(context);
-              windowManager.minimize();
+              unawaited(minimizeCmWindow());
             },
             icon: Icon(
               Icons.security_rounded,
@@ -1101,7 +1195,7 @@ class _CmControlPanel extends StatelessWidget {
           children: [
             Expanded(
               child: buildButton(context,
-                  color: Colors.redAccent,
+                  color: const Color(0xFFC13645),
                   onClick: handleDisconnect,
                   text: 'Disconnect',
                   icon: Icon(
@@ -1140,14 +1234,14 @@ class _CmControlPanel extends StatelessWidget {
         bind.mainGetBuildinOption(
                 key: kOptionHideElevateButtonInAcceptWindow) !=
             'Y';
-    final showAccept = model.approveMode != 'password';
+    final showAccept = model.canAccept;
     return Column(
       mainAxisAlignment: MainAxisAlignment.end,
       children: [
         Offstage(
           offstage: !showElevation || !showAccept,
           child: buildButton(context, color: Colors.green[700], onClick: () {
-            handleAccept(context);
+            if (!handleAccept(context)) return;
             handleElevate(context);
             unawaited(minimizeCmWindow());
           },
@@ -1171,7 +1265,7 @@ class _CmControlPanel extends StatelessWidget {
                       context,
                       color: MyTheme.accent,
                       onClick: () {
-                        handleAccept(context);
+                        if (!handleAccept(context)) return;
                         unawaited(minimizeCmWindow());
                       },
                       text: 'Accept',
@@ -1206,45 +1300,46 @@ class _CmControlPanel extends StatelessWidget {
       String? tooltip,
       GestureTapDownCallback? onTapDown}) {
     assert(!(onClick == null && onTapDown == null));
-    Widget textWidget;
-    if (icon != null) {
-      textWidget = Text(
-        translate(text),
-        style: TextStyle(color: textColor),
-        textAlign: TextAlign.center,
-      );
-    } else {
-      textWidget = Expanded(
-        child: Text(
-          translate(text),
-          style: TextStyle(color: textColor),
-          textAlign: TextAlign.center,
-        ),
-      );
-    }
-    final borderRadius = BorderRadius.circular(10.0);
-    final btn = Container(
-      height: 28,
-      decoration: BoxDecoration(
-          color: color, borderRadius: borderRadius, border: border),
+    final borderRadius = BorderRadius.circular(8);
+    final btn = Material(
+      color: color ?? Colors.transparent,
+      shape: RoundedRectangleBorder(
+        side: border?.top ?? BorderSide.none,
+        borderRadius: borderRadius,
+      ),
       child: InkWell(
         borderRadius: borderRadius,
-        onTap: () {
-          if (onClick == null) return;
-          checkClickTime(client.id, onClick);
-        },
-        onTapDown: (details) {
-          if (onTapDown == null) return;
-          checkClickTime(client.id, () {
-            onTapDown.call(details);
-          });
-        },
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Offstage(offstage: icon == null, child: icon).marginOnly(right: 5),
-            textWidget,
-          ],
+        onTap: onClick == null
+            ? null
+            : () => checkClickTime(client, () {
+                  if (context.mounted) onClick();
+                }),
+        onTapDown: onTapDown == null
+            ? null
+            : (details) => checkClickTime(client, () {
+                  if (context.mounted) onTapDown(details);
+                }),
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 36),
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 7),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              if (icon != null) ...[icon, const SizedBox(width: 5)],
+              Flexible(
+                child: Text(
+                  translate(text),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                      color: textColor,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600),
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1261,9 +1356,9 @@ class _CmControlPanel extends StatelessWidget {
     bind.cmCloseConnection(connId: client.id);
   }
 
-  void handleAccept(BuildContext context) {
+  bool handleAccept(BuildContext context) {
     final model = Provider.of<ServerModel>(context, listen: false);
-    model.sendLoginResponse(client, true);
+    return model.sendLoginResponse(client, true);
   }
 
   void handleElevate(BuildContext context) {
@@ -1292,17 +1387,20 @@ class _CmControlPanel extends StatelessWidget {
   }
 }
 
-void checkClickTime(int id, Function() callback) async {
-  if (allowRemoteCMModification()) {
-    callback();
-    return;
+Future<void> checkClickTime(Client client, VoidCallback callback) async {
+  final authorized = client.authorized;
+  final disconnected = client.disconnected;
+  if (!allowRemoteCMModification()) {
+    final pressedAt = DateTime.now().millisecondsSinceEpoch;
+    await bind.cmCheckClickTime(connId: client.id);
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    if (pressedAt - await bind.cmGetClickTime() <= 120) return;
   }
-  var clickCallbackTime = DateTime.now().millisecondsSinceEpoch;
-  await bind.cmCheckClickTime(connId: id);
-  Timer(const Duration(milliseconds: 120), () async {
-    var d = clickCallbackTime - await bind.cmGetClickTime();
-    if (d > 120) callback();
-  });
+  // The native click check can outlive the tab, its approval or its page.
+  if (!gFFI.serverModel.isSelectedClient(client) ||
+      client.authorized != authorized ||
+      client.disconnected != disconnected) return;
+  callback();
 }
 
 bool allowRemoteCMModification() {

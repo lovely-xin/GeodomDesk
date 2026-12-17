@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
-import '../../../models/platform_model.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
 
@@ -56,6 +58,7 @@ List<String> autocompleteOnlineQueryIds(
   Iterable<Peer> options, {
   required int limit,
 }) {
+  if (limit <= 0) return const [];
   final ids = <String>[];
   final seenIds = <String>{};
   for (final peer in options) {
@@ -71,88 +74,93 @@ List<String> autocompleteOnlineQueryIds(
   return ids;
 }
 
-class AllPeersLoader {
-  List<Peer> peers = [];
-
-  bool _isPeersLoading = false;
-  bool _isPeersLoaded = false;
+class AllPeersLoader extends ChangeNotifier {
+  List<Peer> _peers = const [];
+  List<Peer> _options = const [];
+  bool _focused = false;
+  bool _disposed = false;
+  String _filter = '';
   Set<String> _lastQueryOnlineIds = {};
   DateTime _lastQueryOnlineTime = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _queryOnlineTimer;
-  List<Peer> _lastQueryOnlineOptions = const [];
-  Map<String, bool> _lastOnlineUpdates = const {};
   final Future<void> Function(List<String> ids) _queryOnlines;
   final Duration _queryOnlineDebounce;
-  void Function(VoidCallback)? _setState;
-  bool _isCleared = false;
 
-  final String _listenerKey = 'AllPeersLoader';
+  static int _nextListenerId = 0;
+  final String _listenerKey = 'AllPeersLoader${_nextListenerId++}';
+  bool _listening = false;
   static const String _cbQueryOnlines = 'callback_query_onlines';
   static const Duration _queryOnlineInterval = Duration(seconds: 5);
-  static const Duration _defaultQueryOnlineDebounce =
-      Duration(milliseconds: 300);
   static const int _maxQueryOnlineOptions = 20;
-
-  bool get needLoad => !_isPeersLoaded && !_isPeersLoading;
-  bool get isPeersLoaded => _isPeersLoaded;
 
   AllPeersLoader({
     @visibleForTesting Future<void> Function(List<String> ids)? queryOnlines,
     @visibleForTesting Duration? queryOnlineDebounce,
   })  : _queryOnlines = queryOnlines ?? ((ids) => bind.queryOnlines(ids: ids)),
         _queryOnlineDebounce =
-            queryOnlineDebounce ?? _defaultQueryOnlineDebounce;
+            queryOnlineDebounce ?? const Duration(milliseconds: 300);
 
-  void init(void Function(VoidCallback) setState) {
-    _setState = setState;
-    _isCleared = false;
+  void init() {
+    if (_listening || _disposed) return;
+    _listening = true;
     gFFI.recentPeersModel.addListener(_recentChanged);
     gFFI.lanPeersModel.addListener(_lanChanged);
     gFFI.abModel.addPeerUpdateListener(_listenerKey, _mergeAllPeers);
     gFFI.groupModel.addPeerUpdateListener(_listenerKey, _mergeAllPeers);
-    platformFFI.registerEventHandler(_cbQueryOnlines, _listenerKey,
-        (evt) async {
-      _updateOnlineState(evt);
-    });
+    platformFFI.registerEventHandler(
+        _cbQueryOnlines, _listenerKey, (evt) async => _updateOnlineState(evt));
   }
 
-  void clear() {
-    gFFI.recentPeersModel.removeListener(_recentChanged);
-    gFFI.lanPeersModel.removeListener(_lanChanged);
-    gFFI.abModel.removePeerUpdateListener(_listenerKey);
-    gFFI.groupModel.removePeerUpdateListener(_listenerKey);
-    platformFFI.unregisterEventHandler(_cbQueryOnlines, _listenerKey);
+  @override
+  void dispose() {
+    if (_listening) {
+      gFFI.recentPeersModel.removeListener(_recentChanged);
+      gFFI.lanPeersModel.removeListener(_lanChanged);
+      gFFI.abModel.removePeerUpdateListener(_listenerKey);
+      gFFI.groupModel.removePeerUpdateListener(_listenerKey);
+      platformFFI.unregisterEventHandler(_cbQueryOnlines, _listenerKey);
+    }
     _queryOnlineTimer?.cancel();
-    _lastQueryOnlineOptions = const [];
-    _setState = null;
-    _isCleared = true;
+    _disposed = true;
+    super.dispose();
   }
 
-  Future<void> getAllPeers() async {
-    if (!needLoad) {
+  void setFocused(bool focused, String text) {
+    _focused = focused;
+    _filter = peerSearchQuery(text);
+    if (!focused) {
+      _queryOnlineTimer?.cancel();
+      _peers = const [];
+      _options = const [];
       return;
     }
-    _isPeersLoading = true;
-
-    if (gFFI.recentPeersModel.peers.isEmpty) {
-      bind.mainLoadRecentPeers();
-    }
-    if (gFFI.lanPeersModel.peers.isEmpty) {
-      bind.mainLoadLanPeers();
-    }
-    // No need to care about peers from abModel, and group model.
-    // Because they will pull data in `refreshCurrentUser()` on startup.
-
-    final startTime = DateTime.now();
+    if (gFFI.recentPeersModel.peers.isEmpty) bind.mainLoadRecentPeers();
+    if (gFFI.lanPeersModel.peers.isEmpty) bind.mainLoadLanPeers();
     _mergeAllPeers();
-    final diffTime = DateTime.now().difference(startTime).inMilliseconds;
-    if (diffTime < 100) {
-      await Future.delayed(Duration(milliseconds: diffTime));
-    }
   }
 
-  // The online callback below already patches the displayed options.
-  // Re-copying every address book entry here also discards other batches.
+  // On a cold start peers can arrive after the field value. Keep the overlay
+  // mounted until then, without displaying or selecting a placeholder.
+  Iterable<Peer> optionsFor(TextEditingValue value) {
+    final filter = peerSearchQuery(value.text);
+    if (_filter != filter) {
+      _filter = filter;
+      if (_focused) _filterPeers();
+    }
+    if (_filter.isNotEmpty && _options.isEmpty) {
+      return [Peer.fromJson(const {})];
+    }
+    return _options;
+  }
+
+  void _filterPeers() {
+    queryOnlines(_filter.isEmpty
+        ? const []
+        : _peers
+            .where((p) => matchPeer(_filter, p, PeerTabIndex.recent))
+            .toList(growable: false));
+  }
+
   void _recentChanged() {
     if (gFFI.recentPeersModel.event == UpdateEvent.load) _mergeAllPeers();
   }
@@ -162,77 +170,48 @@ class AllPeersLoader {
   }
 
   void _mergeAllPeers() {
-    if (_isCleared) {
-      return;
-    }
-    peers = mergeAutocompletePeers(
+    if (_disposed || !_focused) return;
+    _peers = mergeAutocompletePeers(
       addressBookPeers: gFFI.abModel.allPeers(),
       groupPeers: gFFI.groupModel.peers,
       lanPeers: gFFI.lanPeersModel.peers,
       recentPeers: gFFI.recentPeersModel.peers,
       restRecentPeerIds: gFFI.recentPeersModel.restPeerIds,
     );
-    applyPeerOnlineUpdates(peers, _lastOnlineUpdates);
-    _scheduleSetState(() {
-      _isPeersLoading = false;
-      _isPeersLoaded = true;
-    });
+    _filterPeers();
+    notifyListeners();
   }
 
   void _updateOnlineState(Map<String, dynamic> evt) {
-    if (_isCleared) {
-      return;
-    }
-    _lastOnlineUpdates = peerOnlineUpdates(evt);
-    final peersChanged = applyPeerOnlineUpdates(peers, _lastOnlineUpdates);
-    final optionsChanged =
-        applyPeerOnlineUpdates(_lastQueryOnlineOptions, _lastOnlineUpdates);
-    if (peersChanged || optionsChanged) {
-      _scheduleSetState(() {});
-    }
+    if (_disposed || (_peers.isEmpty && _options.isEmpty)) return;
+    final updates = peerOnlineUpdates(evt);
+    // Update displayed objects first so unrelated batches never rebuild the UI.
+    final changed = applyPeerOnlineUpdates(_options, updates);
+    applyPeerOnlineUpdates(_peers, updates);
+    if (changed) notifyListeners();
   }
 
-  void _scheduleSetState(VoidCallback callback) {
-    if (_isCleared) {
-      return;
-    }
-    final setState = _setState;
-    if (setState == null) {
-      callback();
-    } else {
-      setState(callback);
-    }
-  }
-
-  void queryOnlines(Iterable<Peer> options) {
-    if (_isCleared) {
-      return;
-    }
-    _lastQueryOnlineOptions = options.toList(growable: false);
+  void queryOnlines(List<Peer> options) {
+    if (_disposed) return;
+    _options = options;
+    _queryOnlineTimer?.cancel();
     final ids = autocompleteOnlineQueryIds(
-      _lastQueryOnlineOptions,
+      options,
       limit: _maxQueryOnlineOptions,
     ).toSet();
-    _queryOnlineTimer?.cancel();
-    _queryOnlineTimer = null;
-    if (ids.isEmpty) {
+    if (ids.isEmpty ||
+        (setEquals(ids, _lastQueryOnlineIds) &&
+            DateTime.now().difference(_lastQueryOnlineTime) <
+                _queryOnlineInterval)) {
       return;
     }
-    final now = DateTime.now();
-    if (setEquals(ids, _lastQueryOnlineIds) &&
-        now.difference(_lastQueryOnlineTime) < _queryOnlineInterval) {
-      return;
-    }
-
     _queryOnlineTimer = Timer(_queryOnlineDebounce, () async {
+      _lastQueryOnlineIds = ids;
+      _lastQueryOnlineTime = DateTime.now();
       try {
         await _queryOnlines(ids.toList(growable: false));
-        if (_isCleared) {
-          return;
-        }
-        _lastQueryOnlineIds = ids;
-        _lastQueryOnlineTime = DateTime.now();
       } catch (e) {
+        if (identical(_lastQueryOnlineIds, ids)) _lastQueryOnlineIds = {};
         debugPrint('query autocomplete online state failed: $e');
       }
     });
@@ -244,153 +223,197 @@ class AllPeersLoader {
   }
 }
 
-class AutocompletePeerTile extends StatefulWidget {
-  final VoidCallback onSelect;
-  final Peer peer;
+// The input and the connect actions share one value. Delayed history loads
+// must never replace a pasted ID, an IME composition, or an intentional clear.
+class RemoteIdController extends IDTextEditingController {
+  final focusNode = FocusNode();
+  final loader = AllPeersLoader();
+  bool _interacted = false;
+  bool _disposed = false;
 
-  const AutocompletePeerTile({
-    Key? key,
-    required this.onSelect,
-    required this.peer,
-  }) : super(key: key);
+  void init() {
+    loader.init();
+    focusNode.addListener(_focusChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (_disposed || _interacted || text.isNotEmpty) return;
+      try {
+        final lastId = await bind.mainGetLastRemoteId();
+        if (!_disposed && !_interacted && text.isEmpty && lastId.isNotEmpty) {
+          id = lastId;
+        }
+      } catch (error) {
+        debugPrint('Could not load last remote ID: ${error.runtimeType}');
+      }
+    });
+  }
 
-  @override
-  AutocompletePeerTileState createState() => AutocompletePeerTileState();
-}
-
-class AutocompletePeerTileState extends State<AutocompletePeerTile> {
-  List _frontN<T>(List list, int n) {
-    if (list.length <= n) {
-      return list;
-    } else {
-      return list.sublist(0, n);
+  void _focusChanged() {
+    if (focusNode.hasFocus) _interacted = true;
+    loader.setFocused(focusNode.hasFocus, text);
+    if (focusNode.hasFocus && value.composing.isCollapsed) {
+      selection = TextSelection(baseOffset: 0, extentOffset: text.length);
     }
   }
 
   @override
+  void dispose() {
+    _disposed = true;
+    focusNode.removeListener(_focusChanged);
+    focusNode.dispose();
+    loader.dispose();
+    super.dispose();
+  }
+}
+
+class RemoteIdAutocomplete extends StatelessWidget {
+  const RemoteIdAutocomplete({
+    super.key,
+    required this.controller,
+    required this.fieldViewBuilder,
+  });
+
+  final RemoteIdController controller;
+  final AutocompleteFieldViewBuilder fieldViewBuilder;
+
+  @override
   Widget build(BuildContext context) {
-    final double tileRadius = 5;
-    final name =
-        '${widget.peer.username}${widget.peer.username.isNotEmpty && widget.peer.hostname.isNotEmpty ? '@' : ''}${widget.peer.hostname}';
-    final greyStyle = TextStyle(
-        fontSize: 11,
-        color: Theme.of(context).textTheme.titleLarge?.color?.withOpacity(0.6));
-    final child = GestureDetector(
-        onTap: () => widget.onSelect(),
-        child: Padding(
-            padding: EdgeInsets.only(left: 5, right: 5),
-            child: Container(
-                height: 42,
-                margin: EdgeInsets.only(bottom: 5),
-                child: Row(
-                  mainAxisSize: MainAxisSize.max,
-                  children: [
-                    Container(
-                        decoration: BoxDecoration(
-                          color: str2color(
-                              '${widget.peer.id}${widget.peer.platform}', 0x7f),
-                          borderRadius: BorderRadius.only(
-                            topLeft: Radius.circular(tileRadius),
-                            bottomLeft: Radius.circular(tileRadius),
-                          ),
-                        ),
-                        alignment: Alignment.center,
-                        width: 42,
-                        height: null,
-                        child: Padding(
-                            padding: EdgeInsets.all(6),
-                            child: getPlatformImage(widget.peer.platform,
-                                size: 30))),
-                    Expanded(
-                      child: Container(
-                          padding: EdgeInsets.only(left: 10),
-                          decoration: BoxDecoration(
-                            color: Theme.of(context).colorScheme.background,
-                            borderRadius: BorderRadius.only(
-                              topRight: Radius.circular(tileRadius),
-                              bottomRight: Radius.circular(tileRadius),
-                            ),
-                          ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                  child: Container(
-                                      margin: EdgeInsets.only(top: 2),
-                                      child: Container(
-                                          margin: EdgeInsets.only(top: 2),
-                                          child: Column(
-                                            children: [
-                                              Container(
-                                                  margin:
-                                                      EdgeInsets.only(top: 2),
-                                                  child: Row(children: [
-                                                    getOnline(
-                                                        8, widget.peer.online),
-                                                    Expanded(
-                                                        child: Text(
-                                                      widget.peer.alias.isEmpty
-                                                          ? formatID(
-                                                              widget.peer.id)
-                                                          : widget.peer.alias,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: Theme.of(context)
-                                                          .textTheme
-                                                          .titleSmall,
-                                                    )),
-                                                    widget.peer.alias.isNotEmpty
-                                                        ? Padding(
-                                                            padding:
-                                                                const EdgeInsets
-                                                                    .only(
-                                                                    left: 5,
-                                                                    right: 5),
-                                                            child: Text(
-                                                              "(${widget.peer.id})",
-                                                              style: greyStyle,
-                                                              overflow:
-                                                                  TextOverflow
-                                                                      .ellipsis,
-                                                            ))
-                                                        : Container(),
-                                                  ])),
-                                              Align(
-                                                alignment: Alignment.centerLeft,
-                                                child: Text(
-                                                  name,
-                                                  style: greyStyle,
-                                                  textAlign: TextAlign.start,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                ),
-                                              ),
-                                            ],
-                                          )))),
-                            ],
-                          )),
-                    )
-                  ],
-                ))));
-    final colors = _frontN(widget.peer.tags, 25)
-        .map((e) => gFFI.abModel.getCurrentAbTagColor(e))
+    return LayoutBuilder(builder: (context, constraints) {
+      return RawAutocomplete<Peer>(
+        focusNode: controller.focusNode,
+        textEditingController: controller,
+        optionsBuilder: controller.loader.optionsFor,
+        displayStringForOption: (peer) =>
+            peer.id.isEmpty ? controller.text : formatID(peer.id),
+        fieldViewBuilder: fieldViewBuilder,
+        onSelected: (peer) {
+          if (peer.id.isNotEmpty) controller.focusNode.unfocus();
+        },
+        optionsViewBuilder: (context, select, _) => ListenableBuilder(
+          listenable: Listenable.merge([controller.loader, controller]),
+          builder: (context, _) {
+            final matches = controller.loader._options;
+            if (matches.isEmpty) return const SizedBox.shrink();
+            final rowHeight = 47.0 +
+                (MediaQuery.textScalerOf(context).scale(14) - 14)
+                        .clamp(0.0, double.infinity) *
+                    2.6;
+            return Align(
+              alignment: AlignmentDirectional.topStart,
+              child: SizedBox(
+                width: constraints.maxWidth,
+                height: rowHeight * matches.length.clamp(1, 4) + 5,
+                child: Material(
+                  elevation: 4,
+                  borderRadius: BorderRadius.circular(10),
+                  clipBehavior: Clip.antiAlias,
+                  child: ListView.builder(
+                    primary: false,
+                    itemExtent: rowHeight,
+                    itemCount: matches.length,
+                    padding: const EdgeInsets.only(top: 5),
+                    itemBuilder: (context, index) => AutocompletePeerTile(
+                      onSelect: () => select(matches[index]),
+                      peer: matches[index],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      );
+    });
+  }
+}
+
+class AutocompletePeerTile extends StatelessWidget {
+  const AutocompletePeerTile({
+    super.key,
+    required this.onSelect,
+    required this.peer,
+  });
+
+  final VoidCallback onSelect;
+  final Peer peer;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final name = [
+      if (bind.mainGetBuildinOption(key: kHideUsernameOnCard) != 'Y')
+        peer.username,
+      peer.hostname,
+    ].where((s) => s.isNotEmpty).join('@');
+    final id = formatID(peer.id);
+    final subtitle = peer.alias.isEmpty
+        ? name
+        : [id, name].where((s) => s.isNotEmpty).join(' · ');
+    final colors = peer.tags
+        .take(5)
+        .map((tag) => gFFI.abModel.getCurrentAbTagColor(tag))
         .toList();
     return Tooltip(
-      message: !(isDesktop || isWebDesktop)
-          ? ''
-          : widget.peer.tags.isNotEmpty
-              ? '${translate('Tags')}: ${widget.peer.tags.join(', ')}'
-              : '',
-      child: Stack(children: [
-        child,
-        if (colors.isNotEmpty)
-          Positioned(
-            top: 5,
-            right: 10,
-            child: CustomPaint(
-              painter: TagPainter(radius: 3, colors: colors),
+      message: (isDesktop || isWebDesktop) && peer.tags.isNotEmpty
+          ? '${translate('Tags')}: ${peer.tags.join(', ')}'
+          : '',
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(5, 0, 5, 5),
+        child: InkWell(
+          onTap: onSelect,
+          borderRadius: BorderRadius.circular(6),
+          child: Row(children: [
+            Container(
+              width: 38,
+              height: 38,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: str2color('${peer.id}${peer.platform}', 0xcc),
+                borderRadius: BorderRadius.circular(7),
+              ),
+              child: peer.platform.isEmpty
+                  ? const Icon(Icons.computer, color: Colors.white, size: 22)
+                  : getPlatformImage(peer.platform, size: 24),
             ),
-          )
-      ]),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Row(children: [
+                    getOnline(6, peer.online),
+                    Expanded(
+                      child: Text(peer.alias.isEmpty ? id : peer.alias,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleSmall
+                              ?.copyWith(height: 1.2)),
+                    ),
+                  ]),
+                  if (subtitle.isNotEmpty)
+                    Text(subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                            height: 1.2,
+                            color:
+                                theme.colorScheme.onSurface.withOpacity(.72))),
+                ],
+              ),
+            ),
+            if (colors.isNotEmpty)
+              SizedBox(
+                width: 26,
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: CustomPaint(
+                      painter: TagPainter(radius: 3, colors: colors)),
+                ),
+              ),
+            const SizedBox(width: 6),
+          ]),
+        ),
+      ),
     );
   }
 }

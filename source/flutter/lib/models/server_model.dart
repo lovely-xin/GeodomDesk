@@ -19,6 +19,7 @@ import '../mobile/widgets/android_file_transfer_setup.dart';
 import '../utils/android_documents.dart';
 import 'cm_attention.dart';
 import 'model.dart';
+import 'state_model.dart';
 
 const kLoginDialogTag = "LOGIN";
 
@@ -41,6 +42,15 @@ class ServerModel with ChangeNotifier {
   bool _allowNumericOneTimePassword = false;
   String _approveMode = "";
   int _zeroClientLengthCounter = 0;
+  Timer? _statusTimer;
+  bool _refreshing = false;
+  bool _disposed = false;
+  bool _approvalModeReady = false;
+  bool get canAccept => _approvalModeReady && _approveMode != 'password';
+  bool _passwordReady = false;
+  bool get canCopyPassword => _passwordReady;
+  bool get canCopyId =>
+      _serverId.text.isNotEmpty && _serverId.text != _emptyIdShow;
 
   late String _emptyIdShow;
   late final IDTextEditingController _serverId;
@@ -141,48 +151,83 @@ class ServerModel with ChangeNotifier {
     _emptyIdShow = translate("Generating ...");
     _serverId = IDTextEditingController(text: _emptyIdShow);
 
-
-    timerCallback() async {
-      final connectionStatus =
-          jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
-      final statusNum = connectionStatus['status_num'] as int;
-      if (statusNum != _connectStatus) {
-        _connectStatus = statusNum;
-        notifyListeners();
-      }
-
-      if (desktopType == DesktopType.cm) {
-        final res = await bind.cmCheckClientsLength(length: _clients.length);
-        if (res != null) {
-          await updateClientState();
-        }
-        if (_cmWindowReady && _clients.isEmpty) {
-          if (_zeroClientLengthCounter++ == 12) {
-            windowManager.close();
-          }
-        } else {
-          _zeroClientLengthCounter = 0;
-        }
-      }
-
-      updatePasswordModel();
-    }
-
-    if (!isTest) {
-      Future.delayed(Duration.zero, () async {
-        if (await bind.optionSynced()) {
-          await timerCallback();
-        }
-      });
-      Timer.periodic(Duration(milliseconds: 500), (timer) async {
-        await timerCallback();
-      });
-    }
-
     // Initial keyboard status is off on iOS; Android syncs it from InputService natively.
     if (isIOS) {
       bind.mainSetOption(key: kOptionEnableKeyboard, value: 'N');
     }
+  }
+
+  // Started by the main window and the connection manager only. A new remote
+  // tab must not create a permanent poller or read local one-time passwords.
+  void startPolling() {
+    if (_statusTimer != null || _disposed) return;
+    _statusTimer = Timer.periodic(
+        const Duration(milliseconds: 500), (_) => _refreshStatus());
+    unawaited(_refreshStatus(initial: true));
+  }
+
+  Future<void> _refreshStatus({bool initial = false}) async {
+    if (_refreshing || _statusTimer == null) return;
+    _refreshing = true;
+    try {
+      if (initial && !await bind.optionSynced()) return;
+      if (desktopType == DesktopType.cm) {
+        await _refreshManager();
+        return;
+      }
+      final status =
+          jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
+      if (_statusTimer == null) return;
+      final statusNum = status['status_num'] as int;
+      if (isDesktop) {
+        stateGlobal.svcStatus.value = switch (statusNum) {
+          0 => SvcStatus.connecting,
+          1 => SvcStatus.ready,
+          _ => SvcStatus.notReady,
+        };
+        final count = status['video_conn_count'];
+        if (count is int) stateGlobal.videoConnCount.value = count;
+      }
+      if (statusNum != _connectStatus) {
+        _connectStatus = statusNum;
+        notifyListeners();
+      }
+      if (!isDesktop || !bind.isOutgoingOnly()) await updatePasswordModel();
+    } catch (error) {
+      debugPrint('Service status refresh failed: ${error.runtimeType}');
+    } finally {
+      _refreshing = false;
+    }
+  }
+
+  Future<void> _refreshManager() async {
+    final mode = await bind.mainGetOption(key: kOptionApproveMode);
+    if (_statusTimer == null) return;
+    if (!_approvalModeReady || _approveMode != mode) {
+      _approveMode = mode;
+      _approvalModeReady = true;
+      notifyListeners();
+    }
+    final revision = _clientRevision;
+    final snapshot = await bind.cmCheckClientsLength(length: _clients.length);
+    if (_disposed || revision != _clientRevision) return;
+    if (snapshot != null) _applySnapshot(snapshot);
+    if (_cmWindowReady && _clients.isEmpty) {
+      if (_zeroClientLengthCounter++ == 12) await windowManager.close();
+    } else {
+      _zeroClientLengthCounter = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _statusTimer?.cancel();
+    _statusTimer = null;
+    _cancelCmMinimize();
+    _serverId.dispose();
+    _serverPasswd.dispose();
+    super.dispose();
   }
 
   /// 1. check android permission
@@ -212,7 +257,7 @@ class ServerModel with ChangeNotifier {
     notifyListeners();
   }
 
-  updatePasswordModel() async {
+  Future<void> updatePasswordModel() async {
     var update = false;
     final temporaryPassword = await bind.mainGetTemporaryPassword();
     final verificationMethod =
@@ -222,31 +267,23 @@ class ServerModel with ChangeNotifier {
     final approveMode = await bind.mainGetOption(key: kOptionApproveMode);
     final numericOneTimePassword =
         await mainGetBoolOption(kOptionAllowNumericOneTimePassword);
-    /*
-    var hideCm = option2bool(
-        'allow-hide-cm', await bind.mainGetOption(key: 'allow-hide-cm'));
-    if (!(approveMode == 'password' &&
-        verificationMethod == kUsePermanentPassword)) {
-      hideCm = false;
-    }
-    */
+    final stopped = await mainGetBoolOption(kOptionStopService);
+    if (_disposed) return;
     if (_approveMode != approveMode) {
       _approveMode = approveMode;
       update = true;
     }
-    var stopped = await mainGetBoolOption(kOptionStopService);
-    final oldPwdText = _serverPasswd.text;
-    if (stopped ||
-        verificationMethod == kUsePermanentPassword ||
-        _approveMode == 'click') {
-      _serverPasswd.text = '-';
-    } else {
-      if (_serverPasswd.text != temporaryPassword &&
-          temporaryPassword.isNotEmpty) {
-        _serverPasswd.text = temporaryPassword;
-      }
-    }
-    if (oldPwdText != _serverPasswd.text) {
+    final showPassword = !stopped &&
+        verificationMethod != kUsePermanentPassword &&
+        _approveMode != 'click';
+    _passwordReady = showPassword && temporaryPassword.isNotEmpty;
+    final displayed = !showPassword
+        ? '-'
+        : _passwordReady
+            ? temporaryPassword
+            : translate('Generating ...');
+    if (_serverPasswd.text != displayed) {
+      _serverPasswd.text = displayed;
       update = true;
     }
     if (_verificationMethod != verificationMethod) {
@@ -440,8 +477,9 @@ class ServerModel with ChangeNotifier {
 
   fetchID() async {
     final id = await bind.mainGetMyId();
-    if (id != _serverId.id) {
-      _serverId.id = id;
+    final display = id.isEmpty ? _emptyIdShow : formatID(id);
+    if (!_disposed && display != _serverId.text) {
+      _serverId.text = display;
       notifyListeners();
     }
   }
@@ -472,13 +510,17 @@ class ServerModel with ChangeNotifier {
   Future<void> updateClientState() async {
     if (isTest) return;
     final revision = _clientRevision;
-    final res = await bind.cmGetClientsState();
-    if (revision != _clientRevision) return;
-    List<dynamic> clientsJson;
+    final snapshot = await bind.cmGetClientsState();
+    if (_disposed || revision != _clientRevision) return;
+    _applySnapshot(snapshot);
+  }
+
+  void _applySnapshot(String snapshot) {
+    final List<Client> incoming;
     try {
-      clientsJson = jsonDecode(res);
-    } catch (e) {
-      debugPrint("Failed to decode clientsJson: '$res', error $e");
+      incoming = decodeClientSnapshot(snapshot);
+    } catch (error) {
+      debugPrint('Invalid connection list: ${error.runtimeType}');
       return;
     }
 
@@ -488,17 +530,27 @@ class ServerModel with ChangeNotifier {
     final selectedKey = selected >= 0 && selected < tabController.length
         ? tabController.state.value.tabs[selected].key
         : null;
-    _clients.clear();
-    tabController.state.value.tabs.clear();
-
-    for (var clientJson in clientsJson) {
-      try {
-        final client = Client.fromJson(clientJson);
-        _clients.add(client);
-        _addTab(client, select: false);
-      } catch (e) {
-        debugPrint("Failed to decode clientJson '$clientJson', error $e");
+    // The native collection is a map. Keep the relative order of live tabs,
+    // appending newly discovered connections without moving a user's target.
+    final pending = {for (final client in incoming) client.id: client};
+    final ordered = <Client>[];
+    for (final previous in _clients) {
+      final client = pending.remove(previous.id);
+      if (client == null) continue;
+      if (client._continues(previous)) {
+        client._resumeSession(previous);
+      } else {
+        _cmAttention.forget(previous.id);
       }
+      ordered.add(client);
+    }
+    _clients
+      ..clear()
+      ..addAll(ordered)
+      ..addAll(pending.values);
+    tabController.clear();
+    for (final client in _clients) {
+      _addTab(client, select: false);
     }
     if (selectedKey != null) {
       tabController.jumpToByKey(selectedKey);
@@ -514,35 +566,38 @@ class ServerModel with ChangeNotifier {
     try {
       final client = Client.fromJson(jsonDecode(evt["client"]));
       _clientRevision++;
-      if (client.authorized) {
+      final index = _clients.indexWhere((other) => other.id == client.id);
+      if (client.authorized ||
+          index >= 0 && !client._continues(_clients[index])) {
         parent.target?.dialogManager.dismissByTag(getLoginDialogTag(client.id));
-        final index = _clients.indexWhere((c) => c.id == client.id);
-        if (index < 0) {
-          _clients.add(client);
-        } else {
-          if (_clients[index].authorized) {
-            _clients[index].privacyMode = client.privacyMode;
-            notifyListeners();
-            return;
-          }
-          _clients[index].authorized = true;
-          _clients[index].privacyMode = client.privacyMode;
-        }
+      }
+      if (index < 0) {
+        _clients.add(client);
+        _addTab(client);
       } else {
-        final index = _clients.indexWhere((c) => c.id == client.id);
-        if (index >= 0) {
-          final existing = _clients[index];
-          existing.privacyMode = client.privacyMode;
-          if (desktopType == DesktopType.cm && existing.authorized) {
-            existing.authorized = false;
+        final previous = _clients[index];
+        if (client._continues(previous)) {
+          // Privacy rollbacks reuse the connection event. Keep the active
+          // tab, its elapsed time and the operator's other permission changes.
+          previous.privacyMode = client.privacyMode;
+          if (previous.authorized != client.authorized) {
+            previous.authorized = client.authorized;
             _updateCmAttention();
           }
           notifyListeners();
           return;
         }
-        _clients.add(client);
+        // An ID may be reused after a disconnect. Replace the complete card,
+        // so callbacks from the earlier approval cannot target the new peer.
+        _cmAttention.forget(client.id);
+        _clients[index] = client;
+        if (isDesktop) {
+          tabController.state.update((state) {
+            state!.tabs[index] = _clientTab(client);
+          });
+        }
+        _updateChatKey(client);
       }
-      _addTab(client);
       for (var i = _clients.length - 1; i >= 0; i--) {
         final previous = _clients[i];
         if (previous.disconnected && previous.peerId == client.peerId) {
@@ -560,17 +615,22 @@ class ServerModel with ChangeNotifier {
     }
   }
 
-  void _addTab(Client client, {bool? select}) {
-    tabController.add(
-      TabInfo(
+  TabInfo _clientTab(Client client) => TabInfo(
         key: client.id.toString(),
-        label: client.name,
+        label:
+            client.name.trim().isEmpty ? formatID(client.peerId) : client.name,
         closable: false,
         onTap: () {},
         page: desktop.buildConnectionCard(client),
-      ),
-      select: select ?? _cmAttention.selectOnArrival(_cmConnection(client)),
-    );
+      );
+
+  void _addTab(Client client, {bool? select}) {
+    tabController.add(_clientTab(client),
+        select: select ?? _cmAttention.selectOnArrival(_cmConnection(client)));
+    _updateChatKey(client);
+  }
+
+  void _updateChatKey(Client client) {
     parent.target?.chatModel
         .updateConnIdOfKey(MessageKey(client.peerId, client.id));
   }
@@ -605,6 +665,16 @@ class ServerModel with ChangeNotifier {
 
   Iterable<CmConnectionState> get _cmConnections => _clients.map(_cmConnection);
 
+  bool needsFocus(CmAttentionRequest request) =>
+      _cmAttention.stillNeedsFocus(request, _cmConnections);
+
+  bool isSelectedClient(Client client) {
+    final selected = tabController.state.value.selected;
+    return selected >= 0 &&
+        selected < _clients.length &&
+        identical(_clients[selected], client);
+  }
+
   int? get taskbarTerminalId => _cmAttention.taskbarTarget(_cmConnections);
   int? get _pendingApprovalId => _cmAttention.pendingApproval(_cmConnections);
 
@@ -615,7 +685,8 @@ class ServerModel with ChangeNotifier {
     return true;
   }
 
-  bool get hasOnlyAuthorizedTunnels => hasOnlyAuthorizedCmTunnels(_cmConnections);
+  bool get hasOnlyAuthorizedTunnels =>
+      hasOnlyAuthorizedCmTunnels(_cmConnections);
 
   Future<void> dismissCmWindow() {
     _cancelCmMinimize();
@@ -629,9 +700,7 @@ class ServerModel with ChangeNotifier {
     if (_cmOpenRequested) {
       _cmOpenRequested = false;
       _cancelCmMinimize();
-      if (clientId != null && attention.level == CmAttentionLevel.approval) {
-        jumpTo(clientId);
-      }
+      focusNextApproval();
       unawaited(showCmWindow());
       return;
     }
@@ -643,13 +712,13 @@ class ServerModel with ChangeNotifier {
     if (hideCm || clientId == null) return;
     if (attention.level == CmAttentionLevel.taskbar) {
       // Keep the current tab, any outstanding approval and the user's focus.
-      unawaited(showCmWindow(taskbarOnly: true));
+      unawaited(showCmWindow(request: attention));
       return;
     }
 
     _cancelCmMinimize();
     jumpTo(clientId);
-    unawaited(showCmWindow());
+    unawaited(showCmWindow(request: attention));
     if (attention.level == CmAttentionLevel.connection &&
         _pendingApprovalId == null) {
       cmHiddenTimer = Timer(const Duration(seconds: 3), () {
@@ -729,7 +798,7 @@ class ServerModel with ChangeNotifier {
           if (approveMode != 'password')
             dialogButton("Accept", onPressed: submit),
         ],
-        onSubmit: submit,
+        onSubmit: approveMode == 'password' ? null : submit,
         onCancel: cancel,
       );
     }, tag: getLoginDialogTag(client.id));
@@ -738,13 +807,22 @@ class ServerModel with ChangeNotifier {
   scrollToBottom() {
     if (isDesktop) return;
     Future.delayed(Duration(milliseconds: 200), () {
+      if (_disposed || !controller.hasClients) return;
       controller.animateTo(controller.position.maxScrollExtent,
           duration: Duration(milliseconds: 200),
           curve: Curves.fastLinearToSlowEaseIn);
     });
   }
 
-  void sendLoginResponse(Client client, bool res) async {
+  bool sendLoginResponse(Client client, bool res) {
+    final manager = desktopType == DesktopType.cm;
+    if (_disposed ||
+        client.disconnected ||
+        client.authorized ||
+        (manager ? !isSelectedClient(client) : !_clients.contains(client)) ||
+        (res && (manager ? !canAccept : approveMode == 'password'))) {
+      return false;
+    }
     _clientRevision++;
     if (res) {
       bind.cmLoginRes(connId: client.id, res: res);
@@ -759,11 +837,14 @@ class ServerModel with ChangeNotifier {
       bind.cmLoginRes(connId: client.id, res: res);
       parent.target?.invokeMethod("cancel_notification", client.id);
       final index = _clients.indexOf(client);
-      tabController.remove(index);
       _clients.remove(client);
+      tabController.remove(index);
+      if (desktopType == DesktopType.cm) focusNextApproval();
       _updateCmAttention();
+      notifyListeners();
       if (isAndroid) androidUpdatekeepScreenOn();
     }
+    return true;
   }
 
   void onClientRemove(Map<String, dynamic> evt) {
@@ -803,8 +884,11 @@ class ServerModel with ChangeNotifier {
     await Future.wait(_clients.map((client) => byOperator
         ? bind.cmCloseConnection(connId: client.id)
         : bind.cmCloseConnectionWindow(connId: client.id)));
+    _clientRevision++;
     _clients.clear();
-    tabController.state.value.tabs.clear();
+    tabController.clear();
+    _cancelCmMinimize();
+    _cmAttention.update(const []);
     if (isAndroid) androidUpdatekeepScreenOn();
   }
 
@@ -855,13 +939,27 @@ class ServerModel with ChangeNotifier {
             bind.mainGetLocalOption(key: kOptionKeepScreenOn));
     final on = ((keepScreenOn == KeepScreenOn.serviceOn) && _isStart) ||
         (keepScreenOn == KeepScreenOn.duringControlled &&
-            _clients.map((e) => !e.disconnected).isNotEmpty);
+            _clients.any((e) => !e.disconnected));
     if (on) {
       WakelockManager.enable(_wakelockKey, isServer: true);
     } else {
       WakelockManager.disable(_wakelockKey);
     }
   }
+}
+
+// Only replace the visible tabs after the entire response has been decoded.
+// A partial or duplicate set could otherwise bind a button to a different tab.
+List<Client> decodeClientSnapshot(String snapshot) {
+  final entries = jsonDecode(snapshot) as List<dynamic>;
+  final ids = <int>{};
+  return entries.map((entry) {
+    final client = Client.fromJson(entry as Map<String, dynamic>);
+    if (!ids.add(client.id)) {
+      throw const FormatException('Duplicate connection ID');
+    }
+    return client;
+  }).toList(growable: false);
 }
 
 enum ClientType {
@@ -874,7 +972,13 @@ enum ClientType {
 
 class Client {
   int id = 0; // client connections inner count id
-  bool authorized = false;
+  bool _authorized = false;
+  bool get authorized => _authorized;
+  set authorized(bool value) {
+    _authorized = value;
+    _syncClock();
+  }
+
   bool isFileTransfer = false;
   bool isViewCamera = false;
   bool isTerminal = false;
@@ -890,15 +994,49 @@ class Client {
   bool recording = false;
   bool blockInput = false;
   bool privacyMode = false;
-  bool disconnected = false;
+  bool _disconnected = false;
+  bool get disconnected => _disconnected;
+  set disconnected(bool value) {
+    _disconnected = value;
+    _syncClock();
+  }
+
   bool fromSwitch = false;
   bool inVoiceCall = false;
   bool incomingVoiceCall = false;
 
   RxInt unreadChatMessageCount = 0.obs;
 
-  Client(this.id, this.authorized, this.isFileTransfer, this.isViewCamera,
-      this.name, this.peerId, this.keyboard, this.clipboard, this.audio);
+  // Elapsed time belongs to the connection, not the lifetime of its tab.
+  Stopwatch _clock = Stopwatch();
+  Duration get connectedFor => _clock.elapsed;
+
+  void _syncClock() {
+    if (_authorized && !_disconnected) {
+      _clock.start();
+    } else {
+      _clock.stop();
+    }
+  }
+
+  bool _continues(Client previous) =>
+      previous.id == id &&
+      previous.peerId == peerId &&
+      previous.type_() == type_() &&
+      previous.portForward == portForward &&
+      !(previous.disconnected && !disconnected) &&
+      !(previous.authorized && !authorized);
+
+  void _resumeSession(Client previous) {
+    _clock = previous._clock;
+    unreadChatMessageCount = previous.unreadChatMessageCount;
+    _syncClock();
+  }
+
+  Client(this.id, bool authorized, this.isFileTransfer, this.isViewCamera,
+      this.name, this.peerId, this.keyboard, this.clipboard, this.audio) {
+    this.authorized = authorized;
+  }
 
   Client.fromJson(Map<String, dynamic> json) {
     id = json['id'];

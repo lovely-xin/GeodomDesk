@@ -48,6 +48,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var watchIsInputMonitoring = false;
   var watchIsCanRecordAudio = false;
   Timer? _updateTimer;
+  bool _refreshingHome = false;
   bool isCardClosed = false;
 
   final RxBool _editHover = false.obs;
@@ -83,37 +84,12 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       buildTip(context),
       if (!isOutgoingOnly) buildIDBoard(context),
       if (!isOutgoingOnly) buildPasswordBoard(context),
-      FutureBuilder<Widget>(
-        future: Future.value(
-            Obx(() => buildHelpCards(stateGlobal.updateUrl.value))),
-        builder: (_, data) {
-          if (data.hasData) {
-            if (isIncomingOnly) {
-              if (isInHomePage()) {
-                Future.delayed(Duration(milliseconds: 300), () {
-                  _updateWindowSize();
-                });
-              }
-            }
-            return data.data!;
-          } else {
-            return const Offstage();
-          }
-        },
-      ),
+      Obx(() => buildHelpCards(stateGlobal.updateUrl.value)),
     ];
     if (isIncomingOnly) {
       children.addAll([
         Divider(),
-        OnlineStatusWidget(
-          onSvcStatusChanged: () {
-            if (isInHomePage()) {
-              Future.delayed(Duration(milliseconds: 300), () {
-                _updateWindowSize();
-              });
-            }
-          },
-        ).marginOnly(bottom: 6, right: 6)
+        const OnlineStatusWidget().marginOnly(bottom: 6, right: 6),
       ]);
     }
     final textColor = Theme.of(context).textTheme.titleLarge?.color;
@@ -124,17 +100,24 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         color: Theme.of(context).colorScheme.background,
         child: Stack(
           children: [
-            Column(
-              children: [
-                SingleChildScrollView(
-                  controller: _leftPaneScrollController,
-                  child: Column(
-                    key: _childKey,
-                    children: children,
+            Positioned.fill(
+              bottom: isOutgoingOnly ? 36 : 0,
+              child: SingleChildScrollView(
+                controller: _leftPaneScrollController,
+                child: NotificationListener<SizeChangedLayoutNotification>(
+                  onNotification: (_) {
+                    if (isIncomingOnly) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted && isInHomePage()) _updateWindowSize();
+                      });
+                    }
+                    return false;
+                  },
+                  child: SizeChangedLayoutNotifier(
+                    child: Column(key: _childKey, children: children),
                   ),
                 ),
-                Expanded(child: Container())
-              ],
+              ),
             ),
             if (isOutgoingOnly)
               Positioned(
@@ -235,6 +218,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                   Flexible(
                     child: GestureDetector(
                       onDoubleTap: () {
+                        if (!model.canCopyId) return;
                         Clipboard.setData(
                             ClipboardData(text: model.serverId.text));
                         showToast(translate("Copied"));
@@ -314,7 +298,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                       Expanded(
                         child: GestureDetector(
                           onDoubleTap: () {
-                            if (showOneTime) {
+                            if (model.canCopyPassword) {
                               Clipboard.setData(
                                   ClipboardData(text: model.serverPasswd.text));
                               showToast(translate("Copied"));
@@ -695,58 +679,50 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
+  Future<void> _refreshHome() async {
+    if (!mounted || _refreshingHome) return;
+    _refreshingHome = true;
+    try {
+      await gFFI.serverModel.fetchID();
+      final error = await bind.mainGetError();
+      final stopped = await mainGetBoolOption(kOptionStopService);
+      if (!mounted) return;
+
+      var changed = systemError != error || svcStopped.value != stopped;
+      systemError = error;
+      svcStopped.value = stopped;
+      if (watchIsCanScreenRecording &&
+          bind.mainIsCanScreenRecording(prompt: false)) {
+        watchIsCanScreenRecording = false;
+        changed = true;
+      }
+      if (watchIsProcessTrust && bind.mainIsProcessTrusted(prompt: false)) {
+        watchIsProcessTrust = false;
+        changed = true;
+      }
+      if (watchIsInputMonitoring &&
+          bind.mainIsCanInputMonitoring(prompt: false)) {
+        watchIsInputMonitoring = false;
+        changed = true;
+      }
+      if (watchIsCanRecordAudio &&
+          (!isMacOS ||
+              await osxCanRecordAudio() == PermissionAuthorizeType.authorized)) {
+        watchIsCanRecordAudio = false;
+        changed = true;
+      }
+      if (changed && mounted) setState(() {});
+    } catch (error) {
+      debugPrint('Home status refresh failed: ${error.runtimeType}');
+    } finally {
+      _refreshingHome = false;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
-    _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
-      await gFFI.serverModel.fetchID();
-      final error = await bind.mainGetError();
-      if (systemError != error) {
-        systemError = error;
-        setState(() {});
-      }
-      final v = await mainGetBoolOption(kOptionStopService);
-      if (v != svcStopped.value) {
-        svcStopped.value = v;
-        setState(() {});
-      }
-      if (watchIsCanScreenRecording) {
-        if (bind.mainIsCanScreenRecording(prompt: false)) {
-          watchIsCanScreenRecording = false;
-          setState(() {});
-        }
-      }
-      if (watchIsProcessTrust) {
-        if (bind.mainIsProcessTrusted(prompt: false)) {
-          watchIsProcessTrust = false;
-          setState(() {});
-        }
-      }
-      if (watchIsInputMonitoring) {
-        if (bind.mainIsCanInputMonitoring(prompt: false)) {
-          watchIsInputMonitoring = false;
-          // Do not notify for now.
-          // Monitoring may not take effect until the process is restarted.
-          // rustDeskWinManager.call(
-          //     WindowType.RemoteDesktop, kWindowDisableGrabKeyboard, '');
-          setState(() {});
-        }
-      }
-      if (watchIsCanRecordAudio) {
-        if (isMacOS) {
-          Future.microtask(() async {
-            if ((await osxCanRecordAudio() ==
-                PermissionAuthorizeType.authorized)) {
-              watchIsCanRecordAudio = false;
-              setState(() {});
-            }
-          });
-        } else {
-          watchIsCanRecordAudio = false;
-          setState(() {});
-        }
-      }
-    });
+    _updateTimer = periodic_immediate(const Duration(seconds: 1), _refreshHome);
     Get.put<RxBool>(svcStopped, tag: 'stop-service');
     rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
 
@@ -855,7 +831,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     WidgetsBinding.instance.addObserver(this);
   }
 
-  _updateWindowSize() {
+  void _updateWindowSize() {
+    if (!mounted) return;
     RenderObject? renderObject = _childKey.currentContext?.findRenderObject();
     if (renderObject == null) {
       return;
@@ -875,6 +852,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     _leftPaneScrollController.dispose();
     Get.delete<RxBool>(tag: 'stop-service');
     _updateTimer?.cancel();
+    rustDeskWinManager.unregisterActiveWindowListener(onActiveWindowChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }

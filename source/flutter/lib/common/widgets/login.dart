@@ -670,9 +670,11 @@ class LoginWidgetUserPass extends StatelessWidget {
               reRequestFocus: true,
               errorText: passMsg,
             ),
-            // NOT use Offstage to wrap LinearProgressIndicator
-            if (isInProgress) const LinearProgressIndicator(),
-            const SizedBox(height: 12.0),
+            SizedBox(
+              height: 4,
+              child: isInProgress ? const LinearProgressIndicator() : null,
+            ),
+            const SizedBox(height: 12),
             FittedBox(
                 child:
                     Row(mainAxisAlignment: MainAxisAlignment.center, children: [
@@ -750,15 +752,19 @@ Future<bool?> _openLoginDialog() async {
   final loginOptionsError = Rxn<Object>();
   final loginOptionsInProgress = hideAccountPasswordLogin.obs;
   fetchLoginOptions() async {
+    if (!active) return;
     loginOptionsInProgress.value = true;
     try {
-      loginOptions.value = await UserModel.queryOidcLoginOptions();
+      final options = await UserModel.queryOidcLoginOptions();
+      if (!active) return;
+      loginOptions.value = options;
       loginOptionsError.value = null;
     } catch (e) {
-      debugPrint("queryOidcLoginOptions failed: $e");
+      if (!active) return;
+      debugPrint('Could not load login options: ${e.runtimeType}');
       loginOptionsError.value = e;
     } finally {
-      loginOptionsInProgress.value = false;
+      if (active) loginOptionsInProgress.value = false;
     }
   }
 
@@ -782,6 +788,7 @@ Future<bool?> _openLoginDialog() async {
 
     handleLoginResponse(LoginResponse resp, bool storeIfAccessToken,
         void Function([dynamic])? close) async {
+      if (!active) return;
       switch (resp.type) {
         case HttpType.kAuthResTypeToken:
           if (resp.access_token?.isNotEmpty ?? false) {
@@ -791,9 +798,7 @@ Future<bool?> _openLoginDialog() async {
               await bind.mainSetLocalOption(
                   key: 'user_info', value: jsonEncode(resp.user ?? {}));
             }
-            if (close != null) {
-              close(true);
-            }
+            if (active) close?.call(true);
             return;
           }
           passwordMsg = translate('Invalid login response');
@@ -867,7 +872,8 @@ Future<bool?> _openLoginDialog() async {
                 autoLogin: true,
                 type: HttpType.kAuthReqTypeAccount),
             isCurrent: () => active);
-        if (active && resp != null) await handleLoginResponse(resp, true, close);
+        if (active && resp != null)
+          await handleLoginResponse(resp, true, close);
       } catch (err) {
         passwordMsg = _loginError(err);
       } finally {
@@ -942,7 +948,8 @@ Future<bool?> _openLoginDialog() async {
                   cancelAuth: oidcAuth.cancelCurrent,
                   canStartAuth: oidcAuth.canStart,
                   cbLogin: (Map<String, dynamic> authBody) async {
-                    LoginResponse? resp;
+                    if (!active) return;
+                    final LoginResponse resp;
                     try {
                       // access_token is already stored in the rust side.
                       resp =
@@ -955,11 +962,8 @@ Future<bool?> _openLoginDialog() async {
                       }
                       return;
                     }
-                    close(true);
-
-                    if (resp != null) {
-                      handleLoginResponse(resp, false, null);
-                    }
+                    await handleLoginResponse(resp, false, close);
+                    if (active && passwordMsg != null) setState(() {});
                   },
                 ),
               ],
@@ -1030,6 +1034,11 @@ Future<bool?> _openLoginDialog() async {
   }).whenComplete(() {
     active = false;
     focusTimer?.cancel();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      userFocusNode.dispose();
+      username.dispose();
+      password.dispose();
+    });
     return oidcAuth.close();
   });
 
@@ -1103,18 +1112,22 @@ Future<bool?> verificationCodeDialog(
       if (active) setState(() => isInProgress = false);
     }
 
+    void clearError() {
+      if (active && errorText != null) setState(() => errorText = null);
+    }
+
     final codeField = isEmailVerification
         ? DialogEmailCodeField(
             controller: code,
             errorText: errorText,
             readyCallback: onVerify,
-            onChanged: () => errorText = null,
+            onChanged: clearError,
           )
         : Dialog2FaField(
             controller: code,
             errorText: errorText,
             readyCallback: onVerify,
-            onChanged: () => errorText = null,
+            onChanged: clearError,
           );
 
     getOnSubmit() => !isInProgress && codeField.isReady ? onVerify : null;
@@ -1161,6 +1174,7 @@ Future<bool?> verificationCodeDialog(
         ]);
   }).whenComplete(() {
     active = false;
+    WidgetsBinding.instance.addPostFrameCallback((_) => code.dispose());
   });
   // For verification code, desktop update other models in login dialog, mobile need to close login dialog first,
   // otherwise the soft keyboard will jump out on each key press, so mobile update in verification code dialog.

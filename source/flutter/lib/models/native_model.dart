@@ -247,8 +247,17 @@ class PlatformFFI {
       final handlers = _eventHandlers[name];
       if (handlers != null) {
         if (handlers.isNotEmpty) {
-          for (var handler in handlers.values) {
-            await handler(evt);
+          if (handlers.length == 1) {
+            await handlers.values.single(evt);
+          } else {
+            // Awaiting a handler can mount or dispose another listener.
+            // Deliver this event only to the original, still-live callbacks.
+            final listeners = handlers.entries.toList(growable: false);
+            for (final entry in listeners) {
+              if (identical(handlers[entry.key], entry.value)) {
+                await entry.value(evt);
+              }
+            }
           }
           return true;
         }

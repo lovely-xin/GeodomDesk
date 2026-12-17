@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
-import 'package:get/get.dart';
 
 import '../common.dart';
 import 'model.dart';
@@ -55,9 +54,11 @@ class PeerTabModel with ChangeNotifier {
   final List<int> orders =
       List.generate(maxTabCount, (index) => index, growable: false);
   List<int> get visibleEnabledOrderedIndexs =>
-      orders.where((e) => isVisibleEnabled[e]).toList();
-  List<Peer> _selectedPeers = List.empty(growable: true);
-  List<Peer> get selectedPeers => _selectedPeers;
+      orders.where((e) => _isVisible[e] && isEnabled[e]).toList();
+  final _selectedPeers = <String, Peer>{};
+  int get selectedCount => _selectedPeers.length;
+  // Actions can await the backend while the device list is changing.
+  List<Peer> get selectedPeers => _selectedPeers.values.toList(growable: false);
   bool _multiSelectionMode = false;
   bool get multiSelectionMode => _multiSelectionMode;
   List<Peer> _currentTabCachedPeers = List.empty(growable: true);
@@ -117,11 +118,14 @@ class PeerTabModel with ChangeNotifier {
     _trySetCurrentTabToFirstVisibleEnabled();
   }
 
-  setCurrentTab(int index) {
-    if (_currentTab != index) {
-      _currentTab = index;
-      notifyListeners();
+  void setCurrentTab(int index) {
+    if (_currentTab == index || !visibleEnabledOrderedIndexs.contains(index)) {
+      return;
     }
+    _currentTab = index;
+    _resetSelection();
+    _currentTabCachedPeers = const [];
+    notifyListeners();
   }
 
   String tabTooltip(int index) {
@@ -138,11 +142,18 @@ class PeerTabModel with ChangeNotifier {
     return Icons.help;
   }
 
-  setMultiSelectionMode(bool mode) {
-    _multiSelectionMode = mode;
-    if (!mode) {
-      _selectedPeers.clear();
-      _lastId = '';
+  void _resetSelection() {
+    _multiSelectionMode = false;
+    _selectedPeers.clear();
+    _lastId = '';
+  }
+
+  void setMultiSelectionMode(bool mode) {
+    if (_multiSelectionMode == mode) return;
+    if (mode) {
+      _multiSelectionMode = true;
+    } else {
+      _resetSelection();
     }
     notifyListeners();
   }
@@ -155,57 +166,63 @@ class PeerTabModel with ChangeNotifier {
       if (isDesktop || isWebDesktop) return;
       _multiSelectionMode = true;
     }
-    final cached = _currentTabCachedPeers.map((e) => e.id).toList();
-    int thisIndex = cached.indexOf(peer.id);
-    int lastIndex = cached.indexOf(_lastId);
-    if (_isShiftDown && thisIndex >= 0 && lastIndex >= 0) {
-      int start = min(thisIndex, lastIndex);
-      int end = max(thisIndex, lastIndex);
-      bool remove = isPeerSelected(peer.id);
-      for (var i = start; i <= end; i++) {
+    final first = _isShiftDown && _lastId.isNotEmpty
+        ? _currentTabCachedPeers.indexWhere((p) => p.id == _lastId)
+        : -1;
+    final last = first < 0
+        ? -1
+        : _currentTabCachedPeers.indexWhere((p) => p.id == peer.id);
+    if (last >= 0) {
+      final remove = isPeerSelected(peer.id);
+      for (var i = min(first, last); i <= max(first, last); i++) {
+        final item = _currentTabCachedPeers[i];
         if (remove) {
-          if (isPeerSelected(cached[i])) {
-            _selectedPeers.removeWhere((p) => p.id == cached[i]);
-          }
+          _selectedPeers.remove(item.id);
         } else {
-          if (!isPeerSelected(cached[i])) {
-            _selectedPeers.add(_currentTabCachedPeers[i]);
-          }
+          _selectedPeers[item.id] = item;
         }
       }
-    } else {
-      if (isPeerSelected(peer.id)) {
-        _selectedPeers.removeWhere((p) => p.id == peer.id);
-      } else {
-        _selectedPeers.add(peer);
-      }
+    } else if (_selectedPeers.remove(peer.id) == null) {
+      _selectedPeers[peer.id] = peer;
     }
     _lastId = peer.id;
     notifyListeners();
   }
 
-  // `notifyListeners()` will cause many rebuilds.
-  // So, we need to reduce the calls to "notifyListeners()" only when necessary.
-  // A better way is to use a new model.
-  setCurrentTabCachedPeers(List<Peer> peers) {
-    Future.delayed(Duration.zero, () {
-      final isPreEmpty = _currentTabCachedPeers.isEmpty;
-      _currentTabCachedPeers = peers;
-      final isNowEmpty = _currentTabCachedPeers.isEmpty;
-      if (isPreEmpty != isNowEmpty) {
-        notifyListeners();
-      }
-    });
+  // The list is supplied during build. Publish only changes used by the toolbar.
+  void setCurrentTabCachedPeers(List<Peer> peers) {
+    var changed = _currentTabCachedPeers.isEmpty != peers.isEmpty;
+    _currentTabCachedPeers = peers;
+    if (_selectedPeers.isNotEmpty) {
+      final visible = {for (final peer in peers) peer.id: peer};
+      final previous = selectedCount;
+      _selectedPeers.removeWhere((id, _) => !visible.containsKey(id));
+      _selectedPeers.updateAll((id, _) => visible[id]!);
+      if (!visible.containsKey(_lastId)) _lastId = '';
+      changed |= previous != selectedCount;
+    }
+    if (changed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (hasListeners) notifyListeners();
+      });
+    }
   }
 
-  selectAll() {
-    _selectedPeers = _currentTabCachedPeers.toList();
+  void selectAll() {
+    for (final peer in _currentTabCachedPeers) {
+      _selectedPeers[peer.id] = peer;
+    }
     notifyListeners();
   }
 
-  bool isPeerSelected(String id) {
-    return selectedPeers.firstWhereOrNull((p) => p.id == id) != null;
-  }
+  bool isPeerSelected(String id) => _selectedPeers.containsKey(id);
+
+  // Never apply a confirmation to a new or partially filtered set of devices.
+  bool stillSelected(List<Peer> peers) =>
+      multiSelectionMode &&
+      peers.isNotEmpty &&
+      peers.length == selectedCount &&
+      peers.every((p) => isPeerSelected(p.id));
 
   setShiftDown(bool v) {
     if (_isShiftDown != v) {
@@ -219,11 +236,16 @@ class PeerTabModel with ChangeNotifier {
   setTabVisible(int index, bool visible) {
     if (index >= 0 && index < maxTabCount) {
       if (_isVisible[index] != visible) {
+        final previous = _currentTab;
         _isVisible[index] = visible;
         if (index == _currentTab && !visible) {
           _trySetCurrentTabToFirstVisibleEnabled();
         } else if (visible && visibleEnabledOrderedIndexs.length == 1) {
           _currentTab = index;
+        }
+        if (previous != _currentTab || visibleEnabledOrderedIndexs.isEmpty) {
+          _resetSelection();
+          _currentTabCachedPeers = const [];
         }
         try {
           bind.setLocalFlutterOption(
@@ -246,14 +268,11 @@ class PeerTabModel with ChangeNotifier {
     if (oldIndex < newIndex) {
       newIndex -= 1;
     }
-    if (oldIndex < 0 || oldIndex >= visibleEnabledOrderedIndexs.length) {
-      return;
-    }
-    if (newIndex < 0 || newIndex >= visibleEnabledOrderedIndexs.length) {
-      return;
-    }
-    final oldTabValue = visibleEnabledOrderedIndexs[oldIndex];
-    final newTabValue = visibleEnabledOrderedIndexs[newIndex];
+    final visible = visibleEnabledOrderedIndexs;
+    if (oldIndex == newIndex || oldIndex < 0 || oldIndex >= visible.length ||
+        newIndex < 0 || newIndex >= visible.length) return;
+    final oldTabValue = visible[oldIndex];
+    final newTabValue = visible[newIndex];
     int oldValueIndex = orders.indexOf(oldTabValue);
     int newValueIndex = orders.indexOf(newTabValue);
     final list = orders.toList();

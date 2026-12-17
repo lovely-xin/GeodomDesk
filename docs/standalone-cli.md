@@ -75,6 +75,8 @@ geodomdesk-cli session --id DEVICE_ID --shell powershell --expect-hostname HOSTN
 
 保持同一进程的标准输入打开，收到 `ready` 后逐条发送 JSON，每次等到对应结果再继续。会话逐条执行并返回 JSON，`stdout` 和 `stderr` 为 Base64。
 
+等待对端审批时保留原请求，避免同时再开连接。Windows 被控端会显示新申请，已授权的终端可以在任务栏运行。对端拒绝或主动断开后停止重连。
+
 ```json
 {"id":"first","script":"hostname"}
 {"id":"check","op":"status"}

@@ -1599,7 +1599,7 @@ FFI get gFFI => _globalFFI;
 
 Future<void> initGlobalFFI() async {
   debugPrint("_globalFFI init");
-  _globalFFI = FFI(null);
+  _globalFFI = FFI.global();
   debugPrint("_globalFFI init end");
   // after `put`, can also be globally found by Get.find<FFI>();
   Get.put<FFI>(_globalFFI, permanent: true);
@@ -2616,12 +2616,8 @@ connect(BuildContext context, String id,
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
       if (Get.isRegistered<IDTextEditingController>()) {
-        final idController = Get.find<IDTextEditingController>();
-        idController.text = formatID(id);
-      }
-      if (Get.isRegistered<TextEditingController>()) {
-        final fieldTextEditingController = Get.find<TextEditingController>();
-        fieldTextEditingController.text = formatID(id);
+        final controller = Get.find<IDTextEditingController>();
+        if (controller.id != trimID(id)) controller.id = id;
       }
     } catch (_) {}
   }
@@ -4200,20 +4196,6 @@ Widget workaroundWindowBorder(BuildContext context, Widget child) {
   );
 }
 
-void updateTextAndPreserveSelection(
-    TextEditingController controller, String text) {
-  // Only care about select all for now.
-  final isSelected = controller.selection.isValid &&
-      controller.selection.end > controller.selection.start;
-
-  // Set text will make the selection invalid.
-  controller.text = text;
-
-  if (isSelected) {
-    controller.selection = TextSelection(
-        baseOffset: 0, extentOffset: controller.value.text.length);
-  }
-}
 
 List<String> getPrinterNames() {
   final printerNamesJson = bind.mainGetPrinterNames();

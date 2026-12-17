@@ -13,23 +13,48 @@ class IDTextInputFormatter extends TextInputFormatter {
   @override
   TextEditingValue formatEditUpdate(
       TextEditingValue oldValue, TextEditingValue newValue) {
-    if (newValue.text.isEmpty) {
-      return newValue.copyWith(text: '');
-    } else if (newValue.text.compareTo(oldValue.text) == 0) {
+    if (!newValue.composing.isCollapsed ||
+        (newValue.text == oldValue.text && oldValue.composing.isCollapsed)) {
       return newValue;
-    } else {
-      int selectionIndexFromTheRight =
-          newValue.text.length - newValue.selection.extentOffset;
-      String newID = formatID(newValue.text);
-      return TextEditingValue(
-        text: newID,
-        selection: TextSelection.collapsed(
-          offset: newID.length - selectionIndexFromTheRight,
-        ),
-        // https://github.com/flutter/flutter/issues/78066#issuecomment-797869906
-        composing: newValue.composing,
-      );
     }
+    final formatted = formatID(newValue.text);
+    if (formatted == newValue.text) return newValue;
+    // Backspace can delete just a grouping space. Keep the digits intact
+    // and move past the separator, otherwise every press repeats that edit.
+    final caret = newValue.selection.extentOffset;
+    if (formatted == oldValue.text &&
+        oldValue.selection.isCollapsed &&
+        newValue.selection.isCollapsed &&
+        caret >= 0 &&
+        oldValue.selection.extentOffset == caret + 1 &&
+        oldValue.text.length == newValue.text.length + 1 &&
+        caret < formatted.length &&
+        formatted[caret] == ' ') {
+      return newValue.copyWith(text: formatted);
+    }
+
+    // Grouping inserts spaces and pastes can remove many more. Anchor each
+    // selection end to the remaining digits, including the relay suffix.
+    int offset(int position) {
+      if (position < 0) return -1;
+      if (position >= newValue.text.length) return formatted.length;
+      final remaining = trimID(newValue.text.substring(position)).length;
+      if (remaining == 0) return formatted.length;
+      var i = formatted.length;
+      var count = 0;
+      while (i > 0 && count < remaining) {
+        if (formatted[--i] != ' ') count++;
+      }
+      return i;
+    }
+
+    return TextEditingValue(
+      text: formatted,
+      selection: newValue.selection.copyWith(
+        baseOffset: offset(newValue.selection.baseOffset),
+        extentOffset: offset(newValue.selection.extentOffset),
+      ),
+    );
   }
 }
 
@@ -37,6 +62,13 @@ class IDTextInputFormatter extends TextInputFormatter {
 // spreadsheet cell) or non-breaking spaces, so strip all whitespace, not only
 // plain spaces.
 final _whitespace = RegExp(r'\s');
+final _digits = RegExp(r'^\d+$');
+
+String peerSearchQuery(String text) {
+  final trimmed = text.trim();
+  final digits = trimID(trimmed);
+  return _digits.hasMatch(digits) ? digits : trimmed.toLowerCase();
+}
 
 String formatID(String id) {
   String id2 = id.replaceAll(_whitespace, '');
@@ -45,19 +77,16 @@ String formatID(String id) {
     suffix = id2.substring(id2.length - 2, id2.length);
     id2 = id2.substring(0, id2.length - 2);
   }
-  if (int.tryParse(id2) == null) return id;
-  String newID = '';
-  if (id2.length <= 3) {
-    newID = id2;
-  } else {
-    var n = id2.length;
-    var a = n % 3 != 0 ? n % 3 : 3;
-    newID = id2.substring(0, a);
-    for (var i = a; i < n; i += 3) {
-      newID += " ${id2.substring(i, i + 3)}";
-    }
+  if (!_digits.hasMatch(id2)) return id;
+  if (id2.length <= 3) return id2 + suffix;
+  final first = (id2.length - 1) % 3 + 1;
+  final grouped = StringBuffer(id2.substring(0, first));
+  for (var i = first; i < id2.length; i += 3) {
+    grouped
+      ..write(' ')
+      ..write(id2.substring(i, i + 3));
   }
-  return newID + suffix;
+  return (grouped..write(suffix)).toString();
 }
 
 String trimID(String id) {
