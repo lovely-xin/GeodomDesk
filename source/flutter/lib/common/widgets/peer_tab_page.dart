@@ -101,19 +101,22 @@ class _PeerTabPageState extends State<PeerTabPage> {
   @override
   Widget build(BuildContext context) {
     final model = Provider.of<PeerTabModel>(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        LayoutBuilder(builder: (context, bounds) {
-          return Obx(() {
+    return LayoutBuilder(builder: (context, bounds) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Obx(() {
             final portrait = stateGlobal.isPortrait.isTrue;
             final android = MyTheme.usesAndroidControls(context);
             final height = android
-                ? kMinInteractiveDimension
+                ? bounds.maxHeight
+                    .clamp(0.0, kMinInteractiveDimension)
+                    .toDouble()
                 : portrait
                     ? 36.0
                     : 40.0;
             final end = portrait ? 2.0 : 12.0;
+            var split = false;
             Widget toolbar;
             if (model.multiSelectionMode) {
               toolbar = createMultiSelectionBar(model);
@@ -124,55 +127,55 @@ class _PeerTabPageState extends State<PeerTabPage> {
               final controls = portrait
                   ? _portraitRightActions(context)
                   : _landscapeRightActions(context, width);
-              final actions = Row(
-                  mainAxisSize: MainAxisSize.min, children: controls);
-              final split = android
-                  ? (model.visibleEnabledOrderedIndexs.length + controls.length) *
-                          kMinInteractiveDimension >
-                      width - (portrait ? 2 : 8)
-                  : !portrait && width < 440;
-              if (split && bounds.maxHeight >= 200) {
-                return Padding(
-                  padding: EdgeInsetsDirectional.only(end: end),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(height: height, child: tabs),
-                      SizedBox(
-                        height: height,
-                        child: SingleChildScrollView(
-                            scrollDirection: Axis.horizontal, child: actions),
-                      ),
-                    ],
-                  ),
-                );
+              if (android) {
+                // Keep the row count stable when filtering hides Select.
+                final slots = model.visibleEnabledOrderedIndexs.length +
+                    controls.length +
+                    (model.currentTabCachedPeers.isEmpty ? 1 : 0);
+                split = bounds.maxHeight >= 2 * kMinInteractiveDimension &&
+                    slots * kMinInteractiveDimension > width - (portrait ? 2 : 8);
+              } else {
+                split = !portrait && width < 440;
               }
-              toolbar = Row(children: [
-                Expanded(child: tabs),
-                ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxWidth:
-                        (width - 54).clamp(0.0, double.infinity).toDouble(),
+              // Keep the same search field when the soft keyboard changes the
+              // available height. Replacing Row with Column drops its focus.
+              toolbar = Flex(
+                direction: split ? Axis.vertical : Axis.horizontal,
+                crossAxisAlignment: split
+                    ? CrossAxisAlignment.stretch
+                    : CrossAxisAlignment.center,
+                children: [
+                  Expanded(child: tabs),
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: split ? double.infinity : max(0.0, width - 54),
+                      minHeight: split ? height : 0,
+                      maxHeight: height,
+                    ),
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: controls,
+                      ),
+                    ),
                   ),
-                  child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal, child: actions),
-                ),
-              ]);
+                ],
+              );
             }
             return SizedBox(
-              height: height,
+              height: split ? height * 2 : height,
               child: Padding(
                 padding: EdgeInsetsDirectional.only(
                     start: portrait ? 2 : 0, end: end),
                 child: toolbar,
               ),
             );
-          });
-        }),
-        _createPeersView(),
-      ],
-    );
+          }),
+          _createPeersView(),
+        ],
+      );
+    });
   }
 
   Widget _createSwitchBar(BuildContext context) {

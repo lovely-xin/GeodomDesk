@@ -48,6 +48,10 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await preparePreviews(tester, binding);
     binding.lastId.complete('');
+    final tabs = gFFI.peerTabModel;
+    final enabled = tabs.isEnabled;
+    tabs.isEnabled = List.filled(enabled.length, true);
+    addTearDown(() => tabs.isEnabled = enabled);
     stateGlobal.updateUrl.value = 'https://example.invalid/update';
     final page = MultiProvider(
       providers: [
@@ -66,7 +70,8 @@ void main() {
       ]),
     });
     await tester.pumpAndSettle();
-    final update = find.widgetWithText(ListTile, translate('Download new version'));
+    final update =
+        find.widgetWithText(ListTile, translate('Download new version'));
     final search = find.byTooltip(translate('Search'));
     expect(tester.getSize(update).height, greaterThanOrEqualTo(48));
     expect(tester.getSize(search), const Size.square(48));
@@ -75,6 +80,17 @@ void main() {
     await tester.pumpAndSettle();
     final field = find.descendant(
         of: find.byType(PeerSearchBar), matching: find.byType(TextField));
+    await tester.enterText(field, 'Missing device');
+    await tester.pumpAndSettle();
+    expect(find.byType(RecentPeerCard), findsNothing);
+    final focus = tester.widget<TextField>(field).focusNode!;
+    expect(focus.hasFocus, isTrue);
+    await tester.binding.setSurfaceSize(const Size(320, 230));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(field).focusNode, same(focus));
+    expect(focus.hasFocus, isTrue);
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    await tester.pumpAndSettle();
     await tester.enterText(field, 'Lab');
     await tester.pumpAndSettle();
     expect(find.byType(RecentPeerCard), findsOneWidget);
@@ -89,9 +105,15 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip(translate('Change view')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text(translate('List')));
+    final list = find.widgetWithText(
+        CheckedPopupMenuItem<PeerUiType>, translate('List'));
+    await tester.tap(list.hitTestable());
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.view_list_rounded), findsOneWidget);
+    final more = find.ancestor(
+        of: find.byIcon(Icons.more_vert).first,
+        matching: find.byType(InkWell));
+    expect(tester.getSize(more.first), const Size.square(48));
     await captureFixture(tester, 'android-devices-landscape-dark');
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
@@ -127,6 +149,7 @@ void main() {
       expect(find.text(translate('Skip this version')),
           manual ? findsNothing : findsOneWidget);
       expect(find.text(translate('Download')).hitTestable(), findsOneWidget);
+      expect(find.byIcon(Icons.circle), findsNWidgets(6));
       if (!manual) await captureFixture(tester, 'android-update-dark');
       await tester.tap(find.text(translate('Later')));
       await tester.pumpAndSettle();

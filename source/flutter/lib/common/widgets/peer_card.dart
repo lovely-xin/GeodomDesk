@@ -85,8 +85,14 @@ class _PeerCardState extends State<_PeerCard> {
 
   Widget _buildPortrait() {
     final peer = super.widget.peer;
+    final android = MyTheme.usesAndroidControls(context);
     return Card(
-        margin: EdgeInsets.symmetric(horizontal: 2),
+        elevation: android ? 0 : null,
+        shape: android
+            ? RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(_cardRadius))
+            : null,
+        margin: const EdgeInsets.symmetric(horizontal: 2),
         child: gestureDetector(
           child: Container(
               padding: EdgeInsets.only(left: 12, top: 8, bottom: 8),
@@ -99,6 +105,9 @@ class _PeerCardState extends State<_PeerCard> {
     final grid = peerCardUiType.value == PeerUiType.grid;
     final child =
         grid ? _buildPeerCard(context, peer) : _buildPeerTile(context, peer);
+    if (MyTheme.usesAndroidControls(context)) {
+      return gestureDetector(child: child);
+    }
     return MouseRegion(
       onEnter: (_) => _hovered.value = true,
       onExit: (_) => _hovered.value = false,
@@ -187,6 +196,7 @@ class _PeerCardState extends State<_PeerCard> {
   Widget _buildPeerTile(BuildContext context, Peer peer) {
     final theme = Theme.of(context);
     final portrait = stateGlobal.isPortrait.isTrue;
+    final android = MyTheme.usesAndroidControls(context);
     final name = _deviceName(peer);
     final id = formatID(peer.id);
     final alias = peer.alias.trim();
@@ -227,7 +237,7 @@ class _PeerCardState extends State<_PeerCard> {
         ),
       ),
       if (peer.tags.isNotEmpty) _tags(peer),
-      if (portrait)
+      if (portrait || android)
         checkBoxOrActionMorePortrait(peer)
       else
         checkBoxOrActionMoreLandscape(peer, isTile: true),
@@ -235,9 +245,11 @@ class _PeerCardState extends State<_PeerCard> {
     if (portrait) return row;
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: theme.scaffoldBackgroundColor,
-        borderRadius: BorderRadius.circular(_tileRadius),
-        border: Border.all(color: theme.colorScheme.onSurface.withOpacity(.14)),
+        color: android ? theme.cardColor : theme.scaffoldBackgroundColor,
+        borderRadius: BorderRadius.circular(android ? _cardRadius : _tileRadius),
+        border: android
+            ? null
+            : Border.all(color: theme.colorScheme.onSurface.withOpacity(.14)),
       ),
       child: Padding(
         padding: const EdgeInsetsDirectional.only(start: 9, end: 6),
@@ -250,6 +262,7 @@ class _PeerCardState extends State<_PeerCard> {
     final name = _deviceName(peer);
     final theme = Theme.of(context);
     final muted = theme.colorScheme.onSurface.withOpacity(.7);
+    final android = MyTheme.usesAndroidControls(context);
     final id = formatID(peer.id);
     final alias = peer.alias.trim();
     final label = alias.isEmpty ? id : alias;
@@ -258,12 +271,16 @@ class _PeerCardState extends State<_PeerCard> {
 
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: theme.scaffoldBackgroundColor,
+        color: android ? theme.cardColor : theme.scaffoldBackgroundColor,
         borderRadius: BorderRadius.circular(_cardRadius),
-        border: Border.all(color: theme.colorScheme.onSurface.withOpacity(.16)),
+        border: android
+            ? null
+            : Border.all(color: theme.colorScheme.onSurface.withOpacity(.16)),
       ),
       child: Padding(
-        padding: const EdgeInsetsDirectional.fromSTEB(12, 10, 8, 6),
+        padding: android
+            ? const EdgeInsetsDirectional.fromSTEB(12, 8, 2, 2)
+            : const EdgeInsetsDirectional.fromSTEB(12, 10, 8, 6),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Expanded(
             child: Row(children: [
@@ -303,7 +320,10 @@ class _PeerCardState extends State<_PeerCard> {
             if (_shouldBuildPasswordIcon(peer))
               Icon(Icons.key, size: 14, color: muted),
             if (peer.tags.isNotEmpty) _tags(peer),
-            checkBoxOrActionMoreLandscape(peer, isTile: false),
+            if (android)
+              checkBoxOrActionMorePortrait(peer)
+            else
+              checkBoxOrActionMoreLandscape(peer, isTile: false),
           ]),
         ]),
       ),

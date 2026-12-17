@@ -209,6 +209,7 @@ Widget _buildChangelogContent(BuildContext context, String rawChangelog) {
   final bodyStyle = textTheme.bodyMedium?.copyWith(height: 1.5) ??
       const TextStyle(fontSize: 13.5, height: 1.5);
   final headingStyle = bodyStyle.copyWith(fontWeight: FontWeight.w600);
+  final android = MyTheme.usesAndroidControls(context);
   final lines = effective.split('\n');
   final widgets = <Widget>[];
 
@@ -230,15 +231,26 @@ Widget _buildChangelogContent(BuildContext context, String rawChangelog) {
     if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
       final item = trimmed.substring(2).trim();
       final isDark = Theme.of(context).brightness == Brightness.dark;
-      final bulletColor = MyTheme.usesAndroidControls(context)
-          ? Theme.of(context).colorScheme.primary
-          : isDark ? const Color(0xFF58A6FF) : MyTheme.accent;
+      final bulletColor = isDark ? const Color(0xFF58A6FF) : MyTheme.accent;
       widgets.add(Padding(
         padding: const EdgeInsets.only(bottom: 4),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('•  ', style: bodyStyle.copyWith(color: bulletColor)),
+            if (android)
+              SizedBox(
+                height: MediaQuery.textScalerOf(context)
+                        .scale(bodyStyle.fontSize ?? 14) *
+                    1.5,
+                width: 14,
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Icon(Icons.circle,
+                      size: 5, color: Theme.of(context).colorScheme.primary),
+                ),
+              )
+            else
+              Text('•  ', style: bodyStyle.copyWith(color: bulletColor)),
             Expanded(child: Text(item, style: bodyStyle)),
           ],
         ),
@@ -523,16 +535,21 @@ Future<bool> showGeodomUpdateDialog(
                 onPressed: skipVersion,
                 child: Text(translate('Skip this version')),
               ),
-            if (android) ...[
-              TextButton(
-                onPressed: closeDialog,
-                child: Text(translate('Later')),
-              ),
-              TextButton(
-                onPressed: confirm,
-                child: Text(translate('Download')),
-              ),
-            ] else ...[
+            if (android)
+              Wrap(
+                alignment: WrapAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: closeDialog,
+                    child: Text(translate('Later')),
+                  ),
+                  TextButton(
+                    onPressed: confirm,
+                    child: Text(translate('Download')),
+                  ),
+                ],
+              )
+            else ...[
               dialogButton('Later', onPressed: closeDialog, isOutline: true),
               dialogButton(canInstall ? 'Install update' : 'Download',
                   onPressed: confirm),
