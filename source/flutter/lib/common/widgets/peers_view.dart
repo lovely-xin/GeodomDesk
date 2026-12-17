@@ -27,12 +27,7 @@ class PeerSortType {
   static const String username = 'Username';
   static const String status = 'Status';
 
-  static List<String> values = [
-    PeerSortType.remoteId,
-    PeerSortType.remoteHost,
-    PeerSortType.username,
-    PeerSortType.status
-  ];
+  static const values = [remoteId, remoteHost, username, status];
 }
 
 class LoadEvent {
@@ -54,11 +49,11 @@ class PeersModelName {
 /// for peer search text, global obs value
 final peerSearchText = "".obs;
 
-/// for peer sort, global obs value
-RxString? _peerSort;
-RxString get peerSort {
-  _peerSort ??= bind.getLocalFlutterOption(k: kOptionPeerSorting).obs;
-  return _peerSort!;
+final peerSort = _readPeerSort().obs;
+
+String _readPeerSort() {
+  final saved = bind.getLocalFlutterOption(k: kOptionPeerSorting);
+  return PeerSortType.values.contains(saved) ? saved : PeerSortType.remoteId;
 }
 
 final peerSearchTextController =
@@ -257,7 +252,8 @@ class _PeersViewState extends State<_PeersView>
 
   Widget _buildPeersView(Peers model) {
     return Obx(() {
-      final sortedBy = peerSort.value;
+      final sortedBy =
+          widget.peerTabIndex == PeerTabIndex.recent ? null : peerSort.value;
       final peers = matchPeers(
         model.peers,
         widget.peerTabIndex,
@@ -267,8 +263,7 @@ class _PeersViewState extends State<_PeersView>
       );
       // Status sort needs off-screen entries too. Other views poll just the
       // visible cards and coalesce the callbacks from a scroll or resize.
-      final all = sortedBy == PeerSortType.status &&
-              widget.peerTabIndex != PeerTabIndex.recent
+      final all = sortedBy == PeerSortType.status
           ? peers.map((p) => p.id).toSet()
           : null;
       if (!setEquals(_statusPeers, all)) {
@@ -410,7 +405,7 @@ class PeerGrid extends StatelessWidget {
 }
 
 List<Peer> matchPeers(List<Peer> source, PeerTabIndex tab, String search,
-    String sortedBy, PeerFilter? filter) {
+    String? sortedBy, PeerFilter? filter) {
   final query = peerSearchQuery(search);
   final matches = source.where((p) =>
       (filter == null || filter(p)) &&

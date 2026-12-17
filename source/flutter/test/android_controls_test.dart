@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/common/widgets/peer_tab_page.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/mobile/pages/connection_page.dart';
+import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,8 +17,19 @@ import 'package:visibility_detector/visibility_detector.dart';
 import 'fixtures/client_binding.dart';
 import 'fixtures/ui_preview.dart';
 
+class _AndroidBinding extends ClientBinding {
+  final sortWrites = <String>[];
+
+  @override
+  Future<void> setLocalFlutterOption(
+      {required String k, required String v, dynamic hint}) async {
+    if (k == kOptionPeerSorting) sortWrites.add(v);
+    await super.setLocalFlutterOption(k: k, v: v, hint: hint);
+  }
+}
+
 void main() {
-  final binding = ClientBinding()..visibleTabs = '[true,true,true,true,true]';
+  final binding = _AndroidBinding()..visibleTabs = '[true,true,true,true,true]';
   final android = TargetPlatformVariant.only(TargetPlatform.android);
 
   setUpAll(() async {
@@ -124,6 +136,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(sort);
     await tester.pumpAndSettle();
+    final byId = find.widgetWithText(
+        CheckedPopupMenuItem<String>, translate(PeerSortType.remoteId));
+    expect(tester.widget<CheckedPopupMenuItem<String>>(byId).checked, isTrue);
+    expect(binding.sortWrites, isEmpty);
     final host = find.widgetWithText(
         CheckedPopupMenuItem<String>, translate(PeerSortType.remoteHost));
     await tester.tap(host.hitTestable());
@@ -133,6 +149,7 @@ void main() {
     expect(tester.widget<CheckedPopupMenuItem<String>>(host).checked, isTrue);
     await tester.tap(host.hitTestable());
     await tester.pumpAndSettle();
+    expect(binding.sortWrites, [PeerSortType.remoteHost]);
     await tester.tap(find.byTooltip(translate('Recent sessions')));
     await tester.pumpAndSettle();
     expect(sort, findsNothing);

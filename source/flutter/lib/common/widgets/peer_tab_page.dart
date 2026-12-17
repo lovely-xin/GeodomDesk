@@ -966,21 +966,11 @@ class _PeerViewDropdownState extends State<PeerViewDropdown> {
   }
 }
 
-class PeerSortDropdown extends StatefulWidget {
+class PeerSortDropdown extends StatelessWidget {
   const PeerSortDropdown({super.key});
 
-  @override
-  State<PeerSortDropdown> createState() => _PeerSortDropdownState();
-}
-
-class _PeerSortDropdownState extends State<PeerSortDropdown> {
-  _PeerSortDropdownState() {
-    if (!PeerSortType.values.contains(peerSort.value)) {
-      unawaited(_selectSort(PeerSortType.remoteId));
-    }
-  }
-
   Future<void> _selectSort(String value) async {
+    if (peerSort.value == value) return;
     peerSort.value = value;
     await bind.setLocalFlutterOption(k: kOptionPeerSorting, v: value);
   }

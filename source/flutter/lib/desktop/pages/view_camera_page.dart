@@ -21,11 +21,6 @@ import '../widgets/remote_toolbar.dart';
 import '../widgets/kb_layout_type_chooser.dart';
 import '../widgets/tabbar_widget.dart';
 
-import 'package:flutter_hbb/native/custom_cursor.dart'
-    if (dart.library.html) 'package:flutter_hbb/web/custom_cursor.dart';
-
-final SimpleWrapper<bool> _firstEnterImage = SimpleWrapper(false);
-
 // Used to skip session close if "move to new window" is clicked.
 final Map<String, bool> closeSessionOnDispose = {};
 
@@ -133,17 +128,6 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     _ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
     _ffi.dialogManager.loadMobileActionsOverlayVisible();
     DesktopMultiWindow.addListener(this);
-    // if (!_isCustomCursorInited) {
-    //   customCursorController.registerNeedUpdateCursorCallback(
-    //       (String? lastKey, String? currentKey) async {
-    //     if (_firstEnterImage.value) {
-    //       _firstEnterImage.value = false;
-    //       return true;
-    //     }
-    //     return lastKey == null || lastKey != currentKey;
-    //   });
-    //   _isCustomCursorInited = true;
-    // }
 
     _blockableOverlayState.applyFfi(_ffi);
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
@@ -366,7 +350,6 @@ class _ViewCameraPageState extends State<ViewCameraPage>
 
   void enterView(PointerEnterEvent evt) {
     _cursorOverImage.value = true;
-    _firstEnterImage.value = true;
     if (_onEnterOrLeaveImage4Toolbar != null) {
       try {
         _onEnterOrLeaveImage4Toolbar!(true);
@@ -389,7 +372,6 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     }
 
     _cursorOverImage.value = false;
-    _firstEnterImage.value = false;
     if (_onEnterOrLeaveImage4Toolbar != null) {
       try {
         _onEnterOrLeaveImage4Toolbar!(false);
@@ -615,18 +597,6 @@ class _ImagePaintState extends State<ImagePaint> {
       height: size.height,
       child: Stack(children: children),
     );
-  }
-
-  MouseCursor _buildCustomCursor(BuildContext context, double scale) {
-    final cursor = Provider.of<CursorModel>(context);
-    final cache = cursor.cache ?? preDefaultCursor.cache;
-    return buildCursorOfCache(cursor, scale, cache);
-  }
-
-  MouseCursor _buildDisabledCursor(BuildContext context, double scale) {
-    final cursor = Provider.of<CursorModel>(context);
-    final cache = preForbiddenCursor.cache;
-    return buildCursorOfCache(cursor, scale, cache);
   }
 
   Widget _buildCrossScrollbarFromLayout(

@@ -330,13 +330,6 @@ class _DesktopTabState extends State<DesktopTab>
       tabType == DesktopTabType.cm ||
       tabType == DesktopTabType.install;
 
-  _DesktopTabState() : super();
-
-  static RxString tablabelGetter(String peerId) {
-    final alias = bind.mainGetPeerOptionSync(id: peerId, key: 'alias');
-    return RxString(getDesktopTabLabel(peerId, alias));
-  }
-
   @override
   void initState() {
     super.initState();
