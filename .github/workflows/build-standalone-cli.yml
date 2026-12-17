@@ -115,11 +115,11 @@ jobs:
           "$VCPKG_ROOT/vcpkg" install --triplet "$VCPKG_DEFAULT_TRIPLET" --x-install-root="$VCPKG_ROOT/installed"
       - name: Check authentication, SSH and terminal behavior
         run: |
+          checks=(terminal_exec:: port_forward:: port_forward_mux::tests::tunnel::a_tunnel_over_kcp_carries_frames_and_reports_its_close)
           if [[ "$RUNNER_OS" == Windows ]]; then
-            cargo test --locked --release --features embedded-ssh --lib -- terminal_exec:: port_forward:: audio_resampler::allocation_tests::
-          else
-            cargo test --locked --release --features embedded-ssh --lib -- terminal_exec:: port_forward::
+            checks+=(audio_resampler::allocation_tests::)
           fi
+          cargo test --locked --release --features embedded-ssh --lib -- "${checks[@]}"
           cargo build --locked --release --features embedded-ssh --bin geodomdesk-cli
       - name: Package and run without a desktop installation
         env:

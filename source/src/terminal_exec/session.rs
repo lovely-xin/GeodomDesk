@@ -76,6 +76,12 @@ impl Command {
     }
 }
 
+async fn close_idle(connection: &mut Option<cli::Connection>) {
+    if let Some(mut current) = connection.take() {
+        current.finish_terminal().await;
+    }
+}
+
 enum Completed {
     Connected(cli::Connection, Duration),
     Executed(cli::Connection, TerminalExecResult, Duration, bool),
@@ -242,7 +248,7 @@ pub(super) async fn run(
         loop {
             if worker.is_none() {
                 if let Some((id,request,fresh))=queue.pop_front() {
-                if fresh {connection=None;}
+                if fresh {close_idle(&mut connection).await;}
                 let saved=connection.take();
                 active_connection=saved.as_ref().map(|c|c.id.clone());
                 {
@@ -338,7 +344,8 @@ pub(super) async fn run(
                             let mut cancelled=rejected(queued_id,"cancelled","Queued request cancelled before execution");
                             cancelled["phase"]=json!("queue");output::write(cancelled)?;
                         }
-                        connection=None;active_connection=None;active_op="";
+                        close_idle(&mut connection).await;
+                        active_connection=None;active_op="";
                         if op=="reconnect" {
                             let mut options=options.clone();active_id=id;active_op="reconnect";started=Instant::now();
                             {
@@ -451,6 +458,7 @@ pub(super) async fn run(
             }
         }
     }.await;
+    close_idle(&mut connection).await;
     let interrupted_stage = if worker.is_some() && active_op == "exec" {
         Some(
             active_stage

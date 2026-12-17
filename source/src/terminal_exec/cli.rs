@@ -1,6 +1,7 @@
 use super::{auth, input, output, session, validate, MAX_OUTPUT, MAX_SCRIPT};
 use crate::{
     client::{self, Client, Data, Interface, LoginConfigHandler},
+    kcp_stream::KcpStream,
     trusted_devices::client::Session,
 };
 use base::message_proto::{
@@ -150,6 +151,14 @@ impl Connection {
     pub(super) fn encrypted(&self)->bool {match &self.backend {Backend::Terminal(stream)=>stream.is_secured(),Backend::Ssh(_)=>true,Backend::Detached=>false}}
     pub(super) fn terminal_stream(&mut self)->ResultType<&mut Stream> {
         match &mut self.backend {Backend::Terminal(stream)=>Ok(stream),_=>bail!("This connection has no terminal stream")}
+    }
+    // Terminal messages are framed. Never send a close frame into a raw TCP forward.
+    pub(super) async fn finish_terminal(&mut self) {
+        if self._kcp.is_some() {
+            if let Backend::Terminal(stream) = &mut self.backend {
+                KcpStream::send_close_reason(stream).await;
+            }
+        }
     }
     pub(super) async fn receive_idle(&mut self)->ResultType<Message> {
         match &mut self.backend {
@@ -596,7 +605,7 @@ async fn connect_for(
         None
     };
     let (mut stream, peer) = authenticate_stream(
-        interface, stream, pk, &token, &device_password, admin, forward,
+        interface, stream, pk, &token, &device_password, admin, forward, kcp.is_some(),
     ).await?;
     stream.set_max_packet_length(1024 * 1024);
     Ok(Connection {
@@ -621,6 +630,7 @@ async fn authenticate_stream(
     device_password: &str,
     mut admin: Option<WindowsAdmin>,
     forward: Option<(&str, u16, bool)>,
+    kcp: bool,
 ) -> ResultType<(Stream, PeerInfo)> {
     let is_admin = admin.is_some();
     if let Some(binding) = admin.as_ref().and_then(|a| a.prelogin.as_ref()) {
@@ -635,9 +645,19 @@ async fn authenticate_stream(
     };
     let mut sent_device_code = false;
     loop {
-        // The outer connection deadline covers approval as well as transport.
-        // Keep processing heartbeats on this stream while the operator decides.
-        let msg = receive(&mut stream).await.map_err(|err| {
+        // Reserve only the final KCP flush window, within the original login budget.
+        // A port forward can already be in raw mode when its approval crosses our timeout.
+        let msg = if kcp && forward.is_none() && interface.progress.awaiting_approval() {
+            let until = interface.progress.deadline - KcpStream::CLOSE_BUDGET;
+            let next = tokio::time::timeout_at(until, receive(&mut stream)).await;
+            if next.is_err() {
+                KcpStream::send_close_reason(&mut stream).await;
+            }
+            next.context(interface.progress.timeout_message())?
+        } else {
+            receive(&mut stream).await
+        };
+        let msg = msg.map_err(|err| {
             let phase = if interface.progress.started() { "authentication" } else { "connect" };
             super::stage::wrap(err, phase, "not_started")
         })?;
@@ -1375,10 +1395,12 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
             info["phase"] = serde_json::json!("capability");
             info["code"] = serde_json::json!("terminal_unavailable");
         }
+        connection.finish_terminal().await;
         add_diagnostic(&mut info, available);
         return write_diagnostic(info, pretty);
     }
     if probe {
+        connection.finish_terminal().await;
         if pretty {
             output::write_pretty(info)?;
         } else {
@@ -1414,8 +1436,10 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
             return Err(error);
         }
     };
+    let execution_elapsed = execution.elapsed();
+    connection.finish_terminal().await;
     if json {
-        let mut value = output::result(None, &result, execution.elapsed());
+        let mut value = output::result(None, &result, execution_elapsed);
         value["connection"] = connection_info(
             &connection,
             timeout,
@@ -1712,7 +1736,8 @@ mod tests {
         );
         login.is_terminal_admin = admin.is_some();
         login.terminal_one_shot = true;
-        let interface = TerminalClient::new(login, Arc::default());
+        let progress = super::super::stage::LoginProgress::new(Duration::from_secs(5));
+        let interface = TerminalClient::new(login, Arc::new(progress));
         let hash = Hash {
             salt: "salt".into(),
             challenge: "challenge".into(),
@@ -1736,11 +1761,98 @@ mod tests {
             request
         };
         let login = Box::pin(authenticate_stream(
-            interface, client, Some(vec![7; 32]), "account", "device-secret", admin, None,
+            interface, client, Some(vec![7; 32]), "account", "device-secret", admin, None, false,
         ));
         tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(remote, login) })
             .await
             .unwrap()
+    }
+
+    async fn expect_terminal_close(peer: &mut Stream) {
+        let bytes = tokio::time::timeout(Duration::from_secs(5), peer.next())
+            .await
+            .expect("peer is still waiting")
+            .expect("missing close reason")
+            .unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert!(matches!(
+            msg.union,
+            Some(message::Union::Misc(m)) if matches!(m.union, Some(misc::Union::CloseReason(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ending_a_kcp_terminal_notifies_the_peer_before_the_cli_exits() {
+        let ((pump, stream), (_remote, mut peer)) = crate::kcp_stream::tests::establish().await;
+        let mut connection = Connection {
+            id: "test".into(),
+            backend: Backend::Terminal(stream),
+            peer: PeerInfo::default(),
+            direct: true,
+            transport: "UDP",
+            _keep_alive: None,
+            _kcp: Some(pump),
+            setup_errors: Vec::new(),
+            required_approval: false,
+            connect_elapsed: Duration::ZERO,
+        };
+        connection.finish_terminal().await;
+        drop(connection);
+        expect_terminal_close(&mut peer).await;
+    }
+
+    #[tokio::test]
+    async fn kcp_approval_timeout_closes_the_pending_request_without_redial() {
+        use super::super::stage;
+        let ((pump, mut client), (_remote, mut peer)) = crate::kcp_stream::tests::establish().await;
+        let key = secretbox::gen_key();
+        client.set_key(key.clone());
+        peer.set_key(key);
+        let mut pair = Some((pump, client));
+        let setup = stage::connect_with_recovery(Duration::from_secs(2), false, |progress| {
+            let (pump, stream) = pair.take().expect("approval must not redial");
+            async move {
+                let _pump = pump;
+                let mut login = LoginConfigHandler::default();
+                login.initialize(
+                    "987654321".into(), ConnType::TERMINAL, None, false, None, None, None, "",
+                );
+                login.terminal_one_shot = true;
+                let interface = TerminalClient::new(login, progress);
+                Box::pin(authenticate_stream(
+                    interface, stream, Some(vec![7; 32]), "account", "device-secret", None, None, true,
+                )).await
+            }
+        });
+        let remote = async {
+            let mut challenge = Message::new();
+            challenge.set_hash(Hash {
+                salt: "salt".into(),
+                challenge: "challenge".into(),
+                ..Default::default()
+            });
+            peer.send(&challenge).await.unwrap();
+            assert!(matches!(
+                receive(&mut peer).await.unwrap().union,
+                Some(message::Union::LoginRequest(_))
+            ));
+            let mut response = Message::new();
+            response.set_login_response(base::message_proto::LoginResponse {
+                union: Some(login_response::Union::Error(client::LOGIN_MSG_NO_PASSWORD_ACCESS.into())),
+                ..Default::default()
+            });
+            peer.send(&response).await.unwrap();
+            expect_terminal_close(&mut peer).await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(setup, remote)
+        }).await.expect("peer is still waiting for approval");
+        let error = result.err().expect("approval must time out");
+        assert_eq!(
+            stage::describe(&error),
+            ("authentication_timeout".into(), "authentication", "not_started")
+        );
+        assert_eq!(error.downcast_ref::<stage::SetupHistory>().unwrap().0.len(), 1);
     }
 
     #[tokio::test]

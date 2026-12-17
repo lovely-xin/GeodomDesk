@@ -961,7 +961,7 @@ mod tunnel {
                 }
                 _ = lifetime.changed() => {
                     if kcp.is_some() {
-                        send_kcp_close_reason(&mut stream).await;
+                        crate::kcp_stream::KcpStream::send_close_reason(&mut stream).await;
                     }
                     break "window closed".to_owned();
                 }
@@ -975,37 +975,6 @@ mod tunnel {
         log::info!("port forward tunnel ended: {}", err);
         handle.close_all();
         state.send_replace(TunnelState::Unset);
-    }
-
-    /// The same flush wait the remote session gives its close reason
-    /// (`io_loop.rs`), reused as the bound on sending it.
-    const KCP_CLOSE_REASON_FLUSH_DELAY: Duration = Duration::from_millis(30);
-
-    /// Tells the peer that this side is closing a KCP tunnel. Without it the
-    /// peer only finds out when its own timeout fires: TCP has the kernel send
-    /// the FIN after we drop the socket, and WebRTC hands its close to a
-    /// process-wide runtime, but KCP's FIN is sent by the tasks of the KCP
-    /// handle, and they stop as soon as the handle is dropped along with the
-    /// stream. KCP only queues the message, so the handle has to stay up a
-    /// moment for it to go out.
-    ///
-    /// The send is bounded too: KCP's stream has no send timeout, so on a dead
-    /// link with a full window it would hold the teardown until KCP itself gave
-    /// up. Bounded, this part of the close fits inside the wait the window
-    /// gives it (`port_forward::wait_for_tunnel_close_reasons`); a data send
-    /// already in flight in another arm is not bounded here, and holds this
-    /// arm until it returns.
-    async fn send_kcp_close_reason(stream: &mut Stream) {
-        let mut misc = Misc::new();
-        misc.set_close_reason("kcp".to_owned());
-        let mut msg = Message::new();
-        msg.set_misc(misc);
-        match tokio::time::timeout(KCP_CLOSE_REASON_FLUSH_DELAY, stream.send(&msg)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => log::debug!("port forward close reason not sent: {}", e),
-            Err(_) => log::debug!("port forward close reason not sent: send timed out"),
-        }
-        tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
     }
 }
 

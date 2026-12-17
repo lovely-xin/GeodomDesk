@@ -50,6 +50,23 @@ static KCP_RECV_ERR_LOG: hbb_common::log_throttle::LogThrottle =
     hbb_common::log_throttle::LogThrottle::new(KCP_IO_ERR_LOG_INTERVAL);
 
 impl KcpStream {
+    // Dropping the handle stops the UDP pump before its queued FIN can leave.
+    // Keep it alive for one flush interval, but never stall on a full send window.
+    const CLOSE_FLUSH: std::time::Duration = std::time::Duration::from_millis(30);
+    pub(crate) const CLOSE_BUDGET: std::time::Duration = Self::CLOSE_FLUSH.saturating_mul(2);
+
+    /// For framed sessions only. After a raw forward opens, bytes go to the target service.
+    pub(crate) async fn send_close_reason(stream: &mut Stream) {
+        let mut msg = base::message_proto::Message::new();
+        msg.mut_misc().set_close_reason("kcp".to_owned());
+        match tokio::time::timeout(Self::CLOSE_FLUSH, stream.send(&msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::debug!("KCP close reason not sent: {}", e),
+            Err(_) => log::debug!("KCP close reason not sent: send timed out"),
+        }
+        tokio::time::sleep(Self::CLOSE_FLUSH).await;
+    }
+
     // Check the connected route before KCP queues any segments.
     // Apply the smaller budget before the first write. It affects only this sender.
     fn apply_kcp_config(endpoint: &mut KcpEndpoint, socket: &UdpSocket) -> ResultType<()> {

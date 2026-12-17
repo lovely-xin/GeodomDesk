@@ -121,13 +121,29 @@ pub(super) fn transient_setup_error(error: &anyhow::Error) -> bool {
 
 // Dialling may be retried. Once a login can reach the peer, keep the same
 // future alive for the remaining overall budget, even with saved credentials.
-#[derive(Default)]
 pub(super) struct LoginProgress {
+    pub(super) deadline: tokio::time::Instant,
     started: AtomicBool,
     awaiting_approval: AtomicBool,
 }
 
 impl LoginProgress {
+    pub(super) fn new(budget: Duration) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + budget,
+            started: AtomicBool::new(false),
+            awaiting_approval: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn timeout_message(&self) -> &'static str {
+        if self.awaiting_approval() {
+            "Timed out waiting for device approval. Ask the operator to accept or use --ask-device-password"
+        } else {
+            "Timed out connecting or authenticating"
+        }
+    }
+
     pub(super) fn begin(&self) {
         self.started.store(true, Ordering::Release);
     }
@@ -160,12 +176,12 @@ where
     let started = Instant::now();
     let mut last_attempt = started;
     let max_attempts = (budget.as_secs() / 5).clamp(1, 3) as usize;
-    let login = Arc::new(LoginProgress::default());
+    let login = Arc::new(LoginProgress::new(budget));
     let setup_phase = || {
         if credential_bound || login.started() { "authentication" } else { "connect" }
     };
     let mut history = Vec::new();
-    let outcome = tokio::time::timeout(budget, async {
+    let outcome = tokio::time::timeout_at(login.deadline, async {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -198,11 +214,7 @@ where
     }).await;
     let total_timeout = outcome.is_err();
     let result = outcome
-        .context(if login.awaiting_approval() {
-            "Timed out waiting for device approval. Ask the operator to accept or use --ask-device-password"
-        } else {
-            "Timed out connecting or authenticating"
-        })
+        .context(login.timeout_message())
         .and_then(|result| result);
     match result {
         Ok(connection) => Ok((connection, history)),
