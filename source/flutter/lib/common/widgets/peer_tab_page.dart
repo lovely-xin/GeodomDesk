@@ -499,8 +499,9 @@ class _PeerTabPageState extends State<PeerTabPage> {
             if (mounted && model.currentTab == tab) {
               model.setMultiSelectionMode(false);
             }
-            if (tab != PeerTabIndex.ab.index)
+            if (tab != PeerTabIndex.ab.index) {
               showToast(translate('Successful'));
+            }
           }
 
           deleteConfirmDialog(onSubmit, translate('Delete'));

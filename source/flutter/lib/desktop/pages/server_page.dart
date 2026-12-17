@@ -2,7 +2,6 @@
 
 import 'dart:async';
 import 'dart:math';
-import 'dart:ui' show FontFeature;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
@@ -157,8 +156,9 @@ class ConnectionManagerState extends State<ConnectionManager>
           gFFI.chatModel.changeCurrentKey(MessageKey(client.peerId, client.id));
           if (client.unreadChatMessageCount.value > 0) {
             WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (!mounted || !gFFI.serverModel.isSelectedClient(client))
+              if (!mounted || !gFFI.serverModel.isSelectedClient(client)) {
                 return;
+              }
               client.unreadChatMessageCount.value = 0;
               gFFI.chatModel.showChatPage(MessageKey(client.peerId, client.id));
             });

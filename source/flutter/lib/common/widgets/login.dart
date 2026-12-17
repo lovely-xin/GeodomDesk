@@ -872,8 +872,9 @@ Future<bool?> _openLoginDialog() async {
                 autoLogin: true,
                 type: HttpType.kAuthReqTypeAccount),
             isCurrent: () => active);
-        if (active && resp != null)
+        if (active && resp != null) {
           await handleLoginResponse(resp, true, close);
+        }
       } catch (err) {
         passwordMsg = _loginError(err);
       } finally {

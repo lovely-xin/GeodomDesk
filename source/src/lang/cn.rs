@@ -1,10 +1,6 @@
 lazy_static::lazy_static! {
 pub static ref T: std::collections::HashMap<&'static str, &'static str> =
     [
-        ("Online", "在线"),
-        ("Offline", "离线"),
-        ("Show password", "显示密码"),
-        ("Hide password", "隐藏密码"),
         ("CLI tunnel", "CLI 隧道"),
         ("Close CLI tunnel", "关闭 CLI 隧道"),
         ("CLI tunnel lifetime", "由 CLI 管理，关闭此窗口不会停止该隧道"),
@@ -921,5 +917,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "启用 Unicode 输入"),
         ("unicode-input-tip", "捕获 KeePassXC 自动输入等工具发送的 Unicode 文本。需要使用输入源 1。"),
         ("Remote terminal access requires an active desktop session", "远端以 root 运行，需要先在远端登录本地图形桌面"),
+        ("Online", "在线"),
+        ("Offline", "离线"),
+        ("Show password", "显示密码"),
+        ("Hide password", "隐藏密码"),
     ].iter().cloned().collect();
 }
