@@ -345,6 +345,8 @@ Future<void> ensureCmTitleBar() async {
   }
 }
 
+Size _closedCmSize = kConnectionManagerWindowSizeClosedChat;
+
 Future<void> showCmWindow({CmAttentionRequest? request}) =>
     _updateCmWindow(() async {
       final model = gFFI.serverModel;
@@ -356,8 +358,9 @@ Future<void> showCmWindow({CmAttentionRequest? request}) =>
         if (!isWindows || !hidden || terminalId == null) return;
         model.jumpTo(terminalId);
         try {
-          if (await RdPlatformChannel.instance.presentTerminalInTaskbar(
-              kConnectionManagerWindowSizeClosedChat)) {
+          final size = model.closedManagerSize;
+          if (await RdPlatformChannel.instance.presentTerminalInTaskbar(size)) {
+            _closedCmSize = size;
             await windowManager.setOpacity(1);
             return;
           }
@@ -368,10 +371,16 @@ Future<void> showCmWindow({CmAttentionRequest? request}) =>
         if (model.taskbarTerminalId == null) return;
       }
       await ensureCmTitleBar();
+      final size = model.closedManagerSize;
       if (hidden) {
-        await windowManager.setSizeAlignment(
-            kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
+        await windowManager.setSizeAlignment(size, Alignment.topRight);
+        _closedCmSize = size;
         await windowManager.setOpacity(1);
+      } else if (_closedCmSize != size && !gFFI.chatModel.isShowCMSidePage) {
+        // Only resize on a foreground transition. Background arrivals must
+        // never activate a minimized window or displace a chat panel.
+        await windowManager.setSize(size);
+        _closedCmSize = size;
       }
       if (isLinux &&
           await RdPlatformChannel.instance.presentConnectionManager()) {

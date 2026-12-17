@@ -31,7 +31,7 @@ void main() {
       visibility.updateInterval = previous;
       return tester.binding.setSurfaceSize(null);
     });
-    await preparePreviews(tester);
+    await preparePreviews(tester, binding);
     final page = ChangeNotifierProvider.value(
       value: gFFI.peerTabModel,
       child: const ConnectionPage(),
@@ -41,6 +41,14 @@ void main() {
         of: find.byType(RawAutocomplete<Peer>),
         matching: find.byType(TextField));
     final controller = tester.widget<TextField>(field).controller!;
+    void checkFieldHeight(Finder field) {
+      final text =
+          find.descendant(of: field, matching: find.byType(EditableText));
+      final box = InputDecorator.containerOf(tester.element(text));
+      expect(box?.size.height, closeTo(tester.getSize(field).height, 1));
+    }
+
+    checkFieldHeight(field);
     await tester.showKeyboard(field);
     await tester.pumpAndSettle();
     await tester.enterText(field, 'lab');
@@ -80,6 +88,7 @@ void main() {
     await captureFixture(tester, 'devices-grid');
     final search = find.descendant(
         of: find.byType(PeerSearchBar), matching: find.byType(TextField));
+    checkFieldHeight(search);
     await tester.enterText(search, '100 000 003');
     await tester.pumpAndSettle();
     expect(cards, findsOneWidget);
@@ -94,6 +103,7 @@ void main() {
         scale: 1.3);
     await tester.pumpAndSettle();
     expect(cards.evaluate().length, inInclusiveRange(1, 30));
+    checkFieldHeight(field);
     await captureFixture(tester, 'devices-compact-dark');
     peerCardUiType.value = PeerUiType.list;
     await renderFixture(tester, page, const Size(660, 480), MyTheme.lightTheme);

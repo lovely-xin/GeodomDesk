@@ -72,7 +72,8 @@ class ChatModel with ChangeNotifier {
   Rx<VoiceCallStatus> get voiceCallStatus => _voiceCallStatus;
   RxBool get softKeyboardRequested => _softKeyboardRequested;
 
-  TextEditingController textController = TextEditingController();
+  final textController = TextEditingController();
+  Timer? _focusTimer;
   RxInt mobileUnreadSum = 0.obs;
   MessageKey? latestReceivedKey;
 
@@ -85,6 +86,7 @@ class ChatModel with ChangeNotifier {
 
   @override
   void dispose() {
+    _focusTimer?.cancel();
     inputNode.removeListener(_updateChatInputControl);
     _restoreChatInputControl();
     inputNode.dispose();
@@ -251,6 +253,7 @@ class ChatModel with ChangeNotifier {
   }
 
   hideChatWindowOverlay() {
+    _focusTimer?.cancel();
     if (chatWindowOverlayEntry != null) {
       _blockableOverlayState.setMiddleBlocked(false);
       chatWindowOverlayEntry!.remove();
@@ -308,7 +311,8 @@ class ChatModel with ChangeNotifier {
   }
 
   toggleCMChatPage(MessageKey key) async {
-    if (gFFI.chatModel.currentKey != key) {
+    if (gFFI.chatModel.currentKey != key ||
+        gFFI.chatModel.currentKey.connId != key.connId) {
       gFFI.chatModel.changeCurrentKey(key);
     }
     await toggleCMSidePage();
@@ -318,40 +322,37 @@ class ChatModel with ChangeNotifier {
     await toggleCMSidePage();
   }
 
-  var _togglingCMSidePage = false; // protect order for await
-  toggleCMSidePage() async {
-    if (_togglingCMSidePage) return false;
+  var _togglingCMSidePage = false;
+
+  Future<void> toggleCMSidePage() async {
+    if (_togglingCMSidePage) return;
     _togglingCMSidePage = true;
-    if (_isShowCMSidePage) {
-      _isShowCMSidePage = !_isShowCMSidePage;
-      notifyListeners();
+    try {
+      final opening = !_isShowCMSidePage;
+      final client = parent.target?.serverModel.selectedClient;
+      if (opening && client == null) return;
+      final size = opening
+          ? kConnectionManagerWindowSizeOpenChat
+          : kConnectionManagerWindowSizeClosedChat;
       await windowManager.show();
       if (isWindows) {
-        await setWindowsCmWindowBounds(kConnectionManagerWindowSizeClosedChat);
+        await setWindowsCmWindowBounds(size);
       } else {
-        await windowManager.setSizeAlignment(
-            kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
+        await windowManager.setSizeAlignment(size, Alignment.topRight);
       }
-    } else {
-      final currentSelectedTab =
-          gFFI.serverModel.tabController.state.value.selectedTabInfo;
-      final client = parent.target?.serverModel.clients.firstWhereOrNull(
-          (client) => client.id.toString() == currentSelectedTab.key);
-      if (client != null) {
+      _isShowCMSidePage = opening;
+      if (opening &&
+          client != null &&
+          gFFI.serverModel.isSelectedClient(client)) {
         client.unreadChatMessageCount.value = 0;
-      }
-      requestChatInputFocus();
-      await windowManager.show();
-      if (isWindows) {
-        await setWindowsCmWindowBounds(kConnectionManagerWindowSizeOpenChat);
+        if (!client.isFileTransfer) requestChatInputFocus();
       } else {
-        await windowManager.setSizeAlignment(
-            kConnectionManagerWindowSizeOpenChat, Alignment.topRight);
+        _focusTimer?.cancel();
       }
-      _isShowCMSidePage = !_isShowCMSidePage;
       notifyListeners();
+    } finally {
+      _togglingCMSidePage = false;
     }
-    _togglingCMSidePage = false;
   }
 
   changeCurrentKey(MessageKey key) {
@@ -568,12 +569,17 @@ class ChatModel with ChangeNotifier {
     notifyListeners();
   }
 
-  resetClientMode() {
-    _messages[clientModeID]?.clear();
+  void resetClientMode(String nextPeerId) {
+    _messages.removeWhere((key, _) => key.isOut && key.peerId != nextPeerId);
+    if (_currentKey.isOut && _currentKey.peerId != nextPeerId) {
+      _currentKey = MessageKey('', -2);
+      textController.clear();
+    }
   }
 
   void requestChatInputFocus() {
-    Timer(Duration(milliseconds: 100), () {
+    _focusTimer?.cancel();
+    _focusTimer = Timer(const Duration(milliseconds: 100), () {
       if (inputNode.hasListeners && inputNode.canRequestFocus) {
         inputNode.requestFocus();
       }

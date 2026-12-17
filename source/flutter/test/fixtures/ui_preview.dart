@@ -6,14 +6,22 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'client_binding.dart';
+
 // Only branch validation renders these synthetic fixtures. No user session,
 // network connection, screenshots of the host or access to local credentials.
 final _enabled = Platform.environment['GEODOM_UI_PREVIEW'] == '1';
 final _boundary = GlobalKey();
 
-Future<void> preparePreviews(WidgetTester tester) async {
+Future<void> preparePreviews(WidgetTester tester, ClientBinding binding) async {
   if (!_enabled) return;
   await tester.runAsync(() async {
+    final translations = await File('../src/lang/cn.rs').readAsString();
+    for (final pair
+        in RegExp(r'^\s*\("([^"]+)", "([^"]+)"\),\s*$', multiLine: true)
+            .allMatches(translations)) {
+      binding.labels[pair[1]!] = pair[2]!;
+    }
     final cjk = ByteData.sublistView(
         await File('/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc')
             .readAsBytes());
@@ -46,6 +54,7 @@ Future<void> renderFixture(
   await tester.pumpWidget(RepaintBoundary(
     key: _boundary,
     child: MaterialApp(
+      debugShowCheckedModeBanner: false,
       themeAnimationDuration: Duration.zero,
       theme: _enabled
           ? theme.copyWith(

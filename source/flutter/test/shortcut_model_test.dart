@@ -320,7 +320,6 @@ void main() {
     final chat = session.chatModel;
     addTearDown(() {
       chat.dispose();
-      chat.inputNode.dispose();
       session.ffiModel.dispose();
     });
     expect(chat.currentKey.isOut, isFalse);
@@ -338,6 +337,15 @@ void main() {
     expect(chat.opened, [MessageKey(session.id, ChatModel.clientModeID)]);
     expect(
         chat.messages.keys, [MessageKey(session.id, ChatModel.clientModeID)]);
+
+    chat.textController.text = 'unfinished';
+    chat.resetClientMode(session.id);
+    expect(chat.textController.text, 'unfinished');
+    expect(chat.messages, hasLength(1));
+    chat.resetClientMode('another-device');
+    expect(chat.currentKey.isOut, isFalse);
+    expect(chat.textController.text, isEmpty);
+    expect(chat.messages, isEmpty);
   });
 
   test('a removed menu action cannot run its cached callback', () async {

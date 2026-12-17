@@ -241,7 +241,9 @@ class ConnectionManagerState extends State<ConnectionManager>
                 final client = clientsByKey[key];
                 if (client == null) return label;
                 final (typeIcon, typeLabel) = _connectionType(client.type_());
-                final pending = !client.authorized && !client.disconnected;
+                final pending = !client.authorized &&
+                    !client.disconnected &&
+                    !client.declined;
                 return Tooltip(
                   message:
                       '${translate(typeLabel)} · ${formatID(client.peerId)} · #$key',
@@ -574,7 +576,9 @@ class _CmHeaderState extends State<_CmHeader> {
         ? 'Disconnected'
         : active
             ? 'Connected'
-            : 'Request access to your device';
+            : client.declined
+                ? 'Waiting'
+                : 'Request access to your device';
     return Container(
       margin: const EdgeInsets.fromLTRB(4, 8, 4, 8),
       clipBehavior: Clip.antiAlias,
@@ -1234,7 +1238,7 @@ class _CmControlPanel extends StatelessWidget {
         bind.mainGetBuildinOption(
                 key: kOptionHideElevateButtonInAcceptWindow) !=
             'Y';
-    final showAccept = model.canAccept;
+    final showAccept = model.canAccept && !client.declined;
     return Column(
       mainAxisAlignment: MainAxisAlignment.end,
       children: [
@@ -1353,7 +1357,7 @@ class _CmControlPanel extends StatelessWidget {
   }
 
   void handleDisconnect() {
-    bind.cmCloseConnection(connId: client.id);
+    gFFI.serverModel.disconnectClient(client);
   }
 
   bool handleAccept(BuildContext context) {

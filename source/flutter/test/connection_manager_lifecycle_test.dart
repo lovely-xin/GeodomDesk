@@ -13,9 +13,9 @@ import 'package:provider/provider.dart';
 import 'fixtures/client_binding.dart';
 import 'fixtures/ui_preview.dart';
 
-Client terminal(int id) => Client(id, false, false, false, 'Team member • QA',
-    '100000001', true, false, false)
-  ..isTerminal = true;
+Client terminal(int id) =>
+    Client(id, false, false, false, '设备运维 QA', '100000001', true, false, false)
+      ..isTerminal = true;
 
 void main() {
   test('read the complete connection list before replacing any tabs', () {
@@ -38,7 +38,7 @@ void main() {
       ..pendingSnapshot = Completer<String?>();
     platformFFI.setBindingForTesting(binding);
     await initGlobalFFI();
-    await preparePreviews(tester);
+    await preparePreviews(tester, binding);
     desktopType = DesktopType.cm;
     final model = gFFI.serverModel;
     addTearDown(() {
@@ -47,14 +47,14 @@ void main() {
     });
 
     Future<void> show(Client client,
-        {bool dark = false, double scale = 1, double height = 420}) async {
+        {bool dark = false, double scale = 1, double? height}) async {
       await renderFixture(
           tester,
           ChangeNotifierProvider.value(
             value: model,
             child: buildConnectionCard(client),
           ),
-          Size(300, height),
+          Size(300, height ?? model.closedManagerSize.height - 32),
           dark ? MyTheme.darkTheme : MyTheme.lightTheme,
           scale: scale);
     }
@@ -66,11 +66,12 @@ void main() {
     expect(binding.snapshotRequests, 1, reason: 'only one active read');
     model.addConnection({'client': jsonEncode(terminal(1))});
     expect(model.clients, hasLength(1));
-    final first = model.clients.single;
-    await show(first);
-    expect(find.text('Accept'), findsNothing);
-    expect(find.text('Cancel'), findsOneWidget);
-    model.sendLoginResponse(first, true);
+    final cancelled = model.clients.single;
+    expect(model.closedManagerSize, const Size(300, 284));
+    await show(cancelled);
+    expect(find.text(translate('Accept')), findsNothing);
+    expect(find.text(translate('Cancel')), findsOneWidget);
+    model.sendLoginResponse(cancelled, true);
     expect(binding.responses, isEmpty);
     binding.pendingSnapshot!.complete('[]');
     binding.pendingSnapshot = null;
@@ -79,9 +80,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 501));
     await tester.pump();
     expect(binding.snapshotRequests, 2);
-    expect(model.clients.single, same(first),
+    expect(model.clients.single, same(cancelled),
         reason: 'ignore a delayed snapshot');
-    expect(find.text('Accept'), findsOneWidget);
+    expect(find.text(translate('Accept')), findsOneWidget);
     await captureFixture(tester, 'terminal-approval');
 
     Future<void> finishClick() async {
@@ -91,16 +92,24 @@ void main() {
     }
 
     binding.lastRemoteClick = DateTime.now().millisecondsSinceEpoch.toDouble();
-    await tester.tap(find.text('Cancel'));
+    await tester.tap(find.text(translate('Cancel')));
     await finishClick();
     expect(binding.clickChecks, 1);
     expect(binding.disconnected, isEmpty);
     binding.lastRemoteClick = 0;
-    await tester.tap(find.text('Cancel'));
+    await tester.tap(find.text(translate('Cancel')));
+    await tester.tap(find.text(translate('Accept')));
     await finishClick();
     expect(binding.disconnected, [1]);
-
-    await tester.tap(find.text('Accept'));
+    expect(model.sendLoginResponse(cancelled, true), isFalse);
+    expect(binding.responses, isEmpty);
+    expect(find.text(translate('Accept')), findsNothing);
+    model.onClientRemove({'id': '1', 'close': 'true'});
+    model.addConnection({'client': jsonEncode(terminal(1))});
+    final first = model.clients.single;
+    expect(first, isNot(same(cancelled)));
+    await show(first);
+    await tester.tap(find.text(translate('Accept')));
     model.addConnection({'client': jsonEncode(terminal(2))});
     model.jumpTo(2);
     await finishClick();
@@ -108,10 +117,10 @@ void main() {
         reason: 'selection changed during the click');
     final second = model.clients.last;
     expect(second.id, 2);
-    await show(second, dark: true, scale: 1.4, height: 320);
+    await show(second, dark: true, scale: 1.4);
     expect(find.text('#2'), findsOneWidget);
     await captureFixture(tester, 'terminal-approval-dark');
-    await tester.tap(find.text('Accept'));
+    await tester.tap(find.text(translate('Accept')));
     await finishClick();
     expect(binding.responses, [(2, true)]);
     expect(second.authorized, isTrue);
@@ -119,7 +128,7 @@ void main() {
         reason: 'another approval is still waiting');
     model.jumpTo(2);
     await show(second);
-    expect(find.text('Disconnect'), findsOneWidget);
+    expect(find.text(translate('Disconnect')), findsOneWidget);
     await captureFixture(tester, 'terminal-connected');
 
     final chat = gFFI.chatModel..isConnManager = true;
@@ -140,7 +149,7 @@ void main() {
     chat.checkSend(() => sent++);
     await finishClick();
     expect(sent, 1);
-    await tester.tap(find.text('Disconnect'));
+    await tester.tap(find.text(translate('Disconnect')));
     await finishClick();
     expect(binding.disconnected, [1, 2]);
     expect(first.authorized, isFalse);
@@ -152,6 +161,7 @@ void main() {
     expect(binding.responses, [(2, true)]);
     final remote = terminal(3)..isTerminal = false;
     model.addConnection({'client': jsonEncode(remote)});
+    expect(model.closedManagerSize.height, 490);
     await show(model.clients.last, dark: true, height: 392);
     await captureFixture(tester, 'remote-permissions-dark');
 

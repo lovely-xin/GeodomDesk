@@ -660,7 +660,7 @@ class ServerModel with ChangeNotifier {
           ClientType.terminal => CmSessionKind.terminal,
           _ => CmSessionKind.interactive,
         },
-        disconnected: client.disconnected,
+        disconnected: client.disconnected || client.declined,
       );
 
   Iterable<CmConnectionState> get _cmConnections => _clients.map(_cmConnection);
@@ -675,6 +675,11 @@ class ServerModel with ChangeNotifier {
   }
 
   bool isSelectedClient(Client client) => identical(selectedClient, client);
+
+  Size get closedManagerSize =>
+      _clients.isNotEmpty && _clients.every((client) => client.isTerminal)
+          ? Size(kConnectionManagerWindowSizeClosedChat.width, 284)
+          : kConnectionManagerWindowSizeClosedChat;
 
   int? get taskbarTerminalId => _cmAttention.taskbarTarget(_cmConnections);
   int? get _pendingApprovalId => _cmAttention.pendingApproval(_cmConnections);
@@ -815,10 +820,24 @@ class ServerModel with ChangeNotifier {
     });
   }
 
+  void disconnectClient(Client client) {
+    if (!isSelectedClient(client) || client.disconnected) return;
+    if (!client.authorized && !client.declined) {
+      // Retain the card until native close is acknowledged. A late click or
+      // in-flight snapshot must not grant access after a local cancellation.
+      client._declined = true;
+      _clientRevision++;
+      focusNextApproval();
+      notifyListeners();
+    }
+    bind.cmCloseConnection(connId: client.id);
+  }
+
   bool sendLoginResponse(Client client, bool res) {
     final manager = desktopType == DesktopType.cm;
     if (_disposed ||
         client.disconnected ||
+        client.declined ||
         client.authorized ||
         (manager ? !isSelectedClient(client) : !_clients.contains(client)) ||
         (res && (manager ? !canAccept : approveMode == 'password'))) {
@@ -973,6 +992,8 @@ enum ClientType {
 
 class Client {
   int id = 0; // client connections inner count id
+  bool _declined = false;
+  bool get declined => _declined;
   bool _authorized = false;
   bool get authorized => _authorized;
   set authorized(bool value) {
@@ -1029,6 +1050,7 @@ class Client {
       !(previous.authorized && !authorized);
 
   void _resumeSession(Client previous) {
+    _declined = previous.declined && !authorized;
     _clock = previous._clock;
     unreadChatMessageCount = previous.unreadChatMessageCount;
     _syncClock();

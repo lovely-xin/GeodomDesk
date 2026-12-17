@@ -4367,7 +4367,7 @@ class FFI {
     } else if (isTerminal) {
       connType = ConnType.terminal;
     } else {
-      chatModel.resetClientMode();
+      chatModel.resetClientMode(id);
       connType = ConnType.defaultConn;
       canvasModel.id = id;
       imageModel.id = id;

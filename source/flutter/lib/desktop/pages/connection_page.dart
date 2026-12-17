@@ -246,42 +246,47 @@ class _ConnectionPageState extends State<ConnectionPage> with WindowListener {
         max(46.0, MediaQuery.textScalerOf(context).scale(20) * 1.35 + 16);
     final field = SizedBox(
       height: height,
-      child: RemoteIdAutocomplete(
-        controller: _idController,
-        fieldViewBuilder: (context, controller, focusNode, _) {
-          return TextField(
-            autocorrect: false,
-            enableSuggestions: false,
-            keyboardType: TextInputType.visiblePassword,
-            focusNode: focusNode,
-            controller: controller,
-            style: const TextStyle(
-                fontFamily: 'WorkSans', fontSize: 20, height: 1.25),
-            cursorColor: MyTheme.accent,
-            textAlignVertical: TextAlignVertical.center,
-            decoration: InputDecoration(
-              hintText: translate('Enter Remote ID'),
-              hintStyle: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurface.withOpacity(.6)),
-              isDense: true,
-              contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              filled: true,
-              fillColor: theme.scaffoldBackgroundColor,
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(8),
-                borderSide: BorderSide(
-                    color: theme.colorScheme.onSurface.withOpacity(.32)),
+      child: Theme(
+        data: theme.copyWith(visualDensity: VisualDensity.standard),
+        child: RemoteIdAutocomplete(
+          controller: _idController,
+          fieldViewBuilder: (context, controller, focusNode, _) {
+            return TextField(
+              autocorrect: false,
+              enableSuggestions: false,
+              maxLines: 1,
+              keyboardType: TextInputType.visiblePassword,
+              focusNode: focusNode,
+              controller: controller,
+              style: const TextStyle(
+                  fontFamily: 'WorkSans', fontSize: 20, height: 1.25),
+              cursorColor: MyTheme.accent,
+              textAlignVertical: TextAlignVertical.center,
+              decoration: InputDecoration(
+                hintText: translate('Enter Remote ID'),
+                hintStyle: theme.textTheme.bodyMedium?.copyWith(
+                    color: theme.colorScheme.onSurface.withOpacity(.6)),
+                isDense: true,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                filled: true,
+                fillColor: theme.scaffoldBackgroundColor,
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  borderSide: BorderSide(
+                      color: theme.colorScheme.onSurface.withOpacity(.32)),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  borderSide:
+                      const BorderSide(color: MyTheme.accent, width: 1.5),
+                ),
               ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(8),
-                borderSide: const BorderSide(color: MyTheme.accent, width: 1.5),
-              ),
-            ),
-            inputFormatters: [IDTextInputFormatter()],
-            onSubmitted: (_) => onConnect(),
-          ).workaroundFreezeLinuxMint();
-        },
+              inputFormatters: [IDTextInputFormatter()],
+              onSubmitted: (_) => onConnect(),
+            ).workaroundFreezeLinuxMint();
+          },
+        ),
       ),
     );
     final actions = ValueListenableBuilder<TextEditingValue>(
@@ -298,7 +303,7 @@ class _ConnectionPageState extends State<ConnectionPage> with WindowListener {
                 RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
             clipBehavior: Clip.antiAlias,
             child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Flexible(
+              Expanded(
                 child: TextButton(
                   style: TextButton.styleFrom(
                     foregroundColor: Colors.white,
@@ -353,7 +358,7 @@ class _ConnectionPageState extends State<ConnectionPage> with WindowListener {
               const SizedBox(width: 12),
               ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 174),
-                  child: actions),
+                  child: IntrinsicWidth(child: actions)),
             ]);
           }),
         ],

@@ -9,6 +9,7 @@ class ClientBinding extends Fake implements RustdeskImpl {
   final onlineRequests = <List<String>>[];
   String visibleTabs = '[true,true,false,false,false]';
   String approveMode = 'click';
+  final labels = <String, String>{};
   String temporaryPassword = '';
   String deviceId = '';
   Completer<String?>? pendingSnapshot;
@@ -93,7 +94,7 @@ class ClientBinding extends Fake implements RustdeskImpl {
   @override
   String translate(
           {required String name, required String locale, dynamic hint}) =>
-      name;
+      labels[name] ?? name;
   @override
   Future<String> mainGetLastRemoteId({dynamic hint}) => lastId.future;
   @override

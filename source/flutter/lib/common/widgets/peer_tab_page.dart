@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show max;
 import 'dart:ui' as ui;
 
 import 'package:bot_toast/bot_toast.dart';
@@ -819,45 +820,48 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
     final width = widget.expanded ? 192.0 : (isMobile ? 120.0 : 148.0);
     return SizedBox(
       width: width,
-      height: 32,
-      child: TextField(
-        controller: peerSearchTextController,
-        focusNode: _focusNode,
-        onChanged: (value) => peerSearchText.value = value,
-        textAlignVertical: TextAlignVertical.center,
-        maxLines: 1,
-        style: const TextStyle(fontSize: 14),
-        cursorHeight: 17,
-        decoration: InputDecoration(
-          contentPadding: const EdgeInsets.symmetric(vertical: 6),
-          hintText: translate('Search'),
-          hintStyle: TextStyle(fontSize: 14, color: color),
-          isDense: true,
-          filled: true,
-          fillColor: theme.cardColor,
-          border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(7),
-              borderSide: BorderSide.none),
-          focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(7),
-              borderSide: const BorderSide(color: MyTheme.accent)),
-          prefixIconConstraints: const BoxConstraints.tightFor(width: 30),
-          prefixIcon: Icon(Icons.search_rounded, size: 18, color: color),
-          suffixIconConstraints: const BoxConstraints.tightFor(width: 28),
-          suffixIcon: ValueListenableBuilder<TextEditingValue>(
-            valueListenable: peerSearchTextController,
-            builder: (context, value, _) =>
-                widget.expanded && value.text.isEmpty
-                    ? const SizedBox.shrink()
-                    : IconButton(
-                        padding: EdgeInsets.zero,
-                        tooltip: translate('Clear'),
-                        icon: Icon(Icons.close, size: 16, color: color),
-                        onPressed: _close,
-                      ),
+      height: max(32.0, MediaQuery.textScalerOf(context).scale(14) + 16),
+      child: Theme(
+        data: theme.copyWith(visualDensity: VisualDensity.standard),
+        child: TextField(
+          controller: peerSearchTextController,
+          focusNode: _focusNode,
+          onChanged: (value) => peerSearchText.value = value,
+          textAlignVertical: TextAlignVertical.center,
+          maxLines: 1,
+          style: const TextStyle(fontSize: 14),
+          cursorHeight: 17,
+          decoration: InputDecoration(
+            contentPadding: const EdgeInsets.symmetric(vertical: 6),
+            hintText: translate('Search'),
+            hintStyle: TextStyle(fontSize: 14, color: color),
+            isDense: true,
+            filled: true,
+            fillColor: theme.cardColor,
+            border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(7),
+                borderSide: BorderSide.none),
+            focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(7),
+                borderSide: const BorderSide(color: MyTheme.accent)),
+            prefixIconConstraints: const BoxConstraints.tightFor(width: 30),
+            prefixIcon: Icon(Icons.search_rounded, size: 18, color: color),
+            suffixIconConstraints: const BoxConstraints.tightFor(width: 28),
+            suffixIcon: ValueListenableBuilder<TextEditingValue>(
+              valueListenable: peerSearchTextController,
+              builder: (context, value, _) =>
+                  widget.expanded && value.text.isEmpty
+                      ? const SizedBox.shrink()
+                      : IconButton(
+                          padding: EdgeInsets.zero,
+                          tooltip: translate('Clear'),
+                          icon: Icon(Icons.close, size: 16, color: color),
+                          onPressed: _close,
+                        ),
+            ),
           ),
-        ),
-      ).workaroundFreezeLinuxMint(),
+        ).workaroundFreezeLinuxMint(),
+      ),
     );
   }
 }
