@@ -264,6 +264,23 @@ class _ConnectionPageState extends State<ConnectionPage> with WindowListener {
               textAlignVertical: TextAlignVertical.center,
               decoration: InputDecoration(
                 hintText: translate('Enter Remote ID'),
+                isDense: true,
+                suffixIconConstraints:
+                    BoxConstraints.tightFor(width: 38, height: height),
+                suffixIcon: ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: controller,
+                  builder: (context, value, _) => value.text.isEmpty
+                      ? const SizedBox.shrink()
+                      : IconButton(
+                          tooltip: translate('Clear'),
+                          padding: EdgeInsets.zero,
+                          icon: const Icon(Icons.close_rounded, size: 18),
+                          onPressed: () {
+                            controller.clear();
+                            focusNode.requestFocus();
+                          },
+                        ),
+                ),
                 hintStyle: theme.textTheme.bodyMedium?.copyWith(
                     color: theme.colorScheme.onSurface.withOpacity(.6)),
                 contentPadding:

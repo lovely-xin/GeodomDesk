@@ -41,14 +41,15 @@ void main() {
         of: find.byType(RawAutocomplete<Peer>),
         matching: find.byType(TextField));
     final controller = tester.widget<TextField>(field).controller!;
-    void checkFieldHeight(Finder field) {
+    final heights = <(double, double)>[];
+    void recordHeight(Finder field) {
       final text =
           find.descendant(of: field, matching: find.byType(EditableText));
       final box = InputDecorator.containerOf(tester.element(text));
-      expect(box?.size.height, closeTo(tester.getSize(field).height, 1));
+      heights.add((box!.size.height, tester.getSize(field).height));
     }
 
-    checkFieldHeight(field);
+    recordHeight(field);
     await tester.showKeyboard(field);
     await tester.pumpAndSettle();
     await tester.enterText(field, 'lab');
@@ -85,10 +86,11 @@ void main() {
     expect(find.byType(AutocompletePeerTile), findsNothing);
     final cards = find.byType(RecentPeerCard, skipOffstage: false);
     expect(cards.evaluate().length, inInclusiveRange(1, 60));
+    recordHeight(field);
     await captureFixture(tester, 'devices-grid');
     final search = find.descendant(
         of: find.byType(PeerSearchBar), matching: find.byType(TextField));
-    checkFieldHeight(search);
+    recordHeight(search);
     await tester.enterText(search, '100 000 003');
     await tester.pumpAndSettle();
     expect(cards, findsOneWidget);
@@ -103,7 +105,7 @@ void main() {
         scale: 1.3);
     await tester.pumpAndSettle();
     expect(cards.evaluate().length, inInclusiveRange(1, 30));
-    checkFieldHeight(field);
+    recordHeight(field);
     await captureFixture(tester, 'devices-compact-dark');
     peerCardUiType.value = PeerUiType.list;
     await renderFixture(tester, page, const Size(660, 480), MyTheme.lightTheme);
@@ -112,6 +114,17 @@ void main() {
     await tester.drag(find.byType(ListView).last, const Offset(0, -320));
     await tester.pumpAndSettle();
     expect(cards.evaluate().length, inInclusiveRange(1, 40));
+    final clear =
+        find.descendant(of: field, matching: find.byIcon(Icons.close_rounded));
+    await tester.tap(clear);
+    await tester.pumpAndSettle();
+    expect(controller.text, isEmpty);
+    expect(tester.widget<TextField>(field).focusNode!.hasFocus, isTrue);
+    expect(clear, findsNothing);
+    recordHeight(field);
+    for (final (painted, available) in heights) {
+      expect(painted, closeTo(available, 1), reason: 'Field heights: $heights');
+    }
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
     expect(tester.takeException(), isNull);
