@@ -117,7 +117,8 @@ try {
   if ((Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash -ne $env:ENGINE_SHA256) {
     throw 'Installed Windows engine differs from the validated build'
   }
-  foreach ($renderer in 'default','software','fallback') {
+  # A fresh process must restore DirectComposition after both software paths.
+  foreach ($renderer in 'software','fallback','default') {
     & (Join-Path $PSScriptRoot 'test-main-window-redraw.ps1') -Client $installed -Renderer $renderer
   }
 } finally {

@@ -88,17 +88,59 @@
 
 --- a/shell/platform/windows/flutter_windows_engine.cc
 +++ b/shell/platform/windows/flutter_windows_engine.cc
-@@ -499,6 +499,18 @@
+@@ -6,6 +6,7 @@
+
+ #include <dwmapi.h>
+
++#include <atomic>
+ #include <filesystem>
+ #include <sstream>
+
+@@ -35,6 +36,10 @@
+
+ namespace {
+
++// All windows share the decoder. Once an implicit view falls back, new
++// engines must use the same software path until this process exits.
++std::atomic<bool> g_software_for_new_windows{false};
++
+ // Lifted from vsync_waiter_fallback.cc
+ static std::chrono::nanoseconds SnapToNextTick(
+     std::chrono::nanoseconds value,
+@@ -194,7 +199,10 @@
+   enable_impeller_ = std::find(switches.begin(), switches.end(),
+                                "--enable-impeller=true") != switches.end();
+
+-  egl_manager_ = egl::Manager::Create(enable_impeller_);
++  if (enable_impeller_ ||
++      !g_software_for_new_windows.load(std::memory_order_acquire)) {
++    egl_manager_ = egl::Manager::Create(enable_impeller_);
++  }
+   window_proc_delegate_manager_ = std::make_unique<WindowProcDelegateManager>();
+   window_proc_delegate_manager_->RegisterTopLevelWindowProcDelegate(
+       [](HWND hwnd, UINT msg, WPARAM wpar, LPARAM lpar, void* user_data,
+@@ -498,7 +506,28 @@
+   auto view = std::make_unique<FlutterWindowsView>(
        view_id, this, std::move(window), windows_proc_table_);
 
-   view->CreateRenderSurface();
+-  view->CreateRenderSurface();
++  const bool select_renderer = !running() && view->IsImplicitView();
++  // An engine can have been constructed before another view fell back.
++  if (select_renderer && !enable_impeller_ && egl_manager_ &&
++      g_software_for_new_windows.load(std::memory_order_acquire)) {
++    egl_manager_.reset();
++  }
++  view->CreateRenderSurface();
 +
 +  // Settle the renderer before Run creates the compositor and raster thread.
 +  // ANGLE rejects the surface if DirectComposition is unavailable.
-+  if (!running() && view->IsImplicitView()) {
++  if (select_renderer) {
 +    if (egl_manager_ && !view->surface() && !enable_impeller_) {
 +      FML_LOG(WARNING) << "DirectComposition unavailable, using software";
 +      egl_manager_.reset();
++    }
++    if (!enable_impeller_ && !egl_manager_) {
++      g_software_for_new_windows.store(true, std::memory_order_release);
 +    }
 +    const INT_PTR mode = egl_manager_ ? 1 : 2;
 +    ::SetPropW(view->GetWindowHandle(), L"GeodomDesk.Presentation",
