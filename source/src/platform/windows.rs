@@ -204,19 +204,9 @@ pub fn clip_cursor(rect: Option<(i32, i32, i32, i32)>) -> bool {
 pub fn reset_input_cache() {}
 
 pub fn get_cursor() -> ResultType<Option<u64>> {
-    unsafe {
-        #[allow(invalid_value)]
-        let mut ci: CURSORINFO = mem::MaybeUninit::uninit().assume_init();
-        ci.cbSize = std::mem::size_of::<CURSORINFO>() as _;
-        if crate::portable_service::client::get_cursor_info(&mut ci) == FALSE {
-            return Err(io::Error::last_os_error().into());
-        }
-        if ci.flags & CURSOR_SHOWING == 0 {
-            Ok(None)
-        } else {
-            Ok(Some(ci.hCursor as _))
-        }
-    }
+    Ok(crate::portable_service::client::get_cursor_info()?
+        .filter(|ci| ci.flags & CURSOR_SHOWING != 0)
+        .map(|ci| ci.hCursor as u64))
 }
 
 struct IconInfo(ICONINFO);

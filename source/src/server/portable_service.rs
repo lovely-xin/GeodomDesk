@@ -31,8 +31,8 @@ use std::{
     time::{Duration, Instant},
 };
 use winapi::{
-    shared::minwindef::{BOOL, FALSE, TRUE},
-    um::winuser::{self, CURSORINFO, PCURSORINFO},
+    shared::minwindef::{FALSE, TRUE},
+    um::winuser::{self, CURSORINFO},
 };
 use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
 
@@ -227,6 +227,50 @@ fn publish_sequence(counter: &AtomicI32) {
     counter.store(if n == i32::MAX { 0 } else { n + 1 }, Ordering::Release);
 }
 
+fn system_cursor_info() -> std::io::Result<CURSORINFO> {
+    let mut info: CURSORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<CURSORINFO>() as _;
+    if unsafe { winuser::GetCursorInfo(&mut info) } == FALSE {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+// Keep the existing shared layout. The helper can replace a stale sample, but
+// must not write into a CURSORINFO while the other process is copying it.
+#[repr(C)]
+struct CursorSlot {
+    info: std::cell::UnsafeCell<CURSORINFO>,
+    published: AtomicI32,
+    consumed: AtomicI32,
+}
+
+impl CursorSlot {
+    // Both sides only hold the slot for a struct copy. Never wait for the other process.
+    const BUSY: i32 = -1;
+
+    fn publish(&self, info: CURSORINFO) {
+        let last = self.consumed.swap(Self::BUSY, Ordering::Acquire);
+        if last == Self::BUSY {
+            return;
+        }
+        unsafe { self.info.get().write(info) };
+        publish_sequence(&self.published);
+        self.consumed.store(last, Ordering::Release);
+    }
+
+    fn take(&self) -> Option<CURSORINFO> {
+        let last = self.consumed.swap(Self::BUSY, Ordering::Acquire);
+        if last == Self::BUSY {
+            return None;
+        }
+        let seq = self.published.load(Ordering::Relaxed);
+        let info = (seq != last).then(|| unsafe { self.info.get().read() });
+        self.consumed.store(seq, Ordering::Release);
+        info
+    }
+}
+
 // Existing shared layout: status followed by the published and consumed counters.
 // The producer can reuse a frame only after the reader has finished with its pixels.
 #[repr(C)]
@@ -348,17 +392,12 @@ impl SharedMemory {
         Ok(SharedMemory { inner: shmem })
     }
 
-    fn cursor_counters(&self) -> &[AtomicI32; 2] {
-        const _: () = assert!(ADDR_CURSOR_PARA % std::mem::align_of::<CURSORINFO>() == 0);
+    fn cursor_slot(&self) -> &CursorSlot {
+        const _: () = assert!(ADDR_CURSOR_PARA % std::mem::align_of::<CursorSlot>() == 0);
         const _: () = assert!(ADDR_CURSOR_COUNTER % std::mem::align_of::<AtomicI32>() == 0);
-        const _: () = assert!(size_of::<[AtomicI32; 2]>() == SIZE_COUNTER);
+        const _: () = assert!(size_of::<CursorSlot>() == size_of::<CURSORINFO>() + SIZE_COUNTER);
         assert!(self.len() >= MIN_RUNTIME_SHMEM_LEN);
-        unsafe {
-            &*self
-                .as_ptr()
-                .add(ADDR_CURSOR_COUNTER)
-                .cast::<[AtomicI32; 2]>()
-        }
+        unsafe { &*self.as_ptr().add(ADDR_CURSOR_PARA).cast::<CursorSlot>() }
     }
 
     fn frame_slot(&self) -> &FrameSlot {
@@ -569,17 +608,11 @@ pub mod server {
     }
 
     fn run_get_cursor_info(shmem: Arc<SharedMemory>) {
-        let [published, _] = shmem.cursor_counters();
+        let slot = shmem.cursor_slot();
         while !EXIT.load(Ordering::Acquire) {
-            unsafe {
-                let para = shmem.as_ptr().add(ADDR_CURSOR_PARA) as *mut CURSORINFO;
-                (*para).cbSize = size_of::<CURSORINFO>() as _;
-                let result = winuser::GetCursorInfo(para);
-                if result == TRUE {
-                    publish_sequence(published);
-                }
+            if let Ok(info) = system_cursor_info() {
+                slot.publish(info);
             }
-            // more frequent in case of `Error of mouse_cursor service`
             std::thread::sleep(Duration::from_millis(15));
         }
     }
@@ -1252,22 +1285,37 @@ pub mod client {
     #[test]
     fn portable_cursor_delivers_each_update_once_across_wrap() {
         let mapping = sample_mapping();
-        let [published, consumed] = mapping.cursor_counters();
-        published.store(i32::MAX, Ordering::Relaxed);
-        consumed.store(i32::MAX, Ordering::Relaxed);
-        let mut cursor: CURSORINFO = unsafe { std::mem::zeroed() };
-        assert_eq!(get_cursor_info_(&mapping, &mut cursor), FALSE);
+        let slot = mapping.cursor_slot();
+        slot.published.store(i32::MAX, Ordering::Relaxed);
+        slot.consumed.store(i32::MAX, Ordering::Relaxed);
+        assert!(slot.take().is_none());
         for x in [17, 93] {
-            unsafe {
-                let src = mapping.as_ptr().add(ADDR_CURSOR_PARA).cast::<CURSORINFO>();
-                (*src).ptScreenPos.x = x;
-            }
-            publish_sequence(published);
-            assert_eq!(get_cursor_info_(&mapping, &mut cursor), TRUE);
-            assert_eq!(cursor.ptScreenPos.x, x);
-            assert_eq!(get_cursor_info_(&mapping, &mut cursor), FALSE);
+            let mut info: CURSORINFO = unsafe { std::mem::zeroed() };
+            info.ptScreenPos.x = x;
+            slot.publish(info);
+            assert_eq!(slot.take().unwrap().ptScreenPos.x, x);
+            assert!(slot.take().is_none());
         }
         assert!(mapping.frame_slot().writable());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn portable_cursor_keeps_latest_sample_and_skips_busy_slot() {
+        let mapping = sample_mapping();
+        let slot = mapping.cursor_slot();
+        for x in [12, 31] {
+            let mut info: CURSORINFO = unsafe { std::mem::zeroed() };
+            info.ptScreenPos.x = x;
+            slot.publish(info);
+        }
+        let last = slot.consumed.swap(CursorSlot::BUSY, Ordering::Acquire);
+        assert!(slot.take().is_none());
+        slot.publish(unsafe { std::mem::zeroed() });
+        assert_eq!(slot.consumed.load(Ordering::Relaxed), CursorSlot::BUSY);
+        slot.consumed.store(last, Ordering::Release);
+        assert_eq!(slot.take().unwrap().ptScreenPos.x, 31);
+        assert!(slot.take().is_none());
     }
 
     #[cfg(test)]
@@ -1576,20 +1624,6 @@ pub mod client {
             .map_err(|e| anyhow!("ipc send error:{:?}", e))
     }
 
-    fn get_cursor_info_(shmem: &SharedMemory, pci: PCURSORINFO) -> BOOL {
-        let [published, consumed] = shmem.cursor_counters();
-        let seq = published.load(Ordering::Acquire);
-        if seq == consumed.load(Ordering::Relaxed) {
-            return FALSE;
-        }
-        unsafe {
-            let cursor = shmem.as_ptr().add(ADDR_CURSOR_PARA);
-            std::ptr::copy_nonoverlapping(cursor, pci as _, size_of::<CURSORINFO>());
-        }
-        consumed.store(seq, Ordering::Release);
-        TRUE
-    }
-
     fn handle_mouse_(
         evt: &MouseEvent,
         conn: i32,
@@ -1642,15 +1676,14 @@ pub mod client {
         }
     }
 
-    pub fn get_cursor_info(pci: PCURSORINFO) -> BOOL {
-        if running() {
-            let option = SHMEM.lock().unwrap();
-            option
-                .as_ref()
-                .map_or(FALSE, |shmem| get_cursor_info_(shmem, pci))
-        } else {
-            unsafe { winuser::GetCursorInfo(pci) }
+    pub fn get_cursor_info() -> std::io::Result<Option<CURSORINFO>> {
+        if !running() {
+            return system_cursor_info().map(Some);
         }
+        // No fresh sample is normal. Only a real OS error should trigger the
+        // cursor service's error backoff and desktop switch.
+        let mapping = SHMEM.lock().unwrap();
+        Ok(mapping.as_ref().and_then(|m| m.cursor_slot().take()))
     }
 
     pub fn handle_mouse(
