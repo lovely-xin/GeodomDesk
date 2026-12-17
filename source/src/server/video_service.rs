@@ -865,6 +865,13 @@ fn run(vs: VideoService) -> ResultType<()> {
             Err(err) => Err(err),
         };
 
+        // All users of the borrowed pixels are done. Do not hold the portable
+        // service's single frame slot through network waits or frame pacing.
+        #[cfg(windows)]
+        if portable_primary {
+            c.release_frame();
+        }
+
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
                 #[cfg(windows)]

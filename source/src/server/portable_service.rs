@@ -232,6 +232,57 @@ pub fn has_portable_service_shmem_arg() -> bool {
     std::env::args().any(|arg| arg.starts_with(SHMEM_ARG_PREFIX))
 }
 
+// Existing shared layout: status followed by the published and consumed counters.
+// The producer can reuse a frame only after the reader has finished with its pixels.
+#[repr(C)]
+struct FrameSlot {
+    would_block: AtomicI32,
+    published: AtomicI32,
+    consumed: AtomicI32,
+}
+
+impl FrameSlot {
+    // Published sequence numbers are always nonnegative.
+    const READING: i32 = -1;
+
+    fn writable(&self) -> bool {
+        self.consumed.load(Ordering::Acquire) == self.published.load(Ordering::Relaxed)
+    }
+
+    // On restart drop stale, unread frames, but never reclaim an active reader's data.
+    fn discard_unread(&self) -> bool {
+        let seq = self.published.load(Ordering::Relaxed);
+        self.consumed
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                (last != Self::READING).then_some(seq)
+            })
+            .is_ok()
+    }
+
+    fn publish(&self) {
+        let n = self.published.load(Ordering::Relaxed);
+        self.would_block.store(TRUE, Ordering::Relaxed);
+        self.published
+            .store(if n == i32::MAX { 0 } else { n + 1 }, Ordering::Release);
+    }
+
+    fn claim(&self) -> std::io::Result<i32> {
+        use std::io::ErrorKind;
+        let last = self.consumed.load(Ordering::Acquire);
+        let seq = self.published.load(Ordering::Acquire);
+        if seq == last && self.would_block.load(Ordering::Acquire) != TRUE {
+            return Err(ErrorKind::Other.into());
+        }
+        if seq == last || last == Self::READING {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.consumed
+            .compare_exchange(last, Self::READING, Ordering::AcqRel, Ordering::Relaxed)
+            .map_err(|_| ErrorKind::WouldBlock)?;
+        Ok(seq)
+    }
+}
+
 pub struct SharedMemory {
     inner: Shmem,
 }
@@ -310,6 +361,18 @@ impl SharedMemory {
         Ok(SharedMemory { inner: shmem })
     }
 
+    fn frame_slot(&self) -> &FrameSlot {
+        const _: () = assert!(ADDR_CAPTURE_WOULDBLOCK % std::mem::align_of::<FrameSlot>() == 0);
+        const _: () = assert!(size_of::<FrameSlot>() == size_of::<i32>() + SIZE_COUNTER);
+        assert!(self.len() >= MIN_RUNTIME_SHMEM_LEN);
+        unsafe {
+            &*self
+                .as_ptr()
+                .add(ADDR_CAPTURE_WOULDBLOCK)
+                .cast::<FrameSlot>()
+        }
+    }
+
     fn capture_parameters(&self) -> &CapturerPara {
         // Both processes validate this mapping before the capture thread starts.
         const _: () = assert!(ADDR_CAPTURER_PARA % std::mem::align_of::<CapturerPara>() == 0);
@@ -381,17 +444,6 @@ mod utils {
             } else {
                 false
             }
-        }
-    }
-
-    #[inline]
-    pub fn counter_equal(counter: *const u8) -> bool {
-        unsafe {
-            let wptr = counter;
-            let rptr = counter.add(size_of::<i32>());
-            let iw = ptr_to_i32(wptr);
-            let ir = ptr_to_i32(rptr);
-            iw == ir
         }
     }
 
@@ -599,7 +651,7 @@ pub mod server {
         let mut last_current_display = usize::MAX;
         let mut last_timeout_ms: i32 = 33;
         let mut spf = Duration::from_millis(last_timeout_ms as _);
-        let mut first_frame_captured = false;
+        let slot = shmem.frame_slot();
         let mut first_frame = FirstFrame::default();
         let mut dxgi_failed_times = 0;
         let mut display_width = 0;
@@ -611,6 +663,10 @@ pub mod server {
             unsafe {
                 let para = shmem.capture_parameters();
                 let recreate = para.recreate.load(Ordering::Acquire);
+                if recreate && !slot.discard_unread() {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 let current_display = para.current_display.load(Ordering::Relaxed);
                 let timeout_ms = para.timeout_ms.load(Ordering::Relaxed);
                 if c.is_none() {
@@ -632,7 +688,6 @@ pub mod server {
                         Ok(mut v) => {
                             c = {
                                 last_current_display = current_display;
-                                first_frame_captured = false;
                                 if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
                                     dxgi_failed_times = 0;
                                     v.set_gdi();
@@ -643,15 +698,13 @@ pub mod server {
                                     FirstFrame::default()
                                 };
                                 if recreate {
-                                    // Discard late pixels from the previous capturer before
-                                    // acknowledging the new slot to the reader.
+                                    // Only acknowledge the display we actually opened.
                                     if current_display
                                         != para.current_display.load(Ordering::Acquire)
                                     {
                                         continue;
                                     }
-                                    shmem.write(ADDR_CAPTURE_FRAME_COUNTER, &[0; SIZE_COUNTER]);
-                                    shmem.write(ADDR_CAPTURE_WOULDBLOCK, &TRUE.to_ne_bytes());
+                                    slot.would_block.store(TRUE, Ordering::Release);
                                     para.recreate.store(false, Ordering::Release);
                                 }
                                 Some(v)
@@ -681,11 +734,9 @@ pub mod server {
                         spf = Duration::from_millis(timeout_ms as _);
                     }
                 }
-                if first_frame_captured {
-                    if !utils::counter_equal(shmem.as_ptr().add(ADDR_CAPTURE_FRAME_COUNTER)) {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                        continue;
-                    }
+                if !slot.writable() {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
                 }
                 let capture_started = Instant::now();
                 match c.as_mut().map(|f| f.frame(spf)) {
@@ -711,12 +762,8 @@ pub mod server {
                                 },
                             );
                             shmem.write(ADDR_CAPTURE_FRAME, f.data());
-                            shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
-                            utils::increase_counter(shmem.as_ptr().add(ADDR_CAPTURE_FRAME_COUNTER));
-                            if !first_frame_captured {
-                                first_frame = FirstFrame::default();
-                                first_frame_captured = true;
-                            }
+                            slot.publish();
+                            first_frame = FirstFrame::default();
                             dxgi_failed_times = 0;
                         }
                         Frame::Texture(_) => {
@@ -739,11 +786,11 @@ pub mod server {
                             }
                             if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
                                 c = None;
-                                shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(FALSE));
+                                slot.would_block.store(FALSE, Ordering::Release);
                                 std::thread::sleep(spf);
                             }
                         } else {
-                            shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
+                            slot.would_block.store(TRUE, Ordering::Release);
                             if let Some(capture) = c.as_mut() {
                                 if first_frame.pending()
                                     && first_frame.timed_out(Instant::now(), false)
@@ -879,7 +926,7 @@ pub mod client {
         static ref RUNNING: Arc<Mutex<bool>> = Default::default();
         static ref STARTING: Arc<Mutex<bool>> = Default::default();
         static ref STARTING_TOKEN: AtomicU64 = AtomicU64::new(0);
-        static ref SHMEM: Arc<Mutex<Option<SharedMemory>>> = Default::default();
+        static ref SHMEM: Mutex<Option<Arc<SharedMemory>>> = Default::default();
         static ref SHMEM_RUNTIME_NAME: Arc<Mutex<Option<String>>> = Default::default();
         static ref IPC_RUNTIME_TOKEN: Arc<Mutex<Option<String>>> = Default::default();
         static ref SENDER: Mutex<Option<mpsc::UnboundedSender<Data>>> = Default::default();
@@ -924,7 +971,7 @@ pub mod client {
     fn clear_runtime_shmem_state() {
         let mut runtime_token = IPC_RUNTIME_TOKEN.lock().unwrap();
         let mut shmem_lock = SHMEM.lock().unwrap();
-        if let Some(shmem) = shmem_lock.as_mut() {
+        if let Some(shmem) = shmem_lock.as_ref() {
             clear_ipc_token_in_shmem(shmem);
         }
         *shmem_lock = None;
@@ -948,10 +995,10 @@ pub mod client {
         {
             return (false, None);
         }
-        let mut shmem_lock = SHMEM.lock().unwrap();
+        let shmem_lock = SHMEM.lock().unwrap();
         let matched_shmem_name = SHMEM_RUNTIME_NAME.lock().unwrap().clone();
         *token = None;
-        if let Some(shmem) = shmem_lock.as_mut() {
+        if let Some(shmem) = shmem_lock.as_ref() {
             clear_ipc_token_in_shmem(shmem);
         }
         (true, matched_shmem_name)
@@ -971,7 +1018,7 @@ pub mod client {
                 return;
             }
         }
-        let mut shmem_lock = SHMEM.lock().unwrap();
+        let shmem_lock = SHMEM.lock().unwrap();
         let current_shmem_name = SHMEM_RUNTIME_NAME.lock().unwrap().clone();
         if current_shmem_name.as_deref() != expected_shmem_name {
             if runtime_token.as_deref() == Some(token) {
@@ -982,7 +1029,7 @@ pub mod client {
             );
             return;
         }
-        let shmem_write_error = if let Some(shmem) = shmem_lock.as_mut() {
+        let shmem_write_error = if let Some(shmem) = shmem_lock.as_ref() {
             write_ipc_token_to_shmem(shmem, token)
                 .err()
                 .map(|err| err.to_string())
@@ -1075,10 +1122,7 @@ pub mod client {
             }
             let ipc_token = ipc::generate_one_time_ipc_token()?;
             // os error 112, no enough space
-            *shmem_lock = Some(crate::portable_service::SharedMemory::create(
-                &shmem_name,
-                shmem_size,
-            )?);
+            *shmem_lock = Some(Arc::new(SharedMemory::create(&shmem_name, shmem_size)?));
             *SHMEM_RUNTIME_NAME.lock().unwrap() = Some(shmem_name);
             shutdown_hooks::add_shutdown_hook(drop_portable_service_shared_memory);
             let shmem_name = SHMEM_RUNTIME_NAME
@@ -1086,7 +1130,7 @@ pub mod client {
                 .unwrap()
                 .clone()
                 .ok_or_else(|| anyhow!("portable service shared memory name is unavailable"))?;
-            let init_token_result = if let Some(shmem) = shmem_lock.as_mut() {
+            let init_token_result = if let Some(shmem) = shmem_lock.as_ref() {
                 unsafe {
                     libc::memset(shmem.as_ptr() as _, 0, shmem.len() as _);
                 }
@@ -1172,7 +1216,71 @@ pub mod client {
         *QUICK_SUPPORT.lock().unwrap() = v;
     }
 
+    // A borrowed pixel buffer must outlive neither its frame nor the mapping.
+    // Keep the mapping pinned across helper exit, without holding the IPC mutex
+    // or copying a full desktop on every frame.
+    struct FrameLease {
+        mapping: Arc<SharedMemory>,
+        sequence: i32,
+    }
+
+    impl FrameLease {
+        fn acquire(mapping: &Arc<SharedMemory>, timeout: Duration) -> std::io::Result<Self> {
+            let para = mapping.capture_parameters();
+            if para.recreate.load(Ordering::Acquire) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let timeout_ms = timeout.as_millis() as i32;
+            if timeout_ms != para.timeout_ms.load(Ordering::Relaxed) {
+                para.timeout_ms.store(timeout_ms, Ordering::Relaxed);
+            }
+            let sequence = mapping.frame_slot().claim()?;
+            Ok(Self {
+                mapping: Arc::clone(mapping),
+                sequence,
+            })
+        }
+
+        fn pixels(&self, width: usize, height: usize) -> std::io::Result<Frame<'_>> {
+            let base = self.mapping.as_ptr();
+            // The producer publishes after writing both the header and the payload.
+            let info = unsafe { &*base.add(ADDR_CAPTURE_FRAME_INFO).cast::<FrameInfo>() };
+            if info.width != width || info.height != height {
+                log::debug!(
+                    "Skipping shared frame {}x{}, expected {width}x{height}",
+                    info.width,
+                    info.height
+                );
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let len = info.length;
+            if !is_valid_capture_frame_length(self.mapping.len(), len)
+                || width == 0
+                || height == 0
+                || len % height != 0
+                || len / height / 4 < width
+            {
+                log::error!("Invalid shared BGRA frame: {width}x{height}, {len} bytes");
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let data = unsafe { slice::from_raw_parts(base.add(ADDR_CAPTURE_FRAME), len) };
+            Ok(Frame::PixelBuffer(PixelBuffer::with_BGRA(
+                data, width, height,
+            )))
+        }
+    }
+
+    impl Drop for FrameLease {
+        fn drop(&mut self) {
+            self.mapping
+                .frame_slot()
+                .consumed
+                .store(self.sequence, Ordering::Release);
+        }
+    }
+
     pub struct CapturerPortable {
+        in_use: Option<FrameLease>,
         name: String,
         width: usize,
         height: usize,
@@ -1190,6 +1298,7 @@ pub mod client {
                 para.recreate.store(true, Ordering::Release);
             }
             Self {
+                in_use: None,
                 name: display.name(),
                 width: display.width(),
                 height: display.height(),
@@ -1215,76 +1324,19 @@ pub mod client {
 
     impl TraitCapturer for CapturerPortable {
         fn frame<'a>(&'a mut self, timeout: Duration) -> std::io::Result<Frame<'a>> {
+            self.release_frame();
             if let Some(capture) = &mut self.local {
                 return capture.frame(timeout.as_millis() as _);
             }
-            let mut lock = SHMEM.lock().unwrap();
-            let shmem = lock.as_mut().ok_or(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "shmem dropped".to_string(),
-            ))?;
-            unsafe {
-                let base = shmem.as_ptr();
-                let para = shmem.capture_parameters();
-                if para.recreate.load(Ordering::Acquire) {
-                    return Err(std::io::ErrorKind::WouldBlock.into());
-                }
-                let timeout_ms = timeout.as_millis() as i32;
-                if timeout_ms != para.timeout_ms.load(Ordering::Relaxed) {
-                    para.timeout_ms.store(timeout_ms, Ordering::Relaxed);
-                }
-                if utils::counter_ready(base.add(ADDR_CAPTURE_FRAME_COUNTER)) {
-                    let frame_info_ptr = shmem.as_ptr().add(ADDR_CAPTURE_FRAME_INFO);
-                    let frame_info = frame_info_ptr as *const FrameInfo;
-                    let frame_len = (*frame_info).length;
-                    if !is_valid_capture_frame_length(shmem.len(), frame_len) {
-                        log::error!(
-                            "Portable service frame length exceeds shared memory capacity: frame_len={}, shmem_len={}, frame_addr={}",
-                            frame_len,
-                            shmem.len(),
-                            ADDR_CAPTURE_FRAME
-                        );
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "invalid portable service frame length".to_string(),
-                        ));
-                    }
-                    if (*frame_info).width != self.width || (*frame_info).height != self.height {
-                        log::info!(
-                            "skip frame, ({},{}) != ({},{})",
-                            (*frame_info).width,
-                            (*frame_info).height,
-                            self.width,
-                            self.height,
-                        );
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            "wouldblock error".to_string(),
-                        ));
-                    }
-                    let frame_ptr = base.add(ADDR_CAPTURE_FRAME);
-                    let data = slice::from_raw_parts(frame_ptr, frame_len);
-                    Ok(Frame::PixelBuffer(PixelBuffer::with_BGRA(
-                        data,
-                        self.width,
-                        self.height,
-                    )))
-                } else {
-                    let ptr = base.add(ADDR_CAPTURE_WOULDBLOCK);
-                    let wouldblock = utils::ptr_to_i32(ptr);
-                    if wouldblock == TRUE {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            "wouldblock error".to_string(),
-                        ))
-                    } else {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            "other error".to_string(),
-                        ))
-                    }
-                }
-            }
+            let lock = SHMEM.lock().unwrap();
+            let mapping = lock.as_ref().ok_or(std::io::ErrorKind::NotConnected)?;
+            let frame = self.in_use.insert(FrameLease::acquire(mapping, timeout)?);
+            drop(lock);
+            frame.pixels(self.width, self.height)
+        }
+
+        fn release_frame(&mut self) {
+            self.in_use = None;
         }
 
         fn is_gdi(&self) -> bool {
@@ -1317,6 +1369,83 @@ pub mod client {
     }
 
     #[cfg(test)]
+    fn sample_mapping() -> Arc<SharedMemory> {
+        Arc::new(SharedMemory {
+            inner: ShmemConf::new()
+                .size(MIN_RUNTIME_SHMEM_LEN)
+                .create()
+                .unwrap(),
+        })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn portable_frame_survives_helper_exit_and_blocks_early_overwrite() {
+        let mapping = sample_mapping();
+        let lifetime = Arc::downgrade(&mapping);
+        utils::set_frame_info(
+            &mapping,
+            FrameInfo {
+                length: 16,
+                width: 2,
+                height: 2,
+            },
+        );
+        mapping.write(ADDR_CAPTURE_FRAME, &[42; 16]);
+        mapping.frame_slot().publish();
+        let frame = FrameLease::acquire(&mapping, Duration::from_millis(33)).unwrap();
+        let Frame::PixelBuffer(pixels) = frame.pixels(2, 2).unwrap() else {
+            panic!("Expected a shared BGRA frame");
+        };
+        // The worker must not overwrite a frame in use, even on recreation.
+        std::thread::spawn(move || {
+            let slot = mapping.frame_slot();
+            assert!(!slot.writable());
+            assert!(!slot.discard_unread());
+            assert!(matches!(slot.claim(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        })
+        .join()
+        .unwrap();
+        // The only remaining owner is the active frame.
+        assert_eq!(pixels.data(), &[42; 16]);
+        drop(frame);
+        assert!(lifetime.upgrade().is_none());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn portable_frame_release_allows_next_frame_after_invalid_pixels_and_wrap() {
+        use std::io::ErrorKind;
+        let mapping = sample_mapping();
+        let slot = mapping.frame_slot();
+        slot.published.store(i32::MAX, Ordering::Relaxed);
+        assert!(slot.discard_unread());
+        assert!(slot.writable());
+        for len in [4, 16, 16] {
+            utils::set_frame_info(
+                &mapping,
+                FrameInfo {
+                    length: len,
+                    width: 2,
+                    height: 2,
+                },
+            );
+            mapping.write(ADDR_CAPTURE_FRAME, &[75; 16]);
+            slot.publish();
+            let frame = FrameLease::acquire(&mapping, Duration::from_millis(33)).unwrap();
+            if len == 4 {
+                assert_eq!(frame.sequence, 0);
+                assert!(matches!(frame.pixels(2, 2), Err(e) if e.kind() == ErrorKind::InvalidData));
+            } else {
+                assert!(frame.pixels(2, 2).unwrap().valid());
+            }
+            drop(frame);
+            assert!(slot.writable());
+            assert!(matches!(slot.claim(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        }
+    }
+
+    #[cfg(test)]
     #[test]
     fn stalled_portable_capture_recovers_real_pixels_on_the_same_primary() {
         use crate::server::video_service::first_frame::{FirstFrame, STREAM_GRACE};
@@ -1332,15 +1461,10 @@ pub mod client {
             .enumerate()
             .find(|(_, display)| display.is_primary())
             .expect("Windows display required for GDI capture");
-        let mapping = SharedMemory {
-            inner: ShmemConf::new()
-                .size(MIN_RUNTIME_SHMEM_LEN)
-                .create()
-                .unwrap(),
-        };
+        let mapping = sample_mapping();
         mapping.write(ADDR_CURSOR_COUNTER, &[7; SIZE_COUNTER]);
         // An outstanding frame from the previous capture must never cancel recovery.
-        mapping.write(ADDR_CAPTURE_FRAME_COUNTER, &1i32.to_ne_bytes());
+        mapping.frame_slot().publish();
         assert!(SHMEM.lock().unwrap().replace(mapping).is_none());
         let mut capture = CapturerPortable::new(index, &display);
         let start = Instant::now();
@@ -1560,7 +1684,7 @@ pub mod client {
             .map_err(|e| anyhow!("ipc send error:{:?}", e))
     }
 
-    fn get_cursor_info_(shmem: &mut SharedMemory, pci: PCURSORINFO) -> BOOL {
+    fn get_cursor_info_(shmem: &SharedMemory, pci: PCURSORINFO) -> BOOL {
         unsafe {
             let shmem_addr_para = shmem.as_ptr().add(ADDR_CURSOR_PARA);
             if utils::counter_ready(shmem.as_ptr().add(ADDR_CURSOR_COUNTER)) {
@@ -1626,10 +1750,10 @@ pub mod client {
 
     pub fn get_cursor_info(pci: PCURSORINFO) -> BOOL {
         if RUNNING.lock().unwrap().clone() {
-            let mut option = SHMEM.lock().unwrap();
+            let option = SHMEM.lock().unwrap();
             option
-                .as_mut()
-                .map_or(FALSE, |sheme| get_cursor_info_(sheme, pci))
+                .as_ref()
+                .map_or(FALSE, |shmem| get_cursor_info_(shmem, pci))
         } else {
             unsafe { winuser::GetCursorInfo(pci) }
         }

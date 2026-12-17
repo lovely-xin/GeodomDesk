@@ -134,6 +134,10 @@ pub trait TraitCapturer {
     #[cfg(not(any(target_os = "ios")))]
     fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>>;
 
+    // Allow a shared capture slot to be reused before waiting for network feedback.
+    #[cfg(windows)]
+    fn release_frame(&mut self) {}
+
     #[cfg(windows)]
     fn is_gdi(&self) -> bool;
     #[cfg(windows)]
