@@ -87,6 +87,7 @@ class ChatModel with ChangeNotifier {
   void dispose() {
     inputNode.removeListener(_updateChatInputControl);
     _restoreChatInputControl();
+    inputNode.dispose();
     textController.dispose();
     super.dispose();
   }
@@ -128,34 +129,33 @@ class ChatModel with ChangeNotifier {
   ChatModel(this.parent) {
     sessionId = parent.target!.sessionId;
     inputNode = FocusNode(
-      onKey: (_, event) {
-        bool isShiftPressed = event.isKeyPressed(LogicalKeyboardKey.shiftLeft);
-        bool isEnterPressed = event.isKeyPressed(LogicalKeyboardKey.enter);
-
-        // don't send empty messages
-        if (isEnterPressed && isEnterPressed && textController.text.isEmpty) {
+      onKeyEvent: (_, event) {
+        final enter = event.logicalKey == LogicalKeyboardKey.enter ||
+            event.logicalKey == LogicalKeyboardKey.numpadEnter;
+        if (!enter ||
+            HardwareKeyboard.instance.isShiftPressed ||
+            !textController.value.composing.isCollapsed) {
+          return KeyEventResult.ignored;
+        }
+        if (event is! KeyDownEvent || textController.text.trim().isEmpty) {
           return KeyEventResult.handled;
         }
-
-        if (isEnterPressed && !isShiftPressed) {
-          final ChatMessage message = ChatMessage(
-            text: textController.text,
-            user: me,
-            createdAt: DateTime.now(),
-          );
-          if (isConnManager) {
-            checkSend(() {
-              send(message);
-              textController.clear();
-            });
-          } else {
-            send(message);
-            textController.clear();
-          }
-          return KeyEventResult.handled;
+        final message = ChatMessage(
+          text: textController.text,
+          user: me,
+          createdAt: DateTime.now(),
+        );
+        void submit() {
+          send(message);
+          textController.clear();
         }
 
-        return KeyEventResult.ignored;
+        if (isConnManager) {
+          checkSend(submit);
+        } else {
+          submit();
+        }
+        return KeyEventResult.handled;
       },
     );
   }
@@ -478,14 +478,16 @@ class ChatModel with ChangeNotifier {
   }
 
   void checkSend(VoidCallback callback) {
-    final id = _currentKey.connId;
+    final client = parent.target?.serverModel.selectedClient;
+    if (client == null ||
+        client.disconnected ||
+        client.id != _currentKey.connId ||
+        client.peerId != _currentKey.peerId) return;
     final text = textController.text;
-    checkClickTime(id, () {
-      if (_currentKey.connId == id &&
-          textController.text == text &&
-          parent.target?.serverModel.clients
-                  .any((client) => client.id == id && !client.disconnected) ==
-              true) {
+    checkClickTime(client, () {
+      if (_currentKey.connId == client.id &&
+          _currentKey.peerId == client.peerId &&
+          textController.text == text) {
         callback();
       }
     });
@@ -525,6 +527,12 @@ class ChatModel with ChangeNotifier {
       if (value != null) {
         _messages[key] = value;
       }
+    }
+    // A second connection from the same peer can be added in the background.
+    // Keep the draft addressed to the visible tab until selection changes.
+    if (isConnManager &&
+        parent.target?.serverModel.selectedClient?.id != key.connId) {
+      return;
     }
     if (_currentKey == key || _currentKey.peerId.isEmpty) {
       _currentKey = key; // hash != assign

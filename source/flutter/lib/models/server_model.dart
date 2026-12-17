@@ -668,12 +668,13 @@ class ServerModel with ChangeNotifier {
   bool needsFocus(CmAttentionRequest request) =>
       _cmAttention.stillNeedsFocus(request, _cmConnections);
 
-  bool isSelectedClient(Client client) {
+  Client? get selectedClient {
     final selected = tabController.state.value.selected;
-    return selected >= 0 &&
-        selected < _clients.length &&
-        identical(_clients[selected], client);
+    if (_disposed || selected < 0 || selected >= _clients.length) return null;
+    return _clients[selected];
   }
+
+  bool isSelectedClient(Client client) => identical(selectedClient, client);
 
   int? get taskbarTerminalId => _cmAttention.taskbarTarget(_cmConnections);
   int? get _pendingApprovalId => _cmAttention.pendingApproval(_cmConnections);
