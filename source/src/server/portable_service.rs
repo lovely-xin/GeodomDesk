@@ -25,10 +25,10 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use winapi::{
     shared::minwindef::{BOOL, FALSE, TRUE},
@@ -310,6 +310,13 @@ impl SharedMemory {
         Ok(SharedMemory { inner: shmem })
     }
 
+    fn capture_parameters(&self) -> &CapturerPara {
+        // Both processes validate this mapping before the capture thread starts.
+        const _: () = assert!(ADDR_CAPTURER_PARA % std::mem::align_of::<CapturerPara>() == 0);
+        assert!(self.len() >= MIN_RUNTIME_SHMEM_LEN);
+        unsafe { &*self.as_ptr().add(ADDR_CAPTURER_PARA).cast::<CapturerPara>() }
+    }
+
     pub fn write(&self, addr: usize, data: &[u8]) {
         unsafe {
             debug_assert!(addr + data.len() <= self.inner.len());
@@ -346,9 +353,7 @@ mod utils {
     use core::slice;
     use std::mem::size_of;
 
-    use super::{
-        CapturerPara, FrameInfo, SharedMemory, ADDR_CAPTURER_PARA, ADDR_CAPTURE_FRAME_INFO,
-    };
+    use super::{FrameInfo, SharedMemory, ADDR_CAPTURE_FRAME_INFO};
 
     #[inline]
     pub fn i32_to_vec(i: i32) -> Vec<u8> {
@@ -413,16 +418,6 @@ mod utils {
     }
 
     #[inline]
-    pub fn set_para(shmem: &SharedMemory, para: CapturerPara) {
-        let para_ptr = &para as *const CapturerPara as *const u8;
-        let para_data;
-        unsafe {
-            para_data = slice::from_raw_parts(para_ptr, size_of::<CapturerPara>());
-        }
-        shmem.write(ADDR_CAPTURER_PARA, para_data);
-    }
-
-    #[inline]
     pub fn set_frame_info(shmem: &SharedMemory, info: FrameInfo) {
         let ptr = &info as *const FrameInfo as *const u8;
         let data;
@@ -437,7 +432,10 @@ mod utils {
 pub mod server {
     use base::message_proto::PointerDeviceEvent;
 
-    use crate::display_service;
+    use crate::{
+        display_service,
+        server::video_service::first_frame::{FirstFrame, HELPER_GRACE},
+    };
     use parity_tokio_ipc::ConnectionClient;
 
     use super::*;
@@ -602,6 +600,7 @@ pub mod server {
         let mut last_timeout_ms: i32 = 33;
         let mut spf = Duration::from_millis(last_timeout_ms as _);
         let mut first_frame_captured = false;
+        let mut first_frame = FirstFrame::default();
         let mut dxgi_failed_times = 0;
         let mut display_width = 0;
         let mut display_height = 0;
@@ -610,11 +609,10 @@ pub mod server {
                 break;
             }
             unsafe {
-                let para_ptr = shmem.as_ptr().add(ADDR_CAPTURER_PARA);
-                let para = para_ptr as *const CapturerPara;
-                let recreate = (*para).recreate;
-                let current_display = (*para).current_display;
-                let timeout_ms = (*para).timeout_ms;
+                let para = shmem.capture_parameters();
+                let recreate = para.recreate.load(Ordering::Acquire);
+                let current_display = para.current_display.load(Ordering::Relaxed);
+                let timeout_ms = para.timeout_ms.load(Ordering::Relaxed);
                 if c.is_none() {
                     let Ok(mut displays) = display_service::try_get_displays() else {
                         log::error!("Failed to get displays");
@@ -627,6 +625,7 @@ pub mod server {
                         return;
                     }
                     let display = displays.remove(current_display);
+                    let requested_primary = recreate && display.is_primary();
                     display_width = display.width();
                     display_height = display.height();
                     match Capturer::new(display) {
@@ -638,14 +637,23 @@ pub mod server {
                                     dxgi_failed_times = 0;
                                     v.set_gdi();
                                 }
-                                utils::set_para(
-                                    &shmem,
-                                    CapturerPara {
-                                        recreate: false,
-                                        current_display: (*para).current_display,
-                                        timeout_ms: (*para).timeout_ms,
-                                    },
-                                );
+                                first_frame = if requested_primary {
+                                    FirstFrame::start(Instant::now(), HELPER_GRACE)
+                                } else {
+                                    FirstFrame::default()
+                                };
+                                if recreate {
+                                    // Discard late pixels from the previous capturer before
+                                    // acknowledging the new slot to the reader.
+                                    if current_display
+                                        != para.current_display.load(Ordering::Acquire)
+                                    {
+                                        continue;
+                                    }
+                                    shmem.write(ADDR_CAPTURE_FRAME_COUNTER, &[0; SIZE_COUNTER]);
+                                    shmem.write(ADDR_CAPTURE_WOULDBLOCK, &TRUE.to_ne_bytes());
+                                    para.recreate.store(false, Ordering::Release);
+                                }
                                 Some(v)
                             }
                         }
@@ -679,6 +687,7 @@ pub mod server {
                         continue;
                     }
                 }
+                let capture_started = Instant::now();
                 match c.as_mut().map(|f| f.frame(spf)) {
                     Some(Ok(f)) => match f {
                         Frame::PixelBuffer(f) => {
@@ -704,7 +713,10 @@ pub mod server {
                             shmem.write(ADDR_CAPTURE_FRAME, f.data());
                             shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
                             utils::increase_counter(shmem.as_ptr().add(ADDR_CAPTURE_FRAME_COUNTER));
-                            first_frame_captured = true;
+                            if !first_frame_captured {
+                                first_frame = FirstFrame::default();
+                                first_frame_captured = true;
+                            }
                             dxgi_failed_times = 0;
                         }
                         Frame::Texture(_) => {
@@ -732,6 +744,22 @@ pub mod server {
                             }
                         } else {
                             shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
+                            if let Some(capture) = c.as_mut() {
+                                if first_frame.pending()
+                                    && first_frame.timed_out(Instant::now(), false)
+                                    && !capture.is_gdi()
+                                {
+                                    let switched = capture.set_gdi();
+                                    hbb_common::throttled_log!(
+                                        Duration::from_secs(30), warn,
+                                        "Portable first frame timeout on display {current_display}, helper GDI={switched}"
+                                    );
+                                }
+                            }
+                        }
+                        // GDI may return immediately on a still or inaccessible desktop.
+                        if c.as_ref().is_some_and(|capture| capture.is_gdi()) {
+                            std::thread::sleep(spf.saturating_sub(capture_started.elapsed()));
                         }
                     }
                     _ => {
@@ -843,7 +871,6 @@ pub mod server {
 // functions called in main process.
 pub mod client {
     use super::*;
-    use crate::display_service;
     use base::message_proto::PointerDeviceEvent;
     use hbb_common::anyhow::Context;
     use scrap::PixelBuffer;
@@ -1146,47 +1173,51 @@ pub mod client {
     }
 
     pub struct CapturerPortable {
+        name: String,
         width: usize,
         height: usize,
+        local: Option<Box<scrap::dxgi::Capturer>>,
     }
 
     impl CapturerPortable {
-        pub fn new(current_display: usize) -> Self
-        where
-            Self: Sized,
-        {
-            let mut option = SHMEM.lock().unwrap();
-            if let Some(shmem) = option.as_mut() {
-                unsafe {
-                    libc::memset(
-                        shmem.as_ptr().add(ADDR_CURSOR_PARA) as _,
-                        0,
-                        shmem.len().saturating_sub(ADDR_CURSOR_PARA) as _,
-                    );
-                }
-                utils::set_para(
-                    shmem,
-                    CapturerPara {
-                        recreate: true,
-                        current_display,
-                        timeout_ms: 33,
-                    },
-                );
-                shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
+        fn new(current_display: usize, display: &scrap::Display) -> Self {
+            let option = SHMEM.lock().unwrap();
+            if let Some(shmem) = option.as_ref() {
+                let para = shmem.capture_parameters();
+                para.current_display
+                    .store(current_display, Ordering::Relaxed);
+                para.timeout_ms.store(33, Ordering::Relaxed);
+                para.recreate.store(true, Ordering::Release);
             }
-            let (mut width, mut height) = (0, 0);
-            if let Ok(displays) = display_service::try_get_displays() {
-                if let Some(display) = displays.get(current_display) {
-                    width = display.width();
-                    height = display.height();
-                }
+            Self {
+                name: display.name(),
+                width: display.width(),
+                height: display.height(),
+                local: None,
             }
-            CapturerPortable { width, height }
+        }
+
+        fn open_local_gdi(&self) -> std::io::Result<scrap::dxgi::Capturer> {
+            // Do not call DuplicateOutput again if the helper is stuck inside DXGI.
+            // Never take another display when the monitor order changes.
+            let display = scrap::dxgi::Displays::get_from_gdi()
+                .into_iter()
+                .find(|d| {
+                    d.origin() == (0, 0)
+                        && d.width() as usize == self.width
+                        && d.height() as usize == self.height
+                        && d.name().iter().copied().eq(self.name.encode_utf16())
+                })
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+            scrap::dxgi::Capturer::new(display)
         }
     }
 
     impl TraitCapturer for CapturerPortable {
         fn frame<'a>(&'a mut self, timeout: Duration) -> std::io::Result<Frame<'a>> {
+            if let Some(capture) = &mut self.local {
+                return capture.frame(timeout.as_millis() as _);
+            }
             let mut lock = SHMEM.lock().unwrap();
             let shmem = lock.as_mut().ok_or(std::io::Error::new(
                 std::io::ErrorKind::Other,
@@ -1194,17 +1225,13 @@ pub mod client {
             ))?;
             unsafe {
                 let base = shmem.as_ptr();
-                let para_ptr = base.add(ADDR_CAPTURER_PARA);
-                let para = para_ptr as *const CapturerPara;
-                if timeout.as_millis() != (*para).timeout_ms as _ {
-                    utils::set_para(
-                        shmem,
-                        CapturerPara {
-                            recreate: (*para).recreate,
-                            current_display: (*para).current_display,
-                            timeout_ms: timeout.as_millis() as _,
-                        },
-                    );
+                let para = shmem.capture_parameters();
+                if para.recreate.load(Ordering::Acquire) {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                let timeout_ms = timeout.as_millis() as i32;
+                if timeout_ms != para.timeout_ms.load(Ordering::Relaxed) {
+                    para.timeout_ms.store(timeout_ms, Ordering::Relaxed);
                 }
                 if utils::counter_ready(base.add(ADDR_CAPTURE_FRAME_COUNTER)) {
                     let frame_info_ptr = shmem.as_ptr().add(ADDR_CAPTURE_FRAME_INFO);
@@ -1260,13 +1287,24 @@ pub mod client {
             }
         }
 
-        // control by itself
         fn is_gdi(&self) -> bool {
-            true
+            self.local.as_ref().is_some_and(|c| c.is_gdi())
         }
 
         fn set_gdi(&mut self) -> bool {
-            true
+            if self.local.is_none() {
+                match self.open_local_gdi() {
+                    Ok(capture) => self.local = Some(Box::new(capture)),
+                    Err(err) => {
+                        hbb_common::throttled_log!(
+                            Duration::from_secs(30),
+                            warn,
+                            "Cannot open local GDI for portable capture: {err}"
+                        );
+                    }
+                }
+            }
+            self.is_gdi()
         }
 
         #[cfg(feature = "vram")]
@@ -1276,6 +1314,76 @@ pub mod client {
 
         #[cfg(feature = "vram")]
         fn set_output_texture(&mut self, _texture: bool) {}
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn stalled_portable_capture_recovers_real_pixels_on_the_same_primary() {
+        use crate::server::video_service::first_frame::{FirstFrame, STREAM_GRACE};
+        use scrap::{
+            codec::{Encoder, EncoderCfg, BR_BALANCED},
+            vpxcodec::{VpxEncoderConfig, VpxVideoCodecId},
+        };
+        use std::io::ErrorKind;
+
+        let (index, display) = scrap::Display::all()
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .find(|(_, display)| display.is_primary())
+            .expect("Windows display required for GDI capture");
+        let mapping = SharedMemory {
+            inner: ShmemConf::new()
+                .size(MIN_RUNTIME_SHMEM_LEN)
+                .create()
+                .unwrap(),
+        };
+        mapping.write(ADDR_CURSOR_COUNTER, &[7; SIZE_COUNTER]);
+        // An outstanding frame from the previous capture must never cancel recovery.
+        mapping.write(ADDR_CAPTURE_FRAME_COUNTER, &1i32.to_ne_bytes());
+        assert!(SHMEM.lock().unwrap().replace(mapping).is_none());
+        let mut capture = CapturerPortable::new(index, &display);
+        let start = Instant::now();
+        let mut first = FirstFrame::start(start, STREAM_GRACE);
+        assert!(!capture.is_gdi());
+        for i in 0..=4 {
+            let result = capture.frame(Duration::from_millis(33));
+            assert!(matches!(result, Err(ref e) if e.kind() == ErrorKind::WouldBlock));
+            if first.timed_out(start + Duration::from_secs(i), false) {
+                assert!(capture.set_gdi());
+            }
+        }
+        let mapping = SHMEM.lock().unwrap().take().unwrap();
+        assert_eq!(unsafe { *mapping.as_ptr().add(ADDR_CURSOR_COUNTER) }, 7);
+        assert!(capture.is_gdi());
+        let frame = capture.frame(Duration::from_millis(33)).unwrap();
+        let Frame::PixelBuffer(pixels) = &frame else {
+            panic!("Expected BGRA pixels from the original monitor");
+        };
+        assert_eq!(pixels.width(), display.width());
+        assert_eq!(pixels.height(), display.height());
+        assert_eq!(pixels.data().len(), display.width() * display.height() * 4);
+        let config = EncoderCfg::VPX(VpxEncoderConfig {
+            width: pixels.width() as _,
+            height: pixels.height() as _,
+            quality: BR_BALANCED,
+            codec: VpxVideoCodecId::VP9,
+            keyframe_interval: None,
+        });
+        let mut encoder = Encoder::new(config, false).unwrap();
+        let mut yuv = Vec::new();
+        let input = frame
+            .to(encoder.yuvfmt(), &mut yuv, &mut Vec::new())
+            .unwrap();
+        let packet = encoder.encode_to_message(input, 0).unwrap();
+        let Some(base::message_proto::video_frame::Union::Vp9s(vp9)) = packet.union else {
+            panic!("Expected a VP9 frame");
+        };
+        assert!(vp9.frames.iter().any(|f| f.key && !f.data.is_empty()));
+        capture.name.clear();
+        capture.local = None;
+        assert!(!capture.set_gdi(), "never substitute another screen");
+        assert!(!capture.is_gdi());
     }
 
     fn ensure_ipc_server() -> ResultType<()> {
@@ -1507,7 +1615,7 @@ pub mod client {
         }
         if portable_service_running && display.is_primary() {
             log::info!("Create shared memory capturer");
-            return Ok(Box::new(CapturerPortable::new(current_display)));
+            return Ok(Box::new(CapturerPortable::new(current_display, &display)));
         } else {
             log::debug!("Create capturer dxgi|gdi");
             return Ok(Box::new(
@@ -1567,9 +1675,9 @@ pub mod client {
 
 #[repr(C)]
 pub struct CapturerPara {
-    recreate: bool,
-    current_display: usize,
-    timeout_ms: i32,
+    recreate: AtomicBool,
+    current_display: AtomicUsize,
+    timeout_ms: AtomicI32,
 }
 
 #[repr(C)]

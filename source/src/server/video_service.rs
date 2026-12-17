@@ -57,6 +57,8 @@ use std::{
 
 pub const OPTION_REFRESH: &'static str = "refresh";
 
+#[cfg(any(windows, test))]
+pub(super) mod first_frame;
 mod static_refresh;
 
 #[cfg(windows)]
@@ -562,6 +564,15 @@ fn run(vs: VideoService) -> ResultType<()> {
     let dxgi_recovery_state = vs.dxgi_recovery_state.clone();
     let sp = vs.sp;
     let mut c = get_capturer(vs.source, display_idx, last_portable_service_running)?;
+    // Only the primary monitor uses the portable service's single frame slot.
+    #[cfg(windows)]
+    let portable_primary = last_portable_service_running
+        && vs.source.is_monitor()
+        && c.origin == (0, 0)
+        && c.width > 0
+        && c.height > 0;
+    #[cfg(windows)]
+    let watch_portable = portable_primary && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID;
     #[cfg(windows)]
     // ACCESS_LOST marks the next successful capturer creation as a recovery. This timestamp is
     // consumed once and temporarily holds off the normal WouldBlock-to-GDI fallback, giving the
@@ -572,12 +583,12 @@ fn run(vs: VideoService) -> ResultType<()> {
         .take_restart_pending()
         .then(Instant::now);
     #[cfg(windows)]
-    if dxgi_recovery_state.lock().unwrap().take_fallback_pending() {
+    if dxgi_recovery_state.lock().unwrap().take_fallback_pending() && !portable_primary {
         c.set_gdi();
         log::info!("dxgi recovery exhausted, fall back to gdi");
     }
     #[cfg(windows)]
-    if !scrap::codec::enable_directx_capture() && !c.is_gdi() {
+    if !portable_primary && !scrap::codec::enable_directx_capture() && !c.is_gdi() {
         log::info!("disable dxgi with option, fall back to gdi");
         c.set_gdi();
     }
@@ -648,9 +659,18 @@ fn run(vs: VideoService) -> ResultType<()> {
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
-    let mut try_gdi = 1;
+    let mut try_gdi = if portable_primary { 0 } else { 1 };
     #[cfg(windows)]
-    log::info!("gdi: {}", c.is_gdi());
+    let mut first_packet = if watch_portable {
+        first_frame::FirstFrame::start(start, first_frame::STREAM_GRACE)
+    } else {
+        first_frame::FirstFrame::default()
+    };
+    #[cfg(windows)]
+    log::info!(
+        "portable primary: {portable_primary}, local GDI: {}",
+        c.is_gdi()
+    );
     #[cfg(windows)]
     start_uac_elevation_check();
 
@@ -698,6 +718,13 @@ fn run(vs: VideoService) -> ResultType<()> {
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
         // one that never does is still switched away from by max_fail_times in handle_one_frame.
+        // The pending first keyframe also satisfies refresh. Do not let repeated
+        // requests restart the same stalled helper and reset the deadline.
+        #[cfg(windows)]
+        if first_packet.pending() && sp.is_option_true(OPTION_REFRESH) {
+            sp.set_option_bool(OPTION_REFRESH, false);
+            try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+        }
         if sp.is_option_true(OPTION_REFRESH)
             && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
         {
@@ -735,8 +762,10 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
         #[cfg(windows)]
         {
-            if crate::platform::windows::desktop_changed()
-                && !crate::portable_service::client::running()
+            let local_fallback = watch_portable && c.is_gdi();
+            if (crate::platform::windows::desktop_changed()
+                && (local_fallback || !crate::portable_service::client::running()))
+                || (local_fallback && *IS_UAC_RUNNING.lock().unwrap())
             {
                 bail!("Desktop changed");
             }
@@ -895,11 +924,12 @@ fn run(vs: VideoService) -> ResultType<()> {
             Err(err) => {
                 #[cfg(windows)]
                 // The display-change check can restart capture before error handling below.
-                let recovery_attempt = if !c.is_gdi() && err.kind() == ConnectionReset {
-                    dxgi_recovery_state.lock().unwrap().next_attempt()
-                } else {
-                    None
-                };
+                let recovery_attempt =
+                    if !portable_primary && !c.is_gdi() && err.kind() == ConnectionReset {
+                        dxgi_recovery_state.lock().unwrap().next_attempt()
+                    } else {
+                        None
+                    };
                 // This check may be redundant, but it is better to be safe.
                 // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
                 if vs.source.is_monitor() {
@@ -907,7 +937,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
 
                 #[cfg(windows)]
-                if !c.is_gdi() {
+                if !portable_primary && !c.is_gdi() {
                     if err.kind() == ConnectionReset {
                         if let Some(attempt) = recovery_attempt {
                             log::debug!(
@@ -933,6 +963,35 @@ fn run(vs: VideoService) -> ResultType<()> {
                     would_block_count = 0;
                 }
             }
+        }
+
+        #[cfg(windows)]
+        if first_packet.pending() && first_packet.timed_out(now, sent) && sp.ok() {
+            check_privacy_mode_changed(&sp, display_idx, &c)?;
+            if c.is_gdi() {
+                // Restart just this display's encoder and capture if even the local
+                // source produced no packet. Subscribers and the helper stay alive.
+                hbb_common::throttled_log!(
+                    Duration::from_secs(30),
+                    warn,
+                    "No first packet on display {display_idx} after local GDI, restarting video"
+                );
+                bail!("SWITCH");
+            }
+            if !crate::platform::windows::desktop_changed() && !*IS_UAC_RUNNING.lock().unwrap() {
+                let switched = c.set_gdi();
+                hbb_common::throttled_log!(
+                    Duration::from_secs(30), warn,
+                    "Portable first packet timeout on display {display_idx}, received pixels={}, local GDI={switched}",
+                    !first_frame
+                );
+                if !switched {
+                    // Re-enumerate instead of substituting an unrelated display.
+                    bail!("SWITCH");
+                }
+            }
+            first_packet =
+                first_frame::FirstFrame::start(Instant::now(), first_frame::STREAM_GRACE);
         }
 
         if sent {

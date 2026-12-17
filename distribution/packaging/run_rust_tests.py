@@ -31,7 +31,7 @@ LIB_FILTERS = [
     "flutter::sessions::tests::",
     "flutter::async_tasks::tests::",
     "ipc::ipc_auth::tests::",
-    "server::portable_service::tests::portable_",
+    "server::portable_service::",
     "server::uinput::service::session_tests::",
     "platform::linux::desktop::tests::",
     "port_forward::",
