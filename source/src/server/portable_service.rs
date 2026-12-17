@@ -22,7 +22,7 @@ use scrap::{Capturer, Frame, TraitCapturer, TraitPixelBuffer};
 use shared_memory::*;
 use std::{
     mem::size_of,
-    ops::{Deref, DerefMut},
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
@@ -98,19 +98,8 @@ fn read_ipc_token_from_shmem(shmem: &SharedMemory) -> Option<String> {
     unsafe {
         let ptr = shmem.as_ptr().add(ADDR_IPC_TOKEN);
         let bytes = slice::from_raw_parts(ptr, IPC_TOKEN_LEN);
-        let end = bytes
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(IPC_TOKEN_LEN);
-        if end == 0 {
-            return None;
-        }
-        let token = std::str::from_utf8(&bytes[..end]).ok()?.to_owned();
-        if is_valid_portable_service_ipc_token(&token) {
-            Some(token)
-        } else {
-            None
-        }
+        let token = std::str::from_utf8(bytes).ok()?;
+        is_valid_portable_service_ipc_token(token).then(|| token.to_owned())
     }
 }
 
@@ -134,10 +123,10 @@ fn is_valid_capture_frame_length(shmem_len: usize, frame_len: usize) -> bool {
 
 #[inline]
 fn shared_memory_flink_path_by_name(name: &str) -> ResultType<PathBuf> {
-    let mut dir = crate::platform::user_accessible_folder()?;
-    dir = dir.join(hbb_common::config::APP_NAME.read().unwrap().clone());
-    dir = dir.join(SHMEM_PARENT_DIR);
-    Ok(dir.join(format!("shared_memory{}", name)))
+    Ok(crate::platform::user_accessible_folder()?
+        .join(&*hbb_common::config::APP_NAME.read().unwrap())
+        .join(SHMEM_PARENT_DIR)
+        .join(format!("shared_memory{name}")))
 }
 
 #[inline]
@@ -232,6 +221,12 @@ pub fn has_portable_service_shmem_arg() -> bool {
     std::env::args().any(|arg| arg.starts_with(SHMEM_ARG_PREFIX))
 }
 
+// A single producer publishes each cursor or video update after writing its data.
+fn publish_sequence(counter: &AtomicI32) {
+    let n = counter.load(Ordering::Relaxed);
+    counter.store(if n == i32::MAX { 0 } else { n + 1 }, Ordering::Release);
+}
+
 // Existing shared layout: status followed by the published and consumed counters.
 // The producer can reuse a frame only after the reader has finished with its pixels.
 #[repr(C)]
@@ -260,10 +255,8 @@ impl FrameSlot {
     }
 
     fn publish(&self) {
-        let n = self.published.load(Ordering::Relaxed);
         self.would_block.store(TRUE, Ordering::Relaxed);
-        self.published
-            .store(if n == i32::MAX { 0 } else { n + 1 }, Ordering::Release);
+        publish_sequence(&self.published);
     }
 
     fn claim(&self) -> std::io::Result<i32> {
@@ -298,15 +291,9 @@ impl Deref for SharedMemory {
     }
 }
 
-impl DerefMut for SharedMemory {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
 impl SharedMemory {
     pub fn create(name: &str, size: usize) -> ResultType<Self> {
-        let flink = Self::flink(name.to_string())?;
+        let flink = Self::flink(name)?;
         let shmem = match ShmemConf::new()
             .size(size)
             .flink(&flink)
@@ -350,7 +337,7 @@ impl SharedMemory {
     }
 
     pub fn open_existing(name: &str) -> ResultType<Self> {
-        let flink = Self::flink(name.to_string())?;
+        let flink = Self::flink(name)?;
         let shmem = match ShmemConf::new().flink(&flink).allow_raw(true).open() {
             Ok(m) => m,
             Err(e) => {
@@ -359,6 +346,19 @@ impl SharedMemory {
         };
         log::info!("open existing shared memory, flink: {:?}", flink);
         Ok(SharedMemory { inner: shmem })
+    }
+
+    fn cursor_counters(&self) -> &[AtomicI32; 2] {
+        const _: () = assert!(ADDR_CURSOR_PARA % std::mem::align_of::<CURSORINFO>() == 0);
+        const _: () = assert!(ADDR_CURSOR_COUNTER % std::mem::align_of::<AtomicI32>() == 0);
+        const _: () = assert!(size_of::<[AtomicI32; 2]>() == SIZE_COUNTER);
+        assert!(self.len() >= MIN_RUNTIME_SHMEM_LEN);
+        unsafe {
+            &*self
+                .as_ptr()
+                .add(ADDR_CURSOR_COUNTER)
+                .cast::<[AtomicI32; 2]>()
+        }
     }
 
     fn frame_slot(&self) -> &FrameSlot {
@@ -389,26 +389,24 @@ impl SharedMemory {
         }
     }
 
-    fn flink(name: String) -> ResultType<String> {
-        let mut dir = crate::platform::user_accessible_folder()?;
-        dir = dir.join(hbb_common::config::APP_NAME.read().unwrap().clone());
-        dir = dir.join(SHMEM_PARENT_DIR);
+    fn flink(name: &str) -> ResultType<String> {
+        let path = shared_memory_flink_path_by_name(name)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow!("Missing shared memory directory"))?;
         let parent_created = !dir.exists();
         if parent_created {
-            std::fs::create_dir_all(&dir)?;
+            std::fs::create_dir_all(dir)?;
         }
         if parent_created || crate::platform::is_root() {
             // Harden parent ACL on first provisioning and periodically on SYSTEM path.
-            set_path_permission_for_portable_service_shmem_dir(&dir)?;
+            set_path_permission_for_portable_service_shmem_dir(dir)?;
         } else {
             // Existing parents still need type/reparse validation. Non-SYSTEM callers may lack
             // WRITE_DAC on a valid parent, so avoid rebuilding the ACL here.
-            validate_path_for_portable_service_shmem_dir(&dir)?;
+            validate_path_for_portable_service_shmem_dir(dir)?;
         }
-        Ok(dir
-            .join(format!("shared_memory{}", name))
-            .to_string_lossy()
-            .to_string())
+        Ok(path.to_string_lossy().into_owned())
     }
 }
 
@@ -417,52 +415,6 @@ mod utils {
     use std::mem::size_of;
 
     use super::{FrameInfo, SharedMemory, ADDR_CAPTURE_FRAME_INFO};
-
-    #[inline]
-    pub fn i32_to_vec(i: i32) -> Vec<u8> {
-        i.to_ne_bytes().to_vec()
-    }
-
-    #[inline]
-    pub fn ptr_to_i32(ptr: *const u8) -> i32 {
-        unsafe {
-            let v = slice::from_raw_parts(ptr, size_of::<i32>());
-            i32::from_ne_bytes([v[0], v[1], v[2], v[3]])
-        }
-    }
-
-    #[inline]
-    pub fn counter_ready(counter: *const u8) -> bool {
-        unsafe {
-            let wptr = counter;
-            let rptr = counter.add(size_of::<i32>());
-            let iw = ptr_to_i32(wptr);
-            let ir = ptr_to_i32(rptr);
-            if ir != iw {
-                std::ptr::copy_nonoverlapping(wptr, rptr as *mut _, size_of::<i32>());
-                true
-            } else {
-                false
-            }
-        }
-    }
-
-    #[inline]
-    pub fn increase_counter(counter: *mut u8) {
-        unsafe {
-            let wptr = counter;
-            let rptr = counter.add(size_of::<i32>());
-            let iw = ptr_to_i32(counter);
-            let ir = ptr_to_i32(counter);
-            let iw_plus1 = if iw == i32::MAX { 0 } else { iw + 1 };
-            let v = i32_to_vec(iw_plus1);
-            std::ptr::copy_nonoverlapping(v.as_ptr(), wptr, size_of::<i32>());
-            if ir == iw_plus1 {
-                let v = i32_to_vec(iw);
-                std::ptr::copy_nonoverlapping(v.as_ptr(), rptr, size_of::<i32>());
-            }
-        }
-    }
 
     #[inline]
     pub fn align(v: usize, align: usize) -> usize {
@@ -492,10 +444,8 @@ pub mod server {
 
     use super::*;
 
-    lazy_static::lazy_static! {
-        static ref EXIT: Arc<Mutex<bool>> = Default::default();
-        static ref FORCE_EXIT_ARMED: AtomicBool = AtomicBool::new(false);
-    }
+    static EXIT: AtomicBool = AtomicBool::new(false);
+    static FORCE_EXIT_ARMED: AtomicBool = AtomicBool::new(false);
 
     pub(super) async fn connect_to_main(
         path: &str,
@@ -552,29 +502,22 @@ pub mod server {
             return;
         };
         let shmem = Arc::new(shmem);
-        let shmem1 = shmem.clone();
-        let shmem2 = shmem.clone();
-        let mut threads = vec![];
-        threads.push(std::thread::spawn(|| {
-            run_get_cursor_info(shmem1);
-        }));
-        threads.push(std::thread::spawn(|| {
-            run_capture(shmem2);
-        }));
-        threads.push(ipc_thread);
-        // Detached shutdown watchdog:
-        // - gives graceful shutdown/cleanup a short window
-        // - force-exits the process if workers are still stuck
-        std::thread::spawn(|| {
-            run_exit_check();
-        });
+        let cursor_mapping = Arc::clone(&shmem);
+        let capture_mapping = Arc::clone(&shmem);
+        let threads = [
+            std::thread::spawn(move || run_get_cursor_info(cursor_mapping)),
+            std::thread::spawn(move || run_capture(capture_mapping)),
+            ipc_thread,
+        ];
+        std::thread::spawn(run_exit_check);
         let record_pos_handle = crate::input_service::try_start_record_cursor_pos();
         // Arm forced-exit watchdog only for worker join phase.
         // Once join phase completes, cleanup should not be interrupted by forced exit.
         FORCE_EXIT_ARMED.store(true, Ordering::SeqCst);
-        for th in threads.drain(..) {
-            th.join().ok();
-            log::info!("thread joined");
+        for th in threads {
+            if th.join().is_err() {
+                log::error!("Portable service worker panicked on shutdown");
+            }
         }
         FORCE_EXIT_ARMED.store(false, Ordering::SeqCst);
 
@@ -591,10 +534,7 @@ pub mod server {
 
     fn run_exit_check() {
         const FORCED_EXIT_DELAY: Duration = Duration::from_secs(3);
-        loop {
-            if EXIT.lock().unwrap().clone() {
-                break;
-            }
+        while !EXIT.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(50));
         }
         // Fallback only: normal shutdown path should complete and process should exit naturally.
@@ -629,16 +569,14 @@ pub mod server {
     }
 
     fn run_get_cursor_info(shmem: Arc<SharedMemory>) {
-        loop {
-            if EXIT.lock().unwrap().clone() {
-                break;
-            }
+        let [published, _] = shmem.cursor_counters();
+        while !EXIT.load(Ordering::Acquire) {
             unsafe {
                 let para = shmem.as_ptr().add(ADDR_CURSOR_PARA) as *mut CURSORINFO;
                 (*para).cbSize = size_of::<CURSORINFO>() as _;
                 let result = winuser::GetCursorInfo(para);
                 if result == TRUE {
-                    utils::increase_counter(shmem.as_ptr().add(ADDR_CURSOR_COUNTER));
+                    publish_sequence(published);
                 }
             }
             // more frequent in case of `Error of mouse_cursor service`
@@ -647,7 +585,7 @@ pub mod server {
     }
 
     fn run_capture(shmem: Arc<SharedMemory>) {
-        let mut c = None;
+        let mut c: Option<Capturer> = None;
         let mut last_current_display = usize::MAX;
         let mut last_timeout_ms: i32 = 33;
         let mut spf = Duration::from_millis(last_timeout_ms as _);
@@ -656,161 +594,144 @@ pub mod server {
         let mut dxgi_failed_times = 0;
         let mut display_width = 0;
         let mut display_height = 0;
-        loop {
-            if EXIT.lock().unwrap().clone() {
-                break;
+        let para = shmem.capture_parameters();
+        let frame_capacity = shmem.len().saturating_sub(ADDR_CAPTURE_FRAME);
+        while !EXIT.load(Ordering::Acquire) {
+            let recreate = para.recreate.load(Ordering::Acquire);
+            if recreate && !slot.discard_unread() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
             }
-            unsafe {
-                let para = shmem.capture_parameters();
-                let recreate = para.recreate.load(Ordering::Acquire);
-                if recreate && !slot.discard_unread() {
-                    std::thread::sleep(Duration::from_millis(1));
+            let current_display = para.current_display.load(Ordering::Relaxed);
+            let capture = if let Some(capture) = &mut c {
+                if recreate || current_display != last_current_display {
+                    log::info!(
+                        "create capturer, display: {} -> {}",
+                        last_current_display,
+                        current_display,
+                    );
+                    c = None;
                     continue;
                 }
-                let current_display = para.current_display.load(Ordering::Relaxed);
                 let timeout_ms = para.timeout_ms.load(Ordering::Relaxed);
-                if c.is_none() {
-                    let Ok(mut displays) = display_service::try_get_displays() else {
-                        log::error!("Failed to get displays");
-                        *EXIT.lock().unwrap() = true;
-                        return;
-                    };
-                    if displays.len() <= current_display {
-                        log::error!("Invalid display index:{}", current_display);
-                        *EXIT.lock().unwrap() = true;
-                        return;
-                    }
-                    let display = displays.remove(current_display);
-                    let requested_primary = recreate && display.is_primary();
-                    display_width = display.width();
-                    display_height = display.height();
-                    match Capturer::new(display) {
-                        Ok(mut v) => {
-                            c = {
-                                last_current_display = current_display;
-                                if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
-                                    dxgi_failed_times = 0;
-                                    v.set_gdi();
-                                }
-                                first_frame = if requested_primary {
-                                    FirstFrame::start(Instant::now(), HELPER_GRACE)
-                                } else {
-                                    FirstFrame::default()
-                                };
-                                if recreate {
-                                    // Only acknowledge the display we actually opened.
-                                    if current_display
-                                        != para.current_display.load(Ordering::Acquire)
-                                    {
-                                        continue;
-                                    }
-                                    slot.would_block.store(TRUE, Ordering::Release);
-                                    para.recreate.store(false, Ordering::Release);
-                                }
-                                Some(v)
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("Failed to create gdi capturer: {:?}", e);
-                            std::thread::sleep(std::time::Duration::from_secs(1));
-                            continue;
-                        }
-                    }
-                } else {
-                    if recreate || current_display != last_current_display {
-                        log::info!(
-                            "create capturer, display: {} -> {}",
-                            last_current_display,
-                            current_display,
+                if timeout_ms != last_timeout_ms
+                    && timeout_ms >= 1000 / video_qos::MAX_FPS as i32
+                    && timeout_ms <= 1000 / video_qos::MIN_FPS as i32
+                {
+                    last_timeout_ms = timeout_ms;
+                    spf = Duration::from_millis(timeout_ms as _);
+                }
+                capture
+            } else {
+                let Ok(mut displays) = display_service::try_get_displays() else {
+                    log::error!("Failed to get displays");
+                    EXIT.store(true, Ordering::Release);
+                    return;
+                };
+                if displays.len() <= current_display {
+                    log::error!("Invalid display index:{}", current_display);
+                    EXIT.store(true, Ordering::Release);
+                    return;
+                }
+                let display = displays.remove(current_display);
+                let requested_primary = recreate && display.is_primary();
+                display_width = display.width();
+                display_height = display.height();
+                let mut capture = match Capturer::new(display) {
+                    Ok(capture) => capture,
+                    Err(err) => {
+                        hbb_common::throttled_log!(
+                            Duration::from_secs(30),
+                            error,
+                            "Failed to create portable capturer: {err}"
                         );
-                        c = None;
+                        std::thread::sleep(Duration::from_secs(1));
                         continue;
                     }
-                    if timeout_ms != last_timeout_ms
-                        && timeout_ms >= 1000 / video_qos::MAX_FPS as i32
-                        && timeout_ms <= 1000 / video_qos::MIN_FPS as i32
-                    {
-                        last_timeout_ms = timeout_ms;
-                        spf = Duration::from_millis(timeout_ms as _);
+                };
+                last_current_display = current_display;
+                if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
+                    dxgi_failed_times = 0;
+                    capture.set_gdi();
+                }
+                first_frame = if requested_primary {
+                    FirstFrame::start(Instant::now(), HELPER_GRACE)
+                } else {
+                    FirstFrame::default()
+                };
+                if recreate {
+                    // Only acknowledge the display we actually opened.
+                    if current_display != para.current_display.load(Ordering::Acquire) {
+                        continue;
                     }
+                    slot.would_block.store(TRUE, Ordering::Release);
+                    para.recreate.store(false, Ordering::Release);
                 }
-                if !slot.writable() {
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
+                c.insert(capture)
+            };
+            if !slot.writable() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let capture_started = Instant::now();
+            match capture.frame(spf) {
+                Ok(Frame::PixelBuffer(f)) => {
+                    let data = f.data();
+                    if data.len() > frame_capacity {
+                        log::error!(
+                            "Portable service capture frame exceeds shared memory capacity: frame_len={}, capacity={}, shmem_len={}",
+                            data.len(),
+                            frame_capacity,
+                            shmem.len()
+                        );
+                        EXIT.store(true, Ordering::Release);
+                        return;
+                    }
+                    utils::set_frame_info(
+                        &shmem,
+                        FrameInfo {
+                            length: data.len(),
+                            width: display_width,
+                            height: display_height,
+                        },
+                    );
+                    shmem.write(ADDR_CAPTURE_FRAME, data);
+                    slot.publish();
+                    first_frame = FirstFrame::default();
+                    dxgi_failed_times = 0;
                 }
-                let capture_started = Instant::now();
-                match c.as_mut().map(|f| f.frame(spf)) {
-                    Some(Ok(f)) => match f {
-                        Frame::PixelBuffer(f) => {
-                            let frame_capacity = shmem.len().saturating_sub(ADDR_CAPTURE_FRAME);
-                            if f.data().len() > frame_capacity {
-                                log::error!(
-                                    "Portable service capture frame exceeds shared memory capacity: frame_len={}, capacity={}, shmem_len={}",
-                                    f.data().len(),
-                                    frame_capacity,
-                                    shmem.len()
-                                );
-                                *EXIT.lock().unwrap() = true;
-                                return;
-                            }
-                            utils::set_frame_info(
-                                &shmem,
-                                FrameInfo {
-                                    length: f.data().len(),
-                                    width: display_width,
-                                    height: display_height,
-                                },
+                Ok(Frame::Texture(_)) => {}
+                Err(e) => {
+                    if crate::platform::windows::desktop_changed() {
+                        crate::platform::try_change_desktop();
+                        c = None;
+                        std::thread::sleep(spf);
+                        continue;
+                    }
+                    if e.kind() == std::io::ErrorKind::WouldBlock {
+                        slot.would_block.store(TRUE, Ordering::Release);
+                        if first_frame.pending()
+                            && first_frame.timed_out(Instant::now(), false)
+                            && !capture.is_gdi()
+                        {
+                            let switched = capture.set_gdi();
+                            hbb_common::throttled_log!(
+                                Duration::from_secs(30), warn,
+                                "Portable first frame timeout on display {current_display}, helper GDI={switched}"
                             );
-                            shmem.write(ADDR_CAPTURE_FRAME, f.data());
-                            slot.publish();
-                            first_frame = FirstFrame::default();
-                            dxgi_failed_times = 0;
                         }
-                        Frame::Texture(_) => {
-                            // should not happen
-                        }
-                    },
-                    Some(Err(e)) => {
-                        if crate::platform::windows::desktop_changed() {
-                            crate::platform::try_change_desktop();
+                    } else if !capture.is_gdi() {
+                        dxgi_failed_times += 1;
+                        if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
                             c = None;
+                            slot.would_block.store(FALSE, Ordering::Release);
                             std::thread::sleep(spf);
                             continue;
                         }
-                        if e.kind() != std::io::ErrorKind::WouldBlock {
-                            // DXGI_ERROR_INVALID_CALL after each success on Microsoft GPU driver
-                            // log::error!("capture frame failed: {:?}", e);
-                            if c.as_ref().map(|c| c.is_gdi()) == Some(false) {
-                                // nog gdi
-                                dxgi_failed_times += 1;
-                            }
-                            if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
-                                c = None;
-                                slot.would_block.store(FALSE, Ordering::Release);
-                                std::thread::sleep(spf);
-                            }
-                        } else {
-                            slot.would_block.store(TRUE, Ordering::Release);
-                            if let Some(capture) = c.as_mut() {
-                                if first_frame.pending()
-                                    && first_frame.timed_out(Instant::now(), false)
-                                    && !capture.is_gdi()
-                                {
-                                    let switched = capture.set_gdi();
-                                    hbb_common::throttled_log!(
-                                        Duration::from_secs(30), warn,
-                                        "Portable first frame timeout on display {current_display}, helper GDI={switched}"
-                                    );
-                                }
-                            }
-                        }
-                        // GDI may return immediately on a still or inaccessible desktop.
-                        if c.as_ref().is_some_and(|capture| capture.is_gdi()) {
-                            std::thread::sleep(spf.saturating_sub(capture_started.elapsed()));
-                        }
                     }
-                    _ => {
-                        println!("unreachable!");
+                    // GDI may return immediately on a still or inaccessible desktop.
+                    if capture.is_gdi() {
+                        std::thread::sleep(spf.saturating_sub(capture_started.elapsed()));
                     }
                 }
             }
@@ -836,7 +757,7 @@ pub mod server {
                     crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
                 let mut nack = 0;
                 loop {
-                    if *EXIT.lock().unwrap() {
+                    if EXIT.load(Ordering::Acquire) {
                         log::info!("Portable service EXIT signaled, closing ipc client loop");
                         stream
                             .send(&Data::DataPortableService(WillClose))
@@ -911,7 +832,7 @@ pub mod server {
             }
         }
 
-        *EXIT.lock().unwrap() = true;
+        EXIT.store(true, Ordering::Release);
     }
 }
 
@@ -922,16 +843,14 @@ pub mod client {
     use hbb_common::anyhow::Context;
     use scrap::PixelBuffer;
 
-    lazy_static::lazy_static! {
-        static ref RUNNING: Arc<Mutex<bool>> = Default::default();
-        static ref STARTING: Arc<Mutex<bool>> = Default::default();
-        static ref STARTING_TOKEN: AtomicU64 = AtomicU64::new(0);
-        static ref SHMEM: Mutex<Option<Arc<SharedMemory>>> = Default::default();
-        static ref SHMEM_RUNTIME_NAME: Arc<Mutex<Option<String>>> = Default::default();
-        static ref IPC_RUNTIME_TOKEN: Arc<Mutex<Option<String>>> = Default::default();
-        static ref SENDER: Mutex<Option<mpsc::UnboundedSender<Data>>> = Default::default();
-        static ref QUICK_SUPPORT: Arc<Mutex<bool>> = Default::default();
-    }
+    static RUNNING: Mutex<bool> = Mutex::new(false);
+    static STARTING: Mutex<bool> = Mutex::new(false);
+    static STARTING_TOKEN: AtomicU64 = AtomicU64::new(0);
+    static SHMEM: Mutex<Option<Arc<SharedMemory>>> = Mutex::new(None);
+    static SHMEM_RUNTIME_NAME: Mutex<Option<String>> = Mutex::new(None);
+    static IPC_RUNTIME_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+    static SENDER: Mutex<Option<mpsc::UnboundedSender<Data>>> = Mutex::new(None);
+    static QUICK_SUPPORT: Mutex<bool> = Mutex::new(false);
 
     pub enum StartPara {
         Direct,
@@ -942,11 +861,6 @@ pub mod client {
         let app_exe = format!("{}.exe", crate::get_app_name().to_lowercase());
         !crate::platform::get_pids_of_process_with_first_arg(&app_exe, "--portable-service")
             .is_empty()
-    }
-
-    #[inline]
-    fn set_runtime_ipc_token(token: String) {
-        *IPC_RUNTIME_TOKEN.lock().unwrap() = Some(token);
     }
 
     #[inline]
@@ -979,9 +893,9 @@ pub mod client {
         *runtime_token = None;
         drop(runtime_token);
         drop(shmem_lock);
-        if let Some(name) = runtime_name.as_deref() {
-            if !remove_shared_memory_flink_once(name, true, "Client cleanup") {
-                schedule_remove_runtime_shmem_flink_retry(name.to_owned());
+        if let Some(name) = runtime_name {
+            if !remove_shared_memory_flink_once(&name, true, "Client cleanup") {
+                schedule_remove_runtime_shmem_flink_retry(name);
             }
         }
     }
@@ -1019,8 +933,7 @@ pub mod client {
             }
         }
         let shmem_lock = SHMEM.lock().unwrap();
-        let current_shmem_name = SHMEM_RUNTIME_NAME.lock().unwrap().clone();
-        if current_shmem_name.as_deref() != expected_shmem_name {
+        if SHMEM_RUNTIME_NAME.lock().unwrap().as_deref() != expected_shmem_name {
             if runtime_token.as_deref() == Some(token) {
                 *runtime_token = None;
             }
@@ -1053,21 +966,14 @@ pub mod client {
     fn schedule_starting_timeout_reset(launch_token: u64) {
         std::thread::spawn(move || {
             std::thread::sleep(PORTABLE_SERVICE_STARTUP_TIMEOUT);
-            let should_reset = {
-                // Guard against stale watchdogs from previous launches:
-                // only the watchdog that matches the latest STARTING_TOKEN may reset STARTING.
-                let current_token = STARTING_TOKEN.load(Ordering::SeqCst);
-                // Keep lock guards in explicit short scopes to make it obvious
-                // there is no nested lock ordering (and to avoid Copilot false positives).
-                let starting = { *STARTING.lock().unwrap() };
-                let running = { *RUNNING.lock().unwrap() };
-                current_token == launch_token && starting && !running
-            };
-            if should_reset {
+            // Check the generation under the same lock used to start a launch.
+            let is_running = running();
+            let mut starting = STARTING.lock().unwrap();
+            if *starting && !is_running && STARTING_TOKEN.load(Ordering::SeqCst) == launch_token {
                 log::warn!(
                     "Portable service startup timeout before IPC ready, reset STARTING state"
                 );
-                *STARTING.lock().unwrap() = false;
+                *starting = false;
             }
         });
     }
@@ -1079,9 +985,7 @@ pub mod client {
     pub(crate) fn start_portable_service(para: StartPara) -> ResultType<()> {
         log::info!("start portable service");
         let launch_token = {
-            // Keep lock guards in explicit short scopes to make it obvious
-            // there is no nested lock ordering (and to avoid Copilot false positives).
-            let running = { *RUNNING.lock().unwrap() };
+            let running = running();
             let mut starting = STARTING.lock().unwrap();
             if *starting && !running && !has_running_portable_service_process() {
                 log::warn!(
@@ -1103,15 +1007,13 @@ pub mod client {
                 bail!("no display available!");
             }
             let mut max_pixel = 0;
-            let align = 64;
+            let align = FRAME_ALIGN;
             for d in displays {
                 let resolutions = crate::platform::resolutions(&d.name());
                 for r in resolutions {
                     let pixel =
                         utils::align(r.width as _, align) * utils::align(r.height as _, align);
-                    if max_pixel < pixel {
-                        max_pixel = pixel;
-                    }
+                    max_pixel = max_pixel.max(pixel);
                 }
             }
             let shmem_size =
@@ -1121,86 +1023,50 @@ pub mod client {
                 bail!("Generated invalid portable service shared memory name");
             }
             let ipc_token = ipc::generate_one_time_ipc_token()?;
-            // os error 112, no enough space
-            *shmem_lock = Some(Arc::new(SharedMemory::create(&shmem_name, shmem_size)?));
-            *SHMEM_RUNTIME_NAME.lock().unwrap() = Some(shmem_name);
-            shutdown_hooks::add_shutdown_hook(drop_portable_service_shared_memory);
-            let shmem_name = SHMEM_RUNTIME_NAME
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or_else(|| anyhow!("portable service shared memory name is unavailable"))?;
-            let init_token_result = if let Some(shmem) = shmem_lock.as_ref() {
-                unsafe {
-                    libc::memset(shmem.as_ptr() as _, 0, shmem.len() as _);
-                }
-                write_ipc_token_to_shmem(shmem, &ipc_token)
-            } else {
-                Ok(())
-            };
-            if let Err(e) = init_token_result {
-                drop(shmem_lock);
-                clear_runtime_shmem_state();
-                bail!(
-                    "Failed to initialize portable service ipc token in shared memory: {}",
-                    e
-                );
-            };
-            drop(shmem_lock);
-            if let Err(err) = ensure_ipc_server() {
-                clear_runtime_shmem_state();
-                return Err(err);
-            }
-            set_runtime_ipc_token(ipc_token.clone());
             let portable_service_arg = format!(
                 "--portable-service {}",
-                crate::portable_service::portable_service_shmem_arg(&shmem_name)
+                portable_service_shmem_arg(&shmem_name)
             );
+            let shmem = shmem_lock.insert(Arc::new(SharedMemory::create(&shmem_name, shmem_size)?));
+            *SHMEM_RUNTIME_NAME.lock().unwrap() = Some(shmem_name);
+            shutdown_hooks::add_shutdown_hook(drop_portable_service_shared_memory);
+            unsafe {
+                libc::memset(shmem.as_ptr() as _, 0, shmem.len() as _);
+            }
+            write_ipc_token_to_shmem(shmem, &ipc_token)
+                .context("Failed to initialize portable service ipc token in shared memory")?;
+            drop(shmem_lock);
+            ensure_ipc_server()?;
+            *IPC_RUNTIME_TOKEN.lock().unwrap() = Some(ipc_token);
+            let exe = std::env::current_exe()?;
+            let exe = exe.to_string_lossy();
             match para {
                 StartPara::Direct => {
-                    match crate::platform::run_background(
-                        &std::env::current_exe()?.to_string_lossy().to_string(),
-                        &portable_service_arg,
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            clear_runtime_shmem_state();
-                            bail!("Failed to run portable service process");
-                        }
-                        Err(e) => {
-                            clear_runtime_shmem_state();
-                            bail!("Failed to run portable service process: {}", e);
-                        }
+                    if !crate::platform::run_background(&exe, &portable_service_arg)
+                        .context("Failed to run portable service process")?
+                    {
+                        bail!("Failed to run portable service process");
                     }
                 }
                 StartPara::Logon(username, password) => {
-                    let exe = std::env::current_exe()?.to_string_lossy().to_string();
-                    {
-                        if let Some(dir) = Path::new(&exe).parent() {
-                            if let Err(err) = set_path_permission(
-                                Path::new(dir),
-                                FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
-                            ) {
-                                clear_runtime_shmem_state();
-                                bail!("Failed to set permission of {:?}: {}", dir, err);
-                            }
-                        }
+                    if let Some(dir) = Path::new(exe.as_ref()).parent() {
+                        set_path_permission(dir, FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0)
+                            .with_context(|| format!("Failed to set permission of {dir:?}"))?;
                     }
-                    if let Err(e) = crate::platform::windows::create_process_with_logon(
-                        username.as_str(),
-                        password.as_str(),
+                    crate::platform::windows::create_process_with_logon(
+                        &username,
+                        &password,
                         &exe,
                         &portable_service_arg,
-                    ) {
-                        clear_runtime_shmem_state();
-                        bail!("Failed to run portable service process: {}", e);
-                    }
+                    )
+                    .context("Failed to run portable service process")?;
                 }
             }
             schedule_starting_timeout_reset(launch_token);
             Ok(())
         })();
         if start_result.is_err() {
+            clear_runtime_shmem_state();
             *STARTING.lock().unwrap() = false;
         }
         start_result
@@ -1246,7 +1112,7 @@ pub mod client {
             // The producer publishes after writing both the header and the payload.
             let info = unsafe { &*base.add(ADDR_CAPTURE_FRAME_INFO).cast::<FrameInfo>() };
             if info.width != width || info.height != height {
-                log::debug!(
+                log::trace!(
                     "Skipping shared frame {}x{}, expected {width}x{height}",
                     info.width,
                     info.height
@@ -1260,7 +1126,11 @@ pub mod client {
                 || len % height != 0
                 || len / height / 4 < width
             {
-                log::error!("Invalid shared BGRA frame: {width}x{height}, {len} bytes");
+                hbb_common::throttled_log!(
+                    Duration::from_secs(30),
+                    error,
+                    "Invalid shared BGRA frame: {width}x{height}, {len} bytes"
+                );
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
             let data = unsafe { slice::from_raw_parts(base.add(ADDR_CAPTURE_FRAME), len) };
@@ -1376,6 +1246,28 @@ pub mod client {
                 .create()
                 .unwrap(),
         })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn portable_cursor_delivers_each_update_once_across_wrap() {
+        let mapping = sample_mapping();
+        let [published, consumed] = mapping.cursor_counters();
+        published.store(i32::MAX, Ordering::Relaxed);
+        consumed.store(i32::MAX, Ordering::Relaxed);
+        let mut cursor: CURSORINFO = unsafe { std::mem::zeroed() };
+        assert_eq!(get_cursor_info_(&mapping, &mut cursor), FALSE);
+        for x in [17, 93] {
+            unsafe {
+                let src = mapping.as_ptr().add(ADDR_CURSOR_PARA).cast::<CURSORINFO>();
+                (*src).ptScreenPos.x = x;
+            }
+            publish_sequence(published);
+            assert_eq!(get_cursor_info_(&mapping, &mut cursor), TRUE);
+            assert_eq!(cursor.ptScreenPos.x, x);
+            assert_eq!(get_cursor_info_(&mapping, &mut cursor), FALSE);
+        }
+        assert!(mapping.frame_slot().writable());
     }
 
     #[cfg(test)]
@@ -1542,7 +1434,7 @@ pub mod client {
     ) -> ResultType<()> {
         use DataPortableService::*;
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
-        let quick_support = QUICK_SUPPORT.lock().unwrap().clone();
+        let quick_support = *QUICK_SUPPORT.lock().unwrap();
 
         match new_listener(postfix).await {
             Ok(mut incoming) => {
@@ -1685,14 +1577,17 @@ pub mod client {
     }
 
     fn get_cursor_info_(shmem: &SharedMemory, pci: PCURSORINFO) -> BOOL {
-        unsafe {
-            let shmem_addr_para = shmem.as_ptr().add(ADDR_CURSOR_PARA);
-            if utils::counter_ready(shmem.as_ptr().add(ADDR_CURSOR_COUNTER)) {
-                std::ptr::copy_nonoverlapping(shmem_addr_para, pci as _, size_of::<CURSORINFO>());
-                return TRUE;
-            }
-            FALSE
+        let [published, consumed] = shmem.cursor_counters();
+        let seq = published.load(Ordering::Acquire);
+        if seq == consumed.load(Ordering::Relaxed) {
+            return FALSE;
         }
+        unsafe {
+            let cursor = shmem.as_ptr().add(ADDR_CURSOR_PARA);
+            std::ptr::copy_nonoverlapping(cursor, pci as _, size_of::<CURSORINFO>());
+        }
+        consumed.store(seq, Ordering::Release);
+        TRUE
     }
 
     fn handle_mouse_(
@@ -1734,22 +1629,21 @@ pub mod client {
         display: scrap::Display,
         portable_service_running: bool,
     ) -> ResultType<Box<dyn TraitCapturer>> {
-        if portable_service_running != RUNNING.lock().unwrap().clone() {
+        if portable_service_running != running() {
             log::info!("portable service status mismatch");
         }
         if portable_service_running && display.is_primary() {
             log::info!("Create shared memory capturer");
-            return Ok(Box::new(CapturerPortable::new(current_display, &display)));
+            Ok(Box::new(CapturerPortable::new(current_display, &display)))
         } else {
-            log::debug!("Create capturer dxgi|gdi");
-            return Ok(Box::new(
-                Capturer::new(display).with_context(|| "Failed to create capturer")?,
-            ));
+            Ok(Box::new(
+                Capturer::new(display).context("Failed to create capturer")?,
+            ))
         }
     }
 
     pub fn get_cursor_info(pci: PCURSORINFO) -> BOOL {
-        if RUNNING.lock().unwrap().clone() {
+        if running() {
             let option = SHMEM.lock().unwrap();
             option
                 .as_ref()
@@ -1767,7 +1661,7 @@ pub mod client {
         simulate: bool,
         show_cursor: bool,
     ) {
-        if RUNNING.lock().unwrap().clone() {
+        if running() {
             crate::input_service::update_latest_input_cursor_time(conn);
             handle_mouse_(evt, conn, username, argb, simulate, show_cursor).ok();
         } else {
@@ -1776,7 +1670,7 @@ pub mod client {
     }
 
     pub fn handle_pointer(evt: &PointerDeviceEvent, conn: i32) {
-        if RUNNING.lock().unwrap().clone() {
+        if running() {
             crate::input_service::update_latest_input_cursor_time(conn);
             handle_pointer_(evt, conn).ok();
         } else {
@@ -1785,7 +1679,7 @@ pub mod client {
     }
 
     pub fn handle_key(evt: &KeyEvent) {
-        if RUNNING.lock().unwrap().clone() {
+        if running() {
             handle_key_(evt).ok();
         } else {
             crate::input_service::handle_key_(evt);
@@ -1793,7 +1687,7 @@ pub mod client {
     }
 
     pub fn running() -> bool {
-        RUNNING.lock().unwrap().clone()
+        *RUNNING.lock().unwrap()
     }
 }
 

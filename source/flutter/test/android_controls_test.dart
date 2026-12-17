@@ -115,6 +115,27 @@ void main() {
         matching: find.byType(InkWell));
     expect(tester.getSize(more.first), const Size.square(48));
     await captureFixture(tester, 'android-devices-landscape-dark');
+
+    final previousSort = peerSort.value;
+    addTearDown(() => peerSort.value = previousSort);
+    final sort = find.byTooltip(translate('Sort by'));
+    expect(sort, findsNothing);
+    await tester.tap(find.byTooltip(translate('Favorites')));
+    await tester.pumpAndSettle();
+    await tester.tap(sort);
+    await tester.pumpAndSettle();
+    final host = find.widgetWithText(
+        CheckedPopupMenuItem<String>, translate(PeerSortType.remoteHost));
+    await tester.tap(host.hitTestable());
+    await tester.pumpAndSettle();
+    await tester.tap(sort);
+    await tester.pumpAndSettle();
+    expect(tester.widget<CheckedPopupMenuItem<String>>(host).checked, isTrue);
+    await tester.tap(host.hitTestable());
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip(translate('Recent sessions')));
+    await tester.pumpAndSettle();
+    expect(sort, findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
     expect(tester.takeException(), isNull);

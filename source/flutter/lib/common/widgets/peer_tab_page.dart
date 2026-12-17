@@ -91,7 +91,7 @@ class _PeerTabPageState extends State<PeerTabPage> {
         bind.mainGetLocalOption(key: kOptionHideAbTagsPanel) == 'Y';
   }
 
-  Future<void> handleTabSelection(int tabIndex) async {
+  void handleTabSelection(int tabIndex) {
     if (tabIndex >= 0 && tabIndex < entries.length) {
       gFFI.peerTabModel.setCurrentTab(tabIndex);
       entries[tabIndex].load?.call(hint: false);
@@ -124,9 +124,7 @@ class _PeerTabPageState extends State<PeerTabPage> {
               final width = bounds.maxWidth - end;
               final tabs =
                   visibleContextMenuListener(_createSwitchBar(context));
-              final controls = portrait
-                  ? _portraitRightActions(context)
-                  : _landscapeRightActions(context, width);
+              final controls = _rightActions(model, portrait, width, android);
               if (android) {
                 // Keep the row count stable when filtering hides Select.
                 final slots = model.visibleEnabledOrderedIndexs.length +
@@ -219,7 +217,7 @@ class _PeerTabPageState extends State<PeerTabPage> {
                   onTap: fixed
                       ? null
                       : () async {
-                          await handleTabSelection(t);
+                          handleTabSelection(t);
                           await bind.setLocalFlutterOption(
                               k: kOptionPeerTabIndex, v: t.toString());
                         },
@@ -289,34 +287,19 @@ class _PeerTabPageState extends State<PeerTabPage> {
             vertical: (isDesktop || isWebDesktop) ? 12.0 : 6.0));
   }
 
-  Widget _createRefresh(
-      {required PeerTabIndex index, required RxBool loading}) {
-    final model = Provider.of<PeerTabModel>(context);
-    final textColor = Theme.of(context).textTheme.titleLarge?.color;
-    return Offstage(
-      offstage: model.currentTab != index.index,
-      child: Tooltip(
-        message: translate('Refresh'),
-        child: RefreshWidget(
-            onPressed: () {
-              if (gFFI.peerTabModel.currentTab < entries.length) {
-                entries[gFFI.peerTabModel.currentTab].load?.call();
-              }
-            },
-            spinning: loading,
-            child: RotatedBox(
-                quarterTurns: 2,
-                child: Icon(
-                  Icons.refresh,
-                  size: 18,
-                  color: textColor,
-                ))),
+  Widget _createRefresh(PeerTabIndex tab, RxBool loading) {
+    return Tooltip(
+      message: translate('Refresh'),
+      child: RefreshWidget(
+        onPressed: () => entries[tab.index].load?.call(),
+        spinning: loading,
+        child: RotatedBox(
+          quarterTurns: 2,
+          child: Icon(Icons.refresh,
+              size: 18, color: Theme.of(context).textTheme.titleLarge?.color),
+        ),
       ),
     );
-  }
-
-  Widget _createPeerViewTypeSwitch(BuildContext context) {
-    return PeerViewDropdown();
   }
 
   Widget _createMultiSelection() {
@@ -685,36 +668,44 @@ class _PeerTabPageState extends State<PeerTabPage> {
       !gFFI.abModel.legacyMode.value &&
       gFFI.abModel.current.canWrite();
 
-  List<Widget> _landscapeRightActions(BuildContext context, double width) {
-    final model = Provider.of<PeerTabModel>(context);
-    return [
-      PeerSearchBar(expanded: width >= 820).marginOnly(right: 8),
-      if (model.currentTab == PeerTabIndex.ab.index)
-        _createRefresh(
-            index: PeerTabIndex.ab, loading: gFFI.abModel.currentAbLoading),
-      if (model.currentTab == PeerTabIndex.group.index)
-        _createRefresh(
-            index: PeerTabIndex.group, loading: gFFI.groupModel.groupLoading),
-      if (model.currentTabCachedPeers.isNotEmpty) _createMultiSelection(),
-      _createPeerViewTypeSwitch(context),
-      if (model.currentTab != PeerTabIndex.recent.index) PeerSortDropdown(),
-      if (_showWebConsole(model)) _openWebConsole(),
-      if (model.currentTab == PeerTabIndex.ab.index) _toggleTags(),
+  List<Widget> _rightActions(
+      PeerTabModel model, bool portrait, double width, bool android) {
+    final tab = model.currentTab;
+    final actions = <Widget>[
+      if (portrait)
+        const PeerSearchBar()
+      else
+        PeerSearchBar(expanded: width >= 820).marginOnly(right: 8),
+      if (tab == PeerTabIndex.ab.index)
+        _createRefresh(PeerTabIndex.ab, gFFI.abModel.currentAbLoading),
+      if (tab == PeerTabIndex.group.index)
+        _createRefresh(PeerTabIndex.group, gFFI.groupModel.groupLoading),
     ];
-  }
+    final dynamicActions = <Widget>[
+      if (model.currentTabCachedPeers.isNotEmpty) _createMultiSelection(),
+      if (!portrait) const PeerViewDropdown(),
+      if (tab != PeerTabIndex.recent.index) const PeerSortDropdown(),
+      if (_showWebConsole(model)) _openWebConsole(),
+      if (tab == PeerTabIndex.ab.index) _toggleTags(),
+    ];
+    if (!portrait || android || dynamicActions.length < 2) {
+      return [...actions, ...dynamicActions];
+    }
 
-  List<Widget> _portraitRightActions(BuildContext context) {
-    final model = Provider.of<PeerTabModel>(context);
-    final screenWidth = MediaQuery.of(context).size.width;
+    // Only compact portrait menus use the pull-down overflow control.
+    final screenWidth = MediaQuery.sizeOf(context).width;
     final leftIconSize = Theme.of(context).iconTheme.size ?? 24;
     final leftActionsSize =
-        (leftIconSize + (4 + 4) * 2) * model.visibleEnabledOrderedIndexs.length;
-    final availableWidth = screenWidth - 10 * 2 - leftActionsSize - 2 * 2;
-    final searchWidth = 120;
-    final otherActionWidth = 18 + 10;
+        (leftIconSize + 16) * model.visibleEnabledOrderedIndexs.length;
+    const searchWidth = 120;
+    const otherActionWidth = 28;
+    final rightWidth = screenWidth - 24 - leftActionsSize - searchWidth -
+        (actions.length == 2 ? otherActionWidth : 0);
+    final slots = rightWidth ~/ otherActionWidth;
+    if (slots >= dynamicActions.length) return [...actions, ...dynamicActions];
 
-    dropDown(List<Widget> menus) {
-      final padding = 6.0;
+    Widget dropDown(List<Widget> menus) {
+      const padding = 6.0;
       final textColor = Theme.of(context).textTheme.titleLarge?.color;
       return PullDownButton(
         buttonBuilder:
@@ -732,7 +723,7 @@ class _PeerTabPageState extends State<PeerTabPage> {
           );
         },
         routeTheme: PullDownMenuRouteTheme(
-            width: menus.length * (otherActionWidth + padding * 2) * 1.0),
+            width: (padding * 2 + otherActionWidth) * menus.length),
         itemBuilder: (context) => [
           PullDownMenuEntryImpl(
             child: Row(
@@ -747,46 +738,12 @@ class _PeerTabPageState extends State<PeerTabPage> {
       );
     }
 
-    // Always show search, refresh
-    List<Widget> actions = [
-      const PeerSearchBar(),
-      if (model.currentTab == PeerTabIndex.ab.index)
-        _createRefresh(
-            index: PeerTabIndex.ab, loading: gFFI.abModel.currentAbLoading),
-      if (model.currentTab == PeerTabIndex.group.index)
-        _createRefresh(
-            index: PeerTabIndex.group, loading: gFFI.groupModel.groupLoading),
+    final visible = max(0, slots - 1);
+    return [
+      ...actions,
+      ...dynamicActions.take(visible),
+      dropDown(dynamicActions.sublist(visible)),
     ];
-    final List<Widget> dynamicActions = [
-      if (model.currentTabCachedPeers.isNotEmpty) _createMultiSelection(),
-      if (model.currentTab != PeerTabIndex.recent.index) PeerSortDropdown(),
-      if (_showWebConsole(model)) _openWebConsole(),
-      if (model.currentTab == PeerTabIndex.ab.index) _toggleTags()
-    ];
-    if (MyTheme.usesAndroidControls(context)) {
-      return [...actions, ...dynamicActions];
-    }
-    final rightWidth = availableWidth -
-        searchWidth -
-        (actions.length == 2 ? otherActionWidth : 0);
-    final availablePositions = rightWidth ~/ otherActionWidth;
-
-    if (availablePositions < dynamicActions.length &&
-        dynamicActions.length > 1) {
-      if (availablePositions < 2) {
-        actions.addAll([
-          dropDown(dynamicActions),
-        ]);
-      } else {
-        actions.addAll([
-          ...dynamicActions.sublist(0, availablePositions - 1),
-          dropDown(dynamicActions.sublist(availablePositions - 1)),
-        ]);
-      }
-    } else {
-      actions.addAll(dynamicActions);
-    }
-    return actions;
   }
 }
 
@@ -1019,16 +976,8 @@ class PeerSortDropdown extends StatefulWidget {
 class _PeerSortDropdownState extends State<PeerSortDropdown> {
   _PeerSortDropdownState() {
     if (!PeerSortType.values.contains(peerSort.value)) {
-      _loadLocalOptions();
+      unawaited(_selectSort(PeerSortType.remoteId));
     }
-  }
-
-  void _loadLocalOptions() {
-    peerSort.value = PeerSortType.remoteId;
-    bind.setLocalFlutterOption(
-      k: kOptionPeerSorting,
-      v: peerSort.value,
-    );
   }
 
   Future<void> _selectSort(String value) async {

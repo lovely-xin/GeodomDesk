@@ -23,8 +23,7 @@ String _releaseIdFromUrl(String url) {
   final idx = url.indexOf('/releases/');
   if (idx < 0) return '';
   final rest = url.substring(idx + '/releases/'.length);
-  final seg = rest.split('/').first.split('?').first.trim();
-  return seg;
+  return rest.split('/').first.split('?').first.trim();
 }
 
 class GeodomUpdateInfo {
@@ -43,6 +42,7 @@ class GeodomUpdateInfo {
   });
 
   String get displayVersion => releaseId.isNotEmpty ? releaseId : version;
+  String get promptKey => releaseId.isNotEmpty ? releaseId : url;
 
   bool get canInAppInstall => (isWindows || isMacOS) && bind.mainIsInstalled();
 
@@ -121,13 +121,10 @@ Future<void> handleGeodomUpdateCheckEvent(Map<String, dynamic> evt) async {
   }
 
   final cached = loadCachedGeodomUpdateInfo(fallbackUrl: url);
-  final newVer = bind.mainGetNewVersion();
   final info = GeodomUpdateInfo.fromMap(
     evt,
     fallbackUrl: cached?.url ?? url,
-    fallbackReleaseId: cached?.releaseId.isNotEmpty == true
-        ? cached!.releaseId
-        : (newVer.isNotEmpty ? newVer : _releaseIdFromUrl(url)),
+    fallbackReleaseId: cached?.releaseId ?? '',
   );
   final merged = GeodomUpdateInfo(
     url: info.url,
@@ -136,7 +133,7 @@ Future<void> handleGeodomUpdateCheckEvent(Map<String, dynamic> evt) async {
     changelog: info.changelog.isNotEmpty ? info.changelog : (cached?.changelog ?? ''),
     publishedAt: info.publishedAt.isNotEmpty ? info.publishedAt : (cached?.publishedAt ?? ''),
   );
-  final dedupKey = merged.releaseId.isNotEmpty ? merged.releaseId : merged.url;
+  final dedupKey = merged.promptKey;
   final isSkipped = dedupKey.isNotEmpty &&
       bind.mainGetLocalOption(key: _kSkippedUpdateReleaseOption) == dedupKey;
   if (isSkipped) {
@@ -202,20 +199,34 @@ String _formatPublishedDate(String publishedAt) {
 }
 
 Widget _buildChangelogContent(BuildContext context, String rawChangelog) {
-  final effective = rawChangelog.trim().isNotEmpty
-      ? rawChangelog.trim()
-      : translate(_kFallbackChangelogKey);
-  final textTheme = Theme.of(context).textTheme;
-  final bodyStyle = textTheme.bodyMedium?.copyWith(height: 1.5) ??
+  final changelog = rawChangelog.trim();
+  final effective =
+      changelog.isEmpty ? translate(_kFallbackChangelogKey) : changelog;
+  final theme = Theme.of(context);
+  final bodyStyle = theme.textTheme.bodyMedium?.copyWith(height: 1.5) ??
       const TextStyle(fontSize: 13.5, height: 1.5);
   final headingStyle = bodyStyle.copyWith(fontWeight: FontWeight.w600);
-  final android = MyTheme.usesAndroidControls(context);
-  final lines = effective.split('\n');
+  final bullet = MyTheme.usesAndroidControls(context)
+      ? SizedBox(
+          height: MediaQuery.textScalerOf(context)
+                  .scale(bodyStyle.fontSize ?? 14) *
+              1.5,
+          width: 14,
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: Icon(Icons.circle, size: 5, color: theme.colorScheme.primary),
+          ),
+        )
+      : Text('•  ',
+          style: bodyStyle.copyWith(
+            color: theme.brightness == Brightness.dark
+                ? const Color(0xFF58A6FF)
+                : MyTheme.accent,
+          ));
   final widgets = <Widget>[];
 
-  for (final rawLine in lines) {
-    final line = rawLine.trimRight();
-    final trimmed = line.trim();
+  for (final rawLine in effective.split('\n')) {
+    final trimmed = rawLine.trim();
     if (trimmed.isEmpty) {
       widgets.add(const SizedBox(height: 6));
       continue;
@@ -230,27 +241,12 @@ Widget _buildChangelogContent(BuildContext context, String rawChangelog) {
     }
     if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
       final item = trimmed.substring(2).trim();
-      final isDark = Theme.of(context).brightness == Brightness.dark;
-      final bulletColor = isDark ? const Color(0xFF58A6FF) : MyTheme.accent;
       widgets.add(Padding(
         padding: const EdgeInsets.only(bottom: 4),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (android)
-              SizedBox(
-                height: MediaQuery.textScalerOf(context)
-                        .scale(bodyStyle.fontSize ?? 14) *
-                    1.5,
-                width: 14,
-                child: Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  child: Icon(Icons.circle,
-                      size: 5, color: Theme.of(context).colorScheme.primary),
-                ),
-              )
-            else
-              Text('•  ', style: bodyStyle.copyWith(color: bulletColor)),
+            bullet,
             Expanded(child: Text(item, style: bodyStyle)),
           ],
         ),
@@ -365,7 +361,7 @@ Future<bool> showGeodomUpdateDialog(
     }
     final targetVersion = info.displayVersion;
     final publishedDate = _formatPublishedDate(info.publishedAt);
-    final dedupKey = info.releaseId.isNotEmpty ? info.releaseId : info.url;
+    final dedupKey = info.promptKey;
 
     await gFFI.dialogManager.show<void>(
       (setState, close, context) {

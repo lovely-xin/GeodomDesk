@@ -255,54 +255,37 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
 
 // Capturer object is expensive, avoiding to create it frequently.
 fn create_capturer(
-    privacy_mode_id: i32,
+    _privacy_mode_id: i32,
     display: Display,
     _current: usize,
     _portable_service_running: bool,
 ) -> ResultType<Box<dyn TraitCapturer>> {
-    #[cfg(not(windows))]
-    let c: Option<Box<dyn TraitCapturer>> = None;
     #[cfg(windows)]
-    let mut c: Option<Box<dyn TraitCapturer>> = None;
-    if privacy_mode_id > 0 {
-        #[cfg(windows)]
-        {
-            // Windows Mode 1 can cover every local monitor with overlay windows,
-            // but the legacy magnifier capture backend is still single-monitor
-            // constrained. Keep display-switch gating aligned with that backend
-            // limit, not just the overlay coverage.
-            if let Some(c1) = crate::privacy_mode::win_mag::create_capturer(
-                privacy_mode_id,
+    {
+        if _privacy_mode_id > 0 {
+            // The magnifier backend can only capture one monitor.
+            if let Some(capture) = crate::privacy_mode::win_mag::create_capturer(
+                _privacy_mode_id,
                 display.origin(),
                 display.width(),
                 display.height(),
             )? {
-                c = Some(Box::new(c1));
+                return Ok(Box::new(capture));
             }
         }
+        crate::portable_service::client::create_capturer(
+            _current,
+            display,
+            _portable_service_running,
+        )
     }
-
-    match c {
-        Some(c1) => return Ok(c1),
-        None => {
-            #[cfg(windows)]
-            {
-                log::debug!("Create capturer dxgi|gdi");
-                return crate::portable_service::client::create_capturer(
-                    _current,
-                    display,
-                    _portable_service_running,
-                );
-            }
-            #[cfg(not(windows))]
-            {
-                log::debug!("Create capturer from scrap");
-                return Ok(Box::new(
-                    Capturer::new(display).with_context(|| "Failed to create capturer")?,
-                ));
-            }
-        }
-    };
+    #[cfg(not(windows))]
+    {
+        log::debug!("Create capturer from scrap");
+        Ok(Box::new(
+            Capturer::new(display).with_context(|| "Failed to create capturer")?,
+        ))
+    }
 }
 
 // This function works on privacy mode. Windows only for now.
@@ -674,8 +657,6 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(windows)]
     start_uac_elevation_check();
 
-    #[cfg(target_os = "linux")]
-    let mut would_block_count = 0u32;
     let mut yuv = Vec::new();
     let mut mid_data = Vec::new();
     let mut repeat_encode_counter = 0;
@@ -888,22 +869,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                         try_gdi += 1;
                     }
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    would_block_count += 1;
-                    if !is_x11() {
-                        if would_block_count >= 100 {
-                            // to-do: Unknown reason for WouldBlock 100 times (seconds = 100 * 1 / fps)
-                            // https://github.com/rustdesk/rustdesk/blob/63e6b2f8ab51743e77a151e2b7ff18816f5fa2fb/libs/scrap/src/common/wayland.rs#L81
-                            //
-                            // Do not reset the capturer for now, as it will cause the prompt to show every few minutes.
-                            // https://github.com/rustdesk/rustdesk/issues/4276
-                            //
-                            // super::wayland::clear();
-                            // bail!("Wayland capturer none 100 times, try restart capture");
-                        }
-                    }
-                }
                 if !encoder.latency_free() && yuv.len() > 0 {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
@@ -937,8 +902,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     } else {
                         None
                     };
-                // This check may be redundant, but it is better to be safe.
-                // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
+                // A display change can require a different capture device.
                 if vs.source.is_monitor() {
                     try_broadcast_display_changed(&sp, display_idx, &c, true)?;
                 }
@@ -964,16 +928,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
                 return Err(err.into());
             }
-            _ => {
-                #[cfg(target_os = "linux")]
-                {
-                    would_block_count = 0;
-                }
-            }
+            Ok(()) => {}
         }
 
         #[cfg(windows)]
-        if first_packet.pending() && first_packet.timed_out(now, sent) && sp.ok() {
+        if first_packet.timed_out(now, sent) && sp.ok() {
             check_privacy_mode_changed(&sp, display_idx, &c)?;
             if c.is_gdi() {
                 // Restart just this display's encoder and capture if even the local
