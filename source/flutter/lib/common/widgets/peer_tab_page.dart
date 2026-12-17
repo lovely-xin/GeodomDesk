@@ -818,9 +818,10 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
     final theme = Theme.of(context);
     final color = theme.colorScheme.onSurface.withOpacity(.65);
     final width = widget.expanded ? 192.0 : (isMobile ? 120.0 : 148.0);
+    final height = max(32.0, MediaQuery.textScalerOf(context).scale(14) + 16);
     return SizedBox(
       width: width,
-      height: max(32.0, MediaQuery.textScalerOf(context).scale(14) + 16),
+      height: height,
       child: Theme(
         data: theme.copyWith(visualDensity: VisualDensity.standard),
         child: TextField(
@@ -844,9 +845,11 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
             focusedBorder: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(7),
                 borderSide: const BorderSide(color: MyTheme.accent)),
-            prefixIconConstraints: const BoxConstraints.tightFor(width: 30),
+            prefixIconConstraints:
+                BoxConstraints.tightFor(width: 30, height: height),
             prefixIcon: Icon(Icons.search_rounded, size: 18, color: color),
-            suffixIconConstraints: const BoxConstraints.tightFor(width: 28),
+            suffixIconConstraints:
+                BoxConstraints.tightFor(width: 28, height: height),
             suffixIcon: ValueListenableBuilder<TextEditingValue>(
               valueListenable: peerSearchTextController,
               builder: (context, value, _) =>

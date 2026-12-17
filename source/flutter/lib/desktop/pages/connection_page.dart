@@ -266,7 +266,6 @@ class _ConnectionPageState extends State<ConnectionPage> with WindowListener {
                 hintText: translate('Enter Remote ID'),
                 hintStyle: theme.textTheme.bodyMedium?.copyWith(
                     color: theme.colorScheme.onSurface.withOpacity(.6)),
-                isDense: true,
                 contentPadding:
                     const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                 filled: true,

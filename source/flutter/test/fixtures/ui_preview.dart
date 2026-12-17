@@ -25,14 +25,10 @@ Future<void> preparePreviews(WidgetTester tester, ClientBinding binding) async {
     final cjk = ByteData.sublistView(
         await File('/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc')
             .readAsBytes());
-    final latin = ByteData.sublistView(
-        await File('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')
-            .readAsBytes());
+    // A single face covers both Chinese and Latin. The test engine has no
+    // system font fallback for glyphs missing from a weight-specific face.
     for (final name in ['Roboto', 'WorkSans', 'Preview']) {
-      await (FontLoader(name)
-            ..addFont(Future.value(latin))
-            ..addFont(Future.value(cjk)))
-          .load();
+      await (FontLoader(name)..addFont(Future.value(cjk))).load();
     }
     for (final font in {
       'MaterialIcons': 'fonts/MaterialIcons-Regular.otf',
