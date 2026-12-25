@@ -7,7 +7,9 @@ fn build_windows() {
         build.cpp(true).std("c++17").define("RUSTDESK_SCITER", None);
         println!("cargo:rerun-if-changed=flutter/windows/runner/service_control.h");
     }
-    build.file(file).file(file2).compile("windows");
+    // windows-rs also ships windows.lib. Keep our private C++ symbols in a
+    // distinct archive regardless of the MSVC library search order.
+    build.file(file).file(file2).compile("geodomdesk_platform");
     println!("cargo:rustc-link-lib=WtsApi32");
     println!("cargo:rerun-if-changed={}", file);
     println!("cargo:rerun-if-changed={}", file2);
