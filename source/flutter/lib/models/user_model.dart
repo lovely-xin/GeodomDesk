@@ -22,20 +22,16 @@ class UserModel {
   // connectivity failure; netWorkErrorWidget hides the network tip then.
   final RxBool networkErrorFromServer = false.obs;
   bool get isLogin => userName.isNotEmpty;
-  String get displayNameOrUserName =>
-      userName.value.startsWith('极点科技：') || displayName.value.trim().isEmpty
-          ? userName.value
-          : displayName.value;
-  String get accountLabelWithHandle {
-    final username = userName.value.trim();
-    if (username.isEmpty) {
-      return '';
-    }
+  // Only the verified name scopes local data. Shorten it for display only.
+  String get accountLabel {
+    final login = userName.value.trim();
+    if (login.isEmpty) return '';
+    const prefix = '极点科技：';
+    final tech = login.startsWith(prefix);
     final preferred = displayName.value.trim();
-    if (preferred.isEmpty || preferred == username) {
-      return username;
-    }
-    return '$preferred (@$username)';
+    final bare = tech ? login.substring(prefix.length) : login;
+    final name = preferred.isEmpty || preferred == login ? bare : preferred;
+    return '$name（${tech ? '科技' : '智库'}）';
   }
 
   WeakReference<FFI> parent;

@@ -6,7 +6,7 @@ Codex 用户可按包内 `skills/INSTALL.md` 安装 `skills/geodomdesk-cli`。�
 
 ## 账号登录
 
-直接输入姓名时优先验证极点智库，再按需验证极点科技。使用 `极点科技：姓名` 或 `极点智库：姓名` 可限定公司。`account status` 可查看当前独立 CLI 身份。终端和 TCP 隧道仅在确认与桌面账号一致时复用本地设备凭据。
+直接输入姓名时优先验证极点智库，再按需验证极点科技。使用 `智库：姓名` 或 `科技：姓名` 可限定公司，原来的全称前缀也可用。`account status` 可查看当前独立 CLI 身份。终端和 TCP 隧道仅在确认与桌面账号一致时复用本地设备凭据。
 
 ```text
 geodomdesk-cli account login --user USER

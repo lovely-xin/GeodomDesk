@@ -212,7 +212,20 @@ void main() {
       'user': {'name': '极点科技：同名', 'display_name': '同名'}
     });
     expect(model.userName.value, '极点科技：同名');
-    expect(model.displayNameOrUserName, '极点科技：同名');
+    expect(model.accountLabel, '同名（科技）');
+    model.displayName.value = '';
+    expect(model.accountLabel, '同名（科技）');
+    expect(model.userName.value, '极点科技：同名');
+    model.getLoginResponseFromAuthBody({
+      ...result,
+      'user': {'name': '同名', 'display_name': '同名'}
+    });
+    expect(model.accountLabel, '同名（智库）');
+    expect(model.userName.value, '同名');
+    model.displayName.value = '张三';
+    expect(model.accountLabel, '张三（智库）');
+    model.userName.value = '';
+    expect(model.accountLabel, '');
   });
 
   testWidgets('cancel and immediate retry isolate two logins to the same URL',

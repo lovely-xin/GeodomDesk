@@ -410,6 +410,20 @@ fn fetch_profile(status: u16, body: &str) -> ResultType<serde_json::Value> {
 }
 
 #[cfg(feature = "embedded-ssh")]
+fn account_label(name: &str, display_name: &str) -> String {
+    let (login, company) = match name.strip_prefix("极点科技：") {
+        Some(login) => (login, "科技"),
+        None => (name, "智库"),
+    };
+    let label = if display_name.is_empty() || display_name == name {
+        login
+    } else {
+        display_name
+    };
+    format!("{label}（{company}）")
+}
+
+#[cfg(feature = "embedded-ssh")]
 const ACCOUNT_USAGE: &str = "\
 Usage: geodomdesk-cli account login [--user USER] [--non-interactive]
        geodomdesk-cli account status [--json] [--pretty]
@@ -542,10 +556,9 @@ pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> Re
                 } else {
                     super::output::write(payload)?;
                 }
-            } else if !display_name.is_empty() && display_name != name {
-                println!("Signed in as {name} ({display_name}) via {source} session.");
             } else {
-                println!("Signed in as {name} via {source} session.");
+                let label = account_label(name, display_name);
+                println!("Signed in as {label} via {source} session.");
             }
         }
         Some("logout") => {
@@ -754,6 +767,16 @@ fn write_cli_account(
 #[cfg(all(test, feature = "embedded-ssh"))]
 mod ssh_account_tests {
     use super::{read_cli_account, verified_profile, verify_ssh_account, write_cli_account};
+
+    #[test]
+    fn company_label_uses_the_verified_login() {
+        assert_eq!(super::account_label("同名", "张三"), "张三（智库）");
+        assert_eq!(
+            super::account_label("极点科技：同名", "张三"),
+            "张三（科技）"
+        );
+        assert_eq!(super::account_label("极点科技：同名", ""), "同名（科技）");
+    }
 
     #[test]
     fn account_cache_is_protected_replaceable_and_scoped() {
