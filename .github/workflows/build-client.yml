@@ -241,8 +241,6 @@ jobs:
 
           [build]
           target = "x86_64-win7-windows-msvc"
-          [target.x86_64-win7-windows-msvc]
-          rustflags = ["-Ctarget-feature=+crt-static"]
           [unstable]
           build-std = ["std", "proc_macro", "test", "panic_abort"]
           '@
@@ -359,7 +357,26 @@ jobs:
           if ((Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash -ne $env:ENGINE_SHA256) { throw 'Engine digest mismatch' }
           $features = python ./build.py --print-features --flutter --hwcodec --vram
           if ($LASTEXITCODE -ne 0) { throw 'Could not determine native features' }
-          if ($env:LEGACY_WINDOWS -eq '1') { $features += ',windows-legacy' }
+          if ($env:LEGACY_WINDOWS -eq '1') {
+            $features += ',windows-legacy'
+            # Older windows-rs releases register their x64 import libraries for
+            # pc/uwp only. Resolve the exact MSVC packages from this Cargo.lock.
+            $metadata = cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc --features $features | ConvertFrom-Json -AsHashtable
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve locked Windows import libraries' }
+            $flags = @('-Ctarget-feature=+crt-static')
+            foreach ($version in '0.42.2','0.48.5') {
+              $item = @($metadata.packages | Where-Object { $_.name -eq 'windows_x86_64_msvc' -and $_.version -eq $version })
+              if ($item.Count -ne 1) { throw "Expected one windows_x86_64_msvc $version package" }
+              $lib = Join-Path (Split-Path -Parent $item[0].manifest_path) 'lib'
+              $file = if ($version -eq '0.42.2') { 'windows.lib' } else { "windows.$version.lib" }
+              if (!(Test-Path -LiteralPath (Join-Path $lib $file) -PathType Leaf)) { throw "Missing $file" }
+              $flags += "-Lnative=$lib"
+            }
+            Add-Content -LiteralPath .cargo/config.toml -Encoding utf8 -Value @(
+              '[target.x86_64-win7-windows-msvc]'
+              "rustflags = $(ConvertTo-Json -Compress -InputObject $flags)"
+            )
+          }
           cargo build --locked --release --features $features --lib --bin geodomdesk-cli
           if ($LASTEXITCODE -ne 0) { throw 'Native Rust build failed' }
           if ($env:LEGACY_WINDOWS -eq '1') {
