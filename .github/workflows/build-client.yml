@@ -226,7 +226,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
-          toolchain: ${{ inputs.windows_legacy && 'nightly-2025-02-20' || env.RUST_VERSION }}
+          toolchain: ${{ inputs.windows_legacy && 'nightly-2025-04-20' || env.RUST_VERSION }}
           components: ${{ inputs.windows_legacy && 'rustfmt,rust-src' || 'rustfmt' }}
           targets: x86_64-pc-windows-msvc
       - name: Target Windows 7 for the core, CLI, tests and portable packer
