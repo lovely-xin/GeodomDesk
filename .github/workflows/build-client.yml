@@ -3,6 +3,10 @@ name: Build GeodomDesk
 on:
   workflow_dispatch:
     inputs:
+      windows_legacy:
+        description: 'Build and verify only the Windows 7 / Server 2008 R2 x64 compatibility archive (no publish)'
+        type: boolean
+        default: false
       validation_only:
         description: 'Run Windows and Ubuntu checks for the selected branch'
         type: boolean
@@ -27,7 +31,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ inputs.validation_only && format('geodomdesk-validation-{0}', github.sha) || github.event_name == 'pull_request' && format('geodomdesk-native-validation-{0}', github.event.pull_request.number) || 'geodomdesk-native-build' }}
+  group: ${{ inputs.windows_legacy && format('geodomdesk-legacy-{0}', github.sha) || inputs.validation_only && format('geodomdesk-validation-{0}', github.sha) || github.event_name == 'pull_request' && format('geodomdesk-native-validation-{0}', github.event.pull_request.number) || 'geodomdesk-native-build' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -41,7 +45,7 @@ env:
 
 jobs:
   plan:
-    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || inputs.validation_only))
+    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || inputs.validation_only || inputs.windows_legacy))
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.plan.outputs.version }}
@@ -193,11 +197,17 @@ jobs:
             source/flutter/lib/generated_bridge.freezed.dart
 
   windows_engine:
+    if: ${{ !inputs.windows_legacy }}
     needs: plan
     uses: ./.github/workflows/windows-engine.yml
 
   windows:
     needs: [plan, bridge, windows_engine]
+    # Legacy consumes the checksum-pinned upstream engine, never a failed standard build.
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.bridge.result == 'success' &&
+      ((inputs.windows_legacy && needs.windows_engine.result == 'skipped') ||
+       (!inputs.windows_legacy && needs.windows_engine.result == 'success')) }}
     runs-on: windows-2022
     timeout-minutes: 180
     defaults:
@@ -207,6 +217,7 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       BUILD_NUMBER: ${{ needs.plan.outputs.build_number }}
       GEODOMDESK_BUILD_NUMBER: ${{ needs.plan.outputs.build_number }}
+      LEGACY_WINDOWS: ${{ inputs.windows_legacy && '1' || '0' }}
       VCPKG_DEFAULT_TRIPLET: x64-windows-static
       VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
     steps:
@@ -215,7 +226,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
-          toolchain: ${{ env.RUST_VERSION }}
+          # 1.78 raised the minimum OS to Windows 10. thiserror 2.0.21 needs 1.77.
+          toolchain: ${{ inputs.windows_legacy && '1.77.2' || env.RUST_VERSION }}
           components: rustfmt
           targets: x86_64-pc-windows-msvc
       - name: Install and verify the Windows Flutter SDK
@@ -259,7 +271,7 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
           workspaces: source
-          prefix-key: geodomdesk-windows-thin
+          prefix-key: ${{ inputs.windows_legacy && 'geodomdesk-windows-legacy-thin' || 'geodomdesk-windows-thin' }}
           cache-on-failure: true
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -291,20 +303,47 @@ jobs:
           path: ${{ runner.temp }}/vcpkg-binary-cache
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !inputs.windows_legacy }}
         with:
           name: flutter-windows-engine
           path: windows-engine
+      - name: Install the verified upstream Windows compatibility engine
+        if: inputs.windows_legacy
+        shell: pwsh
+        run: |
+          flutter precache --windows
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter Windows precache failed' }
+          $archive = Join-Path $env:RUNNER_TEMP 'legacy-engine.zip'
+          $url = 'https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip'
+          curl.exe --fail --silent --show-error --location --proto '=https' --retry 4 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw 'Legacy engine download failed' }
+          $expected = 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Legacy engine digest mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath ../windows-engine
+          $engine = '../windows-engine/flutter_windows.dll'
+          $destination = Join-Path $env:FLUTTER_ROOT 'bin/cache/artifacts/engine/windows-x64-release'
+          Copy-Item -Path '../windows-engine/*' -Destination $destination -Recurse -Force
+          "LEGACY_ENGINE_SHA256=$((Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash)" >> $env:GITHUB_ENV
+          python -m pip install pefile==2024.8.26
       - name: Build Windows Flutter bundle and CLI
         env:
-          ENGINE_SHA256: ${{ needs.windows_engine.outputs.sha256 }}
+          ENGINE_SHA256: ${{ inputs.windows_legacy && env.LEGACY_ENGINE_SHA256 || needs.windows_engine.outputs.sha256 }}
         run: |
           $engine = '../windows-engine/flutter_windows.dll'
-          $sdk = (Get-Content -LiteralPath (Join-Path $env:FLUTTER_ROOT 'bin/internal/engine.version') -Raw).Trim()
-          $built = (Get-Content -LiteralPath '../windows-engine/revision' -Raw).Trim()
-          if ($sdk -cne $built -or $built -cnotmatch '^[0-9a-f]{40}$') { throw 'Flutter SDK and engine revisions differ' }
+          if ($env:LEGACY_WINDOWS -eq '1') {
+            $sdk = "RustDesk legacy $env:FLUTTER_VERSION"
+            if ($env:FLUTTER_VERSION -ne '3.24.5' -or (rustc --version) -notmatch '^rustc 1\.77\.2 ') {
+              throw 'Unverified SDK or Rust toolchain for legacy Windows'
+            }
+          } else {
+            $sdk = (Get-Content -LiteralPath (Join-Path $env:FLUTTER_ROOT 'bin/internal/engine.version') -Raw).Trim()
+            $built = (Get-Content -LiteralPath '../windows-engine/revision' -Raw).Trim()
+            if ($sdk -cne $built -or $built -cnotmatch '^[0-9a-f]{40}$') { throw 'Flutter SDK and engine revisions differ' }
+          }
           if ((Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash -ne $env:ENGINE_SHA256) { throw 'Engine digest mismatch' }
           $features = python ./build.py --print-features --flutter --hwcodec --vram
           if ($LASTEXITCODE -ne 0) { throw 'Could not determine native features' }
+          if ($env:LEGACY_WINDOWS -eq '1') { $features += ',windows-legacy' }
           cargo build --locked --release --features $features --lib --bin geodomdesk-cli
           if ($LASTEXITCODE -ne 0) { throw 'Native Rust build failed' }
           if (!(Test-Path ./target/release/librustdesk.dll) -or !(Test-Path ./target/release/geodomdesk-cli.exe)) {
@@ -326,6 +365,7 @@ jobs:
         run: |
           $features = python ./build.py --print-features --flutter --hwcodec --vram
           if ($LASTEXITCODE -ne 0) { throw 'Could not determine native features' }
+          if ($env:LEGACY_WINDOWS -eq '1') { $features += ',windows-legacy' }
           python -m unittest discover -s ../distribution/tests -p test_terminal_cli.py -v
           if ($LASTEXITCODE -ne 0) { throw 'Terminal CLI stream forwarding failed' }
           python -B ../distribution/packaging/run_rust_tests.py --source . --release --features $features --include-audio-resampler
@@ -370,17 +410,28 @@ jobs:
           New-Item -ItemType Directory -Force ../windows-artifact | Out-Null
           Copy-Item ./target/release/rustdesk-portable-packer.exe ../windows-artifact/GeodomDesk.exe
           Copy-Item ./geodomdesk-build-config.json ../windows-artifact/
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: geodomdesk-windows
-          if-no-files-found: error
-          path: windows-artifact/*
+      - name: Check compatibility loader and startup dependencies
+        if: inputs.windows_legacy
+        run: python ../distribution/windows/check_legacy_imports.py ../windows-artifact/GeodomDesk.exe ./flutter/build/windows/x64/runner/Release
       - name: Verify native Windows installation and fixed connection settings
         env:
-          ENGINE_SHA256: ${{ needs.windows_engine.outputs.sha256 }}
+          ENGINE_SHA256: ${{ inputs.windows_legacy && env.LEGACY_ENGINE_SHA256 || needs.windows_engine.outputs.sha256 }}
         run: ../distribution/tests/windows/test-windows-native.ps1 -Package ../windows-artifact/GeodomDesk.exe -BuildConfig geodomdesk-build-config.json
+      - name: Name the verified compatibility archive separately
+        if: inputs.windows_legacy
+        run: |
+          $name = "geodomdesk-$env:VERSION-r$env:BUILD_NUMBER-windows-legacy-x64.exe"
+          Rename-Item -LiteralPath ../windows-artifact/GeodomDesk.exe -NewName $name
+          $digest = (Get-FileHash -LiteralPath "../windows-artifact/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $name" | Set-Content -LiteralPath "../windows-artifact/$name.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.windows_legacy && 'geodomdesk-windows-legacy' || 'geodomdesk-windows' }}
+          if-no-files-found: error
+          path: windows-artifact/*
 
   ubuntu:
+    if: ${{ !inputs.windows_legacy }}
     needs: [plan, bridge]
     runs-on: ubuntu-22.04
     timeout-minutes: 180
@@ -472,7 +523,7 @@ jobs:
 
   android:
     needs: [plan, bridge]
-    if: github.event_name != 'pull_request' && (!inputs.validation_only || inputs.validate_android)
+    if: ${{ !inputs.windows_legacy && github.event_name != 'pull_request' && (!inputs.validation_only || inputs.validate_android) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     defaults:
@@ -640,7 +691,7 @@ jobs:
 
   release:
     needs: [plan, windows, ubuntu, android]
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.validation_only
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.validation_only && !inputs.windows_legacy
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       BUILD_NUMBER: ${{ needs.plan.outputs.build_number }}

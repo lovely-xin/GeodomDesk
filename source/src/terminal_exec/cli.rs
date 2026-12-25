@@ -1162,7 +1162,7 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
     }
     let windows_exec = !session && !probe && !tunnel && admin_user.is_none()
         && shell != Some(ExecShell::BASH)
-        && expected_platform.as_deref().is_none_or(|p| p.eq_ignore_ascii_case("Windows"));
+        && expected_platform.as_deref().map_or(true, |p| p.eq_ignore_ascii_case("Windows"));
     if prelogin_user.is_some() {
         if !windows_exec || command_transport == "ssh" {
             bail!("--prelogin-user requires Windows terminal exec without --admin-user");

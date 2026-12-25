@@ -194,6 +194,16 @@ pub(crate) fn artifact_file(raw: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
+    #[cfg(all(windows, feature = "windows-legacy"))]
+    #[test]
+    fn compatibility_package_does_not_offer_a_standard_update() {
+        assert_eq!(crate::updater::current_update_platform(), "windows-legacy");
+        let raw = crate::common::check_software_update_manual();
+        let result: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["status"], "manual_only");
+        assert!(result.get("url").is_none());
+    }
+
     #[test]
     fn accepts_only_the_dedicated_channel() {
         assert_eq!(

@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true)][string]$Client,
-    [Parameter(Mandatory=$true)][ValidateSet('default','software','fallback')][string]$Renderer
+    [Parameter(Mandatory=$true)][ValidateSet('default','software','fallback','legacy')][string]$Renderer
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true') { throw 'Run the window test on a disposable Windows runner.' }
@@ -224,7 +224,7 @@ function Test-WindowPixels([IntPtr]$Window) {
 }
 function Assert-Presentation([IntPtr]$Child, [string]$Role) {
     $actual = [MainWindowRedraw]::Presentation($Child)
-    $expected = if ($Renderer -eq 'default') { 1 } else { 2 }
+    $expected = if ($Renderer -eq 'legacy') { 0 } elseif ($Renderer -eq 'default') { 1 } else { 2 }
     if ($actual -ne $expected) { throw "$Role requested $Renderer but selected presentation $actual." }
     $softwareFrames = [MainWindowRedraw]::SoftwareFrames($Child)
     if ($softwareFrames -ne ($actual -eq 2)) { throw "$Role video delivery does not match its compositor." }
@@ -297,7 +297,8 @@ try {
                 if ($mainWindow -eq [IntPtr]::Zero) { return $false }
                 $script:surface = [MainWindowRedraw]::Surface($mainWindow)
                 if ($role -eq 'ConnectionManager') {
-                    return $surface -ne [IntPtr]::Zero -and [MainWindowRedraw]::Presentation($surface) -ne 0
+                    return $surface -ne [IntPtr]::Zero -and
+                        ($Renderer -eq 'legacy' -or [MainWindowRedraw]::Presentation($surface) -ne 0)
                 }
                 $surface -ne [IntPtr]::Zero -and [MainWindowRedraw]::Fits($mainWindow, $surface)
             } "$role did not show its Flutter view on startup."

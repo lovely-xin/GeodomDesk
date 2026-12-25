@@ -117,8 +117,10 @@ try {
   if ((Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash -ne $env:ENGINE_SHA256) {
     throw 'Installed Windows engine differs from the validated build'
   }
-  # A fresh process must restore DirectComposition after both software paths.
-  foreach ($renderer in 'software','fallback','default') {
+  # The pinned compatibility engine lacks the custom presentation hooks.
+  # On standard builds a new process must restore DirectComposition.
+  $renderers = if ($env:LEGACY_WINDOWS -eq '1') { 'legacy' } else { 'software','fallback','default' }
+  foreach ($renderer in $renderers) {
     & (Join-Path $PSScriptRoot 'test-main-window-redraw.ps1') -Client $installed -Renderer $renderer
   }
 } finally {

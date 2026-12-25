@@ -1069,6 +1069,10 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
+    #[cfg(windows)]
+    if crate::updater::current_update_platform() == "windows-legacy" {
+        return;
+    }
     let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
     if config::option2bool(keys::OPTION_ENABLE_CHECK_UPDATE, &opt) {
         std::thread::spawn(move || allow_err!(do_check_software_update()));
@@ -1268,6 +1272,11 @@ async fn fetch_software_update_pointer() -> hbb_common::ResultType<Bytes> {
 // The dedicated HTTPS channel returns the upstream VersionCheckResponse shape.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
+    #[cfg(windows)]
+    if crate::updater::current_update_platform() == "windows-legacy" {
+        clear_software_update_url();
+        return Ok(());
+    }
     let bytes = fetch_software_update_pointer().await?;
     process_software_update_check_response_inner(bytes, true).await.map(|_| ())
 }
@@ -1279,6 +1288,11 @@ async fn run_manual_software_update_check() -> hbb_common::ResultType<Option<cra
 }
 
 pub fn check_software_update_manual() -> String {
+    #[cfg(windows)]
+    if crate::updater::current_update_platform() == "windows-legacy" {
+        clear_software_update_url();
+        return serde_json::json!({ "status": "manual_only" }).to_string();
+    }
     let outcome = std::thread::Builder::new()
         .name("geodom-update-check".to_owned())
         .spawn(run_manual_software_update_check)

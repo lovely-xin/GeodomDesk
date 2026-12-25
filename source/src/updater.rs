@@ -106,6 +106,10 @@ pub fn start_auto_update() {
 
 #[allow(dead_code)]
 pub fn manually_check_update() -> ResultType<()> {
+    #[cfg(windows)]
+    if current_update_platform() == "windows-legacy" {
+        return Ok(());
+    }
     let sender = TX_MSG.lock().unwrap();
     sender.send(UpdateMsg::CheckUpdate)?;
     Ok(())
@@ -150,6 +154,11 @@ fn has_no_controlling_conns() -> bool {
 
 fn start_auto_update_check() -> Sender<UpdateMsg> {
     let (tx, rx) = channel();
+    #[cfg(windows)]
+    if current_update_platform() == "windows-legacy" {
+        // Keep the existing sender contract without starting the mainline scheduler.
+        return tx;
+    }
     std::thread::spawn(move || start_auto_update_check_(rx));
     return tx;
 }

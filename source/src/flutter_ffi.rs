@@ -2902,6 +2902,11 @@ pub fn main_get_common(key: String) -> String {
         return ui_interface::is_permanent_password_set().to_string();
     } else if key == "local-permanent-password-set" {
         return ui_interface::is_local_permanent_password_set().to_string();
+    } else if key == "windows-legacy" {
+        #[cfg(windows)]
+        return (crate::updater::current_update_platform() == "windows-legacy").to_string();
+        #[cfg(not(windows))]
+        return false.to_string();
     } else if key == "software-update-info" {
         return crate::common::get_software_update_info_json();
     } else if key == "check-software-update" {

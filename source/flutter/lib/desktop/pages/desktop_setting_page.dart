@@ -44,6 +44,9 @@ const Color _accentColor = MyTheme.accent;
 const String _kSettingPageControllerTag = 'settingPageController';
 const String _kSettingPageTabKeyTag = 'settingPageTabKey';
 
+bool get _isLegacyWindows =>
+    !isWeb && isWindows && bind.mainGetCommonSync(key: 'windows-legacy') == 'true';
+
 class _TabInfo {
   late final SettingsTabKey key;
   late final String label;
@@ -681,7 +684,8 @@ class _GeneralState extends State<_General> {
   Widget other() {
     final incomingOnly = bind.isIncomingOnly();
     final outgoingOnly = bind.isOutgoingOnly();
-    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
+    final legacyWindows = _isLegacyWindows;
+    final showAutoUpdate = (isWindows && !legacyWindows && bind.mainIsInstalled()) ||
     (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
     final children = <Widget>[
       if (!isWeb && isWindows && !incomingOnly)
@@ -758,7 +762,7 @@ class _GeneralState extends State<_General> {
             ),
           ),
       ],
-      if (!isWeb)
+      if (!isWeb && !legacyWindows)
         _OptionCheckBox(
           context,
           'Check for software update on startup',
@@ -2881,6 +2885,7 @@ class _AboutState extends State<_About> {
       final buildDate = data['buildDate'].toString();
       final fingerprint = data['fingerprint'].toString();
       final myId = data['myId'].toString();
+      final legacyWindows = _isLegacyWindows;
       final theme = Theme.of(context);
       final isDark = theme.brightness == Brightness.dark;
       final accentColor = isDark ? const Color(0xFF58A6FF) : _accentColor;
@@ -2951,13 +2956,17 @@ class _AboutState extends State<_About> {
               Divider(height: 24.0, thickness: 1.0, color: dividerColor),
               infoRow(
                 translate('Version'),
-                version,
+                legacyWindows
+                    ? '$version · Windows 7 / 8 · Server 2008 R2–2012 R2'
+                    : version,
                 trailing: isWeb
                     ? null
                     : TextButton.icon(
-                        icon: const Icon(Icons.system_update_alt, size: 15),
+                        icon: Icon(
+                            legacyWindows ? Icons.open_in_new : Icons.system_update_alt,
+                            size: 15),
                         label: Text(
-                          translate('Check for updates'),
+                          translate(legacyWindows ? 'Download' : 'Check for updates'),
                           style: const TextStyle(
                               fontSize: 12.5, fontWeight: FontWeight.w500),
                         ),
@@ -2991,7 +3000,21 @@ class _AboutState extends State<_About> {
                               RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(6))),
                         ),
-                        onPressed: () => checkGeodomUpdateManually(),
+                        onPressed: () async {
+                          if (!legacyWindows) {
+                            await checkGeodomUpdateManually();
+                            return;
+                          }
+                          try {
+                            if (await launchUrlString(
+                                'https://www.qcjcpt.com/downloads/geodomdesk/')) {
+                              return;
+                            }
+                          } catch (_) {
+                            // The legacy host may have no default browser.
+                          }
+                          showToast(translate('Unable to open download page'));
+                        },
                       ),
               ),
               infoRow(translate('Build Date'), buildDate),

@@ -18,7 +18,8 @@ lazy_static::lazy_static! {
 pub(crate) fn current_update_platform() -> &'static str {
     #[cfg(target_os = "windows")]
     {
-        if crate::platform::is_win_10_or_greater() {
+        // A compatibility archive may also be run on a newer host.
+        if !cfg!(feature = "windows-legacy") && crate::platform::is_win_10_or_greater() {
             "windows"
         } else {
             "windows-legacy"

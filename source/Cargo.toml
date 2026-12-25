@@ -21,6 +21,8 @@ name = "service"
 path = "src/service.rs"
 
 [features]
+# Manual Windows compatibility build. It must never install the standard Windows payload.
+windows-legacy = []
 embedded-ssh = ["dep:russh"]
 inline = []
 use_samplerate = ["samplerate", "libsamplerate-sys"]
