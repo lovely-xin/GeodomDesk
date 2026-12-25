@@ -472,7 +472,8 @@ jobs:
 
   android:
     needs: [plan, bridge]
-    if: github.event_name != 'pull_request' && (!inputs.validation_only || inputs.validate_android)
+    # Standalone CLI releases still run desktop integration checks.
+    if: github.event_name != 'pull_request' && (!inputs.validation_only || inputs.validate_android) && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[cli-only]'))
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     defaults:
@@ -640,7 +641,7 @@ jobs:
 
   release:
     needs: [plan, windows, ubuntu, android]
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.validation_only
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.validation_only && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[cli-only]'))
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       BUILD_NUMBER: ${{ needs.plan.outputs.build_number }}

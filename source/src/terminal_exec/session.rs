@@ -281,7 +281,7 @@ pub(super) async fn run(
                         let mut stage_guard = worker_stage.lock().unwrap_or_else(|p| p.into_inner());
                         *stage_guard = ("execution", Some(original_connection_id.clone()));
                     }
-                    let result=execute_with_setup_recovery_stage(&mut connection,&options,request,terminal_id,Some(&worker_stage)).await.map_err(|error|connection.command_error(error))?;
+                    let result=execute_with_setup_recovery_stage(&mut connection,&options,request,terminal_id,Some(&worker_stage)).await.map_err(|error|connection.command_error(stage::during_execution(error)))?;
                     let reused=reused && connection.id==original_connection_id;
                     Ok(Completed::Executed(connection,result,start.elapsed(),reused))
                 }));
@@ -308,13 +308,13 @@ pub(super) async fn run(
                     if op!="exec" {
                         if let Err(error)=command.control() {had_failure=true;output::write(rejected(id,"invalid_request",&error.to_string()))?;continue;}
                         if op=="status" {
-                            let active_conn = active_stage
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .1
-                                .clone();
+                            let current_id = if worker.is_some() {
+                                active_stage.lock().unwrap_or_else(|p| p.into_inner()).1.clone()
+                            } else {
+                                connection.as_ref().map(|c| c.id.clone())
+                            };
                             let mut value=json!({"event":"status","state":if worker.is_some(){"busy"}else if connection.is_some(){"ready"}else{"disconnected"},
-                                "connection_id":connection.as_ref().map(|c|c.id.clone()).or(active_conn).or_else(||active_connection.clone()),
+                                "connection_id":current_id,
                                 "had_failure":had_failure,"queued_requests":queue.len(),"max_queued_requests":MAX_QUEUED,"active_request_id":active_id,"active_operation":active_op,"session_protocol":2});
                             if let Some(id)=id {value["id"]=id;}
                             output::write(value)?;continue;
@@ -325,13 +325,17 @@ pub(super) async fn run(
                         if let Some(task)=worker.take() {
                             had_failure=true;
                             task.abort();
-                            let _=tokio::time::timeout(Duration::from_secs(1),task).await;
+                            let stopped=tokio::time::timeout(Duration::from_secs(1),task).await.is_ok();
                             let (interrupted_phase, interrupted_conn) = active_stage
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .clone();
                             let mut interrupted=rejected(active_id.take(),"cancelled","Request cancelled; it was not replayed. Verify remote state before retrying.");
-                            let phase = if active_op == "exec" { interrupted_phase } else { "connect" };
+                            let phase = match active_op {
+                                "exec" if !stopped => "execution",
+                                "exec" => interrupted_phase,
+                                _ => "connect",
+                            };
                             interrupted["phase"]=json!(phase);
                             if phase=="execution" {
                                 interrupted["execution_state"]=json!("unknown");interrupted["retry_safe"]=json!(false);
@@ -459,7 +463,16 @@ pub(super) async fn run(
         }
     }.await;
     close_idle(&mut connection).await;
-    let interrupted_stage = if worker.is_some() && active_op == "exec" {
+    // Stop the worker before sampling the phase. It could otherwise dispatch a
+    // command between a "not_started" snapshot and the abort.
+    let mut stopped = true;
+    if let Some(worker) = worker {
+        worker.abort();
+        stopped = tokio::time::timeout(Duration::from_secs(1), worker).await.is_ok();
+    }
+    let interrupted_stage = if active_op == "exec" && !stopped {
+        Some(("execution", active_connection))
+    } else if active_op == "exec" {
         Some(
             active_stage
                 .lock()
@@ -469,10 +482,6 @@ pub(super) async fn run(
     } else {
         None
     };
-    if let Some(worker) = worker {
-        worker.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(1), worker).await;
-    }
     match result {
         Ok(code) => Ok(code),
         Err(error) => {

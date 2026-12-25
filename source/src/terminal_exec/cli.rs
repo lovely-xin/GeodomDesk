@@ -1425,17 +1425,12 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
     let execution = Instant::now();
     let request = request.context("Missing command")?;
     let result = match wait_or_interrupt(Box::pin(async {
-        session::execute_with_setup_recovery(&mut connection, &options, request, 1)
-            .await
-            .map_err(|error| connection.command_error(error))
+        session::execute_with_setup_recovery(&mut connection, &options, request, 1).await
     }))
     .await
     {
         Ok(res) => res,
-        Err(error) => {
-            drop(connection);
-            return Err(error);
-        }
+        Err(error) => return Err(connection.command_error(super::stage::during_execution(error))),
     };
     let execution_elapsed = execution.elapsed();
     connection.finish_terminal().await;
@@ -1451,10 +1446,11 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
             value["connection"]["windows_prelogin"] = serde_json::json!(true);
         }
         if pretty {
-            output::write_pretty(value)?;
+            output::write_pretty(value)
         } else {
-            output::write(value)?;
+            output::write(value)
         }
+        .map_err(|error| connection.command_error(super::stage::wrap(error, "output", "finished")))?;
         return Ok(if result.error.is_empty() {
             process_exit_code(result.exit_code)
         } else {
@@ -1502,6 +1498,8 @@ fn add_diagnostic(info: &mut serde_json::Value, ok: bool) {
             Some("forward_target") => "verify_service_address_listener_and_firewall_from_peer",
             Some("ssh") => "verify_ssh_handshake_host_key_and_os_login",
             Some("connect") => "check_device_online_and_compare_direct_with_relay",
+            Some("presence" | "recent") => "refresh_recent_devices",
+            Some("execution" | "worker" | "output") => "verify_remote_state_before_retry",
             _ => "check_arguments",
         }
     });

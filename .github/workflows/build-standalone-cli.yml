@@ -22,6 +22,7 @@ on:
       - 'distribution/release/build_inputs.py'
       - 'docs/standalone-cli.md'
       - 'docs/standalone-cli-changelog.md'
+      - 'distribution/tests/Test-RouteChecks.ps1'
       - 'skills/INSTALL.md'
       - 'skills/geodomdesk-cli/**'
   push:
@@ -113,6 +114,15 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/vcpkg-binary-cache"
           "$VCPKG_ROOT/vcpkg" install --triplet "$VCPKG_DEFAULT_TRIPLET" --x-install-root="$VCPKG_ROOT/installed"
+      - name: Check Windows route diagnostics without network access
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -File ../distribution/tests/Test-RouteChecks.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ../distribution/tests/Test-RouteChecks.ps1
+          if (-not $?) { exit 1 }
+          exit 0
       - name: Check authentication, SSH and terminal behavior
         run: |
           checks=(terminal_exec:: port_forward:: port_forward_mux::tests::tunnel::a_tunnel_over_kcp_carries_frames_and_reports_its_close)

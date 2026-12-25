@@ -73,7 +73,11 @@ pub(super) fn wants_json(args: &[String]) -> bool {
     while index < args.len() {
         let arg = args[index].as_str();
         let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
-        if flag == "--json" {
+        if flag == "--json"
+            || (flag == "--pretty"
+                && args.first().is_some_and(|arg| arg == "account")
+                && matches!(args.get(1).map(String::as_str), Some("status" | "whoami")))
+        {
             return true;
         }
         if !arg.contains('=') && takes_value(flag) {
@@ -131,6 +135,8 @@ mod json_flag_tests {
             vec!["exec", "--ask-ssh-password", "--json"],
             vec!["exec", "--ssh-strict-host-key", "--json"],
             vec!["exec", "--unknown-flag", "--json"],
+            vec!["account", "status", "--pretty"],
+            vec!["account", "whoami", "--pretty"],
         ] {
             assert!(wants_json(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()));
         }

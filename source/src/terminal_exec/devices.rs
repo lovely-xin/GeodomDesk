@@ -90,27 +90,27 @@ fn validate_page(
     Ok(())
 }
 
-async fn recent_devices(token: &str) -> ResultType<Vec<Device>> {
+async fn recent_devices(token: &str) -> ResultType<(Vec<Device>, &'static str)> {
     let cloud = tokio::time::timeout(Duration::from_secs(15), cloud_recent(token))
         .await
         .map_err(hbb_common::anyhow::Error::from)
         .and_then(|result| result);
     let unavailable = match cloud {
-        Ok(Some(peers)) => return Ok(crate::geodomdesk_recent::cli_cloud_peers(peers)),
+        Ok(Some(peers)) => return Ok((crate::geodomdesk_recent::cli_cloud_peers(peers), "cloud")),
         Ok(None) => None,
         Err(error) if error.is::<stage::Stage>() => return Err(error),
         Err(error) => Some(error),
     };
     if let Some(peers) = crate::geodomdesk_recent::cli_peers(token, None) {
         if unavailable.is_none() || !peers.is_empty() {
-            return Ok(peers);
+            return Ok((peers, "desktop_cache"));
         }
     }
     if let Some(error) = unavailable {
         return Err(stage::wrap(error, "recent", "not_started"));
     }
     let owner = verified_owner(token).await?;
-    crate::geodomdesk_recent::cli_peers(token, owner.as_deref()).ok_or_else(|| {
+    let peers = crate::geodomdesk_recent::cli_peers(token, owner.as_deref()).ok_or_else(|| {
         stage::wrap(
             hbb_common::anyhow::anyhow!(
                 "This server does not support cloud recent devices. A matching desktop history is required."
@@ -118,7 +118,8 @@ async fn recent_devices(token: &str) -> ResultType<Vec<Device>> {
             "recent",
             "not_started",
         )
-    })
+    })?;
+    Ok((peers, "desktop_cache"))
 }
 
 #[derive(Default)]
@@ -126,6 +127,7 @@ struct ListOptions {
     online: bool,
     pretty: bool,
     query: Option<String>,
+    numeric_id: Option<String>,
     limit: Option<usize>,
 }
 
@@ -142,6 +144,9 @@ impl ListOptions {
                     let value = value.trim();
                     if value.is_empty() || value.starts_with("--") {
                         bail!("--query requires non-empty text");
+                    }
+                    if value.chars().all(|c| c.is_ascii_digit() || c.is_whitespace()) {
+                        options.numeric_id = Some(cli::normalize_device_id(value).0);
                     }
                     options.query = Some(value.to_lowercase());
                 }
@@ -164,6 +169,11 @@ impl ListOptions {
         let Some(query) = &self.query else {
             return true;
         };
+        if let (Some(id), Some(digits)) = (peer.get("id"), &self.numeric_id) {
+            if id.contains(digits.as_str()) {
+                return true;
+            }
+        }
         ["id", "alias", "hostname", "platform"].iter().any(|key| {
             peer.get(*key)
                 .is_some_and(|v| v.to_lowercase().contains(query.as_str()))
@@ -190,7 +200,8 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
     let token = auth::account_token(None, true)
         .await
         .map_err(|error| stage::wrap(error, "account_auth", "not_started"))?;
-    let mut peers = recent_devices(&token).await?;
+    let (mut peers, origin) = recent_devices(&token).await?;
+    let mut unchecked = false;
     peers.retain(|peer| options.matches(peer));
     let mut online_ids = HashSet::new();
     if options.online && !peers.is_empty() {
@@ -198,7 +209,8 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
         let lookup = tokio::time::timeout(Duration::from_secs(12), async {
             // Each presence request opens a TCP connection. Bound request size
             // as the desktop does, and stop after the requested matches.
-            for batch in peers.chunks(crate::client::peer_online::PRESENCE_BATCH) {
+            let mut batches = peers.chunks(crate::client::peer_online::PRESENCE_BATCH);
+            while let Some(batch) = batches.next() {
                 let ids: Vec<_> = batch
                     .iter()
                     .filter_map(|peer| peer.get("id").cloned())
@@ -206,6 +218,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
                 let (available, _) = crate::client::peer_online::lookup_online_states(ids).await?;
                 online_ids.extend(available);
                 if online_ids.len() >= limit {
+                    unchecked = batches.len() != 0;
                     break;
                 }
             }
@@ -217,7 +230,8 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
         .map_err(|error| stage::wrap(error, "presence", "not_started"));
         lookup?;
     }
-    let value = list_result(peers, options.online, &online_ids, limit);
+    let mut value = list_result(peers, options.online, &online_ids, limit, unchecked);
+    value["origin"] = json!(origin);
     if options.pretty {
         output::write_pretty(value)?;
     } else {
@@ -231,8 +245,9 @@ fn list_result(
     online: bool,
     online_ids: &HashSet<String>,
     limit: usize,
+    unchecked: bool,
 ) -> serde_json::Value {
-    let devices: Vec<_> = peers
+    let mut matches = peers
         .into_iter()
         .filter_map(|peer| {
             let id = peer.get("id")?;
@@ -247,10 +262,15 @@ fn list_result(
                 "platform": peer.get("platform"),
                 "online": is_online,
             }))
-        })
-        .take(limit)
-        .collect();
-    let mut result = json!({"event": "device_list", "ok": true, "source": "recent"});
+        });
+    let devices: Vec<_> = matches.by_ref().take(limit).collect();
+    // A capped presence query can leave later batches unchecked. A single
+    // returned row must never be taken as proof of uniqueness in that case.
+    let truncated = unchecked || matches.next().is_some();
+    let mut result = json!({
+        "event": "device_list", "ok": true, "source": "recent",
+        "truncated": truncated, "count": devices.len()
+    });
     result["devices"] = serde_json::Value::Array(devices);
     result
 }
@@ -328,7 +348,9 @@ mod tests {
             .unwrap()
             .unwrap()
             .matches(&peers[0]));
-        let all = list_result(peers.clone(), false, &HashSet::new(), usize::MAX);
+        let all = list_result(peers.clone(), false, &HashSet::new(), usize::MAX, false);
+        assert_eq!(all["count"], 3);
+        assert_eq!(all["truncated"], false);
         assert_eq!(all["devices"].as_array().unwrap().len(), 3);
         assert!(all["devices"][0]["online"].is_null());
         peers.retain(|peer| options.matches(peer));
@@ -337,11 +359,33 @@ mod tests {
             options.online,
             &HashSet::from(["3".into(), "2".into()]),
             options.limit.unwrap(),
+            false,
         );
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["count"], 1);
         assert_eq!(
             result["devices"],
             json!([{"id":"2","hostname":"DESK-office","alias":"测试","platform":null,"online":true}])
         );
+    }
+
+    #[test]
+    fn copied_ids_match_without_collapsing_aliases_and_report_partial_presence() {
+        let matches = |query: &str, peer: &Device| {
+            ListOptions::parse(["--query".to_owned(), query.to_owned()].into_iter())
+                .unwrap().unwrap().matches(peer)
+        };
+        let peer = Device::from([("id", "123456789".into()), ("alias", "123456".into())]);
+        assert!(matches("123\u{a0}456 789", &peer));
+        assert!(!matches("123 789", &peer));
+        let alias = Device::from([("id", "456".into()), ("alias", "123789".into())]);
+        assert!(!matches("123 789", &alias));
+        let ids = HashSet::from(["123456789".into()]);
+        for partial in [true, false] {
+            let result = list_result(vec![peer.clone()], true, &ids, 1, partial);
+            assert_eq!(result["truncated"], partial);
+            assert_eq!(result["count"], 1);
+        }
     }
 
     #[test]

@@ -37,6 +37,15 @@ pub(super) fn wrap(
 ) -> anyhow::Error {
     error.context(Stage { phase, state })
 }
+// An interrupt can win the select after dispatch, outside the transport.
+pub(super) fn during_execution(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<Stage>() {
+        error
+    } else {
+        wrap(error, "execution", "unknown")
+    }
+}
+
 pub(super) fn describe(error: &anyhow::Error) -> (String, &'static str, &'static str) {
     let stage = error.downcast_ref::<Stage>();
     let phase = stage.map(|s| s.phase).unwrap_or("request");
@@ -234,6 +243,19 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interrupt_cannot_authorize_replay_but_known_preparation_errors_are_preserved() {
+        for (error, phase, retry_safe) in [
+            (anyhow::anyhow!("Interrupted"), "execution", false),
+            (wrap(anyhow::anyhow!("Rejected"), "prepare", "not_started"), "prepare", true),
+            (wrap(anyhow::anyhow!("Broken pipe"), "output", "finished"), "output", false),
+        ] {
+            let failure = super::super::output::failure(None, &during_execution(error), true, Duration::ZERO);
+            assert_eq!(failure["phase"], phase);
+            assert_eq!(failure["retry_safe"], retry_safe);
+        }
+    }
+
     use super::*;
     #[tokio::test]
     async fn inner_setup_timeout_recovers_but_authentication_timeout_does_not() {

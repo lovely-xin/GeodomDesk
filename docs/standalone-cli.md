@@ -49,7 +49,11 @@ geodomdesk-cli doctor --id DEVICE_ID --remote-port 22 --expect-hostname HOSTNAME
 geodomdesk-cli tunnel run --id DEVICE_ID --remote-port 22 --expect-hostname HOSTNAME -- ssh -o HostKeyAlias=TRUSTED_ALIAS -p "{port}" OS_USER@127.0.0.1
 ```
 
-`device list` 优先读取当前账号的云端最近访问。服务不可用时可用同账号本地记录，认证被拒绝时直接报错。`--query TEXT` 匹配设备 ID、别名、主机名或平台，忽略大小写。`--online` 仅保留本次确认在线的设备，`--limit N` 在筛选后按最近访问顺序最多返回 N 台。连接前核对设备 ID、平台、主机名和授权。
+`device list` 优先读取当前账号的云端最近访问。服务不可用时可用同账号本地记录，认证被拒绝时直接报错。`--query TEXT` 匹配设备 ID、别名、主机名或平台，忽略大小写，数字 ID 可带空格。`--online` 仅保留本次确认在线的设备，`--limit N` 在筛选后按最近访问顺序最多返回 N 台。连接前核对设备 ID、平台、主机名和授权。
+
+列表返回 `origin`（`cloud` 或 `desktop_cache`）和实际返回量 `count`。`truncated=true` 表示还有匹配项或仍有部分候选未经在线检查。需要唯一目标时取消数量限制并核对完整 ID。
+
+Windows 可用随包附带的[入口检查工具](../skills/geodomdesk-cli/references/windows-route.md)逐台核对本机服务和已有受管路径。检查工具不会安装服务或开通新的终端权限。
 
 `doctor` 省略 `--remote-port` 时检查终端能力。指定端口时检查转发连接，返回阶段、实际链路和下一步。应用协议握手由相应工具完成。`tunnel run` 在本机启动指定程序，并在该程序结束时回收该映射。支持完整参数 `{port}`、`{address}` 以及 `GEODOMDESK_TUNNEL_PORT`。随包版也可用此流程对接系统 OpenSSH、WinRM 或其他 TCP 工具。
 
