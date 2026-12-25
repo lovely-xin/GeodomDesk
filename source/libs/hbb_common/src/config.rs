@@ -18,6 +18,8 @@ use serde_json;
 use sodiumoxide::base64;
 use sodiumoxide::crypto::sign;
 
+mod peer_scope;
+pub use peer_scope::PeerTrustStore;
 mod permanent_password;
 
 pub use permanent_password::{
@@ -300,6 +302,9 @@ pub struct Resolution {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct PeerConfig {
+    // An old connection must never save into the next account's directory.
+    #[serde(skip)]
+    pub loaded_scope: Option<String>,
     #[serde(default, deserialize_with = "deserialize_vec_u8")]
     pub password: Vec<u8>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -430,6 +435,7 @@ pub struct PeerConfig {
 impl Default for PeerConfig {
     fn default() -> Self {
         Self {
+            loaded_scope: None,
             password: Default::default(),
             trusted_device_v2: Default::default(),
             size: Default::default(),
@@ -1879,10 +1885,17 @@ impl PeerConfig {
     }
 
     pub fn load(id: &str) -> PeerConfig {
+        let scope = Self::scope();
+        Self::load_scoped(id, scope)
+    }
+
+    fn load_scoped(id: &str, scope: Option<String>) -> PeerConfig {
         let _lock = CONFIG.read().unwrap();
-        match confy::load_path(Self::path(id)) {
+        let path = Self::scoped_path(id, scope.as_deref());
+        match confy::load_path(path) {
             Ok(config) => {
                 let mut config: PeerConfig = config;
+                config.loaded_scope = scope;
                 let mut store = false;
                 let (password, _, store2) =
                     decrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION);
@@ -1904,13 +1917,12 @@ impl PeerConfig {
                 config
             }
             Err(err) => {
-                if let confy::ConfyError::GeneralLoadError(err) = &err {
-                    if err.kind() == std::io::ErrorKind::NotFound {
-                        return Default::default();
-                    }
+                if !matches!(&err, confy::ConfyError::GeneralLoadError(e)
+                    if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    log::error!("Failed to load peer config '{}': {}", id, err);
                 }
-                log::error!("Failed to load peer config '{}': {}", id, err);
-                Default::default()
+                PeerConfig { loaded_scope: scope, ..Default::default() }
             }
         }
     }
@@ -1921,6 +1933,11 @@ impl PeerConfig {
     }
 
     fn store_(&self, id: &str) {
+        if !self.is_current_scope() {
+            log::warn!("Skipping peer update after an account switch");
+            return;
+        }
+        let path = Self::scoped_path(id, self.loaded_scope.as_deref());
         let mut config = self.clone();
         config.password =
             encrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
@@ -1931,7 +1948,7 @@ impl PeerConfig {
         }
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         // A stale settings snapshot must not overwrite a newly issued credential.
-        config.trusted_device_v2 = match try_load_path_for_store::<Self>(Self::path(id)) {
+        config.trusted_device_v2 = match try_load_path_for_store::<Self>(path.clone()) {
             Ok(stored) => stored.trusted_device_v2,
             Err(err) => {
                 crate::throttled_log!(
@@ -1944,16 +1961,14 @@ impl PeerConfig {
                 return;
             }
         };
-        if let Err(err) = store_path(Self::path(id), config) {
+        if let Err(err) = store_path(path, config) {
             log::error!("Failed to store config: {}", err);
         }
         NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
     }
 
     pub fn get_trusted_device_v2(id: &str) -> crate::ResultType<String> {
-        let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        let config: Self = try_load_path(Self::path(id))?;
-        Ok(config.trusted_device_v2)
+        PeerTrustStore::new(id).load()
     }
 
     pub fn set_trusted_device_v2(
@@ -1961,11 +1976,7 @@ impl PeerConfig {
         value: String,
         info: PeerInfoSerde,
     ) -> crate::ResultType<()> {
-        let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        let mut config: Self = try_load_path(Self::path(id))?;
-        config.trusted_device_v2 = value;
-        config.info = info;
-        store_path(Self::path(id), config)
+        PeerTrustStore::new(id).save(value, info)
     }
 
     pub fn remove(id: &str) {
@@ -1973,7 +1984,27 @@ impl PeerConfig {
         fs::remove_file(Self::path(id)).ok();
     }
 
+    pub fn is_current_scope(&self) -> bool {
+        self.loaded_scope == Self::scope()
+    }
+
+    fn scope() -> Option<String> {
+        peer_scope::scope(&LOCAL_CONFIG.read().unwrap().options)
+    }
+
+    fn directory(scope: Option<&str>) -> PathBuf {
+        let root = Config::path(PEERS);
+        match scope {
+            Some(key) => root.join(key),
+            None => root,
+        }
+    }
+
     pub fn path(id: &str) -> PathBuf {
+        Self::scoped_path(id, Self::scope().as_deref())
+    }
+
+    fn scoped_path(id: &str, scope: Option<&str>) -> PathBuf {
         //If the id contains invalid chars, encode it
         let forbidden_paths = Regex::new(r".*[<>:/\\|\?\*].*");
         let path: PathBuf;
@@ -1983,13 +2014,13 @@ impl PeerConfig {
             } else {
                 id.to_string()
             };
-            path = [PEERS, id_encoded.as_str()].iter().collect();
+            path = Self::directory(scope).join(id_encoded);
         } else {
             log::warn!("Regex create failed: {:?}", forbidden_paths.err());
             // fallback for failing to create this regex.
-            path = [PEERS, id.replace(":", "_").as_str()].iter().collect();
+            path = Self::directory(scope).join(id.replace(":", "_"));
         }
-        Config::with_extension(Config::path(path))
+        Config::with_extension(path)
     }
 
     // The number of peers to load in the first round when showing the peers card list in the main window.
@@ -2001,7 +2032,7 @@ impl PeerConfig {
     pub fn get_vec_id_modified_time_path(
         id_filters: &Option<Vec<String>>,
     ) -> Vec<(String, SystemTime, PathBuf)> {
-        if let Ok(peers) = Config::path(PEERS).read_dir() {
+        if let Ok(peers) = Self::directory(Self::scope().as_deref()).read_dir() {
             let mut vec_id_modified_time_path = peers
                 .into_iter()
                 .filter_map(|res| match res {
@@ -2125,10 +2156,13 @@ impl PeerConfig {
             return (vec![], from);
         }
 
+        let scope = Self::scope();
+        let directory = Self::directory(scope.as_deref());
         let peers: Vec<_> = all[from..to]
             .iter()
+            .filter(|(_, _, path)| path.parent() == Some(directory.as_path()))
             .map(|(id, t, p)| {
-                let c = PeerConfig::load(&id);
+                let c = Self::load_scoped(id, scope.clone());
                 if c.info.platform.is_empty() {
                     fs::remove_file(p).ok();
                 }
@@ -2399,6 +2433,14 @@ impl LocalConfig {
 
     pub fn set_remote_id(remote_id: &str) {
         let mut config = LOCAL_CONFIG.write().unwrap();
+        if let Some(scope) = peer_scope::scope(&config.options) {
+            let key = format!("last-remote-{scope}");
+            if config.options.get(&key).map(String::as_str) != Some(remote_id) {
+                config.options.insert(key, remote_id.into());
+                config.store();
+            }
+            return;
+        }
         if remote_id == config.remote_id {
             return;
         }
@@ -2407,11 +2449,24 @@ impl LocalConfig {
     }
 
     pub fn get_remote_id() -> String {
-        LOCAL_CONFIG.read().unwrap().remote_id.clone()
+        let config = LOCAL_CONFIG.read().unwrap();
+        if let Some(scope) = peer_scope::scope(&config.options) {
+            return config.options.get(&format!("last-remote-{scope}")).cloned().unwrap_or_default();
+        }
+        config.remote_id.clone()
     }
 
     pub fn set_fav(fav: Vec<String>) {
         let mut lock = LOCAL_CONFIG.write().unwrap();
+        if let Some(scope) = peer_scope::scope(&lock.options) {
+            let key = format!("favorites-{scope}");
+            let value = serde_json::json!(fav).to_string();
+            if lock.options.get(&key) != Some(&value) {
+                lock.options.insert(key, value);
+                lock.store();
+            }
+            return;
+        }
         if lock.fav == fav {
             return;
         }
@@ -2420,7 +2475,13 @@ impl LocalConfig {
     }
 
     pub fn get_fav() -> Vec<String> {
-        LOCAL_CONFIG.read().unwrap().fav.clone()
+        let config = LOCAL_CONFIG.read().unwrap();
+        if let Some(scope) = peer_scope::scope(&config.options) {
+            return config.options.get(&format!("favorites-{scope}"))
+                .and_then(|value| serde_json::from_str(value).ok())
+                .unwrap_or_default();
+        }
+        config.fav.clone()
     }
 
     pub fn get_option(k: &str) -> String {
@@ -2449,8 +2510,12 @@ impl LocalConfig {
     }
 
     pub fn set_option(k: String, v: String) {
+        let account_change = matches!(k.as_str(), "user_info" | "access_token");
         if !is_option_can_save(&OVERWRITE_LOCAL_SETTINGS, &k, &DEFAULT_LOCAL_SETTINGS, &v) {
             let mut config = LOCAL_CONFIG.write().unwrap();
+            if account_change {
+                peer_scope::bind_owner(&mut config.options);
+            }
             if config.options.remove(&k).is_some() {
                 config.store();
             }
@@ -2466,10 +2531,16 @@ impl LocalConfig {
         }
         let v2 = if v.is_empty() { None } else { Some(&v) };
         if v2 != config.options.get(&k) {
+            if account_change {
+                peer_scope::bind_owner(&mut config.options);
+            }
             if v2.is_none() {
                 config.options.remove(&k);
             } else {
                 config.options.insert(k, v);
+                if account_change {
+                    peer_scope::bind_owner(&mut config.options);
+                }
             }
             config.store();
         }

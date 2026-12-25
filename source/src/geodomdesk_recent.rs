@@ -85,7 +85,7 @@ pub(crate) fn record(id: &str, modified: SystemTime, peer: &PeerConfig) -> Optio
     parse(&encoded).map(|_| encoded)
 }
 
-fn signed_in_account() -> Option<String> {
+pub(crate) fn signed_in_account() -> Option<String> {
     if LocalConfig::get_option("access_token").is_empty() {
         return None;
     }

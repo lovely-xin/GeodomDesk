@@ -3,7 +3,7 @@ use base::message_proto::{login_response, message, LoginResponse, Message};
 use hbb_common::{
     anyhow::anyhow,
     bail,
-    config::{Config, PeerConfig, PeerInfoSerde},
+    config::{Config, PeerInfoSerde, PeerTrustStore},
     password_security::symmetric_crypt,
     tokio, ResultType,
 };
@@ -52,6 +52,9 @@ impl Session {
         secured: bool,
         key: Option<&[u8]>,
     ) -> ResultType<Self> {
+        if !login.uses_current_profile() {
+            return Ok(Self::default());
+        }
         if crate::common::is_direct_ip_access(login.get_id()) {
             return Ok(Self {
                 credentials: Some(Credentials::direct_ip(login.get_id())),
@@ -154,14 +157,14 @@ struct SavedToken {
 
 #[derive(Clone)]
 pub(super) struct Credentials {
-    peer_id: String,
+    store: PeerTrustStore,
     issuer: Issuer,
 }
 
 impl Credentials {
     fn direct_ip(peer_id: &str) -> Self {
         Self {
-            peer_id: peer_id.to_owned(),
+            store: PeerTrustStore::new(peer_id),
             issuer: Issuer {
                 namespace: format!("direct-ip:{peer_id}"),
                 public_key: None,
@@ -171,7 +174,7 @@ impl Credentials {
 
     pub fn new(peer_id: String, namespace: String, public_key: &[u8]) -> ResultType<Self> {
         Ok(Self {
-            peer_id,
+            store: PeerTrustStore::new(&peer_id),
             issuer: Issuer {
                 namespace,
                 public_key: Some(
@@ -184,7 +187,7 @@ impl Credentials {
     }
 
     pub fn load(&self) -> ResultType<Option<Vec<u8>>> {
-        let value = PeerConfig::get_trusted_device_v2(&self.peer_id)?;
+        let value = self.store.load()?;
         match self.decode(&value) {
             Ok(token) => Ok(token),
             Err(error) => {
@@ -223,6 +226,6 @@ impl Credentials {
             issuer: self.issuer.clone(),
             ciphertext,
         };
-        PeerConfig::set_trusted_device_v2(&self.peer_id, serde_json::to_string(&saved)?, info)
+        self.store.save(serde_json::to_string(&saved)?, info)
     }
 }

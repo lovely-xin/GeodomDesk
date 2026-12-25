@@ -201,6 +201,20 @@ void main() {
     expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+  test('only a verified account can own a new session', () {
+    final model = gFFI.userModel;
+    addTearDown(() => model.reset());
+    final result = {'type': 'access_token', 'access_token': 'session-fixture'};
+    expect(() => model.getLoginResponseFromAuthBody(result), throwsFormatException);
+    expect(model.isLogin, isFalse);
+    model.getLoginResponseFromAuthBody({
+      ...result,
+      'user': {'name': '极点科技：同名', 'display_name': '同名'}
+    });
+    expect(model.userName.value, '极点科技：同名');
+    expect(model.displayNameOrUserName, '极点科技：同名');
+  });
+
   testWidgets('cancel and immediate retry isolate two logins to the same URL',
       (tester) async {
     Future<void> submit() async {

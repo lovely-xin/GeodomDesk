@@ -2779,6 +2779,8 @@ pub struct LoginConfigHandler {
     pub is_terminal_admin: bool,
     // A command invocation owns its terminal and cannot resume a GUI session.
     pub(crate) terminal_one_shot: bool,
+    // A CLI session outside the desktop account cannot use its saved credentials.
+    pub(crate) cli_identity: Option<String>,
     hash: Hash,
     password: Vec<u8>, // remember password for reconnect
     pub remember: bool,
@@ -2905,8 +2907,13 @@ impl LoginConfigHandler {
         if !login_method.is_empty() && !self.set_login_method(login_method) {
             log::warn!("Failed to initialize login method: {}", login_method);
         }
-        let mut config = self.load_config();
-        crate::geodomdesk_recent::apply_settings(&self.id, &mut config);
+        let config = if self.cli_identity.is_none() {
+            let mut config = PeerConfig::load(&self.id);
+            crate::geodomdesk_recent::apply_settings(&self.id, &mut config);
+            config
+        } else {
+            PeerConfig::default()
+        };
         self.remember = !config.password.is_empty();
         self.config = config;
 
@@ -3000,7 +3007,17 @@ impl LoginConfigHandler {
     /// Load [`PeerConfig`].
     pub fn load_config(&self) -> PeerConfig {
         debug_assert!(self.id.len() > 0);
-        PeerConfig::load(&self.id)
+        if self.uses_current_profile() {
+            let config = PeerConfig::load(&self.id);
+            if config.loaded_scope == self.config.loaded_scope {
+                return config;
+            }
+        }
+        self.config.clone()
+    }
+
+    pub(crate) fn uses_current_profile(&self) -> bool {
+        self.cli_identity.is_none() && self.config.is_current_scope()
     }
 
     /// Save a [`PeerConfig`] into the handler.
@@ -3009,7 +3026,9 @@ impl LoginConfigHandler {
     ///
     /// * `config` - [`PeerConfig`] to save.
     pub fn save_config(&mut self, config: PeerConfig) {
-        config.store(&self.id);
+        if self.cli_identity.is_none() {
+            config.store(&self.id);
+        }
         self.config = config;
     }
 
@@ -3280,7 +3299,9 @@ impl LoginConfigHandler {
             } else {
                 self.config.options.insert(name, "Y".to_owned());
             }
-            self.config.store(&self.id);
+            if self.uses_current_profile() {
+                self.config.store(&self.id);
+            }
             return None;
         }
 
@@ -3620,11 +3641,20 @@ impl LoginConfigHandler {
             self.version = hbb_common::get_version_number(&pi.version);
         }
         self.features = pi.features.clone().into_option();
+        self.supported_encoding = pi.encoding.clone().unwrap_or_default();
+        log::info!("peer info supported_encoding:{:?}", self.supported_encoding);
+        #[cfg(feature = "flutter")]
+        let account = crate::geodomdesk_recent::signed_in_account().unwrap_or_default();
         let serde = PeerInfoSerde {
             username: pi.username.clone(),
             hostname: pi.hostname.clone(),
             platform: pi.platform.clone(),
         };
+        if !self.uses_current_profile() {
+            // A separate CLI session still needs the peer's OS and host name.
+            self.config.info = serde;
+            return;
+        }
         let mut config = self.load_config();
         crate::geodomdesk_recent::mark_new_peer(&mut config);
         config.info = serde;
@@ -3677,6 +3707,7 @@ impl LoginConfigHandler {
                 let hash = base64::encode(config.password.clone(), base64::Variant::Original);
                 let evt: HashMap<&str, String> = HashMap::from([
                     ("name", "sync_peer_hash_password_to_personal_ab".to_string()),
+                    ("account", account),
                     ("id", self.id.clone()),
                     ("hash", hash),
                 ]);
@@ -3704,8 +3735,6 @@ impl LoginConfigHandler {
         }
         // no matter if change, for update file time
         self.save_config(config);
-        self.supported_encoding = pi.encoding.clone().unwrap_or_default();
-        log::info!("peer info supported_encoding:{:?}", self.supported_encoding);
     }
 
     pub fn get_remote_dir(&self) -> String {
@@ -3742,7 +3771,8 @@ impl LoginConfigHandler {
             (my_id, self.id.clone())
         };
         let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
-        if avatar.is_empty() {
+        let use_profile = self.uses_current_profile();
+        if avatar.is_empty() && use_profile {
             avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
                 "user_info",
             ))
@@ -3756,7 +3786,9 @@ impl LoginConfigHandler {
         }
         avatar = resolve_avatar_url(avatar);
         let mut display_name = get_builtin_option(keys::OPTION_DISPLAY_NAME);
-        if display_name.is_empty() {
+        if let Some(identity) = &self.cli_identity {
+            display_name = identity.clone();
+        } else if display_name.is_empty() && use_profile {
             display_name =
                 serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option("user_info"))
                     .map(|x| {
@@ -4645,14 +4677,14 @@ pub async fn handle_hash(
         }
     }
     // peer config password
-    if password.is_empty() {
+    if password.is_empty() && lc.read().unwrap().uses_current_profile() {
         password = lc.read().unwrap().config.password.clone();
         if !password.is_empty() {
             lc.write().unwrap().password_source = Default::default();
         }
     }
     // personal ab password
-    if password.is_empty() {
+    if password.is_empty() && lc.read().unwrap().uses_current_profile() {
         try_get_password_from_personal_ab(lc.clone(), &mut password);
     }
 

@@ -349,7 +349,30 @@ async fn check_ssh_account(token: &str, cache_allowed: bool) -> ResultType<()> {
     checked.map_err(|error| super::stage::wrap(error, "account_auth", "not_started"))
 }
 
-#[cfg(feature = "embedded-ssh")]
+// A CLI login may belong to another company even on the same desktop.
+pub(super) async fn separate_identity(token: &str) -> Option<String> {
+    let desktop = LocalConfig::get_option("access_token");
+    if !token.is_empty() && token == desktop {
+        return None;
+    }
+    // A profile lookup must not consume the whole terminal/tunnel connection budget.
+    let owner = match tokio::time::timeout(Duration::from_secs(2), verified_recent_owner(token)).await {
+        Ok(Ok(owner)) => owner,
+        _ => {
+            hbb_common::log::warn!("CLI account unavailable, using only explicit device credentials");
+            return Some(String::new());
+        }
+    };
+    if !desktop.is_empty()
+        && LocalConfig::get_option("access_token") == desktop
+        && crate::geodomdesk_recent::signed_in_account().as_deref() == Some(owner.as_str())
+    {
+        None
+    } else {
+        Some(owner)
+    }
+}
+
 pub(super) async fn verified_recent_owner(token: &str) -> ResultType<String> {
     let result = async {
         let (status, body) = tokio::time::timeout(
@@ -367,7 +390,6 @@ fn verified_profile(status: u16, body: &str) -> ResultType<()> {
     fetch_profile(status, body).map(|_| ())
 }
 
-#[cfg(feature = "embedded-ssh")]
 fn fetch_profile(status: u16, body: &str) -> ResultType<serde_json::Value> {
     if status == 401 || status == 403 {
         bail!("GeodomDesk session expired or rejected (HTTP {status}). Run account login again");

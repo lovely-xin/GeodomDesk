@@ -581,6 +581,7 @@ async fn connect_for(
         ConnType::TERMINAL
     };
     let mut login = LoginConfigHandler::default();
+    login.cli_identity = auth::separate_identity(&token).await;
     login.initialize(id, conn_type, None, relay, None, None, None, "");
     if let Some((host, port, allow_mux)) = forward {
         login.port_forward = (host.to_owned(), i32::from(port));

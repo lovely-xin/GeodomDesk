@@ -446,7 +446,12 @@ class FfiModel with ChangeNotifier {
         if (desktopType == DesktopType.main || isWeb || isMobile) {
           final id = evt['id'];
           final hash = evt['hash'];
-          if (id != null && hash != null) {
+          final account = evt['account'];
+          if (account is String &&
+              account.isNotEmpty &&
+              account == gFFI.userModel.userName.value &&
+              id != null &&
+              hash != null) {
             gFFI.abModel
                 .changePersonalHashPassword(id.toString(), hash.toString());
           }

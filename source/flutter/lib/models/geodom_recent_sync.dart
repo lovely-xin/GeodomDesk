@@ -195,9 +195,13 @@ class GeodomRecentSync with WidgetsBindingObserver {
   Future<bool> _bindAccount(String account, bool Function() current) async {
     final previousOwner = bind.mainGetLocalOption(key: _recentSyncAccount);
     if (bind.mainGetLocalOption(key: _recentSyncLocalOwner).isEmpty) {
-      await bind.mainSetLocalOption(
-          key: _recentSyncLocalOwner,
-          value: previousOwner.isEmpty ? account : previousOwner);
+      // Only the original directory can own untagged pre-upgrade devices.
+      final legacyOwner = previousOwner.isEmpty || previousOwner.startsWith('极点科技：')
+          ? account
+          : previousOwner;
+      if (!legacyOwner.startsWith('极点科技：')) {
+        await bind.mainSetLocalOption(key: _recentSyncLocalOwner, value: legacyOwner);
+      }
     }
     if (previousOwner != account) {
       if (!current()) return false;

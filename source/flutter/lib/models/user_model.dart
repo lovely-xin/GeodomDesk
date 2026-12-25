@@ -23,7 +23,9 @@ class UserModel {
   final RxBool networkErrorFromServer = false.obs;
   bool get isLogin => userName.isNotEmpty;
   String get displayNameOrUserName =>
-      displayName.value.trim().isEmpty ? userName.value : displayName.value;
+      userName.value.startsWith('极点科技：') || displayName.value.trim().isEmpty
+          ? userName.value
+          : displayName.value;
   String get accountLabelWithHandle {
     final username = userName.value.trim();
     if (username.isEmpty) {
@@ -93,6 +95,9 @@ class UserModel {
       }
 
       final user = UserPayload.fromJson(data);
+      if (user.name.trim().isEmpty) {
+        throw const FormatException('Invalid account identity');
+      }
       _parseAndUpdateUser(user);
     } catch (e) {
       if (!current()) return;
@@ -230,8 +235,12 @@ class UserModel {
 
     final isLogInDone = loginResponse.type == HttpType.kAuthResTypeToken &&
         (loginResponse.access_token?.isNotEmpty ?? false);
-    if (isLogInDone && loginResponse.user != null) {
-      _parseAndUpdateUser(loginResponse.user!);
+    if (isLogInDone) {
+      final user = loginResponse.user;
+      if (user == null || user.name.trim().isEmpty) {
+        throw const FormatException('Invalid login response');
+      }
+      _parseAndUpdateUser(user);
     }
 
     return loginResponse;
