@@ -53,8 +53,6 @@ geodomdesk-cli tunnel run --id DEVICE_ID --remote-port 22 --expect-hostname HOST
 
 列表返回 `origin`（`cloud` 或 `desktop_cache`）和实际返回量 `count`。`truncated=true` 表示还有匹配项或仍有部分候选未经在线检查。需要唯一目标时取消数量限制并核对完整 ID。
 
-Windows 可用随包附带的[入口检查工具](../skills/geodomdesk-cli/references/windows-route.md)逐台核对本机服务和已有受管路径。检查工具不会安装服务或开通新的终端权限。
-
 `doctor` 省略 `--remote-port` 时检查终端能力。指定端口时检查转发连接，返回阶段、实际链路和下一步。应用协议握手由相应工具完成。`tunnel run` 在本机启动指定程序，并在该程序结束时回收该映射。支持完整参数 `{port}`、`{address}` 以及 `GEODOMDESK_TUNNEL_PORT`。随包版也可用此流程对接系统 OpenSSH、WinRM 或其他 TCP 工具。
 
 ## 恢复长会话与查看实时输出
