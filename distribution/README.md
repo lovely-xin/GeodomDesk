@@ -26,7 +26,7 @@
 
 ### Windows 旧系统兼容包
 
-在 Build GeodomDesk 手动选择 `windows_legacy`，使用当前提交构建 Win7 SP1 / 8 / 8.1、Server 2008 R2 SP1–2012 R2 x64 兼容包。工作流复用主线桥接、安装和窗口测试，单独校验旧版引擎、启动依赖和随包 CLI，跳过标准版引擎、Ubuntu、Android 与发布任务。兼容包使用 Rust 1.77.2 和 Flutter 3.24.5，升级工具链时须重新检查旧系统启动导入表和实机首帧。
+在 Build GeodomDesk 手动选择 `windows_legacy`，使用当前提交构建 Win7 SP1 / 8 / 8.1、Server 2008 R2 SP1–2012 R2 x64 兼容包。工作流复用主线桥接、安装和窗口测试，单独校验旧版引擎、启动依赖和随包 CLI，跳过标准版引擎、Ubuntu、Android 与发布任务。兼容包使用 Rust 官方的 `x86_64-win7-windows-msvc` 目标和 Flutter 3.24.5。仅在兼容构建内用固定日期的 nightly 和 `rust-src` 编译标准库，沿用主线 `Cargo.lock`。升级工具链时须重新检查旧系统启动导入表和实机首帧。
 
 从 `geodomdesk-windows-legacy` 构建产物取得 EXE 和 SHA-256 文件。先比对摘要，在隔离的旧系统上复测安装、服务、远控首帧、重连、CLI 及 TCP 转发。兼容包不接收标准版自动更新，用户可从「设置 → 关于 → 下载」访问[官网下载页](https://www.qcjcpt.com/downloads/geodomdesk/)。
 

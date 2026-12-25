@@ -226,10 +226,26 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
-          # 1.78 raised the minimum OS to Windows 10. thiserror 2.0.21 needs 1.77.
-          toolchain: ${{ inputs.windows_legacy && '1.77.2' || env.RUST_VERSION }}
-          components: rustfmt
+          toolchain: ${{ inputs.windows_legacy && 'nightly-2025-02-20' || env.RUST_VERSION }}
+          components: ${{ inputs.windows_legacy && 'rustfmt,rust-src' || 'rustfmt' }}
           targets: x86_64-pc-windows-msvc
+      - name: Target Windows 7 for the core, CLI, tests and portable packer
+        if: inputs.windows_legacy
+        shell: pwsh
+        run: |
+          # Rust distributes no prebuilt std for this target. Scope the override to
+          # this disposable checkout so nested Cargo invocations use it as well.
+          $cfg = rustc --print cfg --target x86_64-win7-windows-msvc
+          if ($LASTEXITCODE -ne 0 -or $cfg -notcontains 'target_vendor="win7"') { throw 'Win7 target unavailable' }
+          Add-Content -LiteralPath .cargo/config.toml -Encoding utf8 -Value @'
+
+          [build]
+          target = "x86_64-win7-windows-msvc"
+          [target.x86_64-win7-windows-msvc]
+          rustflags = ["-Ctarget-feature=+crt-static"]
+          [unstable]
+          build-std = ["std", "proc_macro", "test", "panic_abort"]
+          '@
       - name: Install and verify the Windows Flutter SDK
         shell: pwsh
         run: |
@@ -332,7 +348,7 @@ jobs:
           $engine = '../windows-engine/flutter_windows.dll'
           if ($env:LEGACY_WINDOWS -eq '1') {
             $sdk = "RustDesk legacy $env:FLUTTER_VERSION"
-            if ($env:FLUTTER_VERSION -ne '3.24.5' -or (rustc --version) -notmatch '^rustc 1\.77\.2 ') {
+            if ($env:FLUTTER_VERSION -ne '3.24.5') {
               throw 'Unverified SDK or Rust toolchain for legacy Windows'
             }
           } else {
@@ -346,6 +362,14 @@ jobs:
           if ($env:LEGACY_WINDOWS -eq '1') { $features += ',windows-legacy' }
           cargo build --locked --release --features $features --lib --bin geodomdesk-cli
           if ($LASTEXITCODE -ne 0) { throw 'Native Rust build failed' }
+          if ($env:LEGACY_WINDOWS -eq '1') {
+            # build.py and CMake expect a native target/release layout.
+            $built = './target/x86_64-win7-windows-msvc/release'
+            New-Item -ItemType Directory -Force ./target/release/deps | Out-Null
+            foreach ($file in 'librustdesk.dll','geodomdesk-cli.exe','deps/dylib_virtual_display.dll') {
+              Copy-Item -LiteralPath "$built/$file" -Destination "./target/release/$file" -Force -ErrorAction Stop
+            }
+          }
           if (!(Test-Path ./target/release/librustdesk.dll) -or !(Test-Path ./target/release/geodomdesk-cli.exe)) {
             throw 'Expected compiled librustdesk.dll and geodomdesk-cli.exe'
           }
@@ -408,7 +432,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Portable packer failed' }
           Pop-Location
           New-Item -ItemType Directory -Force ../windows-artifact | Out-Null
-          Copy-Item ./target/release/rustdesk-portable-packer.exe ../windows-artifact/GeodomDesk.exe
+          $target = if ($env:LEGACY_WINDOWS -eq '1') { './target/x86_64-win7-windows-msvc' } else { './target' }
+          Copy-Item -LiteralPath "$target/release/rustdesk-portable-packer.exe" -Destination ../windows-artifact/GeodomDesk.exe -ErrorAction Stop
           Copy-Item ./geodomdesk-build-config.json ../windows-artifact/
       - name: Check compatibility loader and startup dependencies
         if: inputs.windows_legacy
