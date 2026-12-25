@@ -237,10 +237,9 @@ jobs:
           # this disposable checkout so nested Cargo invocations use it as well.
           $cfg = rustc --print cfg --target x86_64-win7-windows-msvc
           if ($LASTEXITCODE -ne 0 -or $cfg -notcontains 'target_vendor="win7"') { throw 'Win7 target unavailable' }
+          'CARGO_BUILD_TARGET=x86_64-win7-windows-msvc' >> $env:GITHUB_ENV
           Add-Content -LiteralPath .cargo/config.toml -Encoding utf8 -Value @'
 
-          [build]
-          target = "x86_64-win7-windows-msvc"
           [unstable]
           build-std = ["std", "proc_macro", "test", "panic_abort"]
           '@
@@ -381,9 +380,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native Rust build failed' }
           if ($env:LEGACY_WINDOWS -eq '1') {
             # build.py and CMake expect a native target/release layout.
-            $built = './target/x86_64-win7-windows-msvc/release'
-            New-Item -ItemType Directory -Force ./target/release/deps | Out-Null
-            foreach ($file in 'librustdesk.dll','geodomdesk-cli.exe','deps/dylib_virtual_display.dll') {
+            $built = "./target/$env:CARGO_BUILD_TARGET/release"
+            New-Item -ItemType Directory -Force ./target/release | Out-Null
+            foreach ($file in 'librustdesk.dll','geodomdesk-cli.exe') {
               Copy-Item -LiteralPath "$built/$file" -Destination "./target/release/$file" -Force -ErrorAction Stop
             }
           }
@@ -449,7 +448,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Portable packer failed' }
           Pop-Location
           New-Item -ItemType Directory -Force ../windows-artifact | Out-Null
-          $target = if ($env:LEGACY_WINDOWS -eq '1') { './target/x86_64-win7-windows-msvc' } else { './target' }
+          $target = if ($env:LEGACY_WINDOWS -eq '1') { "./target/$env:CARGO_BUILD_TARGET" } else { './target' }
           Copy-Item -LiteralPath "$target/release/rustdesk-portable-packer.exe" -Destination ../windows-artifact/GeodomDesk.exe -ErrorAction Stop
           Copy-Item ./geodomdesk-build-config.json ../windows-artifact/
       - name: Check compatibility loader and startup dependencies

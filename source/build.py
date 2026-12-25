@@ -881,7 +881,9 @@ def build_flutter_windows(version, features, skip_portable_pack):
         command += f' --build-number={build_number}'
     system2(command)
     os.chdir('..')
-    shutil.copy2('target/release/deps/dylib_virtual_display.dll',
+    # The display library is built just before this step, also with --skip-cargo.
+    target = os.environ.get('CARGO_BUILD_TARGET', '')
+    shutil.copy2(os.path.join('target', target, 'release', 'deps', 'dylib_virtual_display.dll'),
                  flutter_build_dir_2)
     if skip_portable_pack:
         return
