@@ -93,6 +93,7 @@ pub use super::lang::*;
 
 mod login_method;
 
+pub(crate) mod adaptive_video;
 #[cfg(not(target_os = "linux"))]
 mod audio_playback;
 #[cfg(target_os = "windows")]
@@ -2823,6 +2824,8 @@ pub struct LoginConfigHandler {
     pub save_ab_password_to_recent: bool, // true: connected with ab password
     pub other_server: Option<(String, String, String)>,
     pub custom_fps: Arc<Mutex<Option<usize>>>,
+    // Current local display only. Never persist a probe as a peer preference.
+    pub(crate) display_hz: usize,
     pub adapter_luid: Option<i64>,
     pub mark_unsupported: Vec<CodecFormat>,
     pub selected_windows_session_id: Option<u32>,
@@ -3540,6 +3543,9 @@ impl LoginConfigHandler {
             let mut misc = Misc::new();
             misc.set_option(OptionMessage {
                 image_quality: q.into(),
+                // Reset the wire ceiling together with the preset. A later
+                // automatic probe can raise it without touching the saved cap.
+                custom_fps: 30,
                 ..Default::default()
             });
             let mut msg_out = Message::new();
@@ -3547,6 +3553,9 @@ impl LoginConfigHandler {
             res = Some(msg_out);
         }
         let mut config = self.load_config();
+        if value != "custom" {
+            *self.custom_fps.lock().unwrap() = None;
+        }
         config.image_quality = value;
         self.save_config(config);
         res
@@ -3985,7 +3994,16 @@ fn start_video_thread<F, T>(
     chroma: Arc<RwLock<Option<Chroma>>>,
     video_callback: F,
 ) where
-    F: 'static + FnMut(usize, &mut scrap::ImageRgb, &scrap::ImageTexture, bool) + Send,
+    F: 'static
+        + FnMut(
+            usize,
+            &mut scrap::ImageRgb,
+            &scrap::ImageTexture,
+            bool,
+            std::time::Instant,
+            std::time::Instant,
+        )
+        + Send,
     T: InvokeUiSession,
 {
     let mut video_callback = video_callback;
@@ -3996,22 +4014,31 @@ fn start_video_thread<F, T>(
         #[cfg(windows)]
         sync_cpu_usage();
         get_hwcodec_config();
-        let mut video_handler = None;
+        let mut video_handler: Option<VideoHandler> = None;
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
-        while let Some(data) = video_queue.recv() {
+        while let Some((data, drained)) =
+            video_queue.recv(video_handler.as_ref().and_then(|handler| {
+                if handler.record || handler.first_frame || handler.fail_counter != 0 {
+                    None
+                } else {
+                    handler.decoder.batch_codec()
+                }
+            }))
+        {
             match data {
-                VideoData::Frame(vf, _) => {
+                VideoData::Frame(vf, stamp) => {
                     let display = vf.display as usize;
                     let start = std::time::Instant::now();
                     let format = CodecFormat::from(&vf);
                     if video_handler.is_none() {
                         let mut handler = VideoHandler::new(format, display);
-                        let record_state = session.lc.read().unwrap().record_state;
-                        let record_permission = session.lc.read().unwrap().record_permission;
-                        let id = session.lc.read().unwrap().id.clone();
-                        if record_state && record_permission {
+                        let recording_id = {
+                            let lc = session.lc.read().unwrap();
+                            (lc.record_state && lc.record_permission).then(|| lc.id.clone())
+                        };
+                        if let Some(id) = recording_id {
                             handler.record_screen(true, id, display, is_view_camera);
                         }
                         video_handler = Some(handler);
@@ -4027,11 +4054,16 @@ fn start_video_thread<F, T>(
                         }
                         match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                             Ok(true) => {
+                                if !video_queue.is_current(&stamp) {
+                                    continue;
+                                }
                                 video_callback(
                                     display,
                                     &mut handler.rgb,
                                     &handler.texture,
                                     pixelbuffer,
+                                    stamp.arrived,
+                                    start,
                                 );
 
                                 // chroma
@@ -4045,6 +4077,7 @@ fn start_video_thread<F, T>(
                                     &mut skip_beginning,
                                     &fps,
                                     start.elapsed(),
+                                    drained,
                                     &mut count,
                                     &mut duration,
                                 );
@@ -4140,6 +4173,7 @@ fn fps_calculate(
     skip_beginning: &mut usize,
     fps: &Arc<RwLock<Option<usize>>>,
     elapsed: std::time::Duration,
+    drained: usize,
     count: &mut usize,
     duration: &mut std::time::Duration,
 ) {
@@ -4149,10 +4183,12 @@ fn fps_calculate(
         return;
     }
     *duration += elapsed;
-    *count += 1;
-    let ms = duration.as_millis();
-    if *count % 10 == 0 && ms > 0 {
-        *fps.write().unwrap() = Some((*count * 1000 / ms as usize).max(1));
+    let previous = *count;
+    *count += drained;
+    let micros = duration.as_micros();
+    if *count / 10 != previous / 10 && micros > 0 {
+        let rate = *count as u128 * 1_000_000 / micros;
+        *fps.write().unwrap() = Some(rate.max(1) as usize);
     }
     // Clear to get real-time fps
     if *count >= 30 {

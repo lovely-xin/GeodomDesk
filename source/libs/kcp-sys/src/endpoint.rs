@@ -595,6 +595,18 @@ impl std::fmt::Debug for KcpEndpoint {
     }
 }
 
+/// A connection-local capability. Holding it cannot prolong the UDP session.
+#[derive(Clone, Default)]
+pub struct VideoSender(std::sync::Weak<Mutex<Box<Kcp>>>);
+
+impl VideoSender {
+    pub fn begin(self) {
+        if let Some(sender) = self.0.upgrade() {
+            sender.lock().begin_video();
+        }
+    }
+}
+
 impl Default for KcpEndpoint {
     fn default() -> Self {
         Self::new()
@@ -1099,6 +1111,14 @@ impl KcpEndpoint {
     /// peer answers even when neither side has application data to send.
     pub fn peer_silent_for(&self, conn_id: &ConnId) -> Option<std::time::Duration> {
         Some(self.data.state_map.get(conn_id)?.silent_for())
+    }
+
+    pub fn video_sender(&self, conn_id: &ConnId) -> VideoSender {
+        self.data
+            .conn_map
+            .get(conn_id)
+            .map(|conn| VideoSender(Arc::downgrade(&conn.kcp)))
+            .unwrap_or_default()
     }
 
     pub fn conn_data(&self, conn_id: &ConnId) -> Option<Bytes> {

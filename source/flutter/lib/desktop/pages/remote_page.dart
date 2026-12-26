@@ -160,6 +160,7 @@ class _RemotePageState extends State<RemotePage>
     }
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
+      _publishRefreshRate(force: true);
       _ffi.canvasModel.activateLocalCursor();
       showKBLayoutTypeChooserIfNeeded(
           _ffi.ffiModel.pi.platform, _ffi.dialogManager);
@@ -511,9 +512,23 @@ class _RemotePageState extends State<RemotePage>
     }
   }
 
+  int? _lastRefreshRate;
+  bool _minimized = false;
+
+  void _publishRefreshRate({bool force = false}) {
+    if (!mounted || isWeb) return;
+    final hz = View.of(context).display.refreshRate;
+    final rate = !_minimized && hz.isFinite && hz > 0 ? hz.round() : 0;
+    if (!force && rate == _lastRefreshRate) return;
+    _lastRefreshRate = rate;
+    bind.sessionSetDisplayRefreshRate(sessionId: sessionId, hz: rate);
+  }
+
   @override
   void onWindowFocus() {
     super.onWindowFocus();
+    _minimized = false;
+    _publishRefreshRate();
     // See [onWindowBlur].
     if (isWindows || isMacOS) {
       _isWindowBlur = false;
@@ -564,6 +579,8 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowRestore() {
     super.onWindowRestore();
+    _minimized = false;
+    _publishRefreshRate();
     // On windows, we use `onWindowRestore` way to handle window restore from
     // a minimized state.
     if (isWindows) {
@@ -578,6 +595,8 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowMaximize() {
     super.onWindowMaximize();
+    _minimized = false;
+    _publishRefreshRate();
     WakelockManager.enable(_uniqueKey);
     // Update pointer lock center when window is maximized
     _updatePointerLockCenterIfNeeded();
@@ -593,6 +612,7 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowMove() {
     super.onWindowMove();
+    _publishRefreshRate();
     // Update pointer lock center when window is moved
     _updatePointerLockCenterIfNeeded();
   }
@@ -618,6 +638,8 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowMinimize() {
     super.onWindowMinimize();
+    _minimized = true;
+    _publishRefreshRate();
     WakelockManager.disable(_uniqueKey);
     if (isMacOS) {
       _macOSFullScreenFocusRecovery.cancel();

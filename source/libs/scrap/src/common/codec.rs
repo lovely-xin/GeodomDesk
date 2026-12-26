@@ -40,9 +40,53 @@ use hbb_common::{
 
 lazy_static::lazy_static! {
     static ref PEER_DECODINGS: Arc<Mutex<HashMap<i32, SupportedDecoding>>> = Default::default();
-    static ref ENCODE_CODEC_FORMAT: Arc<Mutex<CodecFormat>> = Arc::new(Mutex::new(CodecFormat::VP9));
+    static ref ENCODING: Mutex<EncodingChoice> = Mutex::new(EncodingChoice {
+        format: CodecFormat::VP9, vp9_444: false, av1_444: false,
+    });
     static ref THREAD_LOG_TIME: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     static ref USABLE_ENCODING: Arc<Mutex<Option<SupportedEncoding>>> = Arc::new(Mutex::new(None));
+}
+
+// The capture loop reads these together. Only a decoder update needs to
+// walk the peers, including during a hardware probe or a reconnect.
+struct EncodingChoice {
+    format: CodecFormat,
+    vp9_444: bool,
+    av1_444: bool,
+}
+
+impl EncodingChoice {
+    fn update_chroma(&mut self, decodings: &HashMap<i32, SupportedDecoding>) {
+        let prefer = !decodings.is_empty()
+            && decodings
+                .values()
+                .all(|s| s.prefer_chroma == Chroma::I444.into());
+        self.vp9_444 = prefer && decodings.values().all(|s| s.i444.vp9);
+        self.av1_444 = prefer && decodings.values().all(|s| s.i444.av1);
+    }
+}
+
+// Votes have already been filtered against the joint decoder and encoder
+// capabilities. A tie should not restart a working stream on a map rehash.
+fn preferred_codec(votes: impl Iterator<Item = PreferCodec>, current: CodecFormat) -> PreferCodec {
+    let mut choices = [
+        (PreferCodec::H265, CodecFormat::H265, 0usize),
+        (PreferCodec::H264, CodecFormat::H264, 0),
+        (PreferCodec::AV1, CodecFormat::AV1, 0),
+        (PreferCodec::VP9, CodecFormat::VP9, 0),
+        (PreferCodec::VP8, CodecFormat::VP8, 0),
+    ];
+    for vote in votes {
+        if let Some((_, _, count)) = choices.iter_mut().find(|entry| entry.0 == vote) {
+            *count += 1;
+        }
+    }
+    choices
+        .iter()
+        .rev()
+        .filter(|entry| entry.2 != 0)
+        .max_by_key(|entry| (entry.2, entry.1 == current))
+        .map_or(PreferCodec::Auto, |entry| entry.0)
 }
 
 pub const ENCODE_NEED_SWITCH: &'static str = "ENCODE_NEED_SWITCH";
@@ -68,6 +112,11 @@ pub trait EncoderApi {
 
     #[cfg(feature = "vram")]
     fn input_texture(&self) -> bool;
+
+    /// Select screen-specific motion search before encoding the first monitor frame.
+    fn tune_for_screen(&mut self) -> ResultType<()> {
+        Ok(())
+    }
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
 
@@ -118,8 +167,6 @@ pub struct Decoder {
     h265_media_codec: MediaCodecDecoder,
     format: CodecFormat,
     valid: bool,
-    #[cfg(feature = "hwcodec")]
-    i420: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,7 +196,7 @@ impl Encoder {
                 Err(e) => {
                     log::error!("new hw encoder failed: {e:?}, clear config");
                     HwCodecConfig::clear(false, true);
-                    *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
+                    ENCODING.lock().unwrap().format = CodecFormat::VP9;
                     Err(e)
                 }
             },
@@ -161,7 +208,7 @@ impl Encoder {
                 Err(e) => {
                     log::error!("new vram encoder failed: {e:?}, clear config");
                     HwCodecConfig::clear(true, true);
-                    *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
+                    ENCODING.lock().unwrap().format = CodecFormat::VP9;
                     Err(e)
                 }
             },
@@ -234,8 +281,7 @@ impl Encoder {
             _all_support_h264_decoding && (h264vram_encoding || h264hw_encoding.is_some());
         let h265_useable =
             _all_support_h265_decoding && (h265vram_encoding || h265hw_encoding.is_some());
-        let mut format = ENCODE_CODEC_FORMAT.lock().unwrap();
-        let preferences: Vec<_> = decodings
+        let preferences = decodings
             .iter()
             .filter(|(_, s)| {
                 s.prefer == PreferCodec::VP9.into()
@@ -244,8 +290,7 @@ impl Encoder {
                     || s.prefer == PreferCodec::H264.into() && h264_useable
                     || s.prefer == PreferCodec::H265.into() && h265_useable
             })
-            .map(|(_, s)| s.prefer)
-            .collect();
+            .map(|(_, s)| s.prefer.enum_value_or(PreferCodec::Auto));
         *USABLE_ENCODING.lock().unwrap() = Some(SupportedEncoding {
             vp8: vp8_useable,
             av1: av1_useable,
@@ -253,20 +298,6 @@ impl Encoder {
             h265: h265_useable,
             ..Default::default()
         });
-        // find the most frequent preference
-        let mut counts = Vec::new();
-        for pref in &preferences {
-            match counts.iter_mut().find(|(p, _)| p == pref) {
-                Some((_, count)) => *count += 1,
-                None => counts.push((pref.clone(), 1)),
-            }
-        }
-        let max_count = counts.iter().map(|(_, count)| *count).max().unwrap_or(0);
-        let (most_frequent, _) = counts
-            .into_iter()
-            .find(|(_, count)| *count == max_count)
-            .unwrap_or((PreferCodec::Auto.into(), 0));
-        let preference = most_frequent.enum_value_or(PreferCodec::Auto);
 
         // auto: h265 > h264 > av1/vp9/vp8
         let av1_test = Config::get_option(base::config::keys::OPTION_AV1_TEST) != "N";
@@ -290,7 +321,10 @@ impl Encoder {
             }
         }
 
-        *format = match preference {
+        let mut choice = ENCODING.lock().unwrap();
+        let preference = preferred_codec(preferences, choice.format);
+        choice.update_chroma(&decodings);
+        choice.format = match preference {
             PreferCodec::VP8 => CodecFormat::VP8,
             PreferCodec::VP9 => CodecFormat::VP9,
             PreferCodec::AV1 => CodecFormat::AV1,
@@ -310,7 +344,9 @@ impl Encoder {
             }
             PreferCodec::Auto => auto_codec,
         };
-        if decodings.len() > 0 {
+        let format = choice.format;
+        drop(choice);
+        if !decodings.is_empty() {
             log::info!(
                 "usable: vp8={vp8_useable}, av1={av1_useable}, h264={h264_useable}, h265={h265_useable}",
             );
@@ -318,14 +354,14 @@ impl Encoder {
                 "connection count: {}, used preference: {:?}, encoder: {:?}",
                 decodings.len(),
                 preference,
-                *format
+                format
             )
         }
     }
 
     #[inline]
     pub fn negotiated_codec() -> CodecFormat {
-        ENCODE_CODEC_FORMAT.lock().unwrap().clone()
+        ENCODING.lock().unwrap().format
     }
 
     pub fn supported_encoding() -> SupportedEncoding {
@@ -393,30 +429,88 @@ impl Encoder {
                 }
             },
         };
-        let current = ENCODE_CODEC_FORMAT.lock().unwrap().clone();
-        if current != format {
-            log::info!("codec fallback: {:?} -> {:?}", current, format);
-            *ENCODE_CODEC_FORMAT.lock().unwrap() = format;
+        let mut current = ENCODING.lock().unwrap();
+        if current.format != format {
+            log::info!("codec fallback: {:?} -> {:?}", current.format, format);
+            current.format = format;
         }
     }
 
-    pub fn use_i444(config: &EncoderCfg) -> bool {
-        let decodings = PEER_DECODINGS.lock().unwrap().clone();
-        let prefer_i444 = decodings
-            .iter()
-            .all(|d| d.1.prefer_chroma == Chroma::I444.into());
-        let i444_useable = match config {
-            EncoderCfg::VPX(vpx) => match vpx.codec {
-                VpxVideoCodecId::VP8 => false,
-                VpxVideoCodecId::VP9 => decodings.iter().all(|d| d.1.i444.vp9),
-            },
-            EncoderCfg::AOM(_) => decodings.iter().all(|d| d.1.i444.av1),
+    pub fn negotiated_encoding(config: &EncoderCfg) -> (CodecFormat, bool) {
+        let choice = ENCODING.lock().unwrap();
+        let i444 = match config {
+            EncoderCfg::VPX(vpx) => matches!(vpx.codec, VpxVideoCodecId::VP9) && choice.vp9_444,
+            EncoderCfg::AOM(_) => choice.av1_444,
             #[cfg(feature = "hwcodec")]
             EncoderCfg::HWRAM(_) => false,
             #[cfg(feature = "vram")]
             EncoderCfg::VRAM(_) => false,
         };
-        prefer_i444 && i444_useable && !decodings.is_empty()
+        (choice.format, i444)
+    }
+
+    pub fn use_i444(config: &EncoderCfg) -> bool {
+        Self::negotiated_encoding(config).1
+    }
+}
+
+#[cfg(test)]
+mod negotiation_tests {
+    use super::*;
+
+    #[test]
+    fn same_votes_do_not_restart_the_current_codec() {
+        use PreferCodec::{H264, H265, VP9};
+        for votes in [[H264, H265], [H265, H264]] {
+            assert_eq!(
+                preferred_codec(votes.iter().copied(), CodecFormat::H264),
+                H264
+            );
+            assert_eq!(
+                preferred_codec(votes.iter().copied(), CodecFormat::VP9),
+                H265
+            );
+        }
+        assert_eq!(
+            preferred_codec([H264, VP9, VP9].iter().copied(), CodecFormat::H264),
+            VP9
+        );
+        assert_eq!(
+            preferred_codec(std::iter::empty(), CodecFormat::H264),
+            PreferCodec::Auto
+        );
+    }
+
+    #[test]
+    fn chroma_tracks_join_leave_and_last_disconnect() {
+        let mut choice = EncodingChoice {
+            format: CodecFormat::VP9,
+            vp9_444: false,
+            av1_444: false,
+        };
+        let mut peers = HashMap::from([(
+            1,
+            SupportedDecoding {
+                prefer_chroma: Chroma::I444.into(),
+                i444: Some(CodecAbility {
+                    vp9: true,
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+        )]);
+        choice.update_chroma(&peers);
+        assert!(choice.vp9_444 && !choice.av1_444);
+        peers.insert(2, SupportedDecoding::default());
+        choice.update_chroma(&peers);
+        assert!(!choice.vp9_444);
+        peers.remove(&2);
+        choice.update_chroma(&peers);
+        assert!(choice.vp9_444);
+        peers.clear();
+        choice.update_chroma(&peers);
+        assert!(!choice.vp9_444 && !choice.av1_444);
     }
 }
 
@@ -614,8 +708,6 @@ impl Decoder {
             h265_media_codec,
             format,
             valid,
-            #[cfg(feature = "hwcodec")]
-            i420: vec![],
         }
     }
 
@@ -625,6 +717,21 @@ impl Decoder {
 
     pub fn valid(&self) -> bool {
         self.valid
+    }
+
+    /// Only RGB decoders which retain the last decoded picture can batch.
+    /// GPU textures and MediaCodec keep their own presentation lifetimes.
+    pub fn batch_codec(&self) -> Option<CodecFormat> {
+        match self.format {
+            CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1 if self.valid => {
+                Some(self.format)
+            }
+            #[cfg(feature = "hwcodec")]
+            CodecFormat::H264 if self.h264_ram.is_some() => Some(self.format),
+            #[cfg(feature = "hwcodec")]
+            CodecFormat::H265 if self.h265_ram.is_some() => Some(self.format),
+            _ => None,
+        }
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb
@@ -668,7 +775,7 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h264_ram {
-                    return Decoder::handle_hwram_video_frame(decoder, h264s, rgb, &mut self.i420);
+                    return decoder.decode_to_rgb(h264s, rgb);
                 }
                 Err(anyhow!("don't support h264!"))
             }
@@ -682,7 +789,7 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h265_ram {
-                    return Decoder::handle_hwram_video_frame(decoder, h265s, rgb, &mut self.i420);
+                    return decoder.decode_to_rgb(h265s, rgb);
                 }
                 Err(anyhow!("don't support h265!"))
             }
@@ -763,25 +870,6 @@ impl Decoder {
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb
-    #[cfg(feature = "hwcodec")]
-    fn handle_hwram_video_frame(
-        decoder: &mut HwRamDecoder,
-        frames: &EncodedVideoFrames,
-        rgb: &mut ImageRgb,
-        i420: &mut Vec<u8>,
-    ) -> ResultType<bool> {
-        let mut ret = false;
-        for h264 in frames.frames.iter() {
-            for image in decoder.decode(&h264.data)? {
-                // TODO: just process the last frame
-                if image.to_fmt(rgb, i420).is_ok() {
-                    ret = true;
-                }
-            }
-        }
-        return Ok(ret);
-    }
-
     #[cfg(feature = "vram")]
     fn handle_vram_video_frame(
         decoder: &mut VRamDecoder,

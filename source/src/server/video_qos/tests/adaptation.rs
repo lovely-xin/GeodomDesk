@@ -27,6 +27,30 @@ fn second(qos: &mut VideoQoS, delay: u32, dynamic: bool) {
 }
 
 #[test]
+fn idle_refinement_requires_fresh_clean_replies_from_every_viewer() {
+    let mut qos = session(true);
+    qos.users.insert(2, UserData::default());
+    qos.ratio = 0.3;
+    let low = qos.ratio();
+    for _ in 0..6 {
+        qos.user_network_delay(2, 10);
+        second(&mut qos, 10, false);
+    }
+    let raised = qos.ratio();
+    assert!(raised > low);
+    // No feedback from the second viewer. Old samples may not fuel new increases.
+    for _ in 0..12 {
+        second(&mut qos, 10, false);
+    }
+    assert_eq!(qos.ratio(), raised);
+    for delay in [10, 110, 10, 110, 10, 110] {
+        qos.user_network_delay(2, delay);
+        second(&mut qos, 10, false);
+    }
+    assert_eq!(qos.ratio(), raised);
+}
+
+#[test]
 fn static_to_dynamic_ratio_recovery() {
     println!("Static recovery: 90 s healthy video, 12 s confirmed 800 ms delay, 60 s healthy static screen, then 90 s video. Bitrate is modeled as ratio * 6000 kbps.");
     println!("| restart profile | ratio after cut | ratio after static | time to 90% | time to 95% | final ratio | final FPS | modeled bitrate |");
@@ -54,6 +78,11 @@ fn static_to_dynamic_ratio_recovery() {
             second(&mut qos, 10, false);
         }
         let after_static = qos.ratio();
+        assert!(
+            after_static > after_cut * 2.0,
+            "a healthy idle desktop stayed blurry"
+        );
+        assert!(after_static <= target);
         let mut t90 = (after_static >= target * 0.90).then_some(0);
         let mut t95 = (after_static >= target * 0.95).then_some(0);
         for s in 1..=90 {

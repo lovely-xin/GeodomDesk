@@ -100,14 +100,20 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
     }
 
     fn is_subed(&self, id: i32) -> bool {
-        self.0.read().unwrap().subscribes.get(&id).is_some()
-            || self.0.read().unwrap().new_subscribes.get(&id).is_some()
+        let lock = self.0.read().unwrap();
+        lock.subscribes.contains_key(&id) || lock.new_subscribes.contains_key(&id)
     }
 
     fn on_subscribe(&self, sub: ConnInner) {
         let mut lock = self.0.write().unwrap();
-        if lock.subscribes.get(&sub.id()).is_some() {
+        if lock.subscribes.contains_key(&sub.id()) {
             return;
+        }
+        if let Some(source) = lock.video.get() {
+            super::video_service::VIDEO_QOS
+                .lock()
+                .unwrap()
+                .subscribe(sub.id(), source);
         }
         if lock.need_snapshot {
             lock.new_subscribes.insert(sub.id(), sub.into());
@@ -118,10 +124,15 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
 
     fn on_unsubscribe(&self, id: i32) {
         let mut lock = self.0.write().unwrap();
-        if lock.subscribes.remove(&id).is_none() {
-            lock.new_subscribes.remove(&id);
-        } else if let Some(controller) = lock.video.get() {
+        if lock.subscribes.remove(&id).is_none() && lock.new_subscribes.remove(&id).is_none() {
+            return;
+        }
+        if let Some(controller) = lock.video.get() {
             controller.acknowledge(id, None);
+            super::video_service::VIDEO_QOS
+                .lock()
+                .unwrap()
+                .unsubscribe(id, controller);
         }
     }
 

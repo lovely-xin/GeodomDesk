@@ -350,6 +350,7 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
+        parent.target?.imageModel.softwareFrames.invalidatePending();
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
@@ -410,6 +411,7 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'update_block_input_state') {
         updateBlockInputState(evt, peerId);
       } else if (name == 'update_privacy_mode') {
+        parent.target?.imageModel.softwareFrames.invalidatePending();
         updatePrivacyMode(evt, sessionId, peerId);
       } else if (name == 'show_elevation') {
         final show = evt['show'].toString() == 'true';
@@ -833,7 +835,10 @@ class FfiModel with ChangeNotifier {
 
   handleSwitchDisplay(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) {
-    final display = int.parse(evt['display']);
+    final display = int.tryParse(evt['display']?.toString() ?? '');
+    if (display == null || display < 0 || display >= _pi.displays.length) {
+      return;
+    }
 
     if (_pi.currentDisplay != kAllDisplayValue) {
       if (bind.peerGetSessionsCount(
@@ -850,6 +855,8 @@ class FfiModel with ChangeNotifier {
       // It is only used to update the display info.
     }
 
+    parent.target?.imageModel.softwareFrames.invalidatePending(
+        _pi.isSupportMultiUiSession ? display : null);
     var newDisplay = Display();
     newDisplay.x = double.tryParse(evt['x']) ?? newDisplay.x;
     newDisplay.y = double.tryParse(evt['y']) ?? newDisplay.y;
@@ -2087,12 +2094,12 @@ class ImageModel with ChangeNotifier implements ValueListenable<ui.Image?> {
         (software && (softwareWidth != width || softwareHeight != height))) {
       return false;
     }
-    final epoch = softwareFrames.generation;
+    final epoch = softwareFrames.epoch(index);
     final session = ffi.sessionEpoch;
     bool active() =>
         !ffi.closed &&
         ffi.sessionEpoch == session &&
-        softwareFrames.generation == epoch &&
+        softwareFrames.isCurrent(index, epoch) &&
         (pi.currentDisplay == kAllDisplayValue || pi.currentDisplay == index) &&
         pi.getDisplayRect(index) == rect;
     if (!active()) return false;
@@ -4063,6 +4070,13 @@ class QualityMonitorModel with ChangeNotifier {
   var _show = false;
   var _data = QualityMonitorData();
   final _frameSizes = <int, String>{};
+  final _frameTimes = <int, ({int queue, int decode, int submit})>{};
+  int? autoFps;
+  String? autoLimit;
+  bool hasFrameTimes = false;
+
+  ({int queue, int decode, int submit})? get frameTimes =>
+      _frameTimes[parent.target?.ffiModel.pi.currentDisplay];
   int _connectionRound = -1;
   String? transport;
   bool direct = false;
@@ -4077,6 +4091,10 @@ class QualityMonitorModel with ChangeNotifier {
       firstFrameMs = null;
       _data = QualityMonitorData();
       _frameSizes.clear();
+      _frameTimes.clear();
+      hasFrameTimes = false;
+      autoFps = null;
+      autoLimit = null;
     }
     _connectionRound = round;
     final label = event['transport'] as String? ?? '';
@@ -4169,6 +4187,27 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
         _data.chroma = evt['chroma'];
+      }
+      if (evt['frame_times'] case final String times when times.isNotEmpty) {
+        final decoded = jsonDecode(times) as Map<String, dynamic>;
+        hasFrameTimes = true;
+        _frameTimes.clear();
+        autoFps = int.tryParse(evt['auto_fps'] as String? ?? '');
+        final limit = evt['auto_limit'];
+        autoLimit = autoFps != null && limit is String && limit.isNotEmpty
+            ? limit
+            : null;
+        for (final entry in decoded.entries) {
+          final display = int.tryParse(entry.key);
+          if (display == null || display < 0) continue;
+          if (entry.value case {
+            'queue_us': int queue,
+            'decode_us': int decode,
+            'submit_us': int submit,
+          } when queue >= 0 && decode >= 0 && submit >= 0) {
+            _frameTimes[display] = (queue: queue, decode: decode, submit: submit);
+          }
+        }
       }
       if (evt['frame_sizes'] case final String sizes when sizes.isNotEmpty) {
         final decoded = jsonDecode(sizes) as Map<String, dynamic>;
@@ -4533,11 +4572,14 @@ class FFI {
           final display = message.field0;
           // Fetch the image buffer from rust codes.
           final sz = platformFFI.getRgbaSize(sessionId, display);
-          if (sz == 0) {
-            platformFFI.nextRgba(sessionId, display);
-            return;
+          // A stale or duplicate event did not acquire a pixel buffer.
+          if (sz == 0) return;
+          Uint8List? rgba;
+          try {
+            rgba = platformFFI.getRgba(sessionId, display, sz);
+          } catch (error) {
+            debugPrint('Cannot borrow image pixels: $error');
           }
-          final rgba = platformFFI.getRgba(sessionId, display, sz);
           if (rgba != null) {
             if (await imageModel.onRgba(display, rgba) && epoch == _sessionEpoch) {
               onEvent2UIRgba();

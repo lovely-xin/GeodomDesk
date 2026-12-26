@@ -26,9 +26,12 @@ LIB_FILTERS = [
     "ipc::unix_credentials::tests::",
     "platform::linux::terminal::tests::",
     "server::connection::linux_terminal::tests::",
+    "server::connection::video_output::tests::",
     "client::auto_login_tests::",
     "geodomdesk_update::tests::",
     "flutter::sessions::tests::",
+    "flutter::rgba_slot::tests::",
+    "server::connection::test::session_scope_",
     "flutter::async_tasks::tests::",
     "ipc::ipc_auth::tests::",
     "server::portable_service::",
@@ -38,14 +41,16 @@ LIB_FILTERS = [
     "rendezvous_mediator::tests::",
     "kcp_stream::tests::",
     "server::video_service::",
-    "server::video_qos::tests::",
-    "client::io_loop::tests::",
+    "server::video_qos::",
+    "client::adaptive_video::",
+    "client::io_loop::",
     "client::video_queue::tests::",
     "drm_capturer_tests::",
     "common::tests::",
+    "common::media_timing::",
     "hbbs_http::http_client::tests::",
     "hbbs_http::record_upload::tests::",
-    "geodomdesk_recent::tests::",
+    "geodomdesk_recent::",
 ]
 
 # Offline unit test commands for workspace sub-crates that do not need GUI/vcpkg.
@@ -53,9 +58,9 @@ SUBCRATE_COMMANDS = [
     [
         "-p", "hbb_common", "--features", "webrtc", "--lib", "--",
         "webrtc::tests", "websocket::tests", "tcp::tests", "stream::tests", "direct_reply::",
-        "test::test_ipv4", "test::test_ipv6",
+        "test::test_ipv4", "test::test_ipv6", "config::tests::recent_cache_commit",
     ],
-    ["-p", "hbb_common", "--test", "cli_config_snapshot"],
+    ["-p", "hbb_common", "--test", "cli_config_snapshot", "--test", "recent_peer_directory"],
     ["-p", "base", "--lib", "--", "fs::"],
     ["-p", "kcp-sys", "--lib"],
 ]
@@ -109,8 +114,18 @@ def main(argv=None):
             cmd.extend(["--features", args.features.strip()])
         cmd.extend(["--lib", "--", *filters])
         run_step(cmd, source)
-        if sys.platform.startswith("linux") and "drm" in args.features.replace(",", " ").split():
-            run_step([*base_flags, "-p", "scrap", "--features", "drm", "--lib", "--", "drmtap_dl::tests::"], source)
+        features = set(args.features.replace(",", " ").split())
+        media_filters = ["codec::negotiation_tests::"]
+        if sys.platform == "win32":
+            media_filters.append("readback_tests::")
+        if sys.platform.startswith("linux") and "drm" in features:
+            media_filters.append("drmtap_dl::tests::")
+        if "hwcodec" in features:
+            media_filters.append("hwcodec::rgb_tests::")
+        if media_filters:
+            media_features = sorted(features & {"drm", "hwcodec", "linux-pkg-config"})
+            run_step([*base_flags, "-p", "scrap", "--features", ",".join(media_features),
+                      "--lib", "--", *media_filters], source)
         if sys.platform == "win32":
             run_step([*base_flags, "-p", "clipboard", "--lib"], source)
 

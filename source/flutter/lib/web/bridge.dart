@@ -463,6 +463,10 @@ class RustdeskImpl {
         ]));
   }
 
+  // Browser decoding has its own presentation clock.
+  Future<void> sessionSetDisplayRefreshRate(
+      {required UuidValue sessionId, required int hz, dynamic hint}) async {}
+
   Future<void> sessionSetCustomFps(
       {required UuidValue sessionId, required int fps, dynamic hint}) {
     return Future(

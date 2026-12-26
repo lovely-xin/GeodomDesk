@@ -1,0 +1,337 @@
+//! Per-connection flow control. Processing an encoded packet is distinct from
+//! submitting a decoded picture to a renderer. Old clients have only a boolean.
+use super::FrameReceipt;
+use base::message_proto::{message, Message, VideoReceipt};
+use hbb_common::protobuf::Message as _;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const MAX_WINDOW: u32 = 3;
+// One indivisible packet may cross this watermark. Never split a reference frame.
+const BYTE_WATERMARK: u64 = 4 * 1024 * 1024;
+const ACK_TIMEOUT: Duration = Duration::from_millis(1400);
+
+#[derive(Default)]
+pub(in crate::server) struct VideoReceipts {
+    required: bool,
+    capacity: u32,
+    next_epoch: u32,
+    legacy: HashMap<i32, FrameReceipt>,
+    windows: HashMap<i32, Window>,
+}
+
+struct Packet {
+    sequence: u32,
+    bytes: u64,
+    sent: Instant,
+    acked: bool,
+}
+
+struct Window {
+    stream: u32,
+    epoch: u32,
+    sequence: u32,
+    packets: VecDeque<Packet>,
+    bytes: u64,
+    limit: u32,
+    clean: u8,
+    period: Duration,
+    held: Option<FrameReceipt>,
+}
+
+impl Window {
+    fn new(stream: u32, epoch: u32) -> Self {
+        Self {
+            stream,
+            epoch,
+            sequence: 0,
+            packets: VecDeque::with_capacity(MAX_WINDOW as usize),
+            bytes: 0,
+            limit: 1,
+            clean: 0,
+            period: Duration::ZERO,
+            held: None,
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.packets.len() >= self.limit as usize || self.bytes >= BYTE_WATERMARK
+    }
+
+    fn ack(&mut self, ack: VideoReceipt, now: Instant, capacity: u32) {
+        if ack.epoch != self.epoch {
+            return;
+        }
+        let Some(packet) = self.packets.iter_mut().find(|p| p.sequence == ack.sequence) else {
+            return;
+        };
+        if packet.acked {
+            return;
+        }
+        packet.acked = true;
+        let elapsed = now.saturating_duration_since(packet.sent);
+        if ack.slow || elapsed >= ACK_TIMEOUT / 2 {
+            self.limit = 1;
+            self.clean = 0;
+        } else if self.packets.front().is_some_and(|p| p.acked) {
+            let needed = elapsed
+                .as_micros()
+                .div_ceil(self.period.as_micros().max(1))
+                .clamp(1, capacity as u128) as u32;
+            if needed > self.limit {
+                self.clean += 1;
+                if self.clean == 2 {
+                    self.limit += 1;
+                    self.clean = 0;
+                }
+            } else {
+                self.clean = 0;
+                self.limit = needed;
+            }
+        }
+        while self.packets.front().is_some_and(|p| p.acked) {
+            if let Some(p) = self.packets.pop_front() {
+                self.bytes -= p.bytes;
+            }
+        }
+        if !self.full() {
+            self.held = None;
+        }
+    }
+}
+
+impl VideoReceipts {
+    pub(in crate::server) fn negotiate(required: bool, requested: u32) -> Self {
+        let capacity = if required && (1..=MAX_WINDOW).contains(&requested) {
+            requested
+        } else {
+            0
+        };
+        Self {
+            required,
+            capacity,
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::server) fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    pub(in crate::server) fn prepare(
+        &mut self,
+        mut msg: Arc<Message>,
+        receipt: Option<FrameReceipt>,
+        now: Instant,
+    ) -> Arc<Message> {
+        if !self.required {
+            return msg;
+        }
+        let Some(receipt) = receipt else { return msg };
+        let Some(message::Union::VideoFrame(frame)) = &msg.union else {
+            return msg;
+        };
+        let display = frame.display;
+        if self.capacity == 0 {
+            self.legacy.insert(display, receipt);
+            return msg;
+        }
+
+        // A restart, a wrapped counter or the capture service's hard timeout
+        // starts a fresh epoch. Never let a late reply release a newer packet.
+        let slot = self.windows.entry(display);
+        let window = match slot {
+            std::collections::hash_map::Entry::Occupied(e)
+                if e.get().stream == receipt.stream
+                    && !e.get().full()
+                    && e.get().sequence < u32::MAX =>
+            {
+                e.into_mut()
+            }
+            entry => {
+                self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+                let new = Window::new(receipt.stream, self.next_epoch);
+                entry.insert_entry(new).into_mut()
+            }
+        };
+        window.period = receipt.owner.qos.lock().unwrap().spf();
+        window.sequence += 1;
+        if let Some(message::Union::VideoFrame(frame)) = &mut Arc::make_mut(&mut msg).union {
+            frame.receipt = Some(VideoReceipt {
+                display,
+                epoch: window.epoch,
+                sequence: window.sequence,
+                ..Default::default()
+            })
+            .into();
+            let bytes = frame.compute_size();
+            window.packets.push_back(Packet {
+                sequence: window.sequence,
+                sent: now,
+                bytes,
+                acked: false,
+            });
+            window.bytes += bytes;
+            if window.full() {
+                window.held = Some(receipt);
+            }
+        }
+        msg
+    }
+
+    pub(in crate::server) fn legacy_ack(&mut self) {
+        self.legacy.clear();
+    }
+
+    pub(in crate::server) fn ack(&mut self, ack: VideoReceipt, now: Instant) {
+        if let Some(window) = self.windows.get_mut(&ack.display) {
+            window.ack(ack, now, self.capacity);
+        }
+    }
+
+    pub(in crate::server) fn expire(&mut self, now: Instant) -> Vec<usize> {
+        let mut overdue = Vec::new();
+        self.windows.retain(|display, window| {
+            if window
+                .packets
+                .front()
+                .is_some_and(|p| now.saturating_duration_since(p.sent) >= ACK_TIMEOUT)
+            {
+                overdue.push(*display as usize);
+                return false;
+            }
+            true
+        });
+        overdue
+    }
+
+    pub(in crate::server) fn retain_displays(&mut self, keep: impl Fn(usize) -> bool) {
+        self.windows.retain(|&display, _| keep(display as usize));
+        self.legacy.retain(|&display, _| keep(display as usize));
+    }
+
+    pub(in crate::server) fn clear(&mut self) {
+        self.legacy.clear();
+        self.windows.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::VideoFrameController;
+    use super::*;
+    use base::message_proto::VideoFrame;
+
+    fn send(
+        v: &mut VideoReceipts,
+        c: &Arc<VideoFrameController>,
+        display: i32,
+        now: Instant,
+    ) -> Option<VideoReceipt> {
+        let mut msg = Message::new();
+        msg.set_video_frame(VideoFrame {
+            display,
+            ..Default::default()
+        });
+        let receipt = c.receipt(c.begin([5].into_iter()), 5);
+        let result = v.prepare(Arc::new(msg), Some(receipt), now);
+        let packet = result.write_to_bytes().unwrap();
+        let saved = Message::parse_from_bytes(&packet).unwrap();
+        saved.video_frame().receipt.as_ref().cloned()
+    }
+
+    #[test]
+    fn negotiated_receipts_are_isolated_by_screen_stream_and_sequence() {
+        let mut v = VideoReceipts::negotiate(true, 2);
+        let (a, b) = (
+            Arc::new(VideoFrameController::default()),
+            Arc::new(VideoFrameController::default()),
+        );
+        let now = Instant::now();
+        let first = send(&mut v, &a, 0, now).unwrap();
+        let second = send(&mut v, &b, 1, now).unwrap();
+        v.legacy_ack();
+        v.ack(
+            VideoReceipt {
+                display: 1,
+                ..first.clone()
+            },
+            now,
+        );
+        v.ack(
+            VideoReceipt {
+                sequence: 100,
+                ..second.clone()
+            },
+            now,
+        );
+        assert!(!a.wait(Duration::ZERO) && !b.wait(Duration::ZERO));
+        v.ack(first.clone(), now);
+        assert!(a.wait(Duration::ZERO) && !b.wait(Duration::ZERO));
+        a.stream.store(8, std::sync::atomic::Ordering::Relaxed);
+        let current = send(&mut v, &a, 0, now).unwrap();
+        assert_ne!(current.epoch, first.epoch);
+        v.ack(first, now);
+        assert!(!a.wait(Duration::ZERO));
+        v.ack(second, now);
+        assert!(b.wait(Duration::ZERO));
+        assert_eq!(v.expire(now + ACK_TIMEOUT), vec![0]);
+        assert!(v.expire(now + ACK_TIMEOUT * 2).is_empty());
+        assert!(a.wait(Duration::ZERO));
+        let next = send(&mut v, &a, 0, now).unwrap();
+        assert_ne!(next.epoch, current.epoch);
+        v.ack(current, now);
+        assert!(!a.wait(Duration::ZERO));
+        v.retain_displays(|index| index == 1);
+        assert!(a.wait(Duration::ZERO));
+        assert!(v.expire(now + ACK_TIMEOUT).is_empty());
+        v.clear();
+    }
+
+    #[test]
+    fn legacy_and_native_do_not_pay_for_or_require_numbered_receipts() {
+        for (required, requested) in [(false, 3), (true, 0), (true, 4)] {
+            let mut v = VideoReceipts::negotiate(required, requested);
+            assert_eq!(v.capacity(), 0);
+            let c = Arc::new(VideoFrameController::default());
+            assert!(send(&mut v, &c, 0, Instant::now()).is_none());
+            assert_eq!(c.wait(Duration::ZERO), !required);
+            v.legacy_ack();
+            assert!(c.wait(Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn window_bounds_bytes_handles_reordering_and_backs_off_on_slow_processing() {
+        let mut v = VideoReceipts::negotiate(true, 3);
+        let c = Arc::new(VideoFrameController::default());
+        let now = Instant::now();
+        let later = now + Duration::from_millis(70);
+        for _ in 0..4 {
+            let r = send(&mut v, &c, 0, now).unwrap();
+            v.windows.get_mut(&0).unwrap().period = Duration::from_millis(20);
+            v.ack(r, later);
+        }
+        assert_eq!(v.windows[&0].limit, 3);
+        let a = send(&mut v, &c, 0, now).unwrap();
+        let b = send(&mut v, &c, 0, now).unwrap();
+        assert!(c.wait(Duration::ZERO));
+        let d = send(&mut v, &c, 0, now).unwrap();
+        assert!(!c.wait(Duration::ZERO));
+        v.ack(b.clone(), later);
+        v.ack(b, later);
+        assert_eq!(v.windows[&0].packets.len(), 3);
+        assert!(!c.wait(Duration::ZERO));
+        v.ack(VideoReceipt { slow: true, ..a }, later);
+        assert_eq!(v.windows[&0].limit, 1);
+        assert!(!c.wait(Duration::ZERO));
+        v.ack(d, later);
+        assert!(c.wait(Duration::ZERO));
+        let w = v.windows.get_mut(&0).unwrap();
+        w.bytes = BYTE_WATERMARK;
+        assert!(w.full());
+    }
+}

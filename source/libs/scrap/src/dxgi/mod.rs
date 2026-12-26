@@ -3,6 +3,7 @@ pub mod gdi;
 pub use gdi::CapturerGDI;
 pub mod hdr;
 pub mod mag;
+mod readback;
 
 use winapi::{
     shared::{
@@ -56,7 +57,7 @@ pub struct Capturer {
     context: ComPtr<ID3D11DeviceContext>,
     duplication: ComPtr<IDXGIOutputDuplication>,
     fastlane: bool,
-    surface: ComPtr<IDXGISurface>,
+    readback: readback::Readback,
     texture: ComPtr<ID3D11Texture2D>,
     width: usize,
     height: usize,
@@ -173,7 +174,7 @@ impl Capturer {
             duplication: ComPtr(duplication),
             fastlane: desc.DesktopImageInSystemMemory == TRUE
                 && desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT,
-            surface: ComPtr(ptr::null_mut()),
+            readback: readback::Readback::default(),
             texture: ComPtr(ptr::null_mut()),
             width: display.width() as usize,
             height: display.height() as usize,
@@ -266,6 +267,7 @@ impl Capturer {
         if let Err(release_err) = self.release_frame() {
             hbb_common::log::warn!("DXGI frame cleanup failed while disabling HDR: {release_err}");
         }
+        self.readback.reset();
         self.duplication = ComPtr(ptr::null_mut());
         let mut duplication = ptr::null_mut();
         let result = wrap_hresult(
@@ -423,6 +425,12 @@ impl Capturer {
 
     pub fn set_gdi(&mut self) -> bool {
         self.gdi_capturer = self.display.create_gdi();
+        if self.is_gdi() {
+            if let Err(err) = self.release_frame() {
+                hbb_common::log::warn!("DXGI cleanup on GDI fallback failed: {err}");
+            }
+            self.readback.reset();
+        }
         self.is_gdi()
     }
 
@@ -459,10 +467,13 @@ impl Capturer {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
         let mut frame = ptr::null_mut();
-        #[allow(invalid_value)]
-        let mut info = mem::MaybeUninit::uninit().assume_init();
-
-        wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+        let mut info = mem::MaybeUninit::<DXGI_OUTDUPL_FRAME_INFO>::uninit();
+        wrap_hresult((*self.duplication.0).AcquireNextFrame(
+            timeout,
+            info.as_mut_ptr(),
+            &mut frame,
+        ))?;
+        let info = info.assume_init();
         self.frame_state = FrameState::Acquired;
         let frame = ComPtr(frame);
 
@@ -470,61 +481,43 @@ impl Capturer {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
 
-        #[allow(invalid_value)]
-        let mut rect = mem::MaybeUninit::uninit().assume_init();
-        if self.fastlane {
-            wrap_hresult((*self.duplication.0).MapDesktopSurface(&mut rect))?;
-            self.frame_state = FrameState::Mapped;
+        let rect = if self.fastlane {
+            let mut rect = mem::MaybeUninit::uninit();
+            wrap_hresult((*self.duplication.0).MapDesktopSurface(rect.as_mut_ptr()))?;
+            rect.assume_init()
         } else {
-            self.surface = ComPtr(self.ohgodwhat(frame.0)?);
-            wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;
-            self.frame_state = FrameState::Mapped;
+            let texture = Self::frame_texture(frame.0)?;
+            let mut desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
+            (*texture.0).GetDesc(&mut desc);
+            let mut source = texture.0;
+            if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                source = self.tonemap(source, &desc)?;
+                (*source).GetDesc(&mut desc);
+            }
+            self.readback
+                .map(self.device.0, self.context.0, source, desc)?
+        };
+        self.frame_state = FrameState::Mapped;
+        let row_width = match self.display.rotation() {
+            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => self.height,
+            _ => self.width,
+        };
+        if rect.pBits.is_null() || rect.Pitch <= 0 || (rect.Pitch as usize) < row_width * 4 {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         Ok((rect.pBits, rect.Pitch))
     }
 
-    // copy from GPU memory to system memory
-    unsafe fn ohgodwhat(&mut self, frame: *mut IDXGIResource) -> io::Result<*mut IDXGISurface> {
+    unsafe fn frame_texture(frame: *mut IDXGIResource) -> io::Result<ComPtr<ID3D11Texture2D>> {
+        if frame.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
-        (*frame).QueryInterface(
+        wrap_hresult((*frame).QueryInterface(
             &IID_ID3D11Texture2D,
             &mut texture as *mut *mut _ as *mut *mut _,
-        );
-        let texture = ComPtr(texture);
-
-        #[allow(invalid_value)]
-        let mut texture_desc = mem::MaybeUninit::uninit().assume_init();
-        (*texture.0).GetDesc(&mut texture_desc);
-
-        let mut source = texture.0;
-        if texture_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            source = self.tonemap(texture.0, &texture_desc)?;
-            (*source).GetDesc(&mut texture_desc);
-        }
-
-        texture_desc.Usage = D3D11_USAGE_STAGING;
-        texture_desc.BindFlags = 0;
-        texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        texture_desc.MiscFlags = 0;
-
-        let mut readable = ptr::null_mut();
-        wrap_hresult((*self.device.0).CreateTexture2D(
-            &mut texture_desc,
-            ptr::null(),
-            &mut readable,
         ))?;
-        (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
-        let readable = ComPtr(readable);
-
-        let mut surface = ptr::null_mut();
-        (*readable.0).QueryInterface(
-            &IID_IDXGISurface,
-            &mut surface as *mut *mut _ as *mut *mut _,
-        );
-
-        (*self.context.0).CopyResource(readable.0 as *mut _, source as *mut _);
-
-        Ok(surface)
+        Ok(ComPtr(texture))
     }
 
     pub fn frame<'a>(&'a mut self, timeout: UINT) -> io::Result<Frame<'a>> {
@@ -543,9 +536,7 @@ impl Capturer {
 
     fn get_pixelbuffer<'a>(&'a mut self, timeout: UINT) -> io::Result<&'a [u8]> {
         unsafe {
-            // Release last frame.
-            // No error checking needed because we don't care.
-            // None of the errors crash anyway.
+            // A mapped buffer stays valid until the next mutable call releases it.
             let result = {
                 if let Some(gdi_capturer) = &self.gdi_capturer {
                     match gdi_capturer.frame(&mut self.gdi_buffer) {
@@ -611,10 +602,13 @@ impl Capturer {
             }
             self.release_frame()?;
             let mut frame = ptr::null_mut();
-            #[allow(invalid_value)]
-            let mut info = mem::MaybeUninit::uninit().assume_init();
-
-            wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+            let mut info = mem::MaybeUninit::<DXGI_OUTDUPL_FRAME_INFO>::uninit();
+            wrap_hresult((*self.duplication.0).AcquireNextFrame(
+                timeout,
+                info.as_mut_ptr(),
+                &mut frame,
+            ))?;
+            let info = info.assume_init();
             self.frame_state = FrameState::Acquired;
             let frame = ComPtr(frame);
 
@@ -622,13 +616,7 @@ impl Capturer {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
 
-            let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
-            (*frame.0).QueryInterface(
-                &IID_ID3D11Texture2D,
-                &mut texture as *mut *mut _ as *mut *mut _,
-            );
-            let texture = ComPtr(texture);
-            self.texture = texture;
+            self.texture = Self::frame_texture(frame.0)?;
 
             let mut frame_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
             (*self.texture.0).GetDesc(&mut frame_desc);
@@ -733,10 +721,8 @@ impl Capturer {
             if self.frame_state == FrameState::Mapped {
                 let result = if self.fastlane {
                     wrap_hresult((*self.duplication.0).UnMapDesktopSurface())
-                } else if !self.surface.is_null() {
-                    wrap_hresult((*self.surface.0).Unmap())
                 } else {
-                    Ok(())
+                    self.readback.unmap()
                 };
                 self.frame_state = FrameState::Acquired;
                 if let Err(err) = result {
@@ -810,8 +796,7 @@ impl Displays {
         let mut all = Vec::new();
         let mut i: DWORD = 0;
         loop {
-            #[allow(invalid_value)]
-            let mut d: DISPLAY_DEVICEW = unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            let mut d: DISPLAY_DEVICEW = unsafe { mem::zeroed() };
             d.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as _;
             let ok = unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut d as _, 0) };
             if ok == FALSE {
@@ -831,21 +816,9 @@ impl Displays {
                 gdi: true,
             };
             disp.desc.DeviceName = d.DeviceName;
-            #[allow(invalid_value)]
-            let mut m: DEVMODEW = unsafe { std::mem::MaybeUninit::uninit().assume_init() };
-            m.dmSize = std::mem::size_of::<DEVMODEW>() as _;
-            m.dmDriverExtra = 0;
-            let ok = unsafe {
-                EnumDisplaySettingsExW(
-                    disp.desc.DeviceName.as_ptr(),
-                    ENUM_CURRENT_SETTINGS,
-                    &mut m as _,
-                    0,
-                )
-            };
-            if ok == FALSE {
+            let Some(m) = disp.current_settings() else {
                 continue;
-            }
+            };
             disp.desc.DesktopCoordinates.left = unsafe { m.u1.s2().dmPosition.x };
             disp.desc.DesktopCoordinates.top = unsafe { m.u1.s2().dmPosition.y };
             disp.desc.DesktopCoordinates.right =
@@ -891,10 +864,11 @@ impl Displays {
         // We get the display's details.
 
         let desc = unsafe {
-            #[allow(invalid_value)]
-            let mut desc = mem::MaybeUninit::uninit().assume_init();
-            (*output.0).GetDesc(&mut desc);
-            desc
+            let mut desc = mem::MaybeUninit::uninit();
+            if wrap_hresult((*output.0).GetDesc(desc.as_mut_ptr())).is_err() {
+                return None;
+            }
+            desc.assume_init()
         };
 
         // We cast it up to the version needed for desktop duplication.
@@ -973,6 +947,25 @@ impl Display {
         self.desc.DesktopCoordinates.bottom - self.desc.DesktopCoordinates.top
     }
 
+    fn current_settings(&self) -> Option<DEVMODEW> {
+        // A missing device name should not query the primary monitor instead.
+        let name = &self.desc.DeviceName;
+        if name[0] == 0 || !name.contains(&0) {
+            return None;
+        }
+        let mut mode: DEVMODEW = unsafe { mem::zeroed() };
+        mode.dmSize = mem::size_of::<DEVMODEW>() as _;
+        let ok =
+            unsafe { EnumDisplaySettingsExW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode, 0) };
+        (ok != FALSE).then_some(mode)
+    }
+
+    // Sample once on capture startup, never in the frame loop.
+    pub fn refresh_rate(&self) -> Option<u32> {
+        let hz = self.current_settings()?.dmDisplayFrequency;
+        (10..=1000).contains(&hz).then_some(hz)
+    }
+
     pub fn attached_to_desktop(&self) -> bool {
         self.desc.AttachedToDesktop != 0
     }
@@ -1014,8 +1007,7 @@ impl Display {
     pub fn adapter_luid(&self) -> Option<i64> {
         unsafe {
             if !self.adapter.is_null() {
-                #[allow(invalid_value)]
-                let mut adapter_desc1 = mem::MaybeUninit::uninit().assume_init();
+                let mut adapter_desc1: DXGI_ADAPTER_DESC1 = mem::zeroed();
                 if wrap_hresult((*self.adapter.0).GetDesc1(&mut adapter_desc1)).is_ok() {
                     let luid = ((adapter_desc1.AdapterLuid.HighPart as i64) << 32)
                         | adapter_desc1.AdapterLuid.LowPart as i64;

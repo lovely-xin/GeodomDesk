@@ -5,9 +5,22 @@ import '../consts.dart';
 /// Last painted image per monitor for Windows views without external textures.
 class SoftwareFrames {
   final _images = <int, ui.Image>{};
-  int _generation = 0;
+  // A screen can rotate, reconnect or switch away and back to exactly
+  // the same dimensions while its asynchronous image decode is pending.
+  final _epochs = <int, Object>{};
 
-  int get generation => _generation;
+  Object epoch(int display) => _epochs.putIfAbsent(display, Object.new);
+
+  bool isCurrent(int display, Object token) => identical(_epochs[display], token);
+
+  void invalidatePending([int? display]) {
+    if (display == null) {
+      _epochs.clear();
+    } else {
+      _epochs.remove(display);
+    }
+  }
+
   bool get isEmpty => _images.isEmpty;
   ui.Image? operator [](int display) => _images[display];
 
@@ -17,6 +30,8 @@ class SoftwareFrames {
   }
 
   void retain(int current, int count) {
+    _epochs.removeWhere((index, _) =>
+        index >= count || (current != kAllDisplayValue && current != index));
     _images.removeWhere((index, image) {
       if (index < count &&
           (current == kAllDisplayValue || current == index)) {
@@ -28,7 +43,7 @@ class SoftwareFrames {
   }
 
   void clear() {
-    _generation++;
+    invalidatePending();
     for (final frame in _images.values) {
       frame.dispose();
     }

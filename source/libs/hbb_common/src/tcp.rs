@@ -1,7 +1,7 @@
 use crate::{bail, bytes_codec::BytesCodec, ResultType, config::Socks5Server, proxy::Proxy};
 use anyhow::Context as AnyhowCtx;
 use bytes::{Buf, Bytes, BytesMut};
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, Sink, SinkExt, StreamExt};
 use protobuf::Message;
 use sodiumoxide::crypto::{
     box_, generichash,
@@ -531,12 +531,48 @@ impl FramedStream {
 
     #[inline]
     pub async fn send_raw(&mut self, msg: Vec<u8>) -> ResultType<()> {
-        let mut msg = msg;
+        let frame = self.seal_frame(msg);
+        self.send_bytes(frame).await
+    }
+
+    fn seal_frame(&mut self, mut msg: Vec<u8>) -> Bytes {
         if let Some(key) = self.2.as_mut() {
             msg = key.enc_in_place(msg);
         }
-        self.send_bytes(bytes::Bytes::from(msg)).await?;
-        Ok(())
+        Bytes::from(msg)
+    }
+
+    /// Submit exactly one complete frame. A false result means that its remaining
+    /// bytes belong to Framed and the caller must drive next_during_flush under
+    /// the original write deadline before starting the next frame.
+    pub async fn start_frame(&mut self, msg: &impl Message) -> ResultType<bool> {
+        if !self.0.write_buffer().is_empty() {
+            // A previous non-video write may have timed out: never append an
+            // indefinite backlog or encode a second time on a partial flush.
+            self.send(msg).await?;
+            return Ok(true);
+        }
+        let frame = self.seal_frame(msg.write_to_bytes()?);
+        self.0.feed(frame).await?;
+        Ok(self.0.flush().now_or_never().transpose()?.is_some())
+    }
+
+    /// None = drained. Only the flush is resumed after an input or a timer;
+    /// Framed retains all partially read and written bytes across cancellation.
+    pub async fn next_during_flush(&mut self) -> io::Result<Option<BytesMut>> {
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(done) = Pin::new(&mut self.0).poll_flush(cx) {
+                return Poll::Ready(done.map(|()| None));
+            }
+            match self.0.poll_next_unpin(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Some(bytes)) => {
+                    Poll::Ready(bytes.and_then(|v| self.open_frame(v)).map(Some))
+                }
+                Poll::Ready(None) => Poll::Ready(Err(ErrorKind::ConnectionReset.into())),
+            }
+        })
+        .await
     }
 
     #[inline]
@@ -551,15 +587,17 @@ impl FramedStream {
 
     #[inline]
     pub async fn next(&mut self) -> Option<Result<BytesMut, Error>> {
-        let mut res = self.0.next().await;
-        if let Some(Ok(bytes)) = res.as_mut() {
-            if let Some(key) = self.2.as_mut() {
-                if let Err(err) = key.dec(bytes) {
-                    return Some(Err(err));
-                }
-            }
+        self.0
+            .next()
+            .await
+            .map(|r| r.and_then(|bytes| self.open_frame(bytes)))
+    }
+
+    fn open_frame(&mut self, mut bytes: BytesMut) -> io::Result<BytesMut> {
+        if let Some(key) = self.2.as_mut() {
+            key.dec(&mut bytes)?;
         }
-        res
+        Ok(bytes)
     }
 
     #[inline]

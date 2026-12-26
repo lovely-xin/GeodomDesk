@@ -21,7 +21,7 @@ use hwcodec::{
     ffmpeg_ram::{
         decode::{DecodeContext, DecodeFrame, Decoder},
         encode::{EncodeContext, EncodeFrame, Encoder},
-        ffmpeg_linesize_offset_length, CodecInfo,
+        CodecInfo,
     },
 };
 
@@ -372,10 +372,32 @@ impl HwRamDecoder {
         }
     }
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
-        match self.decoder.decode(data) {
-            Ok(v) => Ok(v.iter().map(|f| HwRamDecoderImage { frame: f }).collect()),
-            Err(e) => Err(anyhow!(e)),
+        let frames = self.decoder.decode(data).map_err(|e| anyhow!(e))?;
+        Ok(frames
+            .iter()
+            .map(|frame| HwRamDecoderImage { frame })
+            .collect())
+    }
+
+    pub(super) fn decode_to_rgb(
+        &mut self,
+        packets: &EncodedVideoFrames,
+        rgb: &mut ImageRgb,
+    ) -> ResultType<bool> {
+        // The backend clears its output vector on every call. Take ownership
+        // without copying. A delayed packet must not erase an earlier picture.
+        let mut latest = None;
+        for packet in &packets.frames {
+            let frames = self.decoder.decode(&packet.data).map_err(|e| anyhow!(e))?;
+            if let Some(frame) = frames.pop() {
+                latest = Some(frame);
+            }
         }
+        let Some(frame) = latest else {
+            return Ok(false);
+        };
+        HwRamDecoderImage { frame: &frame }.to_rgb(rgb)?;
+        Ok(true)
     }
 }
 
@@ -384,102 +406,162 @@ pub struct HwRamDecoderImage<'a> {
 }
 
 impl HwRamDecoderImage<'_> {
-    // rgb [in/out] fmt and stride must be set in ImageRgb
-    pub fn to_fmt(&self, rgb: &mut ImageRgb, i420: &mut Vec<u8>) -> ResultType<()> {
+    // Preserve the public API for callers with an existing scratch buffer.
+    pub fn to_fmt(&self, rgb: &mut ImageRgb, _i420: &mut Vec<u8>) -> ResultType<()> {
+        self.to_rgb(rgb)
+    }
+
+    fn to_rgb(&self, rgb: &mut ImageRgb) -> ResultType<()> {
         let frame = self.frame;
-        let width = frame.width;
-        let height = frame.height;
-        rgb.w = width as _;
-        rgb.h = height as _;
-        let dst_align = rgb.align();
-        let bytes_per_row = (rgb.w * 4 + dst_align - 1) & !(dst_align - 1);
-        rgb.raw.resize(rgb.h * bytes_per_row, 0);
-        match frame.pixfmt {
-            AVPixelFormat::AV_PIX_FMT_NV12 => {
-                // I420ToARGB is much faster than NV12ToARGB in tests on Windows
-                if cfg!(windows) {
-                    let Ok((linesize_i420, offset_i420, len_i420)) = ffmpeg_linesize_offset_length(
-                        AVPixelFormat::AV_PIX_FMT_YUV420P,
-                        width as _,
-                        height as _,
-                        HW_STRIDE_ALIGN,
-                    ) else {
-                        bail!("failed to get i420 linesize, offset, length");
-                    };
-                    i420.resize(len_i420 as _, 0);
-                    let i420_offset_y = unsafe { i420.as_ptr().add(0) as _ };
-                    let i420_offset_u = unsafe { i420.as_ptr().add(offset_i420[0] as _) as _ };
-                    let i420_offset_v = unsafe { i420.as_ptr().add(offset_i420[1] as _) as _ };
-                    call_yuv!(NV12ToI420(
-                        frame.data[0].as_ptr(),
-                        frame.linesize[0],
-                        frame.data[1].as_ptr(),
-                        frame.linesize[1],
-                        i420_offset_y,
-                        linesize_i420[0],
-                        i420_offset_u,
-                        linesize_i420[1],
-                        i420_offset_v,
-                        linesize_i420[2],
-                        width,
-                        height,
-                    ));
-                    let f = match rgb.fmt() {
-                        ImageFormat::ARGB => I420ToARGB,
-                        ImageFormat::ABGR => I420ToABGR,
-                        _ => bail!("unsupported format: {:?} -> {:?}", frame.pixfmt, rgb.fmt()),
-                    };
-                    call_yuv!(f(
-                        i420_offset_y,
-                        linesize_i420[0],
-                        i420_offset_u,
-                        linesize_i420[1],
-                        i420_offset_v,
-                        linesize_i420[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        width,
-                        height,
-                    ));
-                } else {
-                    let f = match rgb.fmt() {
-                        ImageFormat::ARGB => NV12ToARGB,
-                        ImageFormat::ABGR => NV12ToABGR,
-                        _ => bail!("unsupported format: {:?} -> {:?}", frame.pixfmt, rgb.fmt()),
-                    };
-                    call_yuv!(f(
-                        frame.data[0].as_ptr(),
-                        frame.linesize[0],
-                        frame.data[1].as_ptr(),
-                        frame.linesize[1],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        width,
-                        height,
-                    ));
+        let (width, height) = (frame.width, frame.height);
+        let align = rgb.align();
+        if width <= 0 || height <= 0 || !align.is_power_of_two() {
+            bail!("invalid decoded image dimensions or alignment");
+        }
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let fits = |index: usize, bytes: usize, rows: usize| {
+            frame
+                .linesize
+                .get(index)
+                .zip(frame.data.get(index))
+                .is_some_and(|(&stride, data)| {
+                    stride > 0 && stride as usize >= bytes && data.len() / stride as usize >= rows
+                })
+        };
+        let nv12 = match frame.pixfmt {
+            AVPixelFormat::AV_PIX_FMT_NV12 => true,
+            AVPixelFormat::AV_PIX_FMT_YUV420P => false,
+        };
+        let chroma_ok = if nv12 {
+            fits(1, cw * 2, ch)
+        } else {
+            fits(1, cw, ch) && fits(2, cw, ch)
+        };
+        if !fits(0, w, h) || !chroma_ok {
+            bail!("incomplete decoded image planes");
+        }
+        let stride = w
+            .checked_mul(4)
+            .and_then(|row| row.checked_add(align - 1))
+            .map(|row| row & !(align - 1))
+            .filter(|&row| row <= i32::MAX as usize)
+            .ok_or_else(|| anyhow!("invalid RGB stride"))?;
+        let len = h
+            .checked_mul(stride)
+            .ok_or_else(|| anyhow!("invalid RGB size"))?;
+        rgb.raw.resize(len, 0);
+        // The pinned libyuv converts padded NV12 directly. No per-frame
+        // FFmpeg layout query, Y-plane copy or full I420 scratch is needed.
+        if nv12 {
+            let convert = match rgb.fmt() {
+                ImageFormat::ARGB => NV12ToARGB,
+                ImageFormat::ABGR => NV12ToABGR,
+                _ => bail!("unsupported format: {:?} -> {:?}", frame.pixfmt, rgb.fmt()),
+            };
+            call_yuv!(convert(
+                frame.data[0].as_ptr(),
+                frame.linesize[0],
+                frame.data[1].as_ptr(),
+                frame.linesize[1],
+                rgb.raw.as_mut_ptr(),
+                stride as _,
+                width,
+                height,
+            ));
+        } else {
+            let convert = match rgb.fmt() {
+                ImageFormat::ARGB => I420ToARGB,
+                ImageFormat::ABGR => I420ToABGR,
+                _ => bail!("unsupported format: {:?} -> {:?}", frame.pixfmt, rgb.fmt()),
+            };
+            call_yuv!(convert(
+                frame.data[0].as_ptr(),
+                frame.linesize[0],
+                frame.data[1].as_ptr(),
+                frame.linesize[1],
+                frame.data[2].as_ptr(),
+                frame.linesize[2],
+                rgb.raw.as_mut_ptr(),
+                stride as _,
+                width,
+                height,
+            ));
+        }
+        rgb.w = w;
+        rgb.h = h;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rgb_tests {
+    use super::*;
+
+    fn images(width: i32, height: i32) -> (DecodeFrame, DecodeFrame) {
+        let (w, h) = (width as usize, height as usize);
+        let stride = (w + 15) & !15;
+        let uv_len = stride * h.div_ceil(2);
+        let y: Vec<u8> = (0..stride * h).map(|n| (n * 37 + 91) as u8).collect();
+        let uv: Vec<u8> = (0..uv_len).map(|n| (n * 67 + 3) as u8).collect();
+        let u = uv.iter().step_by(2).copied().collect();
+        let v = uv.iter().skip(1).step_by(2).copied().collect();
+        let stride = stride as i32;
+        let nv12 = DecodeFrame {
+            width,
+            height,
+            pixfmt: AVPixelFormat::AV_PIX_FMT_NV12,
+            data: vec![y.clone(), uv],
+            linesize: vec![stride, stride],
+            key: true,
+        };
+        let planar = DecodeFrame {
+            width,
+            height,
+            pixfmt: AVPixelFormat::AV_PIX_FMT_YUV420P,
+            data: vec![y, u, v],
+            linesize: vec![stride, stride / 2, stride / 2],
+            key: true,
+        };
+        (nv12, planar)
+    }
+
+    #[test]
+    fn padded_nv12_matches_planar_in_both_channel_orders() {
+        for (w, h) in [(5, 3), (1366, 9), (1920, 16)] {
+            let (nv12, planar) = images(w, h);
+            for fmt in [ImageFormat::ABGR, ImageFormat::ARGB] {
+                for align in [1, 64] {
+                    let mut a = ImageRgb::new(fmt, align);
+                    let mut b = ImageRgb::new(fmt, align);
+                    HwRamDecoderImage { frame: &nv12 }.to_rgb(&mut a).unwrap();
+                    HwRamDecoderImage { frame: &planar }.to_rgb(&mut b).unwrap();
+                    assert_eq!((a.w, a.h), (w as usize, h as usize));
+                    assert!(
+                        a.raw == b.raw,
+                        "{}x{}, {:?}, align {}",
+                        w, h, fmt, align
+                    );
                 }
             }
-            AVPixelFormat::AV_PIX_FMT_YUV420P => {
-                let f = match rgb.fmt() {
-                    ImageFormat::ARGB => I420ToARGB,
-                    ImageFormat::ABGR => I420ToABGR,
-                    _ => bail!("unsupported format: {:?} -> {:?}", frame.pixfmt, rgb.fmt()),
-                };
-                call_yuv!(f(
-                    frame.data[0].as_ptr(),
-                    frame.linesize[0],
-                    frame.data[1].as_ptr(),
-                    frame.linesize[1],
-                    frame.data[2].as_ptr(),
-                    frame.linesize[2],
-                    rgb.raw.as_mut_ptr(),
-                    bytes_per_row as _,
-                    width,
-                    height,
-                ));
-            }
         }
-        Ok(())
+    }
+
+    #[test]
+    fn malformed_frames_leave_the_last_picture_intact() {
+        let (mut nv12, mut planar) = images(5, 3);
+        let mut rgb = ImageRgb::new(ImageFormat::ABGR, 1);
+        HwRamDecoderImage { frame: &nv12 }.to_rgb(&mut rgb).unwrap();
+        let old = rgb.clone();
+        nv12.linesize[1] = 5; // Odd luma width needs a final pair of UV samples.
+        planar.data[2].pop();
+        for frame in [&nv12, &planar] {
+            assert!(HwRamDecoderImage { frame }.to_rgb(&mut rgb).is_err());
+            assert_eq!((rgb.w, rgb.h, &rgb.raw), (old.w, old.h, &old.raw));
+        }
+        nv12.linesize[1] = 16;
+        HwRamDecoderImage { frame: &nv12 }.to_rgb(&mut rgb).unwrap();
+        assert_eq!(old.raw, rgb.raw);
     }
 }
 

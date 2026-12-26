@@ -31,7 +31,8 @@ d. second timeout / TestDelay reply => real fps is the minimum over all users;
 ratio adjust:
 a. user set image quality => update to the maximum ratio of the latest quality
 b. 3 seconds timeout => update ratio according to network delay
-    When network delay < DELAY_THRESHOLD_150MS, increase ratio, max 150kbps;
+    With an idle display, refine only after three clean replies per viewer in the
+   current window. Limit each idle increase to 150 kbps and the selected preset;
     When a user calls for a reduction (two bad replies in a row, or a probe still
     out at the second tick past two seconds), decrease ratio by the step that user's
     own delay and confirmation call for, the most conservative step over all users;
@@ -46,6 +47,9 @@ delay:
     minimum is learned gradually only when the recent floor is no longer rising.
     Outstanding-probe checks and their late replies do not age this window.
 */
+
+mod subscriptions;
+pub(super) use subscriptions::Subscriptions;
 
 // Constants
 pub const FPS: u32 = 30;
@@ -77,6 +81,7 @@ struct UserDelay {
     consecutive_bad_samples: usize,
     fps_bad_samples: u8, // fresh bad replies since the last FPS reduction
     good_samples: usize, // since the last reduction, capped at 3
+    clean_replies: u8,   // fresh low-queue replies available for still-image recovery
     replies_after_bitrate_reduction: Option<u8>,
     fps_before_congestion: Option<u32>, // level to return to once replies are good again
     samples_since_restore: Option<u8>,  // set by a restore, cleared once it proved stable
@@ -102,6 +107,11 @@ impl UserDelay {
     ) -> u32 {
         // A spike stays in the average for several samples; confirm congestion with fresh samples.
         let delay = delay.saturating_sub(self.rtt_calculator.get_rtt().unwrap_or_default());
+        self.clean_replies = if braked || delay >= 50 {
+            0
+        } else {
+            self.clean_replies.saturating_add(1)
+        };
         if let Some(samples) = self.samples_since_restore.as_mut() {
             *samples = samples.saturating_add(1);
         }
@@ -216,7 +226,7 @@ impl UserDelay {
 
     // Bitrate is cut on confirmation only: two bad replies in a row, or a probe still
     // outstanding at the second tick past two seconds.  One slow reply or one short
-    // stall is jitter, and a static screen would never earn the cut back.
+    // stall is jitter, so it must not trigger an unnecessary quality cut.
     fn needs_bitrate_reduction(&self) -> bool {
         self.consecutive_bad_samples >= 2 || self.stall_ticks >= 2
     }
@@ -263,6 +273,7 @@ impl UserDelay {
 struct UserData {
     auto_adjust_fps: Option<u32>, // reserve for compatibility
     custom_fps: Option<u32>,
+    adaptive: bool,
     quality: Option<(u64, Quality)>, // request order, quality
     delay: UserDelay,
     record: bool,
@@ -292,6 +303,7 @@ struct DisplayData {
 // Main QoS controller structure
 pub struct VideoQoS {
     fps: u32,
+    source_hz: Option<u32>,
     ratio: f32,
     users: HashMap<i32, UserData>,
     displays: HashMap<String, DisplayData>,
@@ -306,6 +318,7 @@ impl Default for VideoQoS {
     fn default() -> Self {
         VideoQoS {
             fps: FPS,
+            source_hz: None,
             ratio: BR_BALANCED,
             users: Default::default(),
             displays: Default::default(),
@@ -342,7 +355,18 @@ impl VideoQoS {
 impl VideoQoS {
     // Calculate seconds per frame based on current FPS
     pub fn spf(&self) -> Duration {
-        Duration::from_secs_f32(1. / (self.fps() as f32))
+        let mut fps = self.fps();
+        if self.users.values().any(|user| user.adaptive) {
+            // Unknown source timings allow 60 after a successful probe,
+            // but never assume a high-refresh source from the receiver alone.
+            fps = fps.min(self.source_hz.unwrap_or(60));
+        }
+        Duration::from_secs_f32(1. / fps.max(1) as f32)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn set_source_hz(&mut self, hz: Option<u32>) {
+        self.source_hz = hz.filter(|hz| (10..=1000).contains(hz));
     }
 
     // Get current FPS within valid range
@@ -361,7 +385,7 @@ impl VideoQoS {
         }
     }
 
-    // All active encoders share the same adjustment budget.
+    // Sum only encoders that belong to this rate controller.
     pub fn bitrate(&self) -> u32 {
         self.displays
             .values()
@@ -376,7 +400,17 @@ impl VideoQoS {
         self.ratio
     }
 
-    // Check if any user is in recording mode
+    pub(super) fn allow_input_wake(&self) -> bool {
+        self.users.len() == 1
+            && self.fps >= INIT_FPS
+            && self.users.values().all(|user| {
+                user.adaptive
+                    && !user.record
+                    && user.delay.clean_replies > 0
+                    && user.delay.stall_reference_fps.is_none()
+            })
+    }
+
     pub fn record(&self) -> bool {
         self.users.iter().any(|u| u.1.record)
     }
@@ -405,6 +439,22 @@ impl VideoQoS {
         self.abr_config = Config::get_option("enable-abr") != "N";
     }
 
+    // A rapid re-subscribe can happen before the capture loop exits. Keep its
+    // driver capabilities and bitrate, but clear the departed viewers' history.
+    fn unsubscribe(&mut self, id: i32) {
+        let last = self.users.len() == 1 && self.users.contains_key(&id);
+        let displays = last.then(|| std::mem::take(&mut self.displays));
+        let hz = self.source_hz;
+        self.on_connection_close(id);
+        if let Some(mut displays) = displays {
+            for data in displays.values_mut() {
+                data.send_counter = 0;
+            }
+            self.displays = displays;
+            self.source_hz = hz;
+        }
+    }
+
     // Clean up user session
     pub fn on_connection_close(&mut self, id: i32) {
         let previous = self.latest_quality().ratio();
@@ -430,7 +480,23 @@ impl VideoQoS {
             return;
         }
         if let Some(user) = self.users.get_mut(&id) {
+            let old_cap = user.fps_cap();
             user.custom_fps = Some(fps);
+            let new_cap = user.fps_cap();
+            if user.adaptive {
+                // Raising a measured ceiling is a new probe. Resume the two
+                // clean-reply ramp only when there is no outstanding cut.
+                if new_cap > old_cap
+                    && user.delay.clean_replies >= 2
+                    && user.delay.stall_reference_fps.is_none()
+                    && user.delay.fps_before_congestion.is_none()
+                {
+                    user.delay.startup_good_samples = 0;
+                }
+                if let Some(active) = &mut user.delay.fps {
+                    *active = (*active).min(new_cap);
+                }
+            }
             self.adjust_fps();
         }
     }
@@ -625,6 +691,7 @@ impl VideoQoS {
             return;
         }
         user.delay.stall_ticks = user.delay.stall_ticks.saturating_add(1);
+        user.delay.clean_replies = 0;
         user.delay.add_delay(elapsed.min(u32::MAX as u128) as u32);
         // Halve for every second the probe stays out beyond the first: two seconds
         // halve, three quarter, and so on down to the floor.
@@ -739,9 +806,12 @@ impl VideoQoS {
         self.in_vbr_state() && !self.displays.is_empty() && self.ratio > self.min_ratio() * 1.02
     }
 
-    // Every ratio adjustment starts a new window for the dynamic screen counters.
+    // Never carry a silent viewer's old replies into another measurement window.
     fn reset_send_counters(&mut self) {
         self.displays.values_mut().for_each(|d| d.send_counter = 0);
+        for user in self.users.values_mut() {
+            user.delay.clean_replies = 0;
+        }
     }
 
     // Adjust quality ratio based on network delay and screen changes
@@ -792,7 +862,9 @@ impl VideoQoS {
         if let Some(factor) = reduction {
             v = current_ratio * factor;
         } else if max_delay < 50 {
-            if dynamic_screen {
+            // Once capture goes idle only the encoder's bounded refinements can
+            // sharpen the last image. Each idle step needs new evidence from all viewers.
+            if dynamic_screen || self.users.values().all(|u| u.delay.clean_replies >= 3) {
                 v = current_ratio * 1.15;
             }
         } else if max_delay < 100 {
@@ -807,7 +879,7 @@ impl VideoQoS {
         if let Some(ratio_add_150kbps) = ratio_add_150kbps {
             if v > ratio_add_150kbps
                 && ratio_add_150kbps > current_ratio
-                && current_ratio >= BR_SPEED
+                && (!dynamic_screen || current_ratio >= BR_SPEED)
             {
                 v = ratio_add_150kbps;
             }

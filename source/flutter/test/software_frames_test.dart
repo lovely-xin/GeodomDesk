@@ -257,6 +257,29 @@ void main() {
     expect(image.image, isNotNull);
   });
 
+  test('a same-size display change cancels only that monitor’s decode', () async {
+    final view = _View();
+    final image = view.imageModel;
+    addTearDown(image.disposeImage);
+    final first = image.onSoftwareFrame(0, 1, 1, red);
+    final other = image.onSoftwareFrame(1, 1, 1, blue);
+    image.softwareFrames.invalidatePending(0);
+    expect(await first, isFalse);
+    expect(await other, isTrue);
+    expect(image.softwareFrames[0], isNull);
+    expect(image.softwareFrames[1], isNotNull);
+
+    final beforePrivacy = image.onSoftwareFrame(1, 1, 1, red);
+    image.softwareFrames.invalidatePending();
+    expect(await beforePrivacy, isFalse);
+    expect(await image.onSoftwareFrame(1, 1, 1, red), isTrue);
+
+    final old = image.onSoftwareFrame(0, 1, 1, blue);
+    image.softwareFrames.retain(1, 2);
+    image.softwareFrames.retain(kAllDisplayValue, 2);
+    expect(await old, isFalse);
+  });
+
   test('late frames cannot repopulate closed or resized views', () async {
     final view = _View();
     final image = view.imageModel;

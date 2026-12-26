@@ -97,6 +97,10 @@ impl KcpStream {
         self.endpoint.peer_silent_for(&self.conn_id)
     }
 
+    pub(crate) fn video_sender(&self) -> kcp_sys::endpoint::VideoSender {
+        self.endpoint.video_sender(&self.conn_id)
+    }
+
     fn create_framed(stream: stream::KcpStream, local_addr: Option<SocketAddr>) -> Stream {
         Stream::Tcp(FramedStream(
             tokio_util::codec::Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),

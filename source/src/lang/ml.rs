@@ -894,5 +894,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Offline", "ഓഫ്‌ലൈൻ"),
         ("Show password", "പാസ്‌വേഡ് കാണിക്കുക"),
         ("Hide password", "പാസ്‌വേഡ് മറയ്ക്കുക"),
+        ("Decode queue", ""),
+        ("Decode / submit", ""),
     ].iter().cloned().collect();
 }

@@ -589,6 +589,15 @@ pub fn session_set_custom_image_quality(session_id: SessionID, value: i32) {
     }
 }
 
+pub fn session_set_display_refresh_rate(session_id: SessionID, hz: i32) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.lc.write().unwrap().display_hz = match hz {
+            10..=1000 => hz as usize,
+            _ => 0,
+        };
+    }
+}
+
 pub fn session_set_custom_fps(session_id: SessionID, fps: i32) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.set_custom_fps(fps);
@@ -1595,8 +1604,15 @@ pub fn main_load_recent_peers() {
     };
 
     if peer_config_path_ready() {
-        let vec_id_modified_time_path = PeerConfig::get_vec_id_modified_time_path(&None);
-        let cloud = crate::geodomdesk_recent::account_peers();
+        let mut vec_id_modified_time_path = PeerConfig::get_vec_id_modified_time_path(&None);
+        let mut cloud = crate::geodomdesk_recent::account_peers();
+        let pending = crate::geodomdesk_recent::pending_removals();
+        crate::geodomdesk_recent::filter_visible(
+            &config::Config::get_id_or(String::new()),
+            &mut vec_id_modified_time_path,
+            &mut cloud,
+            &pending,
+        );
         if vec_id_modified_time_path.is_empty() && cloud.is_empty() {
             push_to_flutter("".to_owned(), None);
             return;
@@ -1626,7 +1642,12 @@ pub fn main_load_recent_peers() {
         } else {
             let _ = load_recent_peers(&vec_id_modified_time_path, true, &mut all_peers, 0);
         }
-        let all_peers = crate::geodomdesk_recent::merge_list(all_peers, &vec_id_modified_time_path, cloud);
+        let all_peers = crate::geodomdesk_recent::merge_recent(
+            all_peers,
+            &vec_id_modified_time_path,
+            cloud,
+            &pending,
+        );
         // Don't check if `all_peers` is empty, because we need this message to update the state in the flutter side.
         push_to_flutter(
             serde_json::ser::to_string(&all_peers).unwrap_or("".to_owned()),
@@ -1962,8 +1983,9 @@ pub fn main_device_name(name: String) {
     *crate::common::DEVICE_NAME.lock().unwrap() = name;
 }
 
-pub fn main_remove_peer(id: String) {
-    PeerConfig::remove(&id);
+pub fn main_remove_peer(id: String) -> hbb_common::anyhow::Result<()> {
+    PeerConfig::try_remove(&id)?;
+    Ok(())
 }
 
 pub fn main_has_hwcodec() -> SyncReturn<bool> {
@@ -2973,11 +2995,15 @@ fn verified_update_artifact_for_release_page_url(
     crate::updater::verified_update_artifact_for_release_page_url(release_page_url, query)
 }
 
-pub fn main_set_common(_key: String, _value: String) {
+pub fn main_set_common(_key: String, _value: String) -> hbb_common::anyhow::Result<()> {
     if _key == "geodom-recent-cache" {
-        crate::geodomdesk_recent::save_cache(&_value);
-        return;
+        return crate::geodomdesk_recent::save_cache(&_value);
     }
+    set_common_action(_key, _value);
+    Ok(())
+}
+
+fn set_common_action(_key: String, _value: String) {
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {

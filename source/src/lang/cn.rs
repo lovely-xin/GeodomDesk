@@ -921,5 +921,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Offline", "离线"),
         ("Show password", "显示密码"),
         ("Hide password", "隐藏密码"),
+        ("Decode queue", "解码排队"),
+        ("Decode / submit", "解码 / 提交"),
     ].iter().cloned().collect();
 }

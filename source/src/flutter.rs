@@ -295,13 +295,18 @@ impl SoftwareFrames {
         display: usize,
         frame: EventToUI,
         post: impl FnOnce(EventToUI) -> bool,
-    ) {
+    ) -> Option<Vec<u8>> {
         let mut pending = self.0.lock().unwrap();
         if let Some(latest) = pending.get_mut(&display) {
-            *latest = Some(frame);
+            // Only a superseded frame still owned by Rust can be reused.
+            // An in-flight frame belongs to Dart until the view acknowledges it.
+            if let Some(EventToUI::SoftwareFrame { pixels, .. }) = latest.replace(frame) {
+                return Some(pixels);
+            }
         } else if post(frame) {
             pending.insert(display, None);
         }
+        None
     }
 
     fn consumed(&self, display: usize, post: impl FnOnce(EventToUI) -> bool) {
@@ -343,13 +348,8 @@ impl Default for FlutterHandler {
     }
 }
 
-#[derive(Default, Clone)]
-struct RgbaData {
-    // SAFETY: [rgba] is guarded by [rgba_valid], and it's safe to reach [rgba] with `rgba_valid == true`.
-    // We must check the `rgba_valid` before reading [rgba].
-    data: Vec<u8>,
-    valid: bool,
-}
+mod rgba_slot;
+use rgba_slot::RgbaData;
 
 pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
     texture_rgba: *mut c_void,
@@ -769,6 +769,7 @@ impl InvokeUiSession for FlutterHandler {
     fn set_display(&self, _x: i32, _y: i32, _w: i32, _h: i32, _cursor_embedded: bool, _scale: f64) {}
 
     fn update_privacy_mode(&self) {
+        self.cancel_pending_frames(None);
         self.push_event::<&str>("update_privacy_mode", &[], &[]);
     }
 
@@ -781,13 +782,17 @@ impl InvokeUiSession for FlutterHandler {
 
     fn update_quality_status(&self, status: QualityStatus) {
         const NULL: String = String::new();
-        self.push_event(
+        self.push_event::<&str>(
             "update_quality_status",
             &[
                 ("speed", &status.speed.map_or(NULL, |it| it)),
                 (
                     "fps",
-                    &serde_json::ser::to_string(&status.fps).unwrap_or(NULL.to_owned()),
+                    &if status.fps.is_empty() && status.frame_sizes.is_none() {
+                        NULL
+                    } else {
+                        serde_json::to_string(&status.fps).unwrap_or_default()
+                    },
                 ),
                 (
                     "frame_sizes",
@@ -797,6 +802,19 @@ impl InvokeUiSession for FlutterHandler {
                         .and_then(|sizes| serde_json::to_string(sizes).ok())
                         .unwrap_or_default(),
                 ),
+                (
+                    "frame_times",
+                    &status
+                        .frame_times
+                        .as_ref()
+                        .and_then(|times| serde_json::to_string(times).ok())
+                        .unwrap_or_default(),
+                ),
+                (
+                    "auto_fps",
+                    &status.auto_fps.map_or(NULL, |it| it.to_string()),
+                ),
+                ("auto_limit", status.auto_limit.unwrap_or("")),
                 ("delay", &status.delay.map_or(NULL, |it| it.to_string())),
                 (
                     "target_bitrate",
@@ -813,6 +831,7 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str) {
+        self.cancel_pending_frames(None);
         self.push_event(
             "connection_ready",
             &[
@@ -1148,6 +1167,7 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn switch_display(&self, display: &SwitchDisplay) {
+        self.cancel_pending_frames(Some(display.display as usize));
         let resolutions = serialize_resolutions(&display.resolutions.resolutions);
         self.push_event(
             "switch_display",
@@ -1225,18 +1245,23 @@ impl InvokeUiSession for FlutterHandler {
 
     #[inline]
     fn get_rgba(&self, _display: usize) -> *const u8 {
-        if let Some(rgba_data) = self.display_rgbas.read().unwrap().get(&_display) {
-            if rgba_data.valid {
-                return rgba_data.data.as_ptr();
-            }
-        }
-        std::ptr::null_mut()
+        self.display_rgbas
+            .read()
+            .unwrap()
+            .get(&_display)
+            .map_or(std::ptr::null(), RgbaData::pixels)
     }
 
     #[inline]
-    fn next_rgba(&self, _display: usize) {
-        if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&_display) {
-            rgba_data.valid = false;
+    fn next_rgba(&self, display: usize) {
+        let pending = self
+            .display_rgbas
+            .write()
+            .unwrap()
+            .get_mut(&display)
+            .is_some_and(RgbaData::consumed);
+        if pending {
+            self.notify_rgba(display);
         }
     }
 
@@ -1335,6 +1360,7 @@ impl FlutterHandler {
             .filter(|h| views.len() == 1 || h.displays.contains(&display))
             .filter_map(|h| h.event_stream.as_ref().map(|stream| (&h.software, stream)))
             .peekable();
+        let frame_bytes = rgba.raw.len();
         while let Some((frames, stream)) = recipients.next() {
             let frame = EventToUI::SoftwareFrame {
                 display,
@@ -1346,31 +1372,52 @@ impl FlutterHandler {
                     std::mem::take(&mut rgba.raw)
                 },
             };
-            frames.submit(display, frame, |frame| stream.add(frame));
+            if let Some(spare) = frames.submit(display, frame, |frame| stream.add(frame)) {
+                if rgba.raw.is_empty() && spare.len() == frame_bytes {
+                    rgba.raw = spare;
+                }
+            }
         }
     }
 
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        // If the current rgba is not fetched by flutter, i.e., is valid.
-        // We give up sending a new event to flutter.
-        let mut rgba_write_lock = self.display_rgbas.write().unwrap();
-        if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
-            if rgba_data.valid {
-                return;
-            } else {
-                rgba_data.valid = true;
-            }
-            // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-        } else {
-            let mut rgba_data = RgbaData::default();
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-            rgba_data.valid = true;
-            rgba_write_lock.insert(display, rgba_data);
+        let post = self
+            .display_rgbas
+            .write()
+            .unwrap()
+            .entry(display)
+            .or_default()
+            .submit(&mut rgba.raw);
+        if post {
+            self.notify_rgba(display);
         }
-        drop(rgba_write_lock);
+    }
 
+    fn invalidate_rgba(&self, display: usize) {
+        if let Some(slot) = self.display_rgbas.write().unwrap().get_mut(&display) {
+            slot.invalidate();
+        }
+    }
+
+    fn cancel_pending_frames(&self, display: Option<usize>) {
+        for (&index, slot) in self.display_rgbas.write().unwrap().iter_mut() {
+            if display.is_none() || display == Some(index) {
+                slot.invalidate();
+            }
+        }
+        #[cfg(windows)]
+        for handler in self.session_handlers.read().unwrap().values() {
+            // Preserve in-flight tokens until their view acknowledges them.
+            for (&index, frame) in handler.software.0.lock().unwrap().iter_mut() {
+                if display.is_none() || display == Some(index) {
+                    *frame = None;
+                }
+            }
+        }
+    }
+
+    fn notify_rgba(&self, display: usize) {
         let mut is_sent = false;
         let is_multi_sessions = self.is_multi_ui_session();
         for h in self.session_handlers.read().unwrap().values() {
@@ -1385,8 +1432,7 @@ impl FlutterHandler {
                 }
             }
             if let Some(stream) = &h.event_stream {
-                stream.add(EventToUI::Rgba(display));
-                is_sent = true;
+                is_sent |= stream.add(EventToUI::Rgba(display));
             }
         }
         // We need `is_sent` here. Because we use texture render for multi-displays session.
@@ -1397,9 +1443,7 @@ impl FlutterHandler {
         // 1. "display 1" will not send the event.
         // 2. "displays 0&1" will not send the event. Because it uses texutre render for now.
         if !is_sent {
-            if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&display) {
-                rgba_data.valid = false;
-            }
+            self.invalidate_rgba(display);
         }
     }
 
@@ -1878,10 +1922,10 @@ pub fn session_get_rgba_size(session_id: SessionID, display: usize) -> usize {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         return session
             .display_rgbas
-            .read()
+            .write()
             .unwrap()
-            .get(&display)
-            .map_or(0, |rgba| rgba.data.len());
+            .get_mut(&display)
+            .map_or(0, RgbaData::begin_read);
     }
     0
 }
@@ -2425,8 +2469,8 @@ pub mod sessions {
                     // This operation will also cause the peer to send a switch display message.
                     // The switch display message will contain `SupportedResolutions`, which is useful when changing resolutions.
                     s.switch_display(value[0]);
-                    // Reset the valid flag of the display.
-                    s.next_rgba(value[0] as usize);
+                    // No stream notification while session_handlers is write-locked.
+                    s.ui_handler.invalidate_rgba(value[0] as usize);
 
                     if !is_desktop {
                         s.capture_displays(vec![], vec![], value);
@@ -2515,7 +2559,7 @@ pub mod sessions {
             // If the session is a single display session, it may be a software rgba rendered display.
             // If this is the second time the display is opened, the old valid flag may be true.
             if displays.len() == 1 {
-                s.ui_handler.next_rgba(displays[0] as usize);
+                s.ui_handler.invalidate_rgba(displays[0] as usize);
             }
             true
         } else {
@@ -2574,14 +2618,21 @@ pub mod sessions {
                 received.push(pixels[0]);
                 true
             };
-            for value in [1, 2, 3] {
-                first.submit(0, test_frame(value), &mut send);
-            }
-            first.submit(1, test_frame(4), &mut send);
-            other.submit(0, test_frame(5), &mut send);
+            assert!(first.submit(0, test_frame(1), &mut send).is_none());
+            let waiting = test_frame(2);
+            let EventToUI::SoftwareFrame { ref pixels, .. } = waiting else {
+                panic!("expected software pixels");
+            };
+            let allocation = pixels.as_ptr();
+            assert!(first.submit(0, waiting, &mut send).is_none());
+            let recycled = first.submit(0, test_frame(3), &mut send).unwrap();
+            assert_eq!(recycled.as_ptr(), allocation);
+            assert_eq!(recycled[0], 2);
+            assert!(first.submit(1, test_frame(4), &mut send).is_none());
+            assert!(other.submit(0, test_frame(5), &mut send).is_none());
             first.consumed(0, &mut send);
             first.consumed(0, &mut send);
-            first.submit(0, test_frame(6), &mut send);
+            assert!(first.submit(0, test_frame(6), &mut send).is_none());
             assert_eq!(received, [1, 4, 5, 3, 6]);
         }
 
@@ -2589,9 +2640,9 @@ pub mod sessions {
         #[test]
         fn failed_software_frame_delivery_does_not_stall_a_new_stream() {
             let frames = SoftwareFrames::default();
-            frames.submit(0, test_frame(1), |_| false);
-            frames.submit(0, test_frame(2), |_| true);
-            frames.submit(0, test_frame(3), |_| true);
+            assert!(frames.submit(0, test_frame(1), |_| false).is_none());
+            assert!(frames.submit(0, test_frame(2), |_| true).is_none());
+            assert!(frames.submit(0, test_frame(3), |_| true).is_none());
             frames.consumed(0, |_| false);
             assert!(frames.0.lock().unwrap().is_empty());
         }

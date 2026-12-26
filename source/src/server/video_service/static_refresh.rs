@@ -15,6 +15,9 @@ const INITIAL_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_REPEAT_FPS: u32 = 30;
 const MAX_REPEAT_FAILURES: usize = 3;
 const MAX_REPEAT_NO_OUTPUTS: usize = 100;
+// Small adaptive bitrate steps should not restart idle encoding every few seconds.
+const REFINEMENT_RATIO: f32 = 1.5;
+const EXTRA_REFINEMENTS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HardwareBackend {
@@ -81,6 +84,7 @@ pub(super) struct StaticRefresh<'a> {
     elapsed_since_encode: Duration,
     repeat_output_counter: usize,
     repeat_output_limit: usize,
+    refined_quality: f32,
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
@@ -134,6 +138,7 @@ impl<'a> StaticRefresh<'a> {
             elapsed_since_encode: Duration::ZERO,
             repeat_output_counter: 0,
             repeat_output_limit: 0,
+            refined_quality: 0.0,
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
@@ -145,6 +150,7 @@ impl<'a> StaticRefresh<'a> {
     pub(super) fn on_frame(&mut self, _frame: &EncodeInput) {
         self.repeat_output_counter = 0;
         self.repeat_output_limit = 0;
+        self.refined_quality = 0.0;
         self.repeat_no_outputs = 0;
         self.source_ready = false;
         #[cfg(all(windows, feature = "vram"))]
@@ -165,12 +171,25 @@ impl<'a> StaticRefresh<'a> {
         );
     }
 
-    pub(super) fn on_quality_increase(&mut self) {
-        // A still desktop may never produce another capture after the user selects Best.
-        // Reuse the last good frame for at most two refinements, retaining failure limits.
-        if self.source_ready && self.repeat_output_counter >= self.repeat_output_limit {
-            self.repeat_output_counter = self.repeat_output_counter.saturating_sub(2);
+    pub(super) fn on_quality_increase(&mut self, quality: f32) {
+        if !self.source_ready || self.repeat_output_counter == 0 {
+            return;
         }
+        // Preserve outstanding work across backend quality bands. Once idle,
+        // refine again only for a substantial gain over the best repeat already
+        // encoded, so oscillating bitrate cannot keep a static monitor busy.
+        let mut remaining = self
+            .repeat_output_limit
+            .saturating_sub(self.repeat_output_counter);
+        if remaining == 0 && quality >= self.refined_quality * REFINEMENT_RATIO {
+            remaining = EXTRA_REFINEMENTS;
+        }
+        self.repeat_output_limit = self.repeat_output_limit.max(max_repeat_frames(
+            self.codec_format,
+            quality,
+            self.hardware_backend,
+        ));
+        self.repeat_output_counter = self.repeat_output_limit.saturating_sub(remaining);
     }
 
     pub(super) fn on_encoded(&mut self, success: bool) {
@@ -279,6 +298,7 @@ impl<'a> StaticRefresh<'a> {
                     return Ok(false);
                 }
             };
+            self.refined_quality = self.refined_quality.max(quality);
             self.repeat_output_counter += 1;
             self.repeat_failures = 0;
             vf.display = self.display_idx as _;
@@ -441,18 +461,28 @@ mod tests {
         attempt(&mut refresh, &calls, &[1], spf);
         assert_eq!(calls.get(), limit);
 
-        refresh.on_quality_increase();
+        refresh.on_quality_increase(BR_BALANCED * 1.15);
+        attempt(&mut refresh, &calls, &[1], spf);
+        assert_eq!(calls.get(), limit);
+        let mut encoder = Encoder {
+            codec: Box::new(CountingEncoder(Rc::clone(&calls))),
+        };
         for _ in 0..4 {
+            refresh.on_quality_increase(BR_BEST);
             refresh.elapsed_since_encode = Duration::from_secs(1);
-            attempt(&mut refresh, &calls, &[1], spf);
+            refresh
+                .try_encode(&[1], spf, BR_BEST, Instant::now(), 0, &mut encoder)
+                .unwrap();
         }
-        assert_eq!(calls.get(), limit + 2);
+        assert_eq!(calls.get(), limit + EXTRA_REFINEMENTS);
+        assert_eq!(refresh.refined_quality, BR_BEST);
 
         refresh.on_frame(&EncodeInput::YUV(&[1]));
         refresh.on_encoded(true);
         refresh.elapsed_since_encode = Duration::from_secs(1);
         attempt(&mut refresh, &calls, &[1], spf);
-        assert_eq!(calls.get(), limit + 3);
+        assert_eq!(calls.get(), limit + EXTRA_REFINEMENTS + 1);
+        assert_eq!(refresh.refined_quality, BR_BALANCED);
     }
 
     #[test]
@@ -605,6 +635,41 @@ mod tests {
         }
         assert_eq!(rx.len(), expected);
         sp.on_unsubscribe(1);
+    }
+
+    #[test]
+    fn idle_quality_band_change_cannot_restart_a_full_refresh_burst() {
+        let sp = GenericService::new("idle-quality".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::H264,
+            &sp,
+            &recorder,
+            0,
+            1,
+            1,
+        );
+        refresh.hardware_backend = HardwareBackend::Qsv;
+        refresh.on_encoded(true);
+        refresh.repeat_output_limit = 70;
+        refresh.repeat_output_counter = 69;
+        refresh.refined_quality = BR_SPEED;
+        refresh.on_quality_increase(BR_BALANCED);
+        assert_eq!(refresh.repeat_output_limit, 130);
+        assert_eq!(refresh.repeat_output_counter, 129);
+        refresh.repeat_output_counter = 130;
+        refresh.on_quality_increase(BR_BALANCED);
+        assert_eq!(refresh.repeat_output_counter, 130);
+        refresh.on_quality_increase(BR_BEST);
+        assert_eq!(
+            refresh.repeat_output_limit - refresh.repeat_output_counter,
+            2
+        );
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_encoded(true);
+        refresh.on_quality_increase(BR_BALANCED);
+        assert_eq!(refresh.repeat_output_counter, 0);
     }
 
     #[test]

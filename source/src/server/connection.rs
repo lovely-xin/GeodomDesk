@@ -76,6 +76,7 @@ type VideoSender = mpsc::UnboundedSender<(Option<video_service::FrameReceipt>, A
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod trusted_devices;
+mod video_output;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
@@ -452,8 +453,7 @@ pub struct Connection<'a> {
     // audio by the remote peer/client
     tx_input: std_mpsc::Sender<MessageInput>,
     // handle input messages
-    video_ack_required: bool,
-    video_receipts: HashMap<usize, video_service::FrameReceipt>,
+    video_receipts: video_service::VideoReceipts,
     server_audit_conn: String,
     server_audit_file: String,
     controlled_context: Option<ControlledContext>,
@@ -612,8 +612,9 @@ impl Connection<'_> {
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
-            is_kcp,
+            mut kcp_sender,
         } = meta;
+        let is_kcp = kcp_sender.is_some();
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
@@ -699,8 +700,7 @@ impl Connection<'_> {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             show_my_cursor: false,
             tx_input,
-            video_ack_required: false,
-            video_receipts: HashMap::new(),
+            video_receipts: Default::default(),
             server_audit_conn: "".to_owned(),
             server_audit_file: "".to_owned(),
             controlled_context,
@@ -788,6 +788,8 @@ impl Connection<'_> {
         if !conn.privacy_mode {
             conn.send_permission(Permission::PrivacyMode, false).await;
         }
+        let mut media_writes = video_output::VideoOutput::default();
+        let trace_video = crate::common::media_timing::trace_enabled();
         let mut test_delay_timer =
             crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
         let mut last_recv_time = Instant::now();
@@ -798,7 +800,7 @@ impl Connection<'_> {
         conn.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned, id));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
         #[cfg(feature = "unix-file-copy-paste")]
@@ -1135,7 +1137,8 @@ impl Connection<'_> {
                         _ => {}
                     }
                 },
-                res = conn.stream.next() => {
+                res = media_writes.next(conn.stream) => {
+                    let video_output::Read::Packet(res) = res else { continue };
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
@@ -1192,17 +1195,24 @@ impl Connection<'_> {
                         break;
                     }
                 }
-                Some((receipt, value)) = rx_video.recv() => {
-                    if conn.video_ack_required {
-                        // Unnumbered web ACKs apply only to frames handed to this
-                        // connection. A timed-out display keeps one receipt at most.
-                        if let (Some(receipt), Some(message::Union::VideoFrame(vf))) = (receipt, &value.union) {
-                            conn.video_receipts.insert(vf.display as usize, receipt);
+                Some((receipt, value)) = rx_video.recv(), if media_writes.idle() => {
+                    let now = std::time::Instant::now();
+                    let sample = if trace_video {
+                        match (&value.union, &receipt) {
+                            (Some(message::Union::VideoFrame(frame)), Some(r)) =>
+                                Some((frame.display, now.saturating_duration_since(r.enqueued))),
+                            _ => None,
                         }
-                    } else {
-                        drop(receipt);
+                    } else { None };
+                    if kcp_sender.is_some() && value.has_video_frame() && conn.is_authed_remote_conn() {
+                        if let Some(sender) = kcp_sender.take() {
+                            if crate::client::adaptive_video::mode().enabled {
+                                sender.begin();
+                            }
+                        }
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                    let value = conn.video_receipts.prepare(value, receipt, now);
+                    if let Err(err) = media_writes.start(conn.stream, &value, now, sample).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
@@ -1258,7 +1268,7 @@ impl Connection<'_> {
                         None => conn.mux_data_rx = None,
                     }
                 },
-                Some((instant, value)) = rx.recv() => {
+                Some((instant, value)) = rx.recv(), if media_writes.idle() => {
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
@@ -1371,17 +1381,23 @@ impl Connection<'_> {
                     conn.update_supported_encoding();
                 }
                 _ = test_delay_timer.tick() => {
+                    media_writes.report(id);
+                    if media_writes.idle() {
+                        for display in conn.video_receipts.expire(std::time::Instant::now()) {
+                            conn.refresh_video_display(Some(display));
+                        }
+                    }
                     if last_recv_time.elapsed() >= SEC30 {
                         conn.on_close("Timeout", true).await;
                         break;
                     }
                     // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
-                    if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
+                    if media_writes.idle() && conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
                         conn.last_test_delay = Some(Instant::now());
                         let mut msg_out = Message::new();
                         msg_out.set_test_delay(TestDelay{
                             last_delay: conn.network_delay,
-                            target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
+                            target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(id),
                             ..Default::default()
                         });
                         if let (Some(_), Some(mux)) = (&mux_writer, &conn.port_forward_mux) {
@@ -1448,7 +1464,12 @@ impl Connection<'_> {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender, conn_id: i32) {
+        use crate::common::input::{
+            MOUSE_TYPE_DOWN, MOUSE_TYPE_MASK, MOUSE_TYPE_TRACKPAD, MOUSE_TYPE_UP, MOUSE_TYPE_WHEEL,
+        };
+        // Notify after authorized input dispatch. Cursor motion alone is sent independently.
+        let wake = || video_service::VIDEO_QOS.lock().unwrap().on_input(conn_id);
         let mut block_input_mode = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -1469,6 +1490,17 @@ impl Connection<'_> {
                             mouse_input.simulate,
                             mouse_input.show_cursor,
                         );
+                        if mouse_input.simulate
+                            && matches!(
+                                mouse_input.msg.mask & MOUSE_TYPE_MASK,
+                                MOUSE_TYPE_DOWN
+                                    | MOUSE_TYPE_UP
+                                    | MOUSE_TYPE_WHEEL
+                                    | MOUSE_TYPE_TRACKPAD
+                            )
+                        {
+                            wake();
+                        }
                     }
                     MessageInput::Key((mut msg, press)) => {
                         // Set the press state to false, use `down` only in `handle_key()`.
@@ -1482,9 +1514,13 @@ impl Connection<'_> {
                             msg.down = false;
                             handle_key(&msg);
                         }
+                        if press || msg.down {
+                            wake();
+                        }
                     }
                     MessageInput::Pointer((msg, id)) => {
                         handle_pointer(&msg, id);
+                        wake();
                     }
                     MessageInput::BlockOn => {
                         let (ok, msg) = crate::platform::block_input(true);
@@ -2312,11 +2348,21 @@ impl Connection<'_> {
         }
         pi.username = username;
         pi.sas_enabled = sas_enabled;
+        self.video_receipts = video_service::VideoReceipts::negotiate(
+            self.lr.video_ack_required,
+            if self.is_remote() && crate::client::adaptive_video::mode().enabled {
+                self.lr.video_receipt_window
+            } else {
+                0
+            },
+        );
         pi.features = Some(Features {
+            video_receipt_window: self.video_receipts.capacity(),
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
             terminal_exec: cfg!(any(windows, target_os = "linux")) && self.terminal,
+            adaptive_video: self.supports_adaptive_video(),
             ..Default::default()
         })
         .into();
@@ -2494,6 +2540,13 @@ impl Connection<'_> {
             && !self.is_port_forward()
             && !self.view_camera
             && !self.terminal
+    }
+
+    #[inline]
+    fn supports_adaptive_video(&self) -> bool {
+        self.is_remote()
+            && !cfg!(any(target_os = "android", target_os = "ios"))
+            && crate::client::adaptive_video::mode().enabled
     }
 
     #[inline]
@@ -3096,7 +3149,6 @@ impl Connection<'_> {
         if let Some(o) = lr.option.as_ref() {
             self.options_in_login = Some(o.clone());
         }
-        self.video_ack_required = lr.video_ack_required;
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4203,7 +4255,10 @@ impl Connection<'_> {
                         }
                     }
                     Some(misc::Union::VideoReceived(_)) => {
-                        self.video_receipts.clear();
+                        self.video_receipts.legacy_ack();
+                    }
+                    Some(misc::Union::VideoReceipt(ack)) => {
+                        self.video_receipts.ack(ack, std::time::Instant::now());
                     }
                     Some(misc::Union::RestartRemoteDevice(_)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5032,8 +5087,13 @@ impl Connection<'_> {
                 lock.capture_displays(self.inner.clone(), video_source, &valid_add, true, false);
             } else if !sub.is_empty() {
                 lock.capture_displays(self.inner.clone(), video_source, &valid_sub, false, true);
+                // 'sub' is the keep-list for the server's exclude-only mode.
+                self.video_receipts
+                    .retain_displays(|d| valid_sub.contains(&d));
             } else {
                 lock.capture_displays(self.inner.clone(), video_source, &valid_set, true, true);
+                self.video_receipts
+                    .retain_displays(|d| valid_set.contains(&d));
             }
             self.multi_ui_session = lock.get_subbed_displays_count(self.inner.id()) > 1;
             if self.follow_remote_window {
@@ -5214,10 +5274,11 @@ impl Connection<'_> {
             }
         }
         if o.custom_fps > 0 {
-            video_service::VIDEO_QOS
-                .lock()
-                .unwrap()
-                .user_custom_fps(self.inner.id(), o.custom_fps as _);
+            video_service::VIDEO_QOS.lock().unwrap().user_custom_fps(
+                self.inner.id(),
+                o.custom_fps as _,
+                o.adaptive_fps && self.supports_adaptive_video(),
+            );
         }
         if let Some(q) = o.supported_decoding.clone().take() {
             scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Update(self.inner.id(), q));
@@ -6346,6 +6407,7 @@ impl Connection<'_> {
             && option.image_quality.enum_value() == Ok(ImageQuality::NotSet)
             && option.custom_image_quality == 0
             && option.custom_fps == 0
+            && !option.adaptive_fps
             && Self::is_bool_option_not_set(option.lock_after_session_end)
             && Self::is_bool_option_not_set(option.show_remote_cursor)
             && Self::is_bool_option_not_set(option.privacy_mode)
@@ -6489,7 +6551,8 @@ impl Connection<'_> {
     }
 
     fn option_has_non_view_camera_login_field(option: &OptionMessage) -> bool {
-        !(Self::is_bool_option_not_set(option.lock_after_session_end)
+        !(!option.adaptive_fps
+            && Self::is_bool_option_not_set(option.lock_after_session_end)
             && Self::is_bool_option_not_set(option.show_remote_cursor)
             && Self::is_bool_option_not_set(option.privacy_mode)
             && Self::is_bool_option_not_set(option.block_input)
@@ -6507,6 +6570,7 @@ impl Connection<'_> {
         option.image_quality.enum_value() != Ok(ImageQuality::NotSet)
             || option.custom_image_quality != 0
             || option.custom_fps != 0
+            || option.adaptive_fps
             || option.supported_decoding.is_some()
             || !Self::is_bool_option_not_set(option.lock_after_session_end)
             || !Self::is_bool_option_not_set(option.show_remote_cursor)

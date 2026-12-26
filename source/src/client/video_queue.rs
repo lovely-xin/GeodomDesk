@@ -2,17 +2,36 @@
 //! dedicated decoder thread waits. Network I/O never waits for a free slot.
 use super::VIDEO_QUEUE_SIZE;
 use base::message_proto::{video_frame::Union, VideoFrame};
+use scrap::CodecFormat;
 use std::{
     collections::VecDeque,
-    sync::{Condvar, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Condvar, Mutex,
+    },
     time::{Duration, Instant},
 };
 
 const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_DECODE_BATCH: usize = 3;
+
+pub(super) struct FrameStamp {
+    bytes: usize,
+    pub(super) arrived: Instant,
+    generation: usize,
+}
+
+#[derive(Default)]
+pub(super) struct QueueSample {
+    pub(super) depth: usize,
+    pub(super) oldest: Duration,
+    pub(super) peak_wait: Duration,
+    pub(super) coalesced: usize,
+}
 
 pub(super) enum VideoData {
-    Frame(VideoFrame, usize),
+    Frame(VideoFrame, FrameStamp),
     Reset,
     RecordScreen(bool),
 }
@@ -21,6 +40,7 @@ pub(super) enum VideoData {
 struct State {
     pending: VecDeque<VideoData>,
     bytes: usize,
+    sample: QueueSample,
     refresh: Option<Instant>,
     closed: bool,
 }
@@ -46,6 +66,43 @@ impl State {
         self.bytes = 0;
     }
 
+    // Drain only packets already waiting for the *current* RGB decoder.
+    // Decode every reference, but convert only the last picture to RGB.
+    // Don't cross a keyframe, display switch, decoder reset or recording command.
+    fn batch_deltas(&mut self, frame: &mut VideoFrame, stamp: &mut FrameStamp) {
+        for _ in 1..MAX_DECODE_BATCH {
+            let Some(VideoData::Frame(next, next_stamp)) = self.pending.front_mut() else {
+                break;
+            };
+            if next.display != frame.display || next_stamp.generation != stamp.generation {
+                break;
+            }
+            let (batch, tail) = match (&mut frame.union, &mut next.union) {
+                (Some(Union::Vp8s(a)), Some(Union::Vp8s(b)))
+                | (Some(Union::Vp9s(a)), Some(Union::Vp9s(b)))
+                | (Some(Union::Av1s(a)), Some(Union::Av1s(b)))
+                | (Some(Union::H264s(a)), Some(Union::H264s(b)))
+                | (Some(Union::H265s(a)), Some(Union::H265s(b))) => (&mut a.frames, &mut b.frames),
+                _ => break,
+            };
+            if batch.is_empty()
+                || batch.len() >= MAX_DECODE_BATCH
+                || batch.iter().any(|p| p.key)
+                || !matches!(&tail[..], [packet] if !packet.key)
+            {
+                break;
+            }
+            batch.append(tail);
+            if let Some(VideoData::Frame(_, tail)) = self.pending.pop_front() {
+                self.bytes -= tail.bytes;
+                // Peak pressure uses the oldest frame. Handoff latency belongs
+                // to the last visible picture, not an earlier reference.
+                stamp.arrived = tail.arrived;
+                self.sample.coalesced += 1;
+            }
+        }
+    }
+
     fn request_key(&mut self) -> bool {
         if self
             .refresh
@@ -62,9 +119,43 @@ impl State {
 pub(super) struct VideoQueue {
     state: Mutex<State>,
     ready: Condvar,
+    generation: AtomicUsize,
 }
 
 impl VideoQueue {
+    pub(super) fn is_idle(&self) -> bool {
+        self.state.lock().unwrap().pending.is_empty()
+    }
+
+    // A single sample per status tick. Include stalls that cleared between
+    // ticks, but only use the live backlog to ask a peer to slow down.
+    pub(super) fn sample(&self) -> QueueSample {
+        let mut state = self.state.lock().unwrap();
+        let mut sample = std::mem::take(&mut state.sample);
+        for data in &state.pending {
+            if let VideoData::Frame(_, stamp) = data {
+                if sample.depth == 0 {
+                    sample.oldest = stamp.arrived.elapsed();
+                }
+                sample.depth += 1;
+            }
+        }
+        sample.peak_wait = sample.peak_wait.max(sample.oldest);
+        sample
+    }
+
+    #[cfg(test)]
+    pub(super) fn frame_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .pending
+            .iter()
+            .filter(|item| matches!(item, VideoData::Frame(..)))
+            .count()
+    }
+
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.state.lock().unwrap().pending.len()
     }
@@ -100,10 +191,47 @@ impl VideoQueue {
         }
         state.refresh = None;
         state.bytes += bytes;
-        state.pending.push_back(VideoData::Frame(frame, bytes));
+        state.pending.push_back(VideoData::Frame(
+            frame,
+            FrameStamp {
+                bytes,
+                arrived: Instant::now(),
+                generation: self.generation.load(Ordering::Acquire),
+            },
+        ));
         drop(state);
         self.ready.notify_one();
         false
+    }
+
+    pub(super) fn is_current(&self, stamp: &FrameStamp) -> bool {
+        stamp.generation == self.generation.load(Ordering::Acquire)
+    }
+
+    // A privacy transition can reuse the codec. Decode queued references
+    // in order, but never publish or merge them with the next visible frame.
+    pub(super) fn invalidate_output(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    // A rotation may not change the byte count. Do not present old pixels
+    // under new geometry, even if a decode was already in flight. A recorder
+    // still sees every picture before the ordered reset.
+    pub(super) fn switch_display(&self, recording: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if !recording {
+            state.discard_frames();
+        }
+        state.sample = QueueSample::default();
+        if !matches!(state.pending.back(), Some(VideoData::Reset)) {
+            state.pending.push_back(VideoData::Reset);
+        }
+        drop(state);
+        self.ready.notify_one();
     }
 
     pub(super) fn control(&self, command: VideoData) {
@@ -135,22 +263,30 @@ impl VideoQueue {
         state.request_key()
     }
 
-    pub(super) fn recv(&self) -> Option<VideoData> {
+    // The UI paints one picture per result, while feedback measures the
+    // number of original frames drained from the queue.
+    pub(super) fn recv(&self, batch_codec: Option<CodecFormat>) -> Option<(VideoData, usize)> {
         let state = self.state.lock().unwrap();
         let mut state = self
             .ready
             .wait_while(state, |s| !s.closed && s.pending.is_empty())
             .unwrap();
-        let data = state.pending.pop_front()?;
-        if let VideoData::Frame(_, bytes) = &data {
-            state.bytes -= *bytes;
+        let before = state.pending.len();
+        let mut data = state.pending.pop_front()?;
+        if let VideoData::Frame(frame, stamp) = &mut data {
+            state.bytes -= stamp.bytes;
+            state.sample.peak_wait = state.sample.peak_wait.max(stamp.arrived.elapsed());
+            if !state.pending.is_empty() && batch_codec == Some(CodecFormat::from(&*frame)) {
+                state.batch_deltas(frame, stamp);
+            }
         }
-        Some(data)
+        Some((data, before - state.pending.len()))
     }
 
     pub(super) fn close(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
+        self.generation.fetch_add(1, Ordering::AcqRel);
         state.pending.clear();
         state.bytes = 0;
         drop(state);
@@ -178,6 +314,186 @@ mod tests {
     }
 
     #[test]
+    fn catch_up_preserves_references_controls_and_the_last_picture() {
+        let queue = VideoQueue::default();
+        for i in 0..6 {
+            let mut next = frame(i == 0, 0);
+            next.mut_vp9s().frames[0].pts = i;
+            next.mut_vp9s().frames[0].data = vec![1, 2, 3].into();
+            assert!(!queue.push_frame(next));
+        }
+        queue.control(VideoData::RecordScreen(true));
+        queue.push_frame(frame(false, 0));
+        queue.push_frame(frame(false, 0));
+        assert_eq!(queue.frame_count(), 8);
+        let read = |allow: bool| match queue.recv(allow.then_some(CodecFormat::VP9)).unwrap() {
+            (VideoData::Frame(f, _), drained) => {
+                let frames = &f.vp9s().frames;
+                assert_eq!(frames.len(), drained);
+                frames.iter().map(|p| p.pts).collect::<Vec<_>>()
+            }
+            _ => panic!("expected a frame"),
+        };
+        assert_eq!(read(true), [0]);
+        assert_eq!(read(true), [1, 2, 3]);
+        assert_eq!(queue.state.lock().unwrap().bytes, 6);
+        assert_eq!(read(true), [4, 5]);
+        assert_eq!(queue.state.lock().unwrap().bytes, 0);
+        assert!(matches!(
+            queue.recv(Some(CodecFormat::VP9)),
+            Some((VideoData::RecordScreen(true), 1))
+        ));
+        assert_eq!(read(false).len(), 1);
+        assert_eq!(read(false).len(), 1);
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn privacy_change_preserves_references_without_suppressing_the_last_update() {
+        let q = VideoQueue::default();
+        q.push_frame(frame(false, 0));
+        q.invalidate_output();
+        q.push_frame(frame(false, 0));
+        let Some((VideoData::Frame(_, before), 1)) = q.recv(Some(CodecFormat::VP9)) else {
+            panic!()
+        };
+        assert!(!q.is_current(&before));
+        let Some((VideoData::Frame(_, after), 1)) = q.recv(Some(CodecFormat::VP9)) else {
+            panic!()
+        };
+        assert!(q.is_current(&after));
+        assert!(q.is_idle());
+    }
+
+    #[test]
+    fn switch_invalidates_old_output_but_keeps_ordered_recording() {
+        for recording in [false, true] {
+            let queue = VideoQueue::default();
+            queue.push_frame(frame(true, 0));
+            let Some((VideoData::Frame(_, stamp), _)) = queue.recv(None) else {
+                panic!()
+            };
+            assert!(queue.is_current(&stamp));
+            queue.push_frame(frame(false, 0));
+            queue.switch_display(recording);
+            assert!(!queue.is_current(&stamp));
+            assert_eq!(queue.frame_count(), usize::from(recording));
+            if recording {
+                assert!(matches!(queue.recv(None), Some((VideoData::Frame(..), 1))));
+            }
+            assert!(matches!(queue.recv(None), Some((VideoData::Reset, 1))));
+            queue.push_frame(frame(true, 0));
+            let Some((VideoData::Frame(_, stamp), _)) = queue.recv(None) else {
+                panic!()
+            };
+            assert!(queue.is_current(&stamp));
+            queue.close();
+            assert!(!queue.is_current(&stamp));
+        }
+    }
+
+    #[test]
+    fn sampling_distinguishes_live_backlog_from_completed_catch_up() {
+        let queue = VideoQueue::default();
+        queue.control(VideoData::Reset);
+        for _ in 0..3 {
+            queue.push_frame(frame(false, 1));
+        }
+        let sample = queue.sample();
+        assert_eq!(sample.depth, 3);
+        assert!(matches!(
+            queue.recv(Some(CodecFormat::VP9)),
+            Some((VideoData::Reset, 1))
+        ));
+        assert!(matches!(
+            queue.recv(Some(CodecFormat::VP9)),
+            Some((VideoData::Frame(..), 3))
+        ));
+        let drained = queue.sample();
+        assert_eq!(drained.depth, 0);
+        assert!(drained.oldest.is_zero());
+        assert!(drained.peak_wait >= sample.oldest);
+        assert_eq!(drained.coalesced, 2);
+        assert_eq!(queue.sample().coalesced, 0);
+    }
+
+    #[test]
+    fn throughput_counts_inputs_even_when_batches_cross_a_sample_boundary() {
+        let fps = std::sync::Arc::new(std::sync::RwLock::new(None));
+        let mut warmup = 0;
+        let mut count = 0;
+        let mut duration = Duration::ZERO;
+        for _ in 0..7 {
+            super::super::fps_calculate(
+                &mut warmup,
+                &fps,
+                Duration::from_millis(30),
+                3,
+                &mut count,
+                &mut duration,
+            );
+        }
+        assert_eq!(count, 12);
+        assert_eq!(*fps.read().unwrap(), Some(100));
+    }
+
+    #[test]
+    fn batching_stops_at_codec_display_key_and_reset_boundaries() {
+        let queue = VideoQueue::default();
+        queue.push_frame(frame(false, 0));
+        queue.push_frame(frame(false, 1));
+        queue.push_frame(frame(true, 1));
+        queue.push_frame(frame(false, 1));
+        let mut h264 = frame(false, 1);
+        h264.set_h264s(h264.vp9s().clone());
+        queue.push_frame(h264.clone());
+        queue.push_frame(h264);
+        queue.control(VideoData::Reset);
+        queue.push_frame(frame(false, 1));
+        for remaining in (2..=7).rev() {
+            assert!(matches!(
+                queue.recv(Some(CodecFormat::VP9)),
+                Some((VideoData::Frame(..), 1))
+            ));
+            assert_eq!(queue.len(), remaining);
+        }
+        assert!(matches!(
+            queue.recv(Some(CodecFormat::VP9)),
+            Some((VideoData::Reset, 1))
+        ));
+        assert!(matches!(
+            queue.recv(Some(CodecFormat::VP9)),
+            Some((VideoData::Frame(..), 1))
+        ));
+    }
+
+    #[test]
+    fn h26x_batching_is_opt_in_and_never_merges_another_codec() {
+        for codec in [CodecFormat::H264, CodecFormat::H265] {
+            let queue = VideoQueue::default();
+            let mut packet = frame(false, 1);
+            let data = packet.take_vp9s();
+            match codec {
+                CodecFormat::H264 => packet.set_h264s(data),
+                _ => packet.set_h265s(data),
+            }
+            for _ in 0..5 {
+                assert!(!queue.push_frame(packet.clone()));
+            }
+            assert!(matches!(queue.recv(None), Some((VideoData::Frame(..), 1))));
+            assert!(matches!(
+                queue.recv(Some(CodecFormat::AV1)),
+                Some((VideoData::Frame(..), 1))
+            ));
+            assert!(matches!(
+                queue.recv(Some(codec)),
+                Some((VideoData::Frame(..), 3))
+            ));
+            assert_eq!(queue.frame_count(), 0);
+        }
+    }
+
+    #[test]
     fn overflow_preserves_controls_and_waits_for_a_new_reference() {
         let queue = VideoQueue::default();
         queue.control(VideoData::RecordScreen(true));
@@ -191,10 +507,15 @@ mod tests {
         assert!(!queue.push_frame(frame(true, 5)));
         assert!(!queue.push_frame(frame(false, 6)));
         assert_eq!(queue.len(), 4);
-        assert!(matches!(queue.recv(), Some(VideoData::RecordScreen(true))));
-        assert!(matches!(queue.recv(), Some(VideoData::Reset)));
+        assert!(matches!(
+            queue.recv(None),
+            Some((VideoData::RecordScreen(true), 1))
+        ));
+        assert!(matches!(queue.recv(None), Some((VideoData::Reset, 1))));
         for expected in [5, 6] {
-            assert!(matches!(queue.recv(), Some(VideoData::Frame(f, _)) if f.display == expected));
+            assert!(
+                matches!(queue.recv(None), Some((VideoData::Frame(f, _), 1)) if f.display == expected)
+            );
         }
     }
 
@@ -207,7 +528,10 @@ mod tests {
         }
         queue.expect_key();
         assert_eq!(queue.len(), 1);
-        assert!(matches!(queue.recv(), Some(VideoData::RecordScreen(false))));
+        assert!(matches!(
+            queue.recv(None),
+            Some((VideoData::RecordScreen(false), 1))
+        ));
     }
 
     #[test]
@@ -218,12 +542,12 @@ mod tests {
         }
         assert_eq!(queue.len(), 1);
         assert!(
-            matches!(queue.recv(), Some(VideoData::Frame(f, _)) if f.display as usize == VIDEO_QUEUE_SIZE)
+            matches!(queue.recv(None), Some((VideoData::Frame(f, _), 1)) if f.display as usize == VIDEO_QUEUE_SIZE)
         );
         assert!(queue.expect_key());
         assert!(!queue.expect_key());
         queue.close();
         assert!(!queue.push_frame(frame(true, 1)));
-        assert!(queue.recv().is_none());
+        assert!(queue.recv(None).is_none());
     }
 }

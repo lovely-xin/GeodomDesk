@@ -62,6 +62,7 @@ pub struct Kcp {
     config: KcpConfig,
     now: Instant,
     output: NonNull<OutputContext>,
+    video: Option<crate::video_window::VideoWindow>,
 }
 
 // The C state and callback belong exclusively to this Kcp. C invokes the
@@ -99,7 +100,13 @@ impl Kcp {
             unsafe { drop(Box::from_raw(output.as_ptr())); }
             return Err(Error::CreateConnectionFailed);
         }
-        let mut connection = Box::new(Self { kcp, config, now: Instant::now(), output });
+        let mut connection = Box::new(Self {
+            kcp,
+            config,
+            now: Instant::now(),
+            output,
+            video: None,
+        });
         unsafe {
             (*kcp).stream = 1;
             ikcp_setoutput(kcp, Some(ikcp_output));
@@ -150,9 +157,37 @@ impl Kcp {
         }
     }
 
+    pub(crate) fn begin_video(&mut self) {
+        // Do not override a custom window, KCP congestion control or other services.
+        if self.video.is_none() && self.config.nc == Some(1) && self.sendwnd() == 1024 {
+            // SAFETY: the caller holds the live connection's exclusive KCP lock.
+            let k = unsafe { &*self.kcp };
+            self.video = Some(crate::video_window::VideoWindow::new(
+                self.now.elapsed().as_millis() as u32,
+                k.snd_una,
+                k.rx_srtt,
+            ));
+        }
+    }
+
     pub fn update(&mut self) {
+        let now = self.now.elapsed().as_millis() as IUINT32;
+        // SAFETY: exclusive access, and only read the feedback before calling
+        // KCP. A zero receive window argument leaves that direction untouched.
         unsafe {
-            ikcp_update(self.kcp, self.now.elapsed().as_millis() as IUINT32);
+            if let Some(video) = &mut self.video {
+                let k = &*self.kcp;
+                if let Some(limit) = video.observe(
+                    now,
+                    k.snd_una,
+                    k.rx_srtt,
+                    ikcp_waitsnd(self.kcp),
+                    k.snd_wnd as i32,
+                ) {
+                    ikcp_wndsize(self.kcp, limit, 0);
+                }
+            }
+            ikcp_update(self.kcp, now);
         }
     }
 

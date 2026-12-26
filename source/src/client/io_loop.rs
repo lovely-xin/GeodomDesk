@@ -5,9 +5,10 @@ use crate::{audio_service, clipboard::CLIPBOARD_INTERVAL, ConnInner, CLIENT_SERV
 use crate::{
     client::{
         self,
+        adaptive_video::{AdaptiveVideo, Observation},
         connection_diagnostics::{ConnectionDiagnostics, FirstFrameTimer},
         new_voice_call_request,
-        video_queue::{VideoData, VideoQueue},
+        video_queue::{QueueSample, VideoData, VideoQueue},
         Client, Data, Interface, MediaData, MediaSender, QualityStatus, MILLI1, SEC30,
     },
     common::get_default_sound_input,
@@ -100,7 +101,10 @@ pub struct Remote<T: InvokeUiSession> {
     elevation_requested: bool,
     peer_info: ParsedPeerInfo,
     video_threads: HashMap<usize, VideoThread>,
+    display_set: Option<Vec<i32>>,
     last_auto_fps: Option<usize>,
+    adaptive: AdaptiveVideo,
+    last_adaptive: bool,
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
     sent_close_reason: bool,
@@ -115,6 +119,7 @@ struct ParsedPeerInfo {
     idd_impl: String,
     support_view_camera: bool,
     support_terminal: bool,
+    adaptive_video: bool,
 }
 
 impl ParsedPeerInfo {
@@ -155,7 +160,10 @@ impl<T: InvokeUiSession> Remote<T> {
             elevation_requested: false,
             peer_info: Default::default(),
             video_threads: Default::default(),
+            display_set: None,
             last_auto_fps: None,
+            adaptive: AdaptiveVideo::default(),
+            last_adaptive: false,
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
@@ -407,7 +415,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                 break;
                             }
                             let elapsed = fps_instant.elapsed().as_millis();
-                            if elapsed < 1000 {
+                            // The timer already throttles to one second. Ignore the immediate
+                            // first tick, but don't lose a whole sample to 999 ms of jitter.
+                            if elapsed < 500 {
                                 continue;
                             }
                             fps_instant = Instant::now();
@@ -417,16 +427,25 @@ impl<T: InvokeUiSession> Remote<T> {
 
                             let mut fps = HashMap::with_capacity(self.video_threads.len());
                             let mut frame_sizes = HashMap::new();
+                            let mut frame_times = HashMap::new();
                             for (&display, thread) in &self.video_threads {
                                 let mut stats = thread.frame_stats.write().unwrap();
                                 let count = std::mem::take(&mut stats.count) as u128;
                                 fps.insert(display, ((count * 1000 + elapsed / 2) / elapsed) as i32);
+                                if let Some(sample) = stats.times.take() {
+                                    frame_times.insert(display, sample);
+                                }
                                 let (width, height) = stats.size;
                                 if width > 0 && height > 0 {
                                     frame_sizes.insert(display, (width, height));
                                 }
                             }
                             self.fps_control(direct, &fps, &mut peer).await;
+                            if !frame_times.is_empty() && crate::common::media_timing::trace_enabled() {
+                                log::info!("video receive p95 round={} displays={frame_times:?} cap={:?} adaptive={}",
+                                    self.first_frame_timer.as_ref().map(|p| p.0).unwrap_or_default(),
+                                    self.last_auto_fps, self.last_adaptive);
+                            }
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
                                 Some(Chroma::I444) => "4:4:4",
@@ -443,6 +462,13 @@ impl<T: InvokeUiSession> Remote<T> {
                                 speed: Some(speed),
                                 fps,
                                 frame_sizes: Some(frame_sizes),
+                                frame_times: Some(frame_times),
+                                auto_fps: self.last_auto_fps.filter(|_| self.last_adaptive),
+                                auto_limit: if self.last_adaptive {
+                                    self.adaptive.limit_reason(self.last_auto_fps)
+                                } else {
+                                    None
+                                },
                                 chroma,
                                 codec_format,
                                 ..Default::default()
@@ -876,6 +902,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         Some(misc::Union::Option(ref option)) => {
                             if option.custom_fps > 0 {
                                 self.last_auto_fps = None;
+                                self.last_adaptive = false;
+                                self.adaptive.reset();
                             }
                         }
                         Some(misc::Union::RefreshVideo(_)) => {
@@ -892,7 +920,35 @@ impl<T: InvokeUiSession> Remote<T> {
                     },
                     _ => {}
                 }
-                allow_err!(peer.send(&msg).await);
+                let sent = peer.send(&msg).await;
+                if sent.is_ok() && self.video_threads.len() == 1 && is_video_input(&msg) {
+                    if let Some(thread) = self.video_threads.values().next() {
+                        thread
+                            .frame_stats
+                            .write()
+                            .unwrap()
+                            .times
+                            .mark_input(std::time::Instant::now());
+                    }
+                }
+                if sent.is_ok() {
+                    if let Some(message::Union::Misc(misc)) = msg.union {
+                        if let Some(misc::Union::CaptureDisplays(selection)) = misc.union {
+                            // Only an explicit complete set identifies unused decoders.
+                            // Additive requests can come from a second window.
+                            self.display_set = if selection.add.is_empty()
+                                && selection.sub.is_empty()
+                                && !selection.set.is_empty()
+                                && selection.set.iter().all(|d| *d >= 0)
+                            {
+                                Some(selection.set)
+                            } else {
+                                None
+                            };
+                        }
+                    }
+                }
+                allow_err!(sent);
             }
             Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
                 log::info!("send files, is remote {}", is_remote);
@@ -1571,8 +1627,7 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    // Currently, this function only considers decoding speed and queue length, not network delay.
-    // The controlled end can consider auto fps as the maximum decoding fps.
+    // The sender also applies its own network and encoder limits.
     #[inline]
     async fn fps_control(
         &mut self,
@@ -1580,48 +1635,73 @@ impl<T: InvokeUiSession> Remote<T> {
         real_fps_map: &HashMap<usize, i32>,
         peer: &mut Stream,
     ) {
-        let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
-        let custom_fps = (*custom_fps.lock().unwrap())
-            .filter(|n| (1..=120).contains(n))
-            .unwrap_or(30);
-        let previous = self.last_auto_fps.unwrap_or(custom_fps);
-        let mut limit = custom_fps;
-        let mut sampled = false;
-        let mut all_idle = true;
-        let mut max_queue = 0;
-        let mut overloaded = false;
+        let (manual, hz, balanced) = {
+            let lc = self.handler.lc.read().unwrap();
+            let manual = (*lc.custom_fps.lock().unwrap()).filter(|n| (1..=120).contains(n));
+            let balanced = !lc.record_state && matches!(lc.image_quality.as_str(), "" | "balanced");
+            (manual, lc.display_hz, balanced)
+        };
+        // A switch can fail or race queued packets. Reclaim only idle, explicitly
+        // unsubscribed decoders after a selected source is actually producing frames.
+        if let Some(set) = &self.display_set {
+            if !self.handler.is_recording()
+                && self.video_threads.len() > set.len()
+                && set
+                    .iter()
+                    .any(|d| real_fps_map.get(&(*d as usize)).is_some_and(|fps| *fps > 0))
+            {
+                self.video_threads.retain(|&display, thread| {
+                    set.contains(&(display as i32))
+                        || real_fps_map.get(&display) != Some(&0)
+                        || !thread.video_queue.is_idle()
+                });
+            }
+        }
+        let mode = client::adaptive_video::mode();
+        let adaptive = mode.enabled
+            && direct
+            && balanced
+            && manual.is_none()
+            && self.peer_info.adaptive_video
+            && hz > 0
+            && self.video_threads.len() == 1
+            && !self.handler.is_view_camera();
+        if !adaptive {
+            self.adaptive.reset();
+        }
+        let mut feedback = DecodeFeedback::new(manual.unwrap_or(30));
         for (&display, thread) in &mut self.video_threads {
             let ctl = &mut thread.fps_control;
-            if real_fps_map.get(&display).copied().unwrap_or_default() == 0 {
-                ctl.inactive_counter = ctl.inactive_counter.saturating_add(1);
-            } else {
-                ctl.inactive_counter = 0;
+            let sample = thread.video_queue.sample();
+            let len = sample.depth;
+            if sample.coalesced > 0 || sample.peak_wait >= Duration::from_millis(50) {
+                log::trace!(
+                    "Video queue display={display} depth={len} oldest_ms={} peak_ms={} combined={}",
+                    sample.oldest.as_millis(),
+                    sample.peak_wait.as_millis(),
+                    sample.coalesced
+                );
             }
-            if ctl.inactive_counter >= 15 {
-                ctl.idle_counter = 0;
-                continue;
-            }
-            // An unmeasured display must not suspend feedback for the other displays.
+            let rendered = real_fps_map.get(&display).copied().unwrap_or_default();
             let Some(decode_fps) = *thread.decode_fps.read().unwrap() else {
+                ctl.reset_history();
                 continue;
             };
-            sampled = true;
-            let budget = if direct {
-                decode_fps * 9 / 10
-            } else {
-                decode_fps * 4 / 5
-            };
-            limit = limit.min(budget.max(1));
-            let len = thread.video_queue.len();
-            max_queue = max_queue.max(len);
-            overloaded |= len > (decode_fps / 2).max(1);
-            ctl.idle_counter = if len <= 1 {
-                ctl.idle_counter.saturating_add(1)
-            } else {
-                0
-            };
-            all_idle &= ctl.idle_counter > 3;
-
+            if adaptive {
+                let request = self.adaptive.target(
+                    Observation {
+                        hz,
+                        submitted: rendered,
+                        throughput: decode_fps,
+                        peak_wait: sample.peak_wait,
+                        combined: sample.coalesced,
+                    },
+                    mode.high_refresh,
+                );
+                feedback = DecodeFeedback::new(request);
+            }
+            feedback.current_cap = self.last_auto_fps;
+            feedback.observe(ctl, direct, rendered, &sample, decode_fps);
             let tolerable = decode_fps.min(client::VIDEO_QUEUE_SIZE / 2).max(1);
             if len > tolerable
                 && ctl.refresh_times < 20
@@ -1634,34 +1714,39 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.handler.refresh_video(display as _);
             }
         }
-        if !sampled {
-            return;
-        }
-        let decrease = overloaded || (max_queue > 1 && previous > limit);
-        let increase = all_idle && previous + 3 <= limit;
-        if self.last_auto_fps.is_some() && !decrease && !increase {
-            return;
-        }
-        let mut target = limit;
-        if decrease {
-            target = target.min(previous);
-            if max_queue > limit {
-                target = (target / 2).max(1);
+        // An explicit mode change also matters when the numeric cap did not change.
+        let limit = feedback.target(self.last_auto_fps).or_else(|| {
+            if adaptive != self.last_adaptive
+                || self
+                    .last_auto_fps
+                    .is_some_and(|fps| fps > feedback.requested)
+            {
+                Some(
+                    self.last_auto_fps
+                        .unwrap_or(feedback.requested)
+                        .min(feedback.requested),
+                )
+            } else {
+                None
             }
-        }
-        if Some(target) == self.last_auto_fps {
+        });
+        let Some(target) = limit else {
             return;
-        }
+        };
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
             custom_fps: target as _,
+            adaptive_fps: adaptive,
             ..Default::default()
         });
         let mut msg = Message::new();
         msg.set_misc(misc);
         // Send inline so a queued manual FPS update is applied after this decision.
         match peer.send(&msg).await {
-            Ok(_) => self.last_auto_fps = Some(target),
+            Ok(_) => {
+                self.last_auto_fps = Some(target);
+                self.last_adaptive = adaptive;
+            }
             Err(error) => log::trace!("Failed to send FPS limit: {error}"),
         }
     }
@@ -2339,10 +2424,15 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(misc::Union::SwitchDisplay(s)) => {
-                        self.handler.handle_peer_switch_display(&s);
                         if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {
-                            thread.video_queue.control(VideoData::Reset);
+                            thread
+                                .video_queue
+                                .switch_display(self.handler.is_recording());
+                            thread.fps_control.reset_history();
+                            *thread.frame_stats.write().unwrap() = VideoFrameStats::default();
+                            self.adaptive.reset();
                         }
+                        self.handler.handle_peer_switch_display(&s);
 
                         let mut scale = 1.0;
                         if let Some(pi) = &self.handler.lc.read().unwrap().peer_info {
@@ -2487,6 +2577,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
+                    if !t.from_client {
+                        self.adaptive.probe(t.last_delay);
+                    }
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {
@@ -2603,6 +2696,10 @@ impl<T: InvokeUiSession> Remote<T> {
 
     fn set_peer_info(&mut self, pi: &PeerInfo) {
         self.last_auto_fps = None;
+        self.last_adaptive = false;
+        self.adaptive = AdaptiveVideo::default();
+        self.display_set = None;
+        self.peer_info.adaptive_video = pi.features.as_ref().is_some_and(|f| f.adaptive_video);
         self.peer_info.platform = pi.platform.clone();
 
         // Check features field for terminal support
@@ -2707,6 +2804,11 @@ impl<T: InvokeUiSession> Remote<T> {
     #[inline(always)]
     fn update_privacy_mode(&mut self, impl_key: String, on: bool) {
         let mut config = self.handler.load_config();
+        if config.privacy_mode.v != on {
+            for thread in self.video_threads.values() {
+                thread.video_queue.invalidate_output();
+            }
+        }
         config.privacy_mode.v = on;
         if on {
             // For compatibility, version < 1.2.4, the default value is 'privacy_mode_impl_mag'.
@@ -2918,21 +3020,27 @@ impl<T: InvokeUiSession> Remote<T> {
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   texture: &scrap::ImageTexture,
-                  pixelbuffer: bool| {
-                {
-                    let mut stats = frame_stats.write().unwrap();
-                    stats.count += 1;
-                    stats.size = if pixelbuffer {
-                        (data.w, data.h)
-                    } else {
-                        (texture.w, texture.h)
-                    };
-                }
+                  pixelbuffer: bool,
+                  arrived: std::time::Instant,
+                  started: std::time::Instant| {
+                let decoded = std::time::Instant::now();
+                let size = if pixelbuffer {
+                    (data.w, data.h)
+                } else {
+                    (texture.w, texture.h)
+                };
                 if pixelbuffer {
                     handler.on_rgba(display, data);
                 } else {
                     #[cfg(all(feature = "vram", feature = "flutter"))]
                     handler.on_texture(display, texture.texture);
+                }
+                let submitted = std::time::Instant::now();
+                {
+                    let mut stats = frame_stats.write().unwrap();
+                    stats.count += 1;
+                    stats.size = size;
+                    stats.times.frame(arrived, started, decoded, submitted);
                 }
                 if let Some((round, timer)) = &first_frame_timer {
                     if let Some(elapsed_ms) = timer.complete() {
@@ -3164,12 +3272,123 @@ struct FpsControl {
     refresh_times: usize,
     last_refresh_instant: Option<Instant>,
     idle_counter: usize,
-    inactive_counter: usize,
+    late: Option<Duration>,
+}
+
+impl FpsControl {
+    fn reset_history(&mut self) {
+        self.idle_counter = 0;
+        self.late = None;
+    }
+
+    // Only two growing, live samples call for slowing the encoder. A completed
+    // catch-up, a lone last picture or a gap on a static display shouldn't.
+    fn falling_behind(&mut self, sample: &QueueSample, fps: usize) -> bool {
+        let threshold = Duration::from_secs(3) / fps.clamp(1, 120) as u32;
+        let late = sample.depth > 1 && sample.oldest >= threshold;
+        let growing = self.late.is_some_and(|previous| sample.oldest > previous);
+        self.late = late.then_some(sample.oldest);
+        late && growing
+    }
+}
+
+// Feedback is aggregated once per status interval. Each display contributes
+// only its current work, so an idle second monitor cannot throttle an active one.
+struct DecodeFeedback {
+    requested: usize,
+    current_cap: Option<usize>,
+    limit: usize,
+    sampled: bool,
+    ready: bool,
+    queued: bool,
+    overloaded: bool,
+}
+
+impl DecodeFeedback {
+    fn new(requested: usize) -> Self {
+        Self {
+            requested,
+            current_cap: None,
+            limit: requested,
+            sampled: false,
+            ready: true,
+            queued: false,
+            overloaded: false,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        ctl: &mut FpsControl,
+        direct: bool,
+        rendered: i32,
+        sample: &QueueSample,
+        decode_fps: usize,
+    ) {
+        let queued = sample.depth;
+        if rendered == 0 && queued == 0 {
+            ctl.reset_history();
+            return;
+        }
+        self.sampled = true;
+        let budget = decode_fps.saturating_mul(if direct { 9 } else { 8 }) / 10;
+        self.limit = self.limit.min(budget.max(1));
+        self.queued |= queued > 1;
+        // Leave decoding headroom once a quarter second is waiting. A single
+        // incoming frame (including low-FPS sessions) is not congestion.
+        let pace = self
+            .current_cap
+            .unwrap_or(self.requested)
+            .min(self.requested);
+        self.overloaded |= ctl.falling_behind(sample, pace) || queued > (decode_fps / 4).max(2);
+        ctl.idle_counter = if queued <= 1 {
+            ctl.idle_counter.saturating_add(1)
+        } else {
+            0
+        };
+        self.ready &= ctl.idle_counter >= 3;
+    }
+
+    fn target(&self, last: Option<usize>) -> Option<usize> {
+        if !self.sampled {
+            return None;
+        }
+        let previous = last.unwrap_or(self.requested);
+        let target = if self.overloaded {
+            self.limit.min(previous.saturating_mul(3) / 4).max(1)
+        } else if last.is_none()
+            || previous > self.requested
+            || (self.queued && self.limit < previous)
+            || (self.ready
+                && self.limit > previous
+                && (self.limit == self.requested || self.limit >= previous + 3))
+        {
+            self.limit
+        } else {
+            return None;
+        };
+        (last != Some(target)).then_some(target)
+    }
+}
+
+fn is_video_input(msg: &Message) -> bool {
+    use crate::common::input::{
+        MOUSE_TYPE_DOWN, MOUSE_TYPE_MASK, MOUSE_TYPE_TRACKPAD, MOUSE_TYPE_UP, MOUSE_TYPE_WHEEL,
+    };
+    match &msg.union {
+        Some(message::Union::KeyEvent(_) | message::Union::PointerDeviceEvent(_)) => true,
+        Some(message::Union::MouseEvent(m)) => matches!(
+            m.mask & MOUSE_TYPE_MASK,
+            MOUSE_TYPE_DOWN | MOUSE_TYPE_UP | MOUSE_TYPE_WHEEL | MOUSE_TYPE_TRACKPAD
+        ),
+        _ => false,
+    }
 }
 
 #[derive(Default)]
 struct VideoFrameStats {
     count: usize,
+    times: crate::common::media_timing::Receiver,
     size: (usize, usize),
 }
 
@@ -3183,6 +3402,7 @@ struct VideoThread {
 impl VideoThread {
     fn expect_key_frame(&mut self) {
         self.video_queue.expect_key();
+        self.fps_control.reset_history();
         self.fps_control.last_refresh_instant = Some(Instant::now());
     }
 }
@@ -3262,6 +3482,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paired_auto_limit_travels_over_tcp_and_old_peers_stay_at_thirty() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        remote.handler.lc.write().unwrap().display_hz = 60;
+        for display in [0, 1] {
+            remote.video_threads.insert(
+                display,
+                VideoThread {
+                    video_queue: Default::default(),
+                    decode_fps: Arc::new(RwLock::new(Some(150))),
+                    frame_stats: Default::default(),
+                    fps_control: Default::default(),
+                },
+            );
+        }
+        let frames = HashMap::from([(0, 0), (1, 30)]);
+        remote.display_set = Some(vec![1]);
+        remote.fps_control(true, &frames, &mut peer).await;
+        assert_eq!(remote.video_threads.len(), 1);
+        let read = |msg: Vec<u8>| {
+            let m = Message::parse_from_bytes(&msg).unwrap();
+            (m.misc().option().custom_fps, m.misc().option().adaptive_fps)
+        };
+        async fn packet(peer: &mut Stream) -> Vec<u8> {
+            timeout(1000, peer.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_vec()
+        }
+        assert_eq!(read(packet(&mut far).await), (30, false));
+        if !client::adaptive_video::mode().enabled {
+            return;
+        }
+        remote.peer_info.adaptive_video = true;
+        remote.adaptive.probe(5);
+        remote.fps_control(true, &frames, &mut peer).await;
+        assert_eq!(read(packet(&mut far).await), (30, true));
+        remote.fps_control(true, &frames, &mut peer).await;
+        assert_eq!(read(packet(&mut far).await), (60, true));
+        remote.fps_control(false, &frames, &mut peer).await;
+        assert_eq!(read(packet(&mut far).await), (30, false));
+    }
+
+    #[tokio::test]
     async fn manual_fps_update_allows_the_same_automatic_limit_again() {
         let (mut remote, mut peer, mut far) = remote_and_peer().await;
         for (display, measured) in [(0, Some(23)), (1, None)] {
@@ -3296,6 +3561,87 @@ mod tests {
             let msg = Message::parse_from_bytes(&bytes).unwrap();
             assert_eq!(msg.misc().option().custom_fps, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod decode_feedback_tests {
+    use super::*;
+
+    fn queued(depth: usize, ms: u64) -> QueueSample {
+        QueueSample {
+            depth,
+            oldest: Duration::from_millis(ms),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn same_depth_different_wait_only_growing_backlog_reduces_fps() {
+        let mut ctl = FpsControl::default();
+        for (ms, expected) in [
+            (2, None),
+            (120, None),
+            (140, Some(22)),
+            (105, None),
+            (0, None),
+        ] {
+            let mut f = DecodeFeedback::new(30);
+            f.observe(&mut ctl, true, 27, &queued(2, ms), 120);
+            assert_eq!(f.target(Some(30)), expected, "{ms}ms");
+        }
+        assert!(!ctl.falling_behind(&queued(2, 250), 2));
+        assert!(!ctl.falling_behind(&queued(2, 350), 2));
+        assert!(!ctl.falling_behind(&queued(1, 1800), 2));
+        let mut f = DecodeFeedback::new(30);
+        f.observe(&mut ctl, true, 30, &queued(0, 0), 120);
+        assert_eq!(f.target(Some(60)), Some(30));
+    }
+
+    #[test]
+    fn a_reduced_wire_cap_uses_its_actual_period_for_backlog() {
+        let mut ctl = FpsControl::default();
+        for ms in [90, 100] {
+            let mut f = DecodeFeedback::new(60);
+            f.current_cap = Some(15);
+            f.observe(&mut ctl, true, 15, &queued(2, ms), 120);
+            assert_eq!(f.target(Some(15)), None);
+        }
+    }
+
+    #[test]
+    fn static_display_does_not_pin_fps_and_a_small_manual_cap_can_recover() {
+        let (mut active, mut still) = (FpsControl::default(), FpsControl::default());
+        let mut feedback = DecodeFeedback::new(30);
+        feedback.observe(&mut active, true, 30, &queued(0, 0), 80);
+        feedback.observe(&mut still, true, 10, &queued(0, 0), 12);
+        assert_eq!(feedback.target(None), Some(10));
+        for _ in 0..3 {
+            feedback = DecodeFeedback::new(30);
+            feedback.observe(&mut active, true, 10, &queued(0, 0), 80);
+            feedback.observe(&mut still, true, 0, &queued(0, 0), 12);
+        }
+        assert_eq!(feedback.target(Some(10)), Some(30));
+        let mut low = DecodeFeedback::new(6);
+        low.observe(&mut active, true, 4, &queued(0, 0), 80);
+        assert_eq!(low.target(Some(4)), Some(6));
+        assert_eq!(DecodeFeedback::new(30).target(Some(4)), None);
+    }
+
+    #[test]
+    fn a_real_backlog_reduces_fps_without_requesting_a_keyframe() {
+        let mut ctl = FpsControl::default();
+        for (pending, expected) in [(1, None), (2, None), (12, Some(22))] {
+            let mut f = DecodeFeedback::new(30);
+            f.observe(&mut ctl, true, 30, &queued(pending, 0), 40);
+            assert_eq!(f.target(Some(30)), expected);
+        }
+        let mut f = DecodeFeedback::new(60);
+        f.observe(&mut ctl, false, 0, &queued(8, 0), 20);
+        assert_eq!(f.target(Some(30)), Some(16));
+        let mut f = DecodeFeedback::new(30);
+        f.observe(&mut ctl, true, 20, &queued(0, 0), 23);
+        assert_eq!(f.target(None), Some(20));
     }
 }
 

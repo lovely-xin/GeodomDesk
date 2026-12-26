@@ -625,6 +625,11 @@ class QualityMonitor extends StatelessWidget {
           return const SizedBox.shrink();
         }
         final transport = qualityMonitorModel.transport;
+        final timing = qualityMonitorModel.frameTimes;
+        final fps = qualityMonitorModel.data.fps ?? '-';
+        final auto = qualityMonitorModel.autoFps;
+        final limit = qualityMonitorModel.autoLimit;
+        String ms(int us) => (us / 1000).toStringAsFixed(us < 10000 ? 1 : 0);
         final hasRouteSection =
             transport != null || qualityMonitorModel.webrtcTransport != null;
         final bitrateText = qualityMonitorModel.data.targetBitrate == null
@@ -661,8 +666,12 @@ class QualityMonitor extends StatelessWidget {
                 tabular: true,
               ),
               _row(
-                translate("FPS"),
-                qualityMonitorModel.data.fps ?? '-',
+                auto == null ? translate("FPS") : '${translate("FPS")} · ${translate("Auto")}',
+                auto == null
+                    ? fps
+                    : limit == null
+                        ? '$fps / $auto'
+                        : '$fps / $auto · ${translate(limit)}',
                 tabular: true,
               ),
               _row(
@@ -691,6 +700,21 @@ class QualityMonitor extends StatelessWidget {
                 translate("Chroma"),
                 qualityMonitorModel.data.chroma ?? '-',
               ),
+              if (qualityMonitorModel.hasFrameTimes &&
+                  MediaQuery.sizeOf(context).height >= 360) ...[
+                _row(
+                  translate('Decode queue'),
+                  timing == null ? '-' : 'P95 ${ms(timing.queue)} ms',
+                  tabular: true,
+                ),
+                _row(
+                  translate('Decode / submit'),
+                  timing == null
+                      ? '-'
+                      : 'P95 ${ms(timing.decode)} / ${ms(timing.submit)} ms',
+                  tabular: true,
+                ),
+              ],
               if (hasRouteSection)
                 Container(
                   height: 1,

@@ -206,6 +206,10 @@ impl Display {
             .to_string()
     }
 
+    pub fn refresh_rate(&self) -> Option<u32> {
+        self.0.refresh_rate()
+    }
+
     pub fn is_online(&self) -> bool {
         self.0.is_online()
     }

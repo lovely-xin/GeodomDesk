@@ -33,12 +33,12 @@ void main() {
     expect(model.webrtcTransport, isNull);
   });
 
-  test('viewport keeps native pixels at 125% and 150% DPI', () {
+  test('viewport keeps native pixels from 100% to 200% DPI', () {
     final ffi = _FakeFFI();
     final canvas = CanvasModel(WeakReference(ffi));
     const logicalSize = Size(1280, 720);
 
-    for (final dpr in <double>[1.25, 1.5]) {
+    for (final dpr in <double>[1, 1.25, 1.5, 2]) {
       canvas.setDesktopViewport(logicalSize, dpr);
       final size = canvas.getSize();
       expect(size, logicalSize);
@@ -161,6 +161,34 @@ void main() {
     expect(model.data.delayText, '43 ms');
     model.setConnectionDiagnostics({'round': '2', 'transport': 'TCP'});
     expect(model.data.delayText, '-');
+    model.dispose();
+  });
+
+  test('timings follow their display and reset at idle and reconnect', () {
+    final ffi = _FakeFFI();
+    final model = QualityMonitorModel(WeakReference(ffi));
+    model.setConnectionDiagnostics({'round': '4', 'transport': 'TCP'});
+    model.updateQualityStatus({
+      'fps': '{"0":57}',
+      'auto_fps': '60',
+      'auto_limit': 'Display',
+      'frame_times': '{"0":{"queue_us":44,"decode_us":1000,"submit_us":680},'
+          '"1":{"queue_us":22,"decode_us":1600,"submit_us":540}}',
+    });
+    expect(model.frameTimes?.decode, 1000);
+    expect(model.autoFps, 60);
+    expect(model.autoLimit, 'Display');
+    model.updateQualityStatus({'delay': '16', 'frame_times': '', 'fps': ''});
+    expect(model.data.fps, '57');
+    ffi.ffiModel.pi.currentDisplay = 1;
+    expect(model.frameTimes?.queue, 22);
+    model.updateQualityStatus({'frame_times': '{}'});
+    expect(model.frameTimes, isNull);
+    expect(model.hasFrameTimes, isTrue);
+    expect(model.autoFps, isNull);
+    expect(model.autoLimit, isNull);
+    model.setConnectionDiagnostics({'round': '5', 'transport': 'UDP'});
+    expect(model.hasFrameTimes, isFalse);
     model.dispose();
   });
 

@@ -211,6 +211,21 @@ impl EncoderApi for VpxEncoder {
         false
     }
 
+    fn tune_for_screen(&mut self) -> ResultType<()> {
+        if self.id == VpxVideoCodecId::VP9 {
+            // Scrolling text is mostly translated detail. At speed 7 the realtime
+            // encoder can spend its budget on a few frames and then drop a long
+            // run of updates. Keep CBR and the drop threshold for actual overload.
+            call_vpx!(vpx_codec_control_(
+                &mut self.ctx,
+                VP9E_SET_TUNE_CONTENT as _,
+                vp9e_tune_content::VP9E_CONTENT_SCREEN as c_int
+            ));
+            call_vpx!(vpx_codec_control_(&mut self.ctx, VP8E_SET_CPUUSED as _, 6));
+        }
+        Ok(())
+    }
+
     fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
         let mut c = unsafe { *self.ctx.config.enc.to_owned() };
         let (q_min, q_max) = Self::calc_q_values(ratio);
@@ -464,11 +479,6 @@ impl VpxDecoder {
             w: 0,
             h: 0,
         };
-        /*
-        unsafe {
-            println!("{}", vpx_codec_get_caps(i));
-        }
-        */
         call_vpx!(vpx_codec_dec_init_ver(
             &mut ctx,
             i,
@@ -476,6 +486,20 @@ impl VpxDecoder {
             0,
             VPX_DECODER_ABI_VERSION as _,
         ));
+        if config.codec == VpxVideoCodecId::VP9 && cfg.threads > 1 {
+            // Decode rows in parallel without buffering additional frames. Some
+            // system builds of libvpx accept VP9 but omit this optional control.
+            let status = unsafe {
+                vpx_codec_control_(
+                    &mut ctx,
+                    vp8_dec_control_id::VP9D_SET_ROW_MT as _,
+                    1 as c_int,
+                )
+            };
+            if status != VPX_CODEC_OK {
+                log::debug!("VP9 row threading unavailable: {status:?}");
+            }
+        }
         Ok(Self { ctx })
     }
 
