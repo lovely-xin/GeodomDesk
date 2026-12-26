@@ -152,6 +152,19 @@ set_target_properties(${BINARY_NAME}
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# Keep Flutter's plugin registration, output name and bundling. Only the
+# Linux pixel-buffer implementation changes. Do not modify the pub cache.
+set_property(TARGET texture_rgba_renderer_plugin PROPERTY SOURCES
+  "${CMAKE_CURRENT_SOURCE_DIR}/rgba_texture.cc")
+
+if(BUILD_TESTING)
+  enable_testing()
+  find_package(Threads REQUIRED)
+  add_executable(rgba_mailbox_test rgba_mailbox_test.cc)
+  target_compile_features(rgba_mailbox_test PRIVATE cxx_std_14)
+  target_link_libraries(rgba_mailbox_test PRIVATE Threads::Threads)
+  add_test(NAME rgba_mailbox COMMAND rgba_mailbox_test)
+endif()
 
 # === Installation ===
 # By default, "installing" just makes a relocatable bundle in the build
