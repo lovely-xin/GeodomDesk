@@ -409,13 +409,21 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends build-essential clang cmake curl git lld libayatana-appindicator3-dev libasound2-dev libclang-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev libpulse-dev libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libxfixes-dev libxtst-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-dev meson libdrm-dev libegl1-mesa-dev libgles2-mesa-dev libwayland-dev wayland-protocols libdbus-1-dev libpam0g-dev nasm ninja-build pkg-config unzip xz-utils libssl-dev autoconf automake libtool
+          sudo apt-get install -y --no-install-recommends build-essential clang cmake curl git lld libayatana-appindicator3-dev libasound2-dev libclang-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev libx11-dev xauth xvfb libpulse-dev libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libxfixes-dev libxtst-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-dev meson libdrm-dev libegl1-mesa-dev libgles2-mesa-dev libwayland-dev wayland-protocols libdbus-1-dev libpam0g-dev nasm ninja-build pkg-config unzip xz-utils libssl-dev autoconf automake libtool
           python3 -m pip install cmake==4.3.0 -r ../distribution/requirements.txt
           python3 -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> "$GITHUB_PATH"
       - name: Test Linux texture handoff
         run: |
           clang++ -std=c++14 -O2 -Wall -Wextra -Werror -pthread flutter/linux/rgba_mailbox_test.cc -o "$RUNNER_TEMP/rgba-mailbox-test"
           timeout 20s "$RUNNER_TEMP/rgba-mailbox-test"
+      - name: Check X11 window ownership during keyboard grabs
+        env:
+          DESK_ISOLATED_DISPLAY: '1'
+          NO_AT_BRIDGE: '1'
+          GDK_BACKEND: x11
+        run: |
+          clang++ -std=c++14 -O2 -Wall -Wextra -Werror flutter/linux/window_input_focus_test.cc $(pkg-config --cflags --libs gtk+-3.0 x11) -o "$RUNNER_TEMP/window-input-focus-test"
+          timeout 25s xvfb-run -a -s "-nolisten tcp -screen 0 1024x768x24" "$RUNNER_TEMP/window-input-focus-test"
       - name: Record Ubuntu build inputs
         run: PYTHONPATH=../distribution python3 -m release.build_inputs stamp --source . --build-number "$BUILD_NUMBER"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

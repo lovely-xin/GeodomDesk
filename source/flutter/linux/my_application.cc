@@ -1,6 +1,7 @@
 #include "my_application.h"
 
 #include "bump_mouse.h"
+#include "window_input_focus.h"
 
 #include <flutter_linux/flutter_linux.h>
 #ifdef GDK_WINDOWING_X11
@@ -93,6 +94,32 @@ static void side_buttons_init_for_window(GtkWindow* window, FlMethodChannel* cha
     G_CALLBACK(on_side_button_event), channel);
 }
 
+static void input_focus_init(GtkWindow* window, FlEngine* engine) {
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  auto* stream = fl_event_channel_new(fl_engine_get_binary_messenger(engine),
+      "org.geodomdesk/window_input_focus", FL_METHOD_CODEC(codec));
+  auto* focus = new WindowInputFocus(window, [](bool active, gpointer data) {
+    g_autoptr(FlValue) message = fl_value_new_bool(active);
+    fl_event_channel_send(FL_EVENT_CHANNEL(data), message, nullptr, nullptr);
+  }, stream);
+  fl_event_channel_set_stream_handlers(stream,
+      [](FlEventChannel*, FlValue*, gpointer data) -> FlMethodErrorResponse* {
+        static_cast<WindowInputFocus*>(data)->Listen(true);
+        return nullptr;
+      },
+      [](FlEventChannel*, FlValue*, gpointer data) -> FlMethodErrorResponse* {
+        static_cast<WindowInputFocus*>(data)->Listen(false);
+        return nullptr;
+      }, focus, [](gpointer data) { delete static_cast<WindowInputFocus*>(data); });
+  // Detach callbacks before the GtkWindow goes away, even if its engine
+  // outlives the view.
+  g_signal_connect(window, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+    auto* stream = FL_EVENT_CHANNEL(data);
+    fl_event_channel_set_stream_handlers(stream, nullptr, nullptr, nullptr, nullptr);
+    g_object_unref(stream);
+  }), stream);
+}
+
 static void on_subwindow_created(FlPluginRegistry* registry) {
 #if defined(GDK_WINDOWING_WAYLAND) && defined(HAS_KEYBOARD_SHORTCUTS_INHIBIT)
   wayland_shortcuts_inhibit_init_for_subwindow(registry);
@@ -102,6 +129,7 @@ static void on_subwindow_created(FlPluginRegistry* registry) {
   FlView* view = FL_VIEW(registry);
   GtkWidget* toplevel = gtk_widget_get_toplevel(GTK_WIDGET(view));
   if (toplevel != NULL && GTK_IS_WINDOW(toplevel)) {
+    input_focus_init(GTK_WINDOW(toplevel), fl_view_get_engine(view));
     FlMethodChannel* channel = side_buttons_create_channel(fl_view_get_engine(view));
     if (channel == NULL) return;
     side_buttons_init_for_window(GTK_WINDOW(toplevel), channel);
@@ -198,6 +226,7 @@ static void my_application_activate(GApplication* application) {
     nullptr);
 
   // Forward side mouse button events (back/forward) to Dart on the main window.
+  input_focus_init(window, fl_view_get_engine(view));
   FlMethodChannel* side_channel = side_buttons_create_channel(fl_view_get_engine(view));
   side_buttons_init_for_window(window, side_channel);
   g_object_unref(side_channel);

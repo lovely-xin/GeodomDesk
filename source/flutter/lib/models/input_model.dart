@@ -453,7 +453,7 @@ class InputModel {
 
   var _lastScale = 1.0;
 
-  bool _pointerMovedAfterEnter = false;
+  Point? _lastMouseTarget;
   bool _pointerInsideImage = false;
 
   // mouse
@@ -524,6 +524,7 @@ class InputModel {
 
     // Sync relative mouse mode state to global state for UI components (e.g., tab bar hint).
     _relativeMouseModeDisposer = ever(relativeMouseMode, (bool value) {
+      _lastMouseTarget = null;
       final peerId = id;
       if (peerId.isNotEmpty) {
         stateGlobal.relativeMouseModeState[peerId] = value;
@@ -1450,10 +1451,12 @@ class InputModel {
     await _sendMouseUnchecked(type, button);
   }
 
-  void enterOrLeave(bool enter) {
+  void enterOrLeave(bool enter, {bool windowFocusLost = false}) {
+    // A camera preview never owns the system keyboard.
+    if (enter && isViewCamera) return;
     toReleaseKeys.release(handleKeyEvent);
     toReleaseRawKeys.release(handleRawKeyEvent);
-    _pointerMovedAfterEnter = false;
+    _lastMouseTarget = null;
     _pointerInsideImage = enter;
     _lastWheelTsUs = 0;
 
@@ -1471,9 +1474,9 @@ class InputModel {
     _relativeMouse.onEnterOrLeaveImage(enter);
     _flingTimer?.cancel();
     if (!isInputSourceFlutter) {
-      bind.sessionEnterOrLeave(sessionId: sessionId, enter: enter);
-    }
-    if (!isWeb && enter) {
+      bind.sessionEnterOrLeave(
+          sessionId: sessionId, enter: enter, windowFocusLost: windowFocusLost);
+    } else if (!isWeb && enter) {
       bind.setCurSessionId(sessionId: sessionId);
     }
   }
@@ -1592,6 +1595,7 @@ class InputModel {
 
   void onWindowBlur() {
     _cancelMouseGesture();
+    if (isLinux && !isWeb) disposeSideButtonTracking();
     _relativeMouse.onWindowBlur();
   }
 
@@ -1843,7 +1847,7 @@ class InputModel {
   }
 
   void _cancelMouseGesture() {
-    _pointerMovedAfterEnter = false;
+    _lastMouseTarget = null;
     _queryOtherWindowCoords = false;
     if (_lastButtons == 0 && _pressedMouseButtons == 0) return;
     // Ignore a late drag/update after cancellation until a new press.
@@ -2204,7 +2208,6 @@ class InputModel {
         type = kMouseEventTypeUp;
         break;
       case _kMouseEventMove:
-        _pointerMovedAfterEnter = true;
         isMove = true;
         break;
       default:
@@ -2212,8 +2215,11 @@ class InputModel {
     }
     evt['type'] = type;
 
-    if (type == kMouseEventTypeDown && !_pointerMovedAfterEnter) {
-      // Move mouse to the position of the down event first.
+    if (type == kMouseEventTypeDown &&
+        !isDesktop &&
+        !isWebDesktop &&
+        _lastMouseTarget == null) {
+      // Keep the native mobile cursor's first-touch positioning.
       lastMousePos = ui.Offset(x, y);
       refreshMousePos();
     }
@@ -2239,6 +2245,7 @@ class InputModel {
       evt['x'] = '0';
       evt['y'] = '0';
     } else {
+      _lastMouseTarget = pos;
       evt['x'] = '${pos.x.toInt()}';
       evt['y'] = '${pos.y.toInt()}';
     }
@@ -2247,7 +2254,20 @@ class InputModel {
       evt['buttons'] = mouseButtonsToPeer(buttons);
       if ((isDesktop || isWebDesktop) &&
           type == kMouseEventTypeDown &&
+          pos != null &&
           evt['buttons'] != '') {
+        // Button messages have no coordinates. A resize, scroll or zoom can
+        // change the point beneath a stationary mouse without a hover event.
+        final last = _lastMouseTarget;
+        if (last == null ||
+            last.x.toInt() != pos.x.toInt() ||
+            last.y.toInt() != pos.y.toInt()) {
+          _enqueueMouse({
+            'x': '${pos.x.toInt()}',
+            'y': '${pos.y.toInt()}',
+          });
+          _lastMouseTarget = pos;
+        }
         _pressedMouseButtons |= buttons;
       }
     } else {
@@ -2271,11 +2291,13 @@ class InputModel {
   }) {
     final evtToPeer = processEventToPeer(evt, offset,
         onExit: onExit, moveCanvas: moveCanvas, edgeScroll: edgeScroll);
-    if (evtToPeer != null) {
-      bind.sessionEnqueueMouse(
-          sessionId: sessionId, msg: json.encode(modify(evtToPeer)));
-    }
+    if (evtToPeer != null) _enqueueMouse(evtToPeer);
     return evtToPeer;
+  }
+
+  void _enqueueMouse(Map<String, dynamic> event) {
+    bind.sessionEnqueueMouse(
+        sessionId: sessionId, msg: json.encode(modify(event)));
   }
 
   Point? handlePointerDevicePos(
@@ -2289,10 +2311,9 @@ class InputModel {
     bool moveCanvas = true,
     bool edgeScroll = false,
   }) {
-    final ffiModel = parent.target!.ffiModel;
-    CanvasCoords canvas =
-        CanvasCoords.fromCanvasModel(parent.target!.canvasModel);
-    Rect? rect = ffiModel.rect;
+    final canvasModel = parent.target!.canvasModel;
+    CanvasCoords? otherCanvas;
+    Rect? rect = parent.target!.ffiModel.rect;
 
     if (isMove) {
       if (_remoteWindowCoords.isNotEmpty &&
@@ -2302,7 +2323,7 @@ class InputModel {
             findRemoteCoords(x, y, _remoteWindowCoords, devicePixelRatio);
         if (coords != null) {
           isMove = false;
-          canvas = coords.canvas;
+          otherCanvas = coords.canvas;
           rect = coords.remoteRect;
           x -= isWindows
               ? coords.relativeOffset.dx / devicePixelRatio
@@ -2317,8 +2338,6 @@ class InputModel {
     y -= CanvasModel.topToEdge;
     x -= CanvasModel.leftToEdge;
     if (isMove) {
-      final canvasModel = parent.target!.canvasModel;
-
       if (edgeScroll) {
         canvasModel.edgeScrollMouse(x, y);
       } else if (moveCanvas) {
@@ -2333,7 +2352,9 @@ class InputModel {
       x,
       y,
       isMove,
-      canvas,
+      // Auto-pan can change the origin in this event. Use the displayed
+      // transform, unless a drag is crossing another remote window.
+      otherCanvas ?? CanvasCoords.fromCanvasModel(canvasModel),
       rect,
       evtType,
       onExit: onExit,

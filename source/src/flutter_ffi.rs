@@ -680,10 +680,21 @@ pub fn session_handle_flutter_raw_key_event(
 // session_enter_or_leave() will be called then.
 // As Rust is multi-threaded, enter() can be called before leave().
 // The Rust-side grab ownership state filters stale transitions.
-pub fn session_enter_or_leave(_session_id: SessionID, _enter: bool) -> SyncReturn<()> {
+pub fn session_enter_or_leave(
+    _session_id: SessionID,
+    _enter: bool,
+    _window_focus_lost: bool,
+) -> SyncReturn<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if let Some(session) = sessions::get_session_by_session_id(&_session_id) {
-        let keyboard_mode = session.get_keyboard_mode();
+    {
+        let keyboard_mode = match sessions::get_session_by_session_id(&_session_id) {
+            Some(session) => session.get_keyboard_mode(),
+            // A tab can be torn down before its final blur reaches the engine.
+            // Retire that grab even when the session has already been removed.
+            #[cfg(target_os = "linux")]
+            None if !_enter => "map".to_owned(),
+            None => return SyncReturn(()),
+        };
         // Use the full per-window UUID (not lc.session_id which is per-connection)
         // so that two windows viewing the same peer get distinct grab owners.
         let window_id = _session_id.as_u128();
@@ -695,10 +706,11 @@ pub fn session_enter_or_leave(_session_id: SessionID, _enter: bool) -> SyncRetur
                 window_id,
             );
         } else {
-            crate::keyboard::client::change_grab_status(
+            crate::keyboard::client::change_grab_status_with_focus(
                 crate::common::GrabState::Wait,
                 &keyboard_mode,
                 window_id,
+                _window_focus_lost,
             );
         }
     }
@@ -2533,10 +2545,13 @@ pub fn main_update_me() -> SyncReturn<bool> {
     SyncReturn(true)
 }
 
-pub fn set_cur_session_id(session_id: SessionID) {
+// Selection must finish in the same UI turn as the tab change. An earlier
+// asynchronous setter could otherwise steal focus from a later enter.
+pub fn set_cur_session_id(session_id: SessionID) -> SyncReturn<()> {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         set_cur_session_id_(session_id, &session.get_keyboard_mode())
     }
+    SyncReturn(())
 }
 
 fn set_cur_session_id_(session_id: SessionID, _keyboard_mode: &str) {

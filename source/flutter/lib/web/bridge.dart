@@ -526,7 +526,10 @@ class RustdeskImpl {
   }
 
   void sessionEnterOrLeave(
-      {required UuidValue sessionId, required bool enter, dynamic hint}) {
+      {required UuidValue sessionId,
+      required bool enter,
+      required bool windowFocusLost,
+      dynamic hint}) {
     js.context.callMethod('setByName', ['enter_or_leave', enter]);
   }
 
@@ -1644,7 +1647,7 @@ class RustdeskImpl {
     throw UnimplementedError("mainUpdateMe");
   }
 
-  Future<void> setCurSessionId({required UuidValue sessionId, dynamic hint}) {
+  void setCurSessionId({required UuidValue sessionId, dynamic hint}) {
     throw UnimplementedError("setCurSessionId");
   }
 
