@@ -77,16 +77,21 @@ class RecentPeerSnapshot {
 // The native options bridge reads synchronously but writes asynchronously.
 // Serialize only local read-modify-write operations, never account HTTP traffic.
 class RecentLocalWrites {
-  Future<void> _tail = Future.value();
+  Future<void>? _tail;
 
   Future<T> run<T>(Future<T> Function() action) async {
     final previous = _tail;
     final done = Completer<void>();
-    _tail = done.future;
-    await previous;
+    final current = done.future;
+    _tail = current;
     try {
+      // Even an idle queue starts on a microtask in the caller's zone.
+      await previous;
       return await action();
     } finally {
+      // A completed future would schedule the next caller in the old zone.
+      // Only the last writer can retire the chain.
+      if (identical(_tail, current)) _tail = null;
       done.complete();
     }
   }

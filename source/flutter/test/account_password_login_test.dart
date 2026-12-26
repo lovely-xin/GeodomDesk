@@ -425,7 +425,10 @@ void main() {
       gFFI.userModel.userName.value = '';
       recent.resetSupport();
     });
-    await recent.setSupport(true, binding.token);
+    final bindingReady = recent.setSupport(true, binding.token);
+    await tester.pump();
+    expect(binding.options['geodom-recent-sync-account'], 'account');
+    await bindingReady;
     binding.writes.clear();
     const removals = 'geodom-recent-sync-removals';
     const cache = 'geodom-recent-cache';

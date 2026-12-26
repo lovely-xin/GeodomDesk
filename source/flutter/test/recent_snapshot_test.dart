@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -23,6 +25,29 @@ void main() {
     expect(RecentLocalWrites.confirm(saved, ack), isTrue);
     expect(saved, {'row-0': 11});
     expect(RecentLocalWrites.confirm(saved, ack), isFalse);
+  });
+
+  test('idle write queue releases the previous scheduling zone', () async {
+    final writes = RecentLocalWrites();
+    var retired = false;
+    var lateTasks = 0;
+    final order = <String>[];
+    await runZoned(() async {
+      await writes.run<void>(() async {
+        order.add('first');
+      });
+    }, zoneSpecification: ZoneSpecification(
+      scheduleMicrotask: (self, parent, zone, task) {
+        if (retired) lateTasks++;
+        parent.scheduleMicrotask(zone, task);
+      },
+    ));
+    retired = true;
+    await writes.run<void>(() async {
+      order.add('second');
+    });
+    expect(order, ['first', 'second']);
+    expect(lateTasks, 0);
   });
 
   test('recent sync only reuses a complete snapshot with a matching version', () async {
