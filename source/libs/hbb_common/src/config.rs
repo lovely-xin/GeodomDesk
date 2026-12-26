@@ -1006,6 +1006,14 @@ impl Config {
     }
 
     pub fn path<P: AsRef<Path>>(p: P) -> PathBuf {
+        // The desktop test runner provides an empty, disposable directory per
+        // suite. Windows known folders ignore XDG_CONFIG_HOME and HOME.
+        #[cfg(feature = "isolated-test-config")]
+        if let Some(dir) = std::env::var_os("GEODOMDESK_TEST_CONFIG") {
+            let root = PathBuf::from(dir);
+            assert!(root.is_absolute(), "test config root must be absolute");
+            return root.join(p);
+        }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let mut path: PathBuf = APP_DIR.read().unwrap().clone().into();

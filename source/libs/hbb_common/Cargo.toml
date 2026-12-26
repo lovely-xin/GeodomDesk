@@ -9,6 +9,8 @@ edition = "2018"
 [features]
 default = []
 webrtc = ["dep:webrtc"]
+# Enabled explicitly by the regression runner, never by the application.
+isolated-test-config = []
 
 [dependencies]
 # new flexi_logger failed on rustc 1.75

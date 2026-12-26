@@ -32,14 +32,15 @@ impl RgbaData {
         if pixels.is_empty() {
             return false;
         }
-        if self.valid {
+        if self.reading {
             std::mem::swap(pixels, &mut self.replacement);
             self.waiting = true;
             return false;
         }
+        // A queued notification carries only the display index. Until Dart
+        // reads the size, let that notification deliver the freshest pixels.
         std::mem::swap(pixels, &mut self.data);
-        self.valid = true;
-        true
+        !std::mem::replace(&mut self.valid, true)
     }
 
     pub(super) fn consumed(&mut self) -> bool {
@@ -88,13 +89,32 @@ mod tests {
     }
 
     #[test]
+    fn pending_notification_reads_latest_pixels_once_including_a_resize() {
+        let mut slot = RgbaData::default();
+        let mut first = vec![1; 256];
+        let ptr = first.as_ptr();
+        assert!(slot.submit(&mut first));
+        let mut second = vec![2; 128];
+        assert!(!slot.submit(&mut second));
+        assert_eq!(second.as_ptr(), ptr);
+        for value in 3..=90 {
+            assert!(!slot.submit(&mut vec![value; 64]));
+        }
+        assert_eq!(slot.begin_read(), 64);
+        assert_eq!(slot.data, [90; 64]);
+        assert!(!slot.consumed());
+        assert_eq!(slot.begin_read(), 0);
+        assert!(slot.submit(&mut vec![91; 64]));
+    }
+
+    #[test]
     fn switches_and_missing_views_discard_only_unpublished_pixels() {
         let mut slot = RgbaData::default();
         assert!(slot.submit(&mut vec![1]));
         assert!(!slot.submit(&mut vec![2]));
         assert_eq!(slot.begin_read(), 1);
         slot.invalidate();
-        assert_eq!(slot.data, [1]);
+        assert_eq!(slot.data, [2]);
         assert!(!slot.consumed());
         assert!(slot.submit(&mut vec![3]));
         slot.invalidate();

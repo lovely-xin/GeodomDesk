@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Single source of truth for GeodomDesk client Rust regression tests."""
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 SOURCE_DIR = Path(__file__).resolve().parents[2] / "source"
 
@@ -56,7 +58,7 @@ LIB_FILTERS = [
 # Offline unit test commands for workspace sub-crates that do not need GUI/vcpkg.
 SUBCRATE_COMMANDS = [
     [
-        "-p", "hbb_common", "--features", "webrtc", "--lib", "--",
+        "-p", "hbb_common", "--features", "webrtc,isolated-test-config", "--lib", "--",
         "webrtc::tests", "websocket::tests", "tcp::tests", "stream::tests", "direct_reply::",
         "test::test_ipv4", "test::test_ipv6", "config::tests::recent_cache_commit",
     ],
@@ -77,7 +79,9 @@ def resolve_cargo():
 
 def run_step(cmd, cwd):
     print("+", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=cwd, check=True)
+    with tempfile.TemporaryDirectory(prefix="geodomdesk-test-") as root:
+        env = dict(os.environ, GEODOMDESK_TEST_CONFIG=str(Path(root).resolve()))
+        subprocess.run(cmd, cwd=cwd, check=True, env=env)
 
 
 def main(argv=None):
@@ -110,8 +114,8 @@ def main(argv=None):
         if args.include_audio_resampler:
             filters.append("audio_resampler::allocation_tests::")
         cmd = list(base_flags)
-        if args.features.strip():
-            cmd.extend(["--features", args.features.strip()])
+        # The application tests link hbb_common as a dependency, without cfg(test).
+        cmd.extend(["--features", f"{args.features.strip()} hbb_common/isolated-test-config".strip()])
         cmd.extend(["--lib", "--", *filters])
         run_step(cmd, source)
         features = set(args.features.replace(",", " ").split())

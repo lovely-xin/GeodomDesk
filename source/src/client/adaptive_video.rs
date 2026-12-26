@@ -88,8 +88,8 @@ impl AdaptiveVideo {
         let ceiling = match hz {
             0 => BASE, // the UI has not attached a display yet
             1..=59 => hz,
-            120.. if high_refresh && (140..=150).contains(&hz) => hz / 2,
-            120.. if high_refresh => 120,
+            140..=150 if high_refresh => hz / 2,
+            _ if high_refresh && hz >= 120 => 120,
             _ => 60,
         };
         let base = BASE.min(ceiling);

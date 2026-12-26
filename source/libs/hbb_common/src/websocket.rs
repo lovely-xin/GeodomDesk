@@ -1,7 +1,7 @@
 use crate::{
     config::{
         keys::{OPTION_RELAY_SERVER, OPTION_WEBSOCKET_PORT},
-        use_ws, Config, Socks5Server, EXE_RENDEZVOUS_SERVER, PROD_RENDEZVOUS_SERVER, RELAY_PORT,
+        use_ws, Config, Socks5Server, EXE_RENDEZVOUS_SERVER, PROD_RENDEZVOUS_SERVER,
         RENDEZVOUS_PORT,
     },
     protobuf::Message,
@@ -562,91 +562,78 @@ pub fn is_ws_endpoint(endpoint: &str) -> bool {
  * @return The converted WebSocket endpoint
  */
 pub fn check_ws(endpoint: &str) -> String {
-    if !use_ws() {
-        return endpoint.to_string();
+    if !use_ws() || endpoint.is_empty() || is_ws_endpoint(endpoint) {
+        return endpoint.to_owned();
     }
+    resolve_ws(endpoint, &Config::get_rendezvous_server(), || {
+        let port = Config::get_option(OPTION_WEBSOCKET_PORT);
+        let servers = if port.is_empty() {
+            Default::default()
+        } else {
+            [
+                EXE_RENDEZVOUS_SERVER.read().unwrap().clone(),
+                Config::get_option("custom-rendezvous-server"),
+                PROD_RENDEZVOUS_SERVER.read().unwrap().clone(),
+                Config::get_option(OPTION_RELAY_SERVER),
+            ]
+        };
+        DomainRoute {
+            api: Config::get_option("api-server"),
+            port,
+            servers,
+        }
+    })
+}
 
-    if endpoint.is_empty() {
-        return endpoint.to_string();
-    }
-
-    if is_ws_endpoint(endpoint) {
-        return endpoint.to_string();
-    }
-
-    let Some((endpoint_host, endpoint_port)) = split_host_port(endpoint) else {
+/// Resolve native ports using the effective ID server, including a cached one.
+/// A domain's reverse proxy settings apply only to explicitly configured servers.
+fn resolve_ws(endpoint: &str, rendezvous: &str, domain: impl FnOnce() -> DomainRoute) -> String {
+    let Some((host, port)) = split_host_port(endpoint) else {
         debug_assert!(false, "endpoint doesn't have port");
-        return endpoint.to_string();
+        return endpoint.to_owned();
     };
-
-    let custom_rendezvous_server = Config::get_rendezvous_server();
-    let relay_server = Config::get_option(OPTION_RELAY_SERVER);
-    let rendezvous_port = split_host_port(&custom_rendezvous_server)
+    let id_port = split_host_port(rendezvous)
         .map(|(_, p)| p)
         .unwrap_or(RENDEZVOUS_PORT);
-    let relay_port = split_host_port(&relay_server)
-        .map(|(_, p)| p)
-        .unwrap_or(RELAY_PORT);
+    let online = port == id_port - 1;
+    let dst = if online { port + 3 } else { port + 2 };
+    if crate::is_ip_str(endpoint) {
+        return format!("ws://{host}:{dst}");
+    }
 
-    let (relay, dst_port) = if endpoint_port == rendezvous_port {
-        // rendezvous
-        (false, endpoint_port + 2)
-    } else if endpoint_port == rendezvous_port - 1 {
-        // online
-        (false, endpoint_port + 3)
-    } else if endpoint_port == relay_port || endpoint_port == rendezvous_port + 1 {
-        // relay
-        // https://github.com/rustdesk/rustdesk/blob/6ffbcd1375771f2482ec4810680623a269be70f1/src/rendezvous_mediator.rs#L615
-        // https://github.com/rustdesk/rustdesk-server/blob/235a3c326ceb665e941edb50ab79faa1208f7507/src/relay_server.rs#L83, based on relay port.
-        (true, endpoint_port + 2)
-    } else {
-        // fallback relay
-        // for controlling side, relay server is passed from the controlled side, not related to local config.
-        (true, endpoint_port + 2)
-    };
-
-    let (address, is_domain) = if crate::is_ip_str(endpoint) {
-        (format!("{}:{}", endpoint_host, dst_port), false)
-    } else {
-        let domain_path = if relay { "/ws/relay" } else { "/ws/id" };
-        let configured_port = Config::get_option(OPTION_WEBSOCKET_PORT);
-        let port = websocket_port(&endpoint_host, &relay_server, &configured_port, dst_port)
-            .map(|port| format!(":{port}"))
-            .unwrap_or_default();
-        (format!("{}{}{}", endpoint_host, port, domain_path), true)
-    };
-    let protocol = if is_domain {
-        let api_server = Config::get_option("api-server");
-        if api_server.starts_with("https") {
-            "wss"
-        } else {
-            "ws"
-        }
+    let route = domain();
+    let scheme = if route.api.starts_with("https") {
+        "wss"
     } else {
         "ws"
     };
-    format!("{}://{}", protocol, address)
+    let path = if online || port == id_port {
+        "id"
+    } else {
+        "relay"
+    };
+    let proxy = websocket_port(&host, &route, dst)
+        .map(|p| format!(":{p}"))
+        .unwrap_or_default();
+    format!("{scheme}://{host}{proxy}/ws/{path}")
 }
 
-/// Port of the reverse proxy serving `/ws/id` and `/ws/relay` on this client's own servers, for
-/// when it cannot listen on the scheme's default port. Any other host, such as a peer's server or
-/// a relay on another machine, keeps the default port. IP endpoints never get here.
-fn websocket_port(host: &str, relay_server: &str, port: &str, native_port: i32) -> Option<u16> {
+#[derive(Default)]
+struct DomainRoute {
+    api: String,
+    port: String,
+    servers: [String; 4],
+}
+
+fn websocket_port(host: &str, route: &DomainRoute, native_port: i32) -> Option<u16> {
+    let port = &route.port;
     if port.is_empty() {
         return None;
     }
-    // Only servers this client is set up with, not the public fallback of get_rendezvous_server().
-    let own_servers = [
-        EXE_RENDEZVOUS_SERVER.read().unwrap().clone(),
-        Config::get_option("custom-rendezvous-server"),
-        PROD_RENDEZVOUS_SERVER.read().unwrap().clone(),
-        relay_server.to_owned(),
-    ];
-    let is_own = own_servers.iter().any(|server| {
+    let is_own = route.servers.iter().any(|server| {
         split_host_port(server)
-            .map(|(h, _)| h)
-            .unwrap_or_else(|| server.to_string())
-            .eq_ignore_ascii_case(host)
+            .map(|(h, _)| h.eq_ignore_ascii_case(host))
+            .unwrap_or_else(|| server.eq_ignore_ascii_case(host))
     });
     if !is_own {
         return None;
@@ -675,23 +662,24 @@ mod proxy_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{keys, Config, OVERWRITE_SETTINGS};
     use tokio::{io::AsyncWriteExt, net::TcpListener};
     use tungstenite::protocol::Role;
 
     #[test]
     fn native_websocket_port_only_applies_to_the_configured_relay() {
-        let relay = "relay.configured.example:21117";
-        assert_eq!(
-            websocket_port("relay.configured.example", relay, "native", 21119),
-            Some(21119)
-        );
-        assert_eq!(
-            websocket_port("relay.configured.example", relay, "8443", 21119),
-            Some(8443)
-        );
-        assert_eq!(websocket_port("peer.other.example", relay, "native", 21119), None);
-        assert_eq!(websocket_port("relay.configured.example", relay, "native", 65536), None);
+        let mut route = DomainRoute::default();
+        route.servers[3] = "Relay.configured.example:21117".into();
+        route.port = "native".into();
+        let name = "relay.configured.example";
+        assert_eq!(websocket_port(name, &route, 21119), Some(21119));
+        assert_eq!(websocket_port("peer.other.example", &route, 21119), None);
+        assert_eq!(websocket_port(name, &route, 65536), None);
+        route.port = "8443".into();
+        assert_eq!(websocket_port(name, &route, 21119), Some(8443));
+        for invalid in ["", "0", "65536", "invalid"] {
+            route.port = invalid.to_owned();
+            assert_eq!(websocket_port(name, &route, 21119), None);
+        }
     }
 
     async fn ws_from_tcp(stream: TcpStream, addr: SocketAddr) -> WsFramedStream {
@@ -736,181 +724,86 @@ mod tests {
 
     #[test]
     fn test_check_ws() {
-        struct RestoreOverrides(std::collections::HashMap<String, String>);
-        impl Drop for RestoreOverrides {
-            fn drop(&mut self) {
-                *OVERWRITE_SETTINGS.write().unwrap() = std::mem::take(&mut self.0);
+        // A test must never read the last server from disk or write global options.
+        for (id, default_port) in [
+            ("id.example", 21116),
+            ("127.0.0.1", 21116),
+            ("127.0.0.1:21116", 21116),
+            ("127.0.0.1:23456", 23456),
+            ("127.0.0.1:44079", 44079),
+        ] {
+            for host in ["127.0.0.1", "[0:0:0:0:0:0:0:1]"] {
+                for (source, target) in [
+                    (default_port - 1, default_port + 2),
+                    (default_port, default_port + 2),
+                    (default_port + 1, default_port + 3),
+                    (34567, 34569),
+                ] {
+                    let endpoint = format!("{host}:{source}");
+                    assert_eq!(
+                        resolve_ws(&endpoint, id, || panic!("IP used proxy settings")),
+                        format!("ws://{host}:{target}")
+                    );
+                }
+            }
+            for (api, scheme) in [("http://api.example", "ws"), ("https://api.example", "wss")] {
+                for relay in [
+                    "",
+                    "relay.example",
+                    "relay.example:21117",
+                    "relay.example:34567",
+                ] {
+                    for (source, path) in [
+                        (default_port - 1, "id"),
+                        (default_port, "id"),
+                        (default_port + 1, "relay"),
+                        (34567, "relay"),
+                    ] {
+                        let endpoint = format!("peer.example:{source}");
+                        let url = resolve_ws(&endpoint, id, || {
+                            let mut route = DomainRoute::default();
+                            route.api = api.into();
+                            route.servers[3] = relay.into();
+                            route
+                        });
+                        assert_eq!(url, format!("{scheme}://peer.example/ws/{path}"));
+                    }
+                }
             }
         }
+    }
 
-        // The matrix sets its own servers and ports, including settings locked in the product.
-        let _overrides = RestoreOverrides(std::mem::take(&mut *OVERWRITE_SETTINGS.write().unwrap()));
-        let options = Config::get_options();
-        // enable websocket
-        Config::set_option(keys::OPTION_ALLOW_WEBSOCKET.to_string(), "Y".to_string());
-
-        // Exercise the HTTP API path explicitly.
-        Config::set_option("custom-rendezvous-server".to_string(), "".to_string());
-        Config::set_option("relay-server".to_string(), "".to_string());
-        Config::set_option("api-server".to_string(), "http://api.rustdesk.com".to_string());
-        assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
-        assert_eq!(check_ws("rustdesk.com:21115"), "ws://rustdesk.com/ws/id");
-        assert_eq!(check_ws("rustdesk.com:21116"), "ws://rustdesk.com/ws/id");
-        assert_eq!(check_ws("rustdesk.com:21117"), "ws://rustdesk.com/ws/relay");
-        // set relay-server without port
-        Config::set_option("relay-server".to_string(), "127.0.0.1".to_string());
-        Config::set_option(
-            "api-server".to_string(),
-            "https://api.rustdesk.com".to_string(),
-        );
-        assert_eq!(
-            check_ws("[0:0:0:0:0:0:0:1]:21115"),
-            "ws://[0:0:0:0:0:0:0:1]:21118"
-        );
-        assert_eq!(
-            check_ws("[0:0:0:0:0:0:0:1]:21116"),
-            "ws://[0:0:0:0:0:0:0:1]:21118"
-        );
-        assert_eq!(
-            check_ws("[0:0:0:0:0:0:0:1]:21117"),
-            "ws://[0:0:0:0:0:0:0:1]:21119"
-        );
-        assert_eq!(check_ws("rustdesk.com:21115"), "wss://rustdesk.com/ws/id");
-        assert_eq!(check_ws("rustdesk.com:21116"), "wss://rustdesk.com/ws/id");
-        assert_eq!(
-            check_ws("rustdesk.com:21117"),
-            "wss://rustdesk.com/ws/relay"
-        );
-        // set relay-server with default port
-        Config::set_option("relay-server".to_string(), "127.0.0.1:21117".to_string());
-        assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
-        // set relay-server with custom port
-        Config::set_option("relay-server".to_string(), "127.0.0.1:34567".to_string());
-        assert_eq!(check_ws("rustdesk.com:21115"), "wss://rustdesk.com/ws/id");
-        assert_eq!(check_ws("rustdesk.com:21116"), "wss://rustdesk.com/ws/id");
-        assert_eq!(
-            check_ws("rustdesk.com:34567"),
-            "wss://rustdesk.com/ws/relay"
-        );
-
-        // set custom-rendezvous-server without port
-        Config::set_option(
-            "custom-rendezvous-server".to_string(),
-            "127.0.0.1".to_string(),
-        );
-        Config::set_option("relay-server".to_string(), "".to_string());
-        Config::set_option("api-server".to_string(), "".to_string());
-        assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
-        // set relay-server without port
-        Config::set_option("relay-server".to_string(), "127.0.0.1".to_string());
-        assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
-        // set relay-server with default port
-        Config::set_option("relay-server".to_string(), "127.0.0.1:21117".to_string());
-        assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
-        // set relay-server with custom port
-        Config::set_option("relay-server".to_string(), "127.0.0.1:34567".to_string());
-        assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:34567"), "ws://127.0.0.1:34569");
-
-        // set custom-rendezvous-server without default port
-        Config::set_option(
-            "custom-rendezvous-server".to_string(),
-            "127.0.0.1".to_string(),
-        );
-        Config::set_option("relay-server".to_string(), "".to_string());
-        Config::set_option("api-server".to_string(), "".to_string());
-        assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
-        // set relay-server without port
-        Config::set_option("relay-server".to_string(), "127.0.0.1".to_string());
-        assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
-        // set relay-server with default port
-        Config::set_option("relay-server".to_string(), "127.0.0.1:21117".to_string());
-        assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
-        // set relay-server with custom port
-        Config::set_option("relay-server".to_string(), "127.0.0.1:34567".to_string());
-        assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        assert_eq!(check_ws("127.0.0.1:34567"), "ws://127.0.0.1:34569");
-
-        // set custom-rendezvous-server with custom port
-        Config::set_option(
-            "custom-rendezvous-server".to_string(),
-            "127.0.0.1:23456".to_string(),
-        );
-        Config::set_option("relay-server".to_string(), "".to_string());
-        Config::set_option("api-server".to_string(), "".to_string());
-        assert_eq!(check_ws("127.0.0.1:23455"), "ws://127.0.0.1:23458");
-        assert_eq!(check_ws("127.0.0.1:23456"), "ws://127.0.0.1:23458");
-        assert_eq!(check_ws("127.0.0.1:23457"), "ws://127.0.0.1:23459");
-        // set relay-server without port
-        Config::set_option("relay-server".to_string(), "127.0.0.1".to_string());
-        assert_eq!(check_ws("127.0.0.1:23455"), "ws://127.0.0.1:23458");
-        assert_eq!(check_ws("127.0.0.1:23456"), "ws://127.0.0.1:23458");
-        assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
-        // set relay-server with default port
-        Config::set_option("relay-server".to_string(), "127.0.0.1:21117".to_string());
-        assert_eq!(check_ws("127.0.0.1:23455"), "ws://127.0.0.1:23458");
-        assert_eq!(check_ws("127.0.0.1:23456"), "ws://127.0.0.1:23458");
-        assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
-        // set relay-server with custom port
-        Config::set_option("relay-server".to_string(), "127.0.0.1:34567".to_string());
-        assert_eq!(check_ws("127.0.0.1:23455"), "ws://127.0.0.1:23458");
-        assert_eq!(check_ws("127.0.0.1:23456"), "ws://127.0.0.1:23458");
-        assert_eq!(check_ws("127.0.0.1:34567"), "ws://127.0.0.1:34569");
-
-        // set websocket-port, a reverse proxy off the default port on our own servers
-        Config::set_option(
-            "custom-rendezvous-server".to_string(),
-            "rustdesk.com".to_string(),
-        );
-        Config::set_option("relay-server".to_string(), "relay.rustdesk.com".to_string());
-        Config::set_option(
-            "api-server".to_string(),
-            "https://rustdesk.com:8443".to_string(),
-        );
-        Config::set_option(keys::OPTION_WEBSOCKET_PORT.to_string(), "8443".to_string());
-        assert_eq!(
-            check_ws("rustdesk.com:21116"),
-            "wss://rustdesk.com:8443/ws/id"
-        );
-        assert_eq!(
-            check_ws("rustdesk.com:21117"),
-            "wss://rustdesk.com:8443/ws/relay"
-        );
-        assert_eq!(
-            check_ws("relay.rustdesk.com:21117"),
-            "wss://relay.rustdesk.com:8443/ws/relay"
-        );
-        // a peer's server or a relay on another host keeps the default port
-        assert_eq!(check_ws("example.com:21116"), "wss://example.com/ws/id");
-        assert_eq!(check_ws("example.com:21117"), "wss://example.com/ws/relay");
-        assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        // with no rendezvous server set, the public fallback is not one of ours
-        Config::set_option("custom-rendezvous-server".to_string(), "".to_string());
-        let fallback = Config::get_rendezvous_server();
-        let (fallback_host, _) = split_host_port(&fallback).unwrap();
-        assert_eq!(
-            check_ws(&fallback),
-            format!("wss://{}/ws/id", fallback_host)
-        );
-        Config::set_options(options);
+    #[test]
+    fn cached_rendezvous_does_not_inherit_the_managed_proxy_port() {
+        let route = || DomainRoute {
+            api: "https://id.example:8443".into(),
+            port: "8443".into(),
+            servers: [
+                "app.example".into(),
+                "id.example".into(),
+                "custom.example".into(),
+                "relay.example".into(),
+            ],
+        };
+        let check = |endpoint: &str| resolve_ws(endpoint, "cached.example:21116", route);
+        for host in [
+            "app.example",
+            "id.example",
+            "custom.example",
+            "relay.example",
+        ] {
+            assert_eq!(
+                check(&format!("{host}:21116")),
+                format!("wss://{host}:8443/ws/id")
+            );
+            assert_eq!(
+                check(&format!("{host}:21117")),
+                format!("wss://{host}:8443/ws/relay")
+            );
+        }
+        assert_eq!(check("cached.example:21116"), "wss://cached.example/ws/id");
+        assert_eq!(check("other.example:21117"), "wss://other.example/ws/relay");
+        assert_eq!(check("127.0.0.1:21116"), "ws://127.0.0.1:21118");
     }
     // A server-to-client frame is unmasked, so it can be put on the wire by hand: the header alone,
     // which is all it takes to ask tungstenite for the allocation, or with its payload. `head` is

@@ -136,9 +136,52 @@ struct Screenshot {
 #[derive(Default)]
 struct CapturePacer {
     next: Option<(Instant, Duration)>,
+    input_check: Option<Instant>,
 }
 
 impl CapturePacer {
+    // An input can arrive before the compositor updates. A polling source can
+    // check once more within one display interval, without moving the normal
+    // capture grid. A blocking source normally gets new pixels on the first try.
+    fn advance(&mut self, now: Instant) {
+        if let Some((_, period)) = self.next {
+            if (Duration::from_millis(16)..=Duration::from_millis(40)).contains(&period) {
+                self.input_check = Some(now + (period * 3 / 4).min(Duration::from_millis(16)));
+            }
+        }
+    }
+
+    fn after_capture(
+        &mut self,
+        start: Instant,
+        period: Duration,
+        end: Instant,
+        empty: bool,
+    ) -> Duration {
+        let check = self.input_check.take();
+        if let Some((due, previous)) = self.next {
+            let early = start < due || check.is_some();
+            if early && empty && period == previous && end - start < period / 3 {
+                let gap = Duration::from_millis(3);
+                let tick = if due <= end { due + period } else { due };
+                if let Some(at) = check.filter(|t| *t >= end + gap) {
+                    if at > tick + gap && tick >= end + gap {
+                        self.input_check = Some(at);
+                    } else if at > tick || at + gap < tick {
+                        // Merge close checks at the later time. Keep the original
+                        // cadence if the application also misses that check.
+                        let next = if at > tick { tick + period } else { tick };
+                        self.next = Some((next, period));
+                        return at - end;
+                    }
+                }
+                self.next = Some((tick, period));
+                return tick.saturating_duration_since(end);
+            }
+        }
+        self.remaining(start, period, end)
+    }
+
     fn remaining(&mut self, start: Instant, period: Duration, end: Instant) -> Duration {
         let tolerance = (period / 4).min(Duration::from_millis(4));
         let anchor = match self.next {
@@ -861,6 +904,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
 
         let mut sent = false;
+        let mut changed = false;
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
@@ -872,6 +916,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
                 repeat_encode_counter = 0;
                 if frame.valid() {
+                    changed = true;
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -1105,13 +1150,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                 last_report = end;
             }
         }
-        let wait = pacer.remaining(iteration, spf, end);
+        let can_advance = adaptive && spf == requested_period && encoder_warmed_up;
+        let wait = pacer.after_capture(iteration, spf, end, can_advance && !changed && !sent);
         log::trace!("capture loop {:?}, wait {:?}", end - iteration, wait);
         if !wait.is_zero() {
-            if adaptive && spf == requested_period && encoder_warmed_up {
+            if can_advance {
                 if frame_controller.wait_for_input(wait, spf) {
-                    // Advance one iteration without accumulating time debt.
-                    pacer.next = None;
+                    pacer.advance(Instant::now());
                 }
             } else {
                 std::thread::sleep(wait);
@@ -1714,6 +1759,74 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polling_capture_preserves_the_regular_tick_on_an_early_empty_grab() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        for (input, earlier, later) in [(3, 19, 32), (25, 32, 41)] {
+            let mut p = CapturePacer::default();
+            p.remaining(t, ms(32), t + ms(1));
+            p.advance(t + ms(input));
+            let end = t + ms(input + 1);
+            assert_eq!(
+                end + p.after_capture(t + ms(input), ms(32), end, true),
+                t + ms(earlier)
+            );
+            let start = t + ms(earlier);
+            let end = start + ms(1);
+            assert_eq!(
+                end + p.after_capture(start, ms(32), end, true),
+                t + ms(later)
+            );
+            assert!(p.input_check.is_none());
+            let start = t + ms(later);
+            assert_eq!(start + p.after_capture(start, ms(32), start, true), t + ms(64));
+        }
+    }
+
+    #[test]
+    fn input_probe_stops_on_delivery_rate_change_or_slow_capture() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        for (empty, period, work, expected) in [
+            (false, 32, 1, 31),
+            (true, 20, 2, 18),
+            (true, 32, 15, 17),
+            (true, 32, 41, 0),
+        ] {
+            let mut p = CapturePacer::default();
+            p.remaining(t, ms(32), t);
+            let start = t + ms(4);
+            p.advance(start);
+            assert_eq!(
+                p.after_capture(start, ms(period), start + ms(work), empty),
+                ms(expected)
+            );
+            assert!(p.input_check.is_none());
+        }
+        // A tick just before a compositor update is merged into the later check.
+        let mut p = CapturePacer::default();
+        p.remaining(t, ms(16), t);
+        p.advance(t + ms(6));
+        let start = t + ms(6);
+        assert_eq!(p.after_capture(start, ms(16), start, true), ms(12));
+        let start = t + ms(18);
+        assert_eq!(start + p.after_capture(start, ms(16), start, true), t + ms(32));
+
+        // Do not add a closely spaced second probe or overdrive a high-refresh source.
+        for (period, input) in [(32, 15), (8, 1), (66, 1)] {
+            let mut p = CapturePacer::default();
+            p.remaining(t, ms(period), t);
+            let start = t + ms(input);
+            p.advance(start);
+            assert_eq!(
+                p.after_capture(start, ms(period), start, true),
+                ms(period - input)
+            );
+            assert!(p.input_check.is_none());
+        }
+    }
 
     #[test]
     fn capture_pacing_absorbs_wake_jitter_without_costing_a_frame_each_second() {
