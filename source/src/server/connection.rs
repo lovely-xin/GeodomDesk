@@ -73,6 +73,8 @@ use crate::virtual_display_manager;
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 type VideoSender = mpsc::UnboundedSender<(Option<video_service::FrameReceipt>, Arc<Message>)>;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod held_input;
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod trusted_devices;
@@ -286,6 +288,8 @@ enum MessageInput {
     Key((KeyEvent, bool)),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Pointer((PointerDeviceEvent, i32)),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    Release,
     BlockOn,
     BlockOff,
 }
@@ -471,7 +475,7 @@ pub struct Connection<'a> {
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
-    #[cfg(not(any(target_os = "ios")))]
+    #[cfg(target_os = "android")]
     pressed_modifiers: HashSet<rdev::Key>,
     closed: bool,
     sent_final_message: bool,
@@ -717,7 +721,7 @@ impl Connection<'_> {
             voice_call_request_timestamp: None,
             voice_calling: false,
             options_in_login: None,
-            #[cfg(not(any(target_os = "ios")))]
+            #[cfg(target_os = "android")]
             pressed_modifiers: Default::default(),
             closed: false,
             sent_final_message: false,
@@ -911,6 +915,10 @@ impl Connection<'_> {
                                 continue;
                             }
                             if &name == "keyboard" {
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                if conn.keyboard && !enabled {
+                                    conn.release_input();
+                                }
                                 conn.keyboard = enabled;
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
@@ -976,6 +984,9 @@ impl Connection<'_> {
                                 conn.recording = enabled;
                                 conn.send_permission(Permission::Recording, enabled).await;
                             } else if &name == "block_input" {
+                                if conn.block_input && !enabled {
+                                    conn.tx_input.send(MessageInput::BlockOff).ok();
+                                }
                                 conn.block_input = enabled;
                                 conn.send_permission(Permission::BlockInput, enabled).await;
                             } else if &name == "privacy_mode" {
@@ -1470,7 +1481,10 @@ impl Connection<'_> {
         };
         // Notify after authorized input dispatch. Cursor motion alone is sent independently.
         let wake = || video_service::VIDEO_QOS.lock().unwrap().on_input(conn_id);
-        let mut block_input_mode = false;
+        let mut held = held_input::HeldInput::default();
+        // Some(false) retries an unsuccessful unblock. Never renew a block
+        // once the operator has revoked permission.
+        let mut block_input_mode = None;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
@@ -1482,23 +1496,16 @@ impl Connection<'_> {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
                     MessageInput::Mouse(mouse_input) => {
-                        handle_mouse(
-                            &mouse_input.msg,
-                            mouse_input.conn_id,
-                            mouse_input.username,
-                            mouse_input.argb,
-                            mouse_input.simulate,
-                            mouse_input.show_cursor,
-                        );
-                        if mouse_input.simulate
+                        let wake_video = mouse_input.simulate
                             && matches!(
                                 mouse_input.msg.mask & MOUSE_TYPE_MASK,
                                 MOUSE_TYPE_DOWN
                                     | MOUSE_TYPE_UP
                                     | MOUSE_TYPE_WHEEL
                                     | MOUSE_TYPE_TRACKPAD
-                            )
-                        {
+                            );
+                        held.mouse(mouse_input);
+                        if wake_video {
                             wake();
                         }
                     }
@@ -1509,10 +1516,10 @@ impl Connection<'_> {
                             msg.down = true;
                         }
                         CLICK_TIME.store(get_time(), Ordering::SeqCst);
-                        handle_key(&msg);
+                        held.key(&msg);
                         if press {
                             msg.down = false;
-                            handle_key(&msg);
+                            held.key(&msg);
                         }
                         if press || msg.down {
                             wake();
@@ -1525,7 +1532,7 @@ impl Connection<'_> {
                     MessageInput::BlockOn => {
                         let (ok, msg) = crate::platform::block_input(true);
                         if ok {
-                            block_input_mode = true;
+                            block_input_mode = Some(true);
                         } else {
                             Self::send_block_input_error(
                                 &tx,
@@ -1534,11 +1541,16 @@ impl Connection<'_> {
                             );
                         }
                     }
-                    MessageInput::BlockOff => {
+                    MessageInput::Release | MessageInput::BlockOff => {
+                        if matches!(v, MessageInput::Release) {
+                            held.release(conn_id);
+                        }
+                        if block_input_mode.is_none() {
+                            continue;
+                        }
                         let (ok, msg) = crate::platform::block_input(false);
-                        if ok {
-                            block_input_mode = false;
-                        } else {
+                        block_input_mode = (!ok).then_some(false);
+                        if !ok {
                             Self::send_block_input_error(
                                 &tx,
                                 back_notification::BlockInputState::BlkOffFailed,
@@ -1547,13 +1559,20 @@ impl Connection<'_> {
                         }
                     }
                 },
-                Err(err) => {
-                    if block_input_mode {
-                        let _ = crate::platform::block_input(true);
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(requested) = block_input_mode {
+                        let (ok, _) = crate::platform::block_input(requested);
+                        if !requested && ok {
+                            block_input_mode = None;
+                        }
                     }
-                    if std_mpsc::RecvTimeoutError::Disconnected == err {
-                        break;
+                }
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    held.release(conn_id);
+                    if block_input_mode.is_some() {
+                        let _ = crate::platform::block_input(false);
                     }
+                    break;
                 }
             }
         }
@@ -3674,14 +3693,6 @@ impl Connection<'_> {
                             me.press
                         };
 
-                        if let Some(key) = key {
-                            if is_press {
-                                self.pressed_modifiers.insert(key);
-                            } else {
-                                self.pressed_modifiers.remove(&key);
-                            }
-                        }
-
                         if is_press {
                             match me.union {
                                 Some(key_event::Union::Unicode(_))
@@ -5382,6 +5393,10 @@ impl Connection<'_> {
         }
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if self.peer_keyboard_enabled() && q == BoolOption::Yes {
+                    self.release_input();
+                }
                 self.disable_keyboard = q == BoolOption::Yes;
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
@@ -5422,7 +5437,7 @@ impl Connection<'_> {
             }
         }
         if let Ok(q) = o.block_input.enum_value() {
-            if self.keyboard && self.block_input {
+            if self.peer_keyboard_enabled() && self.block_input {
                 match q {
                     BoolOption::Yes => {
                         self.tx_input.send(MessageInput::BlockOn).ok();
@@ -5709,6 +5724,8 @@ impl Connection<'_> {
             return;
         }
         self.closed = true;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.release_input();
         #[cfg(windows)]
         self.privacy_preparation.take();
         // If voice A,B -> C, and A,B has voice call
@@ -6130,11 +6147,9 @@ impl Connection<'_> {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn release_pressed_modifiers(&mut self) {
-        for modifier in self.pressed_modifiers.iter() {
-            rdev::simulate(&rdev::EventType::KeyRelease(*modifier)).ok();
-        }
-        self.pressed_modifiers.clear();
+    fn release_input(&self) {
+        // Keep releases ordered behind the input already accepted from this peer.
+        self.tx_input.send(MessageInput::Release).ok();
     }
 
     fn get_auto_disconenct_timer() -> Option<(Instant, u64)> {
@@ -7228,9 +7243,6 @@ impl Default for PortableState {
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        self.release_pressed_modifiers();
-
         if let Some(s) = self.terminal_generic_service.as_ref() {
             s.join();
         }

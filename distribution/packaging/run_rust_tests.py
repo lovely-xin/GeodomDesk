@@ -28,6 +28,7 @@ LIB_FILTERS = [
     "ipc::unix_credentials::tests::",
     "platform::linux::terminal::tests::",
     "server::connection::linux_terminal::tests::",
+    "server::connection::held_input::tests::",
     "server::connection::video_output::tests::",
     "client::auto_login_tests::",
     "geodomdesk_update::tests::",
