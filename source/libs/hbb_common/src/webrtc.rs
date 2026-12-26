@@ -258,6 +258,37 @@ impl Clone for WebRTCStream {
     }
 }
 
+// The pinned webrtc crate exposes Display, not the members of the selected
+// pair. Never resolve a hostname, report a NAT address as a local interface
+// or use a translated address as a source in a route lookup.
+fn selected_host_path(pair: &str) -> Option<(SocketAddr, Option<SocketAddr>)> {
+    fn address(value: &str) -> Option<SocketAddr> {
+        let (ip, port) = value.rsplit_once(':')?;
+        let ip = ip
+            .strip_prefix('[')
+            .map_or(Some(ip), |s| s.strip_suffix(']'))?;
+        let addr = SocketAddr::new(ip.parse().ok()?, port.parse().ok()?);
+        (addr.port() != 0 && !addr.ip().is_unspecified()).then_some(addr)
+    }
+
+    let (local, remote) = pair.split_once(" <-> ")?;
+    let mut local = local.strip_prefix("(local) ")?.split_whitespace();
+    let udp = local.next()?.eq_ignore_ascii_case("udp");
+    if local.next()? != "host" {
+        return None;
+    }
+    let src = address(local.next()?)?;
+    let dst = remote.strip_prefix("(remote) ").and_then(|s| {
+        let mut fields = s.split_whitespace();
+        if !udp || !fields.next()?.eq_ignore_ascii_case("udp") {
+            return None;
+        }
+        fields.next()?;
+        address(fields.next()?)
+    });
+    Some((src, dst))
+}
+
 impl WebRTCStream {
     #[inline]
     fn get_remote_offer(endpoint: &str) -> ResultType<String> {
@@ -1183,19 +1214,14 @@ impl WebRTCStream {
     /// The local host candidate is a socket address on this machine. Other candidate types
     /// can advertise a translated address or a relay and must not be used as the local egress.
     pub async fn selected_local_host_addr(&self) -> Option<SocketAddr> {
+        self.selected_host_endpoints().await.map(|(src, _)| src)
+    }
+
+    /// The selected host source and, when available, its UDP peer for local route diagnostics.
+    pub async fn selected_host_endpoints(&self) -> Option<(SocketAddr, Option<SocketAddr>)> {
         let dtls = self.pc.sctp().transport();
         let pair = dtls.ice_transport().get_selected_candidate_pair().await?;
-        let pair = pair.to_string();
-        let local = pair.split_once(" <-> ")?.0;
-        let mut fields = local.split_whitespace().skip(2);
-        if fields.next()? != "host" {
-            return None;
-        }
-        let (ip, port) = fields.next()?.rsplit_once(':')?;
-        Some(SocketAddr::new(
-            ip.trim_matches(['[', ']']).parse().ok()?,
-            port.parse().ok()?,
-        ))
+        selected_host_path(&pair.to_string())
     }
 
     /// Whether the nominated pair reaches the peer over IPv6 — `None` before one is selected.
@@ -1657,6 +1683,34 @@ mod tests {
     use tokio::sync::Barrier;
     use tokio::time::timeout;
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+
+    #[test]
+    fn selected_path_uses_only_literal_host_sources() {
+        use super::selected_host_path;
+        let v4 = "(local) udp host 198.51.100.2:5555 <-> (remote) udp host 192.0.2.20:9988";
+        let v6 = "(local) udp host 2001:db8::2:5555 <-> (remote) udp host [2001:db8::3]:9988";
+        for (pair, src, dst) in [
+            (v4, "198.51.100.2:5555", "192.0.2.20:9988"),
+            (v6, "[2001:db8::2]:5555", "[2001:db8::3]:9988"),
+        ] {
+            assert_eq!(
+                selected_host_path(pair),
+                Some((src.parse().unwrap(), Some(dst.parse().unwrap())))
+            );
+        }
+        for kind in ["relay", "srflx", "prflx"] {
+            assert!(selected_host_path(&v4.replacen("host", kind, 1)).is_none());
+        }
+        for value in ["peer.local:8822", "0.0.0.0:9988", "192.0.2.20:0"] {
+            let raw = v4.replace("192.0.2.20:9988", value);
+            assert_eq!(selected_host_path(&raw).unwrap().1, None);
+        }
+        assert_eq!(
+            selected_host_path(&v4.replace("udp", "tcp")).unwrap().1,
+            None
+        );
+        assert!(selected_host_path("not a pair").is_none());
+    }
 
     async fn new_test_stream() -> WebRTCStream {
         WebRTCStream::new("", false, 10000).await.unwrap()

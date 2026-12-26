@@ -1481,12 +1481,34 @@ class InputModel {
     }
   }
 
-  /// Send mouse movement event with distance in [x] and [y].
+  // A button event carries no position. Do not reuse a hover across a display
+  // change, a peer taking control or an out-of-band absolute movement.
+  void invalidateMouseTarget() => _lastMouseTarget = null;
+
+  void onMousePermissionChanged(bool enabled) {
+    if (enabled) {
+      invalidateMouseTarget();
+    } else {
+      _cancelMouseGesture();
+    }
+  }
+
+  void onDisplayOriginChanged(double x, double y) {
+    if (isDesktop || isWebDesktop) {
+      // Initializing a canvas must not move a desktop pointer to the corner.
+      invalidateMouseTarget();
+    } else {
+      moveMouse(x, y);
+    }
+  }
+
+  /// Send an absolute move to [x], [y].
   Future<void> moveMouse(double x, double y) async {
     if (!keyboardPerm) return;
     if (isViewCamera) return;
-    var x2 = x.toInt();
-    var y2 = y.toInt();
+    if (isDesktop || isWebDesktop) invalidateMouseTarget();
+    final x2 = x.toInt();
+    final y2 = y.toInt();
     bind.sessionEnqueueMouse(
         sessionId: sessionId,
         msg: json.encode(modify({'x': '$x2', 'y': '$y2'})));
@@ -2067,10 +2089,16 @@ class InputModel {
     }
   }
 
-  void refreshMousePos() => handleMouse({
-        'buttons': 0,
-        'type': _kMouseEventMove,
-      }, lastMousePos, edgeScroll: useEdgeScroll);
+  void refreshMousePos() {
+    if ((isDesktop || isWebDesktop) &&
+        (!_pointerInsideImage || _relativeMouse.enabled.value)) {
+      return;
+    }
+    handleMouse({
+      'buttons': 0,
+      'type': _kMouseEventMove,
+    }, lastMousePos, edgeScroll: useEdgeScroll);
+  }
 
   void tryMoveEdgeOnExit(Offset pos) => handleMouse(
         {
@@ -2158,11 +2186,13 @@ class InputModel {
 
     final cursorModel = parent.target!.cursorModel;
     if (cursorModel.isPeerControlProtected) {
+      invalidateMouseTarget();
       lastMousePos = ui.Offset(x, y);
       return true;
     }
 
     if (!cursorModel.gotMouseControl) {
+      invalidateMouseTarget();
       bool selfGetControl =
           (x - lastMousePos.dx).abs() > kMouseControlDistance ||
               (y - lastMousePos.dy).abs() > kMouseControlDistance;

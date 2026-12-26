@@ -5,6 +5,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(target_os = "linux")]
+mod linux_route;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RelayReason {
     Forced,
@@ -62,19 +65,30 @@ impl ConnectionDiagnostics {
         direct: bool,
         relay_reason: Option<RelayReason>,
     ) -> Self {
-        // Resolve the interface from the winning connection's socket.
-        // An application proxy can hide its egress behind a separate local socket.
-        let local_addr = if Config::is_proxy() {
+        // A proxy hides its egress. On Linux a UDP socket bound to a host
+        // candidate can send via a *different* interface (VPN, policy routes).
+        let egress_interface = if Config::is_proxy() {
             None
         } else {
+            let by_address = |addr: SocketAddr| {
+                if addr.ip().is_unspecified() {
+                    return None;
+                }
+                socket_interface(addr, if_addrs::get_if_addrs().ok()?)
+            };
             match stream {
-                Stream::WebRTC(stream) => stream.selected_local_host_addr().await,
-                _ => Some(stream.local_addr()),
+                #[cfg(target_os = "linux")]
+                Stream::WebRTC(stream) => stream
+                    .selected_host_endpoints()
+                    .await
+                    .and_then(|(src, dst)| linux_route::udp_interface(src, dst?)),
+                #[cfg(not(target_os = "linux"))]
+                Stream::WebRTC(stream) => {
+                    stream.selected_local_host_addr().await.and_then(by_address)
+                }
+                _ => by_address(stream.local_addr()),
             }
         };
-        let egress_interface = local_addr
-            .filter(|addr| !addr.ip().is_unspecified())
-            .and_then(|addr| socket_interface(addr, if_addrs::get_if_addrs().ok()?));
 
         Self {
             transport: match (stream, stream_type) {

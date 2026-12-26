@@ -134,9 +134,7 @@ class FfiModel with ChangeNotifier {
   late final SessionID sessionId;
 
   RxBool waitForImageDialogShow = true.obs;
-  Timer? waitForImageTimer;
   RxBool waitForFirstImage = true.obs;
-  bool isRefreshing = false;
 
   Timer? timerScreenshot;
 
@@ -237,9 +235,12 @@ class FfiModel with ChangeNotifier {
     // If keyboard permission was revoked while relative mouse mode is active,
     // forcefully disable relative mouse mode to prevent the user from being trapped.
     final hasKeyboardPerm = _permissions['keyboard'] != false;
-    if (hadKeyboardPerm && !hasKeyboardPerm) {
+    if (hadKeyboardPerm != hasKeyboardPerm) {
       final inputModel = parent.target?.inputModel;
-      if (inputModel != null && inputModel.relativeMouseMode.value) {
+      inputModel?.onMousePermissionChanged(hasKeyboardPerm);
+      if (!hasKeyboardPerm &&
+          inputModel != null &&
+          inputModel.relativeMouseMode.value) {
         inputModel.setRelativeMouseMode(false);
         showToast(translate('rel-mouse-permission-lost-tip'));
       }
@@ -264,7 +265,6 @@ class FfiModel with ChangeNotifier {
     _androidDocumentPickerInterruptedConnection = false;
     resetRestartReconnectState();
     clearPermissions();
-    waitForImageTimer?.cancel();
     timerScreenshot?.cancel();
   }
 
@@ -744,7 +744,6 @@ class FfiModel with ChangeNotifier {
       Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     parent.target?.imageModel.setUseTextureRender(evt['v'] == 'Y');
     waitForFirstImage.value = true;
-    isRefreshing = true;
     showConnectedWaitingForImage(parent.target!.dialogManager, sessionId,
         'success', 'Successful', kMsgboxTextWaitingForImage);
   }
@@ -811,6 +810,7 @@ class FfiModel with ChangeNotifier {
       return;
     }
     if (newRect != _rect) {
+      parent.target?.inputModel.invalidateMouseTarget();
       if (newRect.left != _rect?.left || newRect.top != _rect?.top) {
         parent.target?.cursorModel.updateDisplayOrigin(
             newRect.left, newRect.top,
@@ -1018,8 +1018,6 @@ class FfiModel with ChangeNotifier {
       SessionID sessionId, OverlayDialogManager dialogManager) async {
     _timer?.cancel();
     _timer = null;
-    waitForImageTimer?.cancel();
-    waitForImageTimer = null;
     resetRestartReconnectState();
     _reconnects = 1;
     _offlineReconnectStartTime = null;
@@ -1271,11 +1269,8 @@ class FfiModel with ChangeNotifier {
       tag: '$sessionId-waiting-for-image',
     );
     waitForImageDialogShow.value = true;
-    waitForImageTimer = Timer(Duration(milliseconds: 1500), () {
-      if (waitForFirstImage.isTrue && !isRefreshing) {
-        bind.sessionInputOsPassword(sessionId: sessionId, value: '');
-      }
-    });
+    // A slow frame is not a login request. The video path owns recovery;
+    // even an empty OS password activates the peer with real mouse input.
     bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
   }
 
@@ -1528,7 +1523,6 @@ class FfiModel with ChangeNotifier {
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();
         waitForFirstImage.value = true;
-        isRefreshing = false;
       }
       Map<String, dynamic> features = json.decode(evt['features']);
       _pi.features.privacyMode = features['privacy_mode'] == true;
@@ -3995,7 +3989,7 @@ class CursorModel with ChangeNotifier {
     if (updateCursorPos) {
       _x = x + 1;
       _y = y + 1;
-      parent.target?.inputModel.moveMouse(x, y);
+      parent.target?.inputModel.onDisplayOriginChanged(x, y);
     }
     parent.target?.canvasModel.resetOffset();
     notifyListeners();
@@ -4007,13 +4001,13 @@ class CursorModel with ChangeNotifier {
     _displayOriginY = y;
     _x = xCursor;
     _y = yCursor;
-    parent.target?.inputModel.moveMouse(x, y);
+    parent.target?.inputModel.onDisplayOriginChanged(x, y);
     notifyListeners();
   }
 
   clear() {
     _x = -10000;
-    _x = -10000;
+    _y = -10000;
     _image = null;
     _firstUpdateMouseTime = null;
     gotMouseControl = true;
@@ -4367,10 +4361,7 @@ class FFI {
   void mobileReset() {
     ffiModel.resetRestartReconnectState();
     ffiModel.waitForFirstImage.value = true;
-    ffiModel.isRefreshing = false;
     ffiModel.waitForImageDialogShow.value = true;
-    ffiModel.waitForImageTimer?.cancel();
-    ffiModel.waitForImageTimer = null;
   }
 
   /// Start with the given [id]. Only transfer file if [isFileTransfer], only view camera if [isViewCamera], only port forward if [isPortForward].
@@ -4613,7 +4604,6 @@ class FFI {
     final epoch = _sessionEpoch;
     if (ffiModel.waitForImageDialogShow.isTrue) {
       ffiModel.waitForImageDialogShow.value = false;
-      ffiModel.waitForImageTimer?.cancel();
       clearWaitingForImage(dialogManager, sessionId);
     }
     if (ffiModel.waitForFirstImage.value == true) {

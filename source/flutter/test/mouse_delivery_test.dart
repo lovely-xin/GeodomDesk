@@ -4,7 +4,7 @@ import 'dart:ui' show Offset, PointerDeviceKind, Rect, Size;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter_hbb/common.dart' show SessionID;
+import 'package:flutter_hbb/common.dart' show DialogBuilder, OverlayDialogManager, SessionID;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/input_model.dart';
@@ -13,6 +13,14 @@ import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:uuid/uuid.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
+  int waitingCalls = 0;
+
+  @override
+  Future<void> sessionOnWaitingForImageDialogShow(
+      {required SessionID sessionId, dynamic hint}) async {
+    waitingCalls++;
+  }
+
   int focusCalls = 0;
   @override
   void sessionEnterOrLeave(
@@ -47,6 +55,20 @@ class _Binding extends Fake implements RustdeskImpl {
   String mainGetBuildinOption({required String key, dynamic hint}) => '';
 }
 
+class _WaitingDialog extends Fake implements OverlayDialogManager {
+  @override
+  void dismissByTag(String tag) {}
+
+  @override
+  Future<T?> show<T>(DialogBuilder builder,
+          {bool clickMaskDismiss = false,
+          bool backDismiss = false,
+          String? tag,
+          bool useAnimation = true,
+          bool forceGlobal = false}) async =>
+      null;
+}
+
 class _Cursor extends Fake implements CursorModel {
   @override
   bool isPeerControlProtected = false;
@@ -79,6 +101,8 @@ class _Canvas extends Fake implements CanvasModel {
 }
 
 class _Display extends Fake implements FfiModel {
+  @override
+  bool get keyboard => true;
   @override
   Rect get rect => const Rect.fromLTWH(0, 0, 1920, 1080);
 }
@@ -144,6 +168,24 @@ void main() {
           kind: mouse, buttons: button, position: const Offset(8, 8)));
   const outside = PointerUpEvent(kind: mouse, position: Offset(-30, 8));
 
+  testWidgets('slow first frames never activate the peer or send input',
+      (tester) async {
+    final model = FfiModel(WeakReference<FFI>(session));
+    final dialogs = _WaitingDialog();
+    for (final type in [ConnType.defaultConn, ConnType.viewCamera]) {
+      session.connType = type;
+      model.showConnectedWaitingForImage(dialogs, session.sessionId,
+          'success', 'Successful', kMsgboxTextWaitingForImage);
+      await tester.pump(const Duration(seconds: 5));
+    }
+    // An OS activation would hit the unimplemented binding on the fake.
+    expect(binding.waitingCalls, 2);
+    expect(binding.moves, isEmpty);
+    expect(binding.changes, isEmpty);
+    model.clear();
+    model.dispose();
+  });
+
   test('entering a camera view does not acquire system input', () {
     session.connType = ConnType.viewCamera;
     input.enterOrLeave(true);
@@ -170,6 +212,57 @@ void main() {
     click();
     expect(binding.moves, [('172', '154'), ('172', '170')]);
     expect(binding.changes, ['down left', 'up left', 'down left', 'up left']);
+  });
+
+  test('a display reset never moves a desktop pointer into a corner', () async {
+    final physical = _PhysicalInput(session);
+    addTearDown(physical.disposeRelativeMouseMode);
+    final pixel =
+        Offset(CanvasModel.leftToEdge + 140, CanvasModel.topToEdge + 90);
+    void click() {
+      physical.onPointDownImage(PointerDownEvent(
+          kind: mouse, buttons: kPrimaryMouseButton, position: pixel));
+      physical.onPointUpImage(PointerUpEvent(kind: mouse, position: pixel));
+    }
+
+    physical.refreshMousePos(); // No pointer inside the canvas yet.
+    physical.onPointHoverImage(PointerHoverEvent(kind: mouse, position: pixel));
+    physical.onDisplayOriginChanged(1920, 0);
+    expect(binding.moves, [('172', '154')]);
+    click();
+    await physical.moveMouse(8, 9);
+    click();
+    expect(binding.moves, [
+      ('172', '154'),
+      ('172', '154'),
+      ('8', '9'),
+      ('172', '154'),
+    ]);
+    expect(binding.changes, ['down left', 'up left', 'down left', 'up left']);
+  });
+
+  test('a peer taking control invalidates the last absolute target', () {
+    press(kPrimaryMouseButton);
+    input.onPointUpImage(outside);
+    session.cursorModel.isPeerControlProtected = true;
+    press(kPrimaryMouseButton);
+    input.onPointUpImage(outside);
+    session.cursorModel.isPeerControlProtected = false;
+    press(kPrimaryMouseButton);
+    input.onMousePermissionChanged(false);
+    input.onMousePermissionChanged(true);
+    input.onPointUpImage(outside);
+    press(kPrimaryMouseButton);
+    input.onPointUpImage(outside);
+    expect(binding.moves, [('8', '8'), ('8', '8'), ('8', '8')]);
+    expect(binding.changes, [
+      'down left',
+      'up left',
+      'down left',
+      'up left',
+      'down left',
+      'up left',
+    ]);
   });
 
   test('only a matching release can finish a drag beyond the image', () {
