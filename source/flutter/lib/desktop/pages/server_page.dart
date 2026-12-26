@@ -1313,6 +1313,9 @@ class _CmControlPanel extends StatelessWidget {
       ),
       child: InkWell(
         borderRadius: borderRadius,
+        // The desktop hover fill is opaque. Preserve the action color and
+        // white label when a new request opens under a stationary pointer.
+        hoverColor: textColor == Colors.white ? Colors.black26 : null,
         onTap: onClick == null
             ? null
             : () => checkClickTime(client, () {
