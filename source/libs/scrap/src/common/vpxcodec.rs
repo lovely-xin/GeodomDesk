@@ -83,6 +83,11 @@ impl EncoderApi for VpxEncoder {
                 // In dynamic scenes, low bitrate gets low fps while high bitrate gets high fps.
                 c.rc_dropframe_thresh = 25;
                 c.g_threads = codec_thread_num(64) as _;
+                if config.codec == VpxVideoCodecId::VP9 {
+                    // A live desktop has no future frames to inspect. Avoid allocating
+                    // the VP9 lookahead queue or draining it after each capture.
+                    c.g_lag_in_frames = 0;
+                }
                 c.g_error_resilient = VPX_ERROR_RESILIENT_DEFAULT;
                 // https://developers.google.com/media/vp9/bitrate-modes/
                 // Constant Bitrate mode (CBR) is recommended for live streaming with VP9.
@@ -190,12 +195,13 @@ impl EncoderApi for VpxEncoder {
         {
             frames.push(VpxEncoder::create_frame(frame));
         }
-        for ref frame in self.flush().with_context(|| "Failed to flush")? {
-            frames.push(VpxEncoder::create_frame(frame));
+        if self.id == VpxVideoCodecId::VP8 {
+            for ref frame in self.flush().with_context(|| "Failed to flush")? {
+                frames.push(VpxEncoder::create_frame(frame));
+            }
         }
 
-        // to-do: flush periodically, e.g. 1 second
-        if frames.len() > 0 {
+        if !frames.is_empty() {
             Ok(VpxEncoder::create_video_frame(self.id, frames))
         } else {
             Err(VpxNoOutput.into())

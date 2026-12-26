@@ -30,7 +30,6 @@ import 'package:flutter_hbb/models/software_frames.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
-import 'package:flutter_hbb/utils/http_service.dart' as http;
 import 'package:tuple/tuple.dart';
 import 'package:image/image.dart' as img2;
 import 'package:flutter_svg/flutter_svg.dart';
@@ -54,7 +53,6 @@ import 'package:flutter_hbb/native/custom_cursor.dart'
     if (dart.library.html) 'package:flutter_hbb/web/custom_cursor.dart';
 
 typedef HandleMsgBox = Function(Map<String, dynamic> evt, String id);
-typedef ReconnectHandle = Function(OverlayDialogManager, SessionID, bool);
 final _constSessionId = Uuid().v4obj();
 // Empirical restart reconnect cadence: keep the last frame briefly and retry quickly.
 const _restartReconnectSilentDelaySecs = 5;
@@ -107,6 +105,35 @@ class CachedPeerData {
   }
 }
 
+/// The countdown and button consume the same retry. A callback kept by a
+/// closing dialog must not be able to reconnect a later session.
+class SessionRetry {
+  Timer? _timer;
+  int _seconds = 1;
+  int get seconds => _seconds;
+
+  VoidCallback schedule(VoidCallback action) {
+    cancel();
+    late final Timer timer;
+    void run() {
+      if (!identical(_timer, timer)) return;
+      cancel();
+      action();
+    }
+
+    timer = Timer(Duration(seconds: _seconds), run);
+    _timer = timer;
+    _seconds = min(30, _seconds * 2);
+    return run;
+  }
+
+  void cancel({bool reset = false}) {
+    _timer?.cancel();
+    _timer = null;
+    if (reset) _seconds = 1;
+  }
+}
+
 class FfiModel with ChangeNotifier {
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
@@ -121,9 +148,10 @@ class FfiModel with ChangeNotifier {
   bool? _direct;
   bool _touchMode = false;
   late VirtualMouseMode virtualMouseMode;
-  Timer? _timer;
+  final _retry = SessionRetry();
   Timer? _restartReconnectDelayTimer;
-  var _reconnects = 1;
+  Timer? _privacyFailure;
+  int _attempt = 0;
   bool _accountLoginPending = false;
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
@@ -259,11 +287,9 @@ class FfiModel with ChangeNotifier {
     _secure = null;
     _direct = null;
     _inputBlocked = false;
-    _timer?.cancel();
-    _timer = null;
+    _resetAttempt(resetBackoff: true);
     _androidDocumentPickerActive = false;
     _androidDocumentPickerInterruptedConnection = false;
-    resetRestartReconnectState();
     clearPermissions();
     timerScreenshot?.cancel();
   }
@@ -316,6 +342,7 @@ class FfiModel with ChangeNotifier {
   }
 
   handleCachedPeerData(CachedPeerData data, String peerId) async {
+    final attempt = _attempt;
     handleMsgBox({
       'type': 'success',
       'title': 'Successful',
@@ -325,13 +352,12 @@ class FfiModel with ChangeNotifier {
     updatePrivacyMode(data.updatePrivacyMode, sessionId, peerId);
     setConnectionType(peerId, data.secure, data.direct, data.streamType);
     await handlePeerInfo(data.peerInfo, peerId, true);
-    if (data.lastCursorId.isNotEmpty) {
+    if (_isCurrent(attempt) && data.lastCursorId.isNotEmpty) {
       updateLastCursorId(data.lastCursorId);
       handleCursorId(data.lastCursorId);
     }
   }
 
-  // todo: why called by two position
   StreamEventHandler startEventListener(SessionID sessionId, String peerId) {
     return (evt) async {
       var name = evt['name'];
@@ -353,7 +379,9 @@ class FfiModel with ChangeNotifier {
         parent.target?.imageModel.softwareFrames.invalidatePending();
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
-        resetRestartReconnectState();
+        // A ready transport may still be awaiting authentication. Leave the
+        // current loading dialog's cancel action valid until peer_info.
+        _cancelReconnect();
       } else if (name == 'connection_diagnostics') {
         parent.target?.qualityMonitorModel.setConnectionDiagnostics(evt);
       } else if (name == 'connection_first_frame') {
@@ -912,12 +940,19 @@ class FfiModel with ChangeNotifier {
 
   /// Handle the message box event based on [evt] and [id].
   handleMsgBox(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
-    if (parent.target == null) return;
+    if (sessionId != this.sessionId || parent.target?.closed != false) return;
     final dialogManager = parent.target!.dialogManager;
     final type = evt['type'];
     final title = evt['title'];
     final text = evt['text'];
     final link = evt['link'];
+    // Duplicate restart notices share one silent retry. Any other prompt
+    // (including approval or password entry) supersedes that retry.
+    if (type != 'restarting') _cancelReconnect();
+    if (title == 'Connection Error' || type == 'account-login-required') {
+      _privacyFailure?.cancel();
+      _privacyFailure = null;
+    }
 
     // The peer-gone detector reconnects under `restarting-show` rather than an error title, so
     // it needs naming here too. By its own title, not the type: an explicitly restarted remote
@@ -970,24 +1005,16 @@ class FfiModel with ChangeNotifier {
       // title/text for legacy UI and translation reuse; Flutter keeps the last
       // frame briefly, then shows the Connecting overlay.
       if (_restartReconnectDelayTimer == null) {
-        parent.target?.inputModel.setRelativeMouseMode(false);
-        _cancelPendingMonitorRestore();
-        bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
-        clearPermissions();
+        _startReconnect(false);
         // Retry once more after the silent window so restart reconnect attempts
         // are spaced by the empirical short cadence instead of only updating UI.
         _restartReconnectDelayTimer =
             Timer(Duration(seconds: _restartReconnectSilentDelaySecs), () {
           _restartReconnectDelayTimer = null;
-          if (parent.target?.closed == true) {
-            return;
-          }
           reconnect(dialogManager, sessionId, false);
         });
       }
     } else if (type == 'restarting-show') {
-      _restartReconnectDelayTimer?.cancel();
-      _restartReconnectDelayTimer = null;
       reconnect(dialogManager, sessionId, false);
     } else if (type == 'wait-remote-accept-nook') {
       showWaitAcceptDialog(sessionId, type, title, text, dialogManager);
@@ -1016,17 +1043,15 @@ class FfiModel with ChangeNotifier {
 
   Future<void> _requestAccountLogin(
       SessionID sessionId, OverlayDialogManager dialogManager) async {
-    _timer?.cancel();
-    _timer = null;
-    resetRestartReconnectState();
-    _reconnects = 1;
-    _offlineReconnectStartTime = null;
     if (_accountLoginPending) return;
+    _resetAttempt(resetBackoff: true);
+    final attempt = _attempt;
     _accountLoginPending = true;
     dialogManager.dismissAll();
     try {
       final authenticated = await loginDialog().catchError((_) => false);
-      if (authenticated == true && parent.target?.closed == false) {
+      if (!_isCurrent(attempt)) return;
+      if (authenticated == true) {
         if (isDesktop) {
           rustDeskWinManager.call(WindowType.Main, kWindowRefreshCurrentUser, '');
         }
@@ -1035,18 +1060,38 @@ class FfiModel with ChangeNotifier {
             parent.target?.connType == ConnType.rdp) return;
         // A new connection reads the newly stored account token. Do not use a retry timer.
         reconnect(dialogManager, sessionId, false);
-      } else if (parent.target?.closed == false) {
+      } else {
         showMsgBox(sessionId, 'error', 'Connection Error',
             'Please log in before starting a remote connection', '', false, dialogManager);
       }
     } finally {
-      _accountLoginPending = false;
+      if (_attempt == attempt) _accountLoginPending = false;
     }
   }
 
-  void resetRestartReconnectState() {
+  bool _isCurrent(int attempt) =>
+      _attempt == attempt && parent.target?.closed == false;
+
+  void _cancelReconnect({bool resetBackoff = false}) {
+    _retry.cancel(reset: resetBackoff);
     _restartReconnectDelayTimer?.cancel();
     _restartReconnectDelayTimer = null;
+    if (resetBackoff) _offlineReconnectStartTime = null;
+  }
+
+  void _resetAttempt({bool resetBackoff = false}) {
+    _attempt++;
+    _accountLoginPending = false;
+    _privacyFailure?.cancel();
+    _privacyFailure = null;
+    _cancelReconnect(resetBackoff: resetBackoff);
+  }
+
+  void _closePeer() {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed || ffi.id.isEmpty) return;
+    _resetAttempt(resetBackoff: true);
+    closeConnection(id: ffi.id);
   }
 
   void beginAndroidDocumentPicker() {
@@ -1059,7 +1104,7 @@ class FfiModel with ChangeNotifier {
     if (!isAndroid) return;
     _androidDocumentPickerActive = false;
     if (!_androidDocumentPickerInterruptedConnection ||
-        parent.target?.closed == true) {
+        parent.target?.closed != false) {
       return;
     }
     _androidDocumentPickerInterruptedConnection = false;
@@ -1130,45 +1175,28 @@ class FfiModel with ChangeNotifier {
   }
 
   /// Show a message box with [type], [title] and [text].
-  showMsgBox(SessionID sessionId, String type, String title, String text,
+  void showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
-      {bool? hasCancel}) async {
-    final noteAllowed = parent.target != null &&
-        allowAskForNoteAtEndOfConnection(parent.target, false) &&
-        (title == "Connection Error" || type == "restarting");
-    final showNoteEdit = noteAllowed && !hasRetry;
-    if (showNoteEdit) {
-      await showConnEndAuditDialogCloseCanceled(
-          ffi: parent.target!, type: type, title: title, text: text);
-      closeConnection();
-    } else {
-      VoidCallback? onSubmit;
-      if (noteAllowed && hasRetry) {
-        final ffi = parent.target!;
-        onSubmit = () async {
-          _timer?.cancel();
-          _timer = null;
-          await showConnEndAuditDialogCloseCanceled(
-              ffi: ffi, type: type, title: title, text: text);
-          closeConnection();
-        };
-      }
-      msgBox(sessionId, type, title, text, link, dialogManager,
-          hasCancel: hasCancel,
-          reconnect: hasRetry ? reconnect : null,
-          reconnectTimeout: hasRetry ? _reconnects : null,
-          onSubmit: onSubmit);
-    }
-    _timer?.cancel();
-    if (hasRetry) {
-      _timer = Timer(Duration(seconds: _reconnects), () {
-        reconnect(dialogManager, sessionId, false);
-      });
-      _reconnects = (_reconnects * 2).clamp(1, 30);
-    } else {
-      _reconnects = 1;
-      _offlineReconnectStartTime = null;
-    }
+      {bool? hasCancel}) {
+    final attempt = _attempt;
+    if (!_isCurrent(attempt)) return;
+    _cancelReconnect(resetBackoff: !hasRetry);
+    final seconds = _retry.seconds;
+    final retry = hasRetry
+        ? _retry.schedule(() {
+            if (_isCurrent(attempt)) reconnect(dialogManager, sessionId, false);
+          })
+        : null;
+    msgBox(sessionId, type, title, text, link, dialogManager,
+        hasCancel: hasCancel,
+        reconnect: retry,
+        reconnectTimeout: hasRetry ? seconds : null,
+        onDismiss: () {
+          if (_isCurrent(attempt)) _cancelReconnect();
+        },
+        onCloseSession: () {
+          if (_isCurrent(attempt)) _closePeer();
+        });
   }
 
   void _cancelPendingMonitorRestore() {
@@ -1182,16 +1210,25 @@ class FfiModel with ChangeNotifier {
     _pendingRestoreTimer = null;
   }
 
-  void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
-      bool forceRelay) {
-    // Disable relative mouse mode before reconnecting to ensure cursor is released.
-    parent.target?.inputModel.setRelativeMouseMode(false);
+  void _startReconnect(bool forceRelay) {
+    _resetAttempt();
+    final input = parent.target?.inputModel;
+    input?.endPointerInput();
+    input?.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
+  }
+
+  void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
+      bool forceRelay) {
+    if (sessionId != this.sessionId || parent.target?.closed != false) return;
+    _startReconnect(forceRelay);
+    final attempt = _attempt;
     dialogManager.dismissAll();
-    dialogManager.showLoading(translate('Connecting...'),
-        onCancel: closeConnection);
+    dialogManager.showLoading(translate('Connecting...'), onCancel: () {
+      if (_isCurrent(attempt)) _closePeer();
+    });
   }
 
   Future<void> showRelayHintDialog(
@@ -1207,20 +1244,14 @@ class FfiModel with ChangeNotifier {
     }
     final text2 = "${translate(text)}$hint";
 
-    if (parent.target != null &&
-        allowAskForNoteAtEndOfConnection(parent.target, false) &&
-        pi.isSet.isTrue) {
-      if (await showConnEndAuditDialogCloseCanceled(
-          ffi: parent.target!, type: type, title: title, text: text2)) {
-        return;
-      }
-      closeConnection();
-      return;
+    final attempt = _attempt;
+    void retry(bool relay) {
+      if (_isCurrent(attempt)) reconnect(dialogManager, sessionId, relay);
     }
 
     dialogManager.show(tag: '$sessionId-$type', (setState, close, context) {
       onClose() {
-        closeConnection();
+        if (_isCurrent(attempt)) _closePeer();
         close();
       }
 
@@ -1234,14 +1265,14 @@ class FfiModel with ChangeNotifier {
           dialogButton('Close', onPressed: onClose, isOutline: true),
           if (type == 'relay-hint')
             dialogButton('Connect via relay',
-                onPressed: () => reconnect(dialogManager, sessionId, true),
+                onPressed: () => retry(true),
                 buttonStyle: style,
                 isOutline: true),
           dialogButton('Retry',
-              onPressed: () => reconnect(dialogManager, sessionId, false)),
+              onPressed: () => retry(false)),
           if (type == 'relay-hint2')
             dialogButton('Connect via relay',
-                onPressed: () => reconnect(dialogManager, sessionId, true),
+                onPressed: () => retry(true),
                 buttonStyle: style),
         ],
         onCancel: onClose,
@@ -1251,11 +1282,13 @@ class FfiModel with ChangeNotifier {
 
   void showConnectedWaitingForImage(OverlayDialogManager dialogManager,
       SessionID sessionId, String type, String title, String text) {
-    onClose() {
-      closeConnection();
+    final attempt = _attempt;
+    void onClose() {
+      if (_isCurrent(attempt)) _closePeer();
     }
 
     if (waitForFirstImage.isFalse) return;
+    _cancelReconnect(resetBackoff: true);
     // A second show under the same tag would orphan the first overlay: no dismiss can reach it.
     clearWaitingForImage(dialogManager, sessionId);
     dialogManager.show(
@@ -1285,7 +1318,11 @@ class FfiModel with ChangeNotifier {
     // There are display changes on the remote side,
     // which will cause some messages to refresh the canvas and dismiss dialogs.
     // So we add a delay here to ensure the dialog is displayed.
-    Future.delayed(Duration(milliseconds: 3000), () {
+    final attempt = _attempt;
+    _privacyFailure?.cancel();
+    _privacyFailure = Timer(const Duration(seconds: 3), () {
+      _privacyFailure = null;
+      if (!_isCurrent(attempt)) return;
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     });
   }
@@ -1318,98 +1355,10 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  void _queryAuditGuid(String peerId) async {
-    try {
-      if (bind.isDisableAccount()) {
-        return;
-      }
-      if (bind
-          .sessionGetAuditServerSync(sessionId: sessionId, typ: "conn/active")
-          .isEmpty) {
-        return;
-      }
-      if (!mainGetLocalBoolOptionSync(
-          kOptionAllowAskForNoteAtEndOfConnection)) {
-        return;
-      }
-      if (bind.sessionGetAuditGuid(sessionId: sessionId).isNotEmpty) {
-        debugPrint('Get cached audit GUID');
-        return;
-      }
-      final url = bind.sessionGetAuditServerSync(
-          sessionId: sessionId, typ: "conn/active");
-      if (url.isEmpty) {
-        return;
-      }
-      final initialConnSessionId =
-          bind.sessionGetConnSessionId(sessionId: sessionId);
-      final connType = switch (parent.target?.connType) {
-        ConnType.defaultConn => 0,
-        ConnType.fileTransfer => 1,
-        ConnType.portForward => 2,
-        ConnType.rdp => 2,
-        ConnType.viewCamera => 3,
-        ConnType.terminal => 4,
-        _ => 0,
-      };
-
-      const retryIntervals = [1, 1, 2, 2, 3, 3];
-
-      for (int attempt = 1; attempt <= retryIntervals.length; attempt++) {
-        final currentConnSessionId =
-            bind.sessionGetConnSessionId(sessionId: sessionId);
-        if (currentConnSessionId != initialConnSessionId) {
-          debugPrint('connSessionId changed, stopping audit GUID query');
-          return;
-        }
-
-        final fullUrl =
-            '$url?id=$peerId&session_id=$currentConnSessionId&conn_type=$connType';
-
-        debugPrint(
-            'Querying audit GUID, attempt $attempt/${retryIntervals.length}');
-        try {
-          var headers = getHttpHeaders();
-          headers['Content-Type'] = "application/json";
-
-          final response = await http.get(
-            Uri.parse(fullUrl),
-            headers: headers,
-          );
-
-          if (response.statusCode == 200) {
-            final guid = jsonDecode(response.body) as String?;
-            if (guid != null && guid.isNotEmpty) {
-              bind.sessionSetAuditGuid(sessionId: sessionId, guid: guid);
-              debugPrint('Successfully retrieved audit GUID');
-              return;
-            }
-          } else {
-            debugPrint(
-                'Failed to query audit GUID. Status: ${response.statusCode}, Body: ${response.body}');
-            return;
-          }
-        } catch (e) {
-          debugPrint('Error querying audit GUID (attempt $attempt): $e');
-        }
-
-        if (attempt < retryIntervals.length) {
-          await Future.delayed(Duration(seconds: retryIntervals[attempt - 1]));
-        }
-      }
-
-      debugPrint(
-          'Failed to retrieve audit GUID after ${retryIntervals.length} attempts');
-    } catch (e) {
-      debugPrint('Error in _queryAuditGuid: $e');
-    }
-  }
-
-  /// Handle the peer info event based on [evt].
   handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache) async {
+    final attempt = _attempt;
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
-
-    _queryAuditGuid(peerId);
+    _cancelReconnect(resetBackoff: true);
 
     // Map clone is required here, otherwise "evt" may be changed by other threads through the reference.
     // Because this function is asynchronous, there's an "await" in this function.
@@ -1472,6 +1421,7 @@ class FfiModel with ChangeNotifier {
       } else {
         final optSession = await bind.sessionGetOption(
             sessionId: sessionId, arg: kOptionTouchMode);
+        if (!_isCurrent(attempt)) return;
         _touchMode = optSession != '';
       }
     }
@@ -1515,13 +1465,11 @@ class FfiModel with ChangeNotifier {
       // Fallback if the first image event never reaches this tab (multi-UI).
       _pendingRestoreTimer?.cancel();
       if (pendingMonitorRestore != null) {
-        _pendingRestoreTimer = Timer(const Duration(milliseconds: 1500),
-            () => parent.target?._applyPendingMonitorRestore());
+        _pendingRestoreTimer = Timer(const Duration(milliseconds: 1500), () {
+          if (_isCurrent(attempt)) parent.target?._applyPendingMonitorRestore();
+        });
       }
       if (displays.isNotEmpty) {
-        _reconnects = 1;
-        _offlineReconnectStartTime = null;
-        resetRestartReconnectState();
         waitForFirstImage.value = true;
       }
       Map<String, dynamic> features = json.decode(evt['features']);
@@ -1558,7 +1506,9 @@ class FfiModel with ChangeNotifier {
       // mode is not supported. Re-sync InputModel.keyboardMode afterwards.
       // Note: updateKeyboardMode() is a no-op on mobile (early-returns).
       await checkDesktopKeyboardMode();
+      if (!_isCurrent(attempt)) return;
       await parent.target?.inputModel.updateKeyboardMode();
+      if (!_isCurrent(attempt)) return;
     }
 
     notifyListeners();
@@ -1569,9 +1519,11 @@ class FfiModel with ChangeNotifier {
   }
 
   checkDesktopKeyboardMode() async {
+    final attempt = _attempt;
     if (isInputSourceFlutter) {
       if (isWeb && !pi.isWayland) {
         final mode = await bind.sessionGetKeyboardMode(sessionId: sessionId);
+        if (!_isCurrent(attempt)) return;
         if (mode != null &&
             bind.sessionIsKeyboardModeSupported(
                 sessionId: sessionId, mode: mode)) {
@@ -1589,6 +1541,7 @@ class FfiModel with ChangeNotifier {
       }
     } else {
       final curMode = await bind.sessionGetKeyboardMode(sessionId: sessionId);
+      if (!_isCurrent(attempt)) return;
       if (curMode != null) {
         if (bind.sessionIsKeyboardModeSupported(
             sessionId: sessionId, mode: curMode)) {
@@ -1618,8 +1571,9 @@ class FfiModel with ChangeNotifier {
       return;
     }
 
+    final attempt = _attempt;
     final screenRectList = await getScreenRectList();
-    if (screenRectList.length <= 1) {
+    if (!_isCurrent(attempt) || screenRectList.length <= 1) {
       return;
     }
 
@@ -1641,6 +1595,7 @@ class FfiModel with ChangeNotifier {
       //
     }
     await tryMoveToScreenAndSetFullscreen(screenRectList[0]);
+    if (!_isCurrent(attempt)) return;
 
     final length = _pi.displays.length < screenRectList.length
         ? _pi.displays.length
@@ -1651,19 +1606,19 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  tryShowAndroidActionsOverlay({int delayMSecs = 10}) {
-    if (isPeerAndroid) {
-      if (parent.target?.connType == ConnType.defaultConn &&
-          parent.target != null &&
-          parent.target!.ffiModel.permissions['keyboard'] != false) {
-        Timer(Duration(milliseconds: delayMSecs), () {
-          if (parent.target!.dialogManager.mobileActionsOverlayVisible.isTrue) {
-            parent.target!.dialogManager
-                .showMobileActionsOverlay(ffi: parent.target!);
-          }
-        });
+  void tryShowAndroidActionsOverlay({int delayMSecs = 10}) {
+    if (!isPeerAndroid || !keyboard ||
+        parent.target?.connType != ConnType.defaultConn) return;
+    final attempt = _attempt;
+    Timer(Duration(milliseconds: delayMSecs), () {
+      final ffi = parent.target;
+      if (ffi == null || !_isCurrent(attempt) || !isPeerAndroid || !keyboard) {
+        return;
       }
-    }
+      if (ffi.dialogManager.mobileActionsOverlayVisible.isTrue) {
+        ffi.dialogManager.showMobileActionsOverlay(ffi: ffi);
+      }
+    });
   }
 
   handleResolutions(String id, dynamic resolutions) {
@@ -1911,6 +1866,7 @@ class FfiModel with ChangeNotifier {
     }
     if (_viewOnly != value) {
       _viewOnly = value;
+      parent.target?.inputModel.onMousePermissionChanged(!value && keyboard);
       notifyListeners();
     }
   }
@@ -3274,8 +3230,7 @@ class CursorModel with ChangeNotifier {
   double _displayOriginX = 0;
   double _displayOriginY = 0;
   DateTime? _firstUpdateMouseTime;
-  Rect? _windowRect;
-  List<RemoteWindowCoords> _remoteWindowCoords = [];
+  final _dragWindows = RemoteDragWindows();
   bool gotMouseControl = true;
   DateTime _lastPeerMouse = DateTime.now()
       .subtract(Duration(milliseconds: 3000 * kMouseControlTimeoutMSec));
@@ -3289,9 +3244,6 @@ class CursorModel with ChangeNotifier {
   // But we're now using a Container(child: Stack(...)) to wrap the KeyHelpTools,
   // and the listener is on the Container.
   Rect? _keyHelpToolsRect;
-  // `lastIsBlocked` is only used in common/widgets/remote_input.dart -> _RawTouchGestureDetectorRegionState -> onDoubleTap()
-  // Because onDoubleTap() doesn't have the `event` parameter, we can't get the touch event's position.
-  bool _lastIsBlocked = false;
   bool _lastKeyboardIsVisible = false;
 
   bool get lastKeyboardIsVisible => _lastKeyboardIsVisible;
@@ -3316,14 +3268,6 @@ class CursorModel with ChangeNotifier {
 
   keyHelpToolsVisibilityChanged(Rect? rect, bool keyboardIsVisible) {
     _keyHelpToolsRect = rect;
-    if (rect == null) {
-      _lastIsBlocked = false;
-    } else {
-      // Block the touch event is safe here.
-      // `lastIsBlocked` is only used in onDoubleTap() to block the touch event from the KeyHelpTools.
-      // `lastIsBlocked` will be set when the cursor is moving or touch somewhere else.
-      _lastIsBlocked = true;
-    }
     if (isMobile && _lastKeyboardIsVisible != keyboardIsVisible) {
       if (keyboardIsVisible) {
         parent.target?.canvasModel.saveMobileOffsetBeforeSoftKeyboard();
@@ -3344,7 +3288,6 @@ class CursorModel with ChangeNotifier {
     _blockedRects.remove(rect);
   }
 
-  get lastIsBlocked => _lastIsBlocked;
 
   /// The image of the shape in use, or the one shown before until it is back: a switch falls
   /// back to the default cursor only for a shape the core cannot give. Asks the core for the
@@ -3448,17 +3391,16 @@ class CursorModel with ChangeNotifier {
     return false;
   }
 
-  // For touch mode
-  Future<bool> move(double x, double y) async {
-    if (shouldBlock(x, y)) {
-      _lastIsBlocked = true;
-      return false;
-    }
-    _lastIsBlocked = false;
+  Future<bool> move(double x, double y) async => queueMove(x, y);
+
+  // Absolute movement is enqueued synchronously. A touch press may follow
+  // it immediately without yielding to another pan update or cancellation.
+  bool queueMove(double x, double y) {
+    if (shouldBlock(x, y)) return false;
     if (!_moveLocalIfInRemoteRect(x, y)) {
       return false;
     }
-    await parent.target?.inputModel.moveMouse(_x, _y);
+    parent.target?.inputModel.moveMouse(_x, _y);
     return true;
   }
 
@@ -3617,26 +3559,14 @@ class CursorModel with ChangeNotifier {
 
   _handleTouchMode(Offset delta, Offset localPosition) async {
     final ratio = isWindows ? devicePixelRatio : 1.0;
-    bool isMoved = false;
-    if (_remoteWindowCoords.isNotEmpty &&
-        _windowRect != null &&
-        !InputModel.windowContainsPoint(_windowRect!, localPosition, ratio)) {
-      final coords = InputModel.findRemoteCoords(localPosition.dx,
-          localPosition.dy, _remoteWindowCoords, devicePixelRatio);
-      if (coords != null) {
-        double x2 =
-            (localPosition.dx - coords.relativeOffset.dx / ratio) /
-                coords.canvas.scale;
-        double y2 =
-            (localPosition.dy - coords.relativeOffset.dy / ratio) /
-                coords.canvas.scale;
-        x2 += coords.cursor.offset.dx;
-        y2 += coords.cursor.offset.dy;
-        await parent.target?.inputModel.moveMouse(x2, y2);
-        isMoved = true;
-      }
-    }
-    if (!isMoved) {
+    final inset = Offset(CanvasModel.leftToEdge, CanvasModel.topToEdge);
+    final point = localPosition + inset;
+    final coords = _dragWindows.at(point.dx, point.dy, ratio);
+    if (coords != null) {
+      final local = coords.canvasPoint(point, ratio, inset);
+      final remote = coords.toRemote(local);
+      await parent.target?.inputModel.moveMouse(remote.dx, remote.dy);
+    } else {
       final rect = parent.target?.ffiModel.rect;
       if (rect == null) {
         // unreachable
@@ -4016,6 +3946,7 @@ class CursorModel with ChangeNotifier {
     _clearCache();
     _cache = null;
     _cacheMap.clear();
+    _dragWindows.clear();
     _nativeIds.clear();
     _awaitingNative.clear();
     _unavailable = null;
@@ -4033,17 +3964,11 @@ class CursorModel with ChangeNotifier {
     resetSystemCursor();
   }
 
-  trySetRemoteWindowCoords() {
-    Future.delayed(Duration.zero, () async {
-      _windowRect =
-          await InputModel.fillRemoteCoordsAndGetCurFrame(_remoteWindowCoords);
-    });
+  void trySetRemoteWindowCoords() {
+    unawaited(_dragWindows.refresh(parent.target?.id ?? ''));
   }
 
-  clearRemoteWindowCoords() {
-    _windowRect = null;
-    _remoteWindowCoords.clear();
-  }
+  void clearRemoteWindowCoords() => _dragWindows.clear();
 }
 
 class QualityMonitorData {
@@ -4359,7 +4284,6 @@ class FFI {
 
   /// Mobile reuse FFI
   void mobileReset() {
-    ffiModel.resetRestartReconnectState();
     ffiModel.waitForFirstImage.value = true;
     ffiModel.waitForImageDialogShow.value = true;
   }
@@ -4383,6 +4307,7 @@ class FFI {
     String loginMethod = '',
   }) {
     final epoch = ++_sessionEpoch;
+    ffiModel._resetAttempt(resetBackoff: true);
     closed = false;
     if (isMobile) mobileReset();
     assert(
@@ -4500,48 +4425,50 @@ class FFI {
 
     imageModel.updateUserTextureRender();
     final hasGpuTextureRender = bind.mainHasGpuTextureRender();
-    final SimpleWrapper<bool> isToNewWindowNotified = SimpleWrapper(false);
-    // Preserved for the rgba data.
+    var handoffStarted = false;
+    bool active() => !closed && epoch == _sessionEpoch;
+    Future<void> restoreWindow(int source) async {
+      if (!active()) return;
+      try {
+        final args = jsonEncode({'id': id, 'close': display == null});
+        final cached = await DesktopMultiWindow.invokeMethod(
+            source, kWindowEventGetCachedSessionData, args);
+        if (!active() || cached is! String) return;
+        final data = CachedPeerData.fromString(cached);
+        if (data == null) return;
+        final attempt = ffiModel._attempt;
+        ffiModel.setPermissions(data.permissions);
+        await ffiModel.handleCachedPeerData(data, id);
+        if (!active() || !ffiModel._isCurrent(attempt)) return;
+        await sessionRefreshVideo(sessionId, ffiModel.pi);
+        if (!active() || !ffiModel._isCurrent(attempt)) return;
+        await bind.sessionRequestNewDisplayInitMsgs(
+            sessionId: sessionId, display: ffiModel.pi.currentDisplay);
+      } catch (_) {
+        if (active()) debugPrint('Could not restore the source window state.');
+      }
+    }
+
     stream.listen((message) {
-      if (closed || epoch != _sessionEpoch) return;
-      if (tabWindowId != null && !isToNewWindowNotified.value) {
-        // Session is read to be moved to a new window.
-        // Get the cached data and handle the cached data.
-        Future.delayed(Duration.zero, () async {
-          final args = jsonEncode({'id': id, 'close': display == null});
-          final cachedData = await DesktopMultiWindow.invokeMethod(
-              tabWindowId, kWindowEventGetCachedSessionData, args);
-          if (cachedData == null) {
-            // unreachable
-            debugPrint('Unreachable, the cached data is empty.');
-            return;
-          }
-          final data = CachedPeerData.fromString(cachedData);
-          if (data == null) {
-            debugPrint('Unreachable, the cached data cannot be decoded.');
-            return;
-          }
-          ffiModel.setPermissions(data.permissions);
-          await ffiModel.handleCachedPeerData(data, id);
-          await sessionRefreshVideo(sessionId, ffiModel.pi);
-          await bind.sessionRequestNewDisplayInitMsgs(
-              sessionId: sessionId, display: ffiModel.pi.currentDisplay);
-        });
-        isToNewWindowNotified.value = true;
+      if (!active()) return;
+      if (message is EventToUI_Event && message.field0 == "close") {
+        closed = true;
+        ffiModel._resetAttempt(resetBackoff: true);
+        inputModel.endPointerInput();
+        return;
+      }
+      if (tabWindowId != null && !handoffStarted) {
+        handoffStarted = true;
+        // Wait until this window can receive events before detaching the old tab.
+        Future<void>.delayed(Duration.zero, () => restoreWindow(tabWindowId));
       }
       () async {
         if (message is EventToUI_Event) {
-          if (message.field0 == "close") {
-            closed = true;
-            debugPrint('Exit session event loop');
-            return;
-          }
-
           Map<String, dynamic>? event;
           try {
             event = json.decode(message.field0);
-          } catch (e) {
-            debugPrint('json.decode fail1(): $e, ${message.field0}');
+          } catch (_) {
+            debugPrint('Invalid session event.');
           }
           if (event != null) {
             await cb(event);
@@ -4584,8 +4511,6 @@ class FFI {
         } else if (message is EventToUI_Texture) {
           final display = message.field0;
           final gpuTexture = message.field1;
-          debugPrint(
-              "EventToUI_Texture display:$display, gpuTexture:$gpuTexture");
           if (gpuTexture && !hasGpuTextureRender) {
             debugPrint('the gpuTexture is not supported.');
             return;
@@ -4609,7 +4534,7 @@ class FFI {
     if (ffiModel.waitForFirstImage.value == true) {
       ffiModel.waitForFirstImage.value = false;
       ffiModel.cancelPendingRestoreTimer();
-      ffiModel.resetRestartReconnectState();
+      ffiModel._cancelReconnect(resetBackoff: true);
       dialogManager.dismissAll();
       try {
         await canvasModel.updateViewStyle();
@@ -4660,6 +4585,8 @@ class FFI {
   Future<void> close({bool closeSession = true}) async {
     final epoch = _sessionEpoch;
     closed = true;
+    ffiModel._resetAttempt(resetBackoff: true);
+    inputModel.endPointerInput();
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }

@@ -6,9 +6,7 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
-import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/pages/view_camera_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
@@ -80,15 +78,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
         label: peerId!,
         selectedIcon: selectedIcon,
         unselectedIcon: unselectedIcon,
-        onTabCloseButton: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
-            id: peerId!,
-            tabController: tabController,
-          )) {
-            return;
-          }
-          tabController.closeBy(peerId!);
-        },
+        onTabCloseButton: () => tabController.closeBy(peerId!),
         page: ViewCameraPage(
           key: ValueKey(peerId),
           id: peerId!,
@@ -297,13 +287,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
           translate('Close'),
           style: style,
         ),
-        proc: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
-            id: key,
-            tabController: tabController,
-          )) {
-            return;
-          }
+        proc: () {
           tabController.closeBy(key);
           cancelFunc();
         },
@@ -356,14 +340,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
 
   Future<bool> handleWindowCloseButton() async {
     final connLength = tabController.length;
-    if (connLength == 1) {
-      if (await desktopTryShowTabAuditDialogCloseCancelled(
-        id: tabController.state.value.tabs[0].key,
-        tabController: tabController,
-      )) {
-        return false;
-      }
-    }
     if (connLength <= 1) {
       tabController.clear();
       return true;
@@ -386,9 +362,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
       RemoteCountState.find().value = tabController.length;
 
   Future<dynamic> _remoteMethodHandler(call, fromWindowId) async {
-    debugPrint(
-        "[View Camera Page] call ${call.method} with args ${call.arguments} from window $fromWindowId");
-
     dynamic returnValue;
     // for simplify, just replace connectionId
     if (call.method == kWindowEventNewViewCamera) {
@@ -417,15 +390,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
         label: id,
         selectedIcon: selectedIcon,
         unselectedIcon: unselectedIcon,
-        onTabCloseButton: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
-            id: id,
-            tabController: tabController,
-          )) {
-            return;
-          }
-          tabController.closeBy(id);
-        },
+        onTabCloseButton: () => tabController.closeBy(id),
         page: ViewCameraPage(
           key: ValueKey(id),
           id: id,
@@ -490,30 +455,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
       if (close && returnValue != null) {
         closeSessionOnDispose[id] = false;
         tabController.closeBy(id);
-      }
-    } else if (call.method == kWindowEventRemoteWindowCoords) {
-      final viewCameraPage =
-          tabController.state.value.selectedTabInfo.page as ViewCameraPage;
-      final ffi = viewCameraPage.ffi;
-      final displayRect = ffi.ffiModel.displaysRect();
-      if (displayRect != null) {
-        final wc = WindowController.fromWindowId(windowId());
-        Rect? frame;
-        try {
-          frame = await wc.getFrame();
-        } catch (e) {
-          debugPrint(
-              "Failed to get frame of window $windowId, it may be hidden");
-        }
-        if (frame != null) {
-          ffi.cursorModel.moveLocal(0, 0);
-          final coords = RemoteWindowCoords(
-              frame,
-              CanvasCoords.fromCanvasModel(ffi.canvasModel),
-              CursorCoords.fromCursorModel(ffi.cursorModel),
-              displayRect);
-          returnValue = jsonEncode(coords.toJson());
-        }
       }
     } else if (call.method == kWindowEventSetFullscreen) {
       stateGlobal.setFullscreen(call.arguments == 'true');

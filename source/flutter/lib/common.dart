@@ -706,10 +706,16 @@ String formatDurationToTime(Duration duration) {
 closeConnection({String? id}) {
   if (isAndroid || isIOS) {
     () async {
+      final ffi = gFFI;
+      final epoch = ffi.sessionEpoch;
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
           overlays: SystemUiOverlay.values);
-      gFFI.chatModel.hideChatOverlay();
-      Navigator.popUntil(globalKey.currentContext!, ModalRoute.withName("/"));
+      final context = globalKey.currentContext;
+      if (context == null || !identical(ffi, gFFI) || epoch != ffi.sessionEpoch) {
+        return;
+      }
+      ffi.chatModel.hideChatOverlay();
+      Navigator.popUntil(context, ModalRoute.withName("/"));
       stateGlobal.isInMainPage = true;
     }();
   } else {
@@ -1184,23 +1190,35 @@ Widget createDialogContent(String text) {
 void msgBox(SessionID sessionId, String type, String title, String text,
     String link, OverlayDialogManager dialogManager,
     {bool? hasCancel,
-    ReconnectHandle? reconnect,
+    VoidCallback? reconnect,
+    VoidCallback? onDismiss,
+    VoidCallback? onCloseSession,
     int? reconnectTimeout,
     VoidCallback? onSubmit,
     int? submitTimeout}) {
   dialogManager.dismissAll();
+  void closePeer() {
+    if (onCloseSession != null) {
+      onCloseSession();
+    } else {
+      closeConnection();
+    }
+  }
+
   if (type.contains('insecure-connection')) {
     Future<void> closeSession() async {
+      onDismiss?.call();
       await bind.sessionSetCommon(
         sessionId: sessionId,
         key: 'continue-insecure-connection',
         value: 'N',
       );
       dialogManager.dismissAll();
-      closeConnection();
+      closePeer();
     }
 
     void continueSession() {
+      onDismiss?.call();
       unawaited(
         bind.sessionSetCommon(
           sessionId: sessionId,
@@ -1234,18 +1252,20 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   List<Widget> buttons = [];
   bool hasOk = false;
   submit() {
+    onDismiss?.call();
     dialogManager.dismissAll();
     if (onSubmit != null) {
       onSubmit.call();
     } else {
       // https://github.com/rustdesk/rustdesk/blob/5e9a31340b899822090a3731769ae79c6bf5f3e5/src/ui/common.tis#L263
       if (!type.contains("custom") && desktopType != DesktopType.portForward) {
-        closeConnection();
+        closePeer();
       }
     }
   }
 
   cancel() {
+    onDismiss?.call();
     dialogManager.dismissAll();
   }
 
@@ -1278,29 +1298,16 @@ void msgBox(SessionID sessionId, String type, String title, String text,
         0, dialogButton('Cancel', onPressed: cancel, isOutline: true));
   }
   if (type.contains("hasclose")) {
-    buttons.insert(
-        0,
-        dialogButton('Close', onPressed: () {
-          dialogManager.dismissAll();
-        }));
+    buttons.insert(0, dialogButton('Close', onPressed: cancel));
   }
   if (reconnect != null &&
       title == "Connection Error" &&
       reconnectTimeout != null) {
-    // `enabled` is used to disable the dialog button once the button is clicked.
-    final enabled = true.obs;
-    final button = Obx(() => _CountDownButton(
-          text: 'Reconnect',
-          second: reconnectTimeout,
-          onPressed: enabled.isTrue
-              ? () {
-                  // Disable the button
-                  enabled.value = false;
-                  reconnect(dialogManager, sessionId, false);
-                }
-              : null,
-        ));
-    buttons.insert(0, button);
+    buttons.insert(0, _CountDownButton(
+      text: 'Reconnect',
+      second: reconnectTimeout,
+      onPressed: reconnect,
+    ));
   }
   if (link.isNotEmpty) {
     buttons.insert(0, dialogButton('JumpLink', onPressed: jumplink));
@@ -1672,7 +1679,6 @@ mainSetLocalBoolOption(String key, bool value) async {
 }
 
 bool mainGetLocalBoolOptionSync(String key) {
-  if (key == kOptionAllowAskForNoteAtEndOfConnection) return false;
   return option2bool(key, bind.mainGetLocalOption(key: key));
 }
 
@@ -2229,7 +2235,6 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
   }
 
   final sub = uriLinkStream.listen((Uri? uri) {
-    debugPrint("A uri was received: $uri. handleByFlutter $handleByFlutter");
     if (uri != null) {
       if (handleByFlutter) {
         handleUriLink(uri: uri);
@@ -3535,16 +3540,12 @@ class _CountDownButtonState extends State<_CountDownButton> {
   }
 
   void _startCountdownTimer() {
-    _timer = Timer.periodic(Duration(seconds: 1), (timer) {
-      if (_countdownSeconds <= 0) {
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      final remaining = widget.second - timer.tick;
+      setState(() => _countdownSeconds = remaining > 0 ? remaining : 0);
+      if (remaining <= 0) {
         timer.cancel();
-        if (widget.submitOnTimeout) {
-          widget.onPressed?.call();
-        }
-      } else {
-        setState(() {
-          _countdownSeconds--;
-        });
+        if (widget.submitOnTimeout) widget.onPressed?.call();
       }
     });
   }

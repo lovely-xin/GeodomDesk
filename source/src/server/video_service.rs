@@ -1504,8 +1504,10 @@ fn handle_one_frame(
                 .map(|r| r.write_message(&msg, width, height));
             sent = sp.send_video_frame(msg);
         }
+        // CBR can skip a frame when its buffer is low. Keep the latest
+        // desktop eligible for a bounded refresh without logging a codec failure.
+        Err(e) if e.is::<scrap::VpxNoOutput>() => vpx_no_output = true,
         Err(e) => {
-            vpx_no_output = e.is::<scrap::VpxNoOutput>();
             *encode_fail_counter += 1;
             // Encoding errors are not frequent except on Android
             if !cfg!(target_os = "android") {
@@ -1909,15 +1911,25 @@ mod tests {
             enc.tune_for_screen().unwrap();
             assert_eq!(enc.bitrate(), initial);
             let fmt = enc.yuvfmt();
-            let yuv = vec![128; fmt.v + fmt.stride[2] * 192];
-            let frame = enc.encode_to_message(EncodeInput::YUV(&yuv), 0).unwrap();
-            let packets = match (codec, frame.union) {
-                (VpxVideoCodecId::VP8, Some(Union::Vp8s(data)))
-                | (VpxVideoCodecId::VP9, Some(Union::Vp9s(data))) => data.frames,
-                _ => panic!("unexpected screen codec"),
-            };
-            assert!(packets.first().is_some_and(|p| p.key && !p.data.is_empty()));
-            enc.set_quality(BR_BEST).unwrap();
+            let mut yuv = vec![128; fmt.v + fmt.stride[2] * 192];
+            for pts in [0, 33, 66, 166, 1200] {
+                if pts == 66 {
+                    enc.set_quality(BR_BEST).unwrap();
+                }
+                yuv[64..192].fill(if pts % 2 == 0 { 32 } else { 228 });
+                let frame = enc.encode_to_message(EncodeInput::YUV(&yuv), pts).unwrap();
+                let packets = match (codec, frame.union) {
+                    (VpxVideoCodecId::VP8, Some(Union::Vp8s(data)))
+                    | (VpxVideoCodecId::VP9, Some(Union::Vp9s(data))) => data.frames,
+                    _ => panic!("unexpected screen codec"),
+                };
+                assert_eq!(packets.len(), 1);
+                assert_eq!(packets[0].pts, pts);
+                assert!(!packets[0].data.is_empty());
+                if pts == 0 {
+                    assert!(packets[0].key);
+                }
+            }
             assert!(enc.bitrate() >= initial);
         }
     }

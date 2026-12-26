@@ -80,15 +80,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         label: peerId!,
         selectedIcon: selectedIcon,
         unselectedIcon: unselectedIcon,
-        onTabCloseButton: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
-            id: peerId!,
-            tabController: tabController,
-          )) {
-            return;
-          }
-          tabController.closeBy(peerId!);
-        },
+        onTabCloseButton: () => tabController.closeBy(peerId!),
         page: RemotePage(
           key: ValueKey(peerId),
           id: peerId!,
@@ -331,13 +323,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           translate('Close'),
           style: style,
         ),
-        proc: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
-            id: key,
-            tabController: tabController,
-          )) {
-            return;
-          }
+        proc: () {
           tabController.closeBy(key);
           cancelFunc();
         },
@@ -392,14 +378,6 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
 
   Future<bool> handleWindowCloseButton() async {
     final connLength = tabController.length;
-    if (connLength == 1) {
-      if (await desktopTryShowTabAuditDialogCloseCancelled(
-        id: tabController.state.value.tabs[0].key,
-        tabController: tabController,
-      )) {
-        return false;
-      }
-    }
     if (connLength <= 1) {
       tabController.clear();
       return true;
@@ -422,9 +400,6 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       RemoteCountState.find().value = tabController.length;
 
   Future<dynamic> _remoteMethodHandler(call, fromWindowId) async {
-    debugPrint(
-        "[Remote Page] call ${call.method} with args ${call.arguments} from window $fromWindowId");
-
     dynamic returnValue;
     // for simplify, just replace connectionId
     if (call.method == kWindowEventNewRemoteDesktop) {
@@ -454,15 +429,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         label: id,
         selectedIcon: selectedIcon,
         unselectedIcon: unselectedIcon,
-        onTabCloseButton: () async {
-          if (await desktopTryShowTabAuditDialogCloseCancelled(
-            id: id,
-            tabController: tabController,
-          )) {
-            return;
-          }
-          tabController.closeBy(id);
-        },
+        onTabCloseButton: () => tabController.closeBy(id),
         page: RemotePage(
           key: ValueKey(id),
           id: id,
@@ -530,29 +497,18 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         tabController.closeBy(id);
       }
     } else if (call.method == kWindowEventRemoteWindowCoords) {
-      final remotePage =
-          tabController.state.value.selectedTabInfo.page as RemotePage;
-      final ffi = remotePage.ffi;
-      final displayRect = ffi.ffiModel.displaysRect();
-      if (displayRect != null) {
-        final wc = WindowController.fromWindowId(windowId());
-        Rect? frame;
-        try {
-          frame = await wc.getFrame();
-        } catch (e) {
-          debugPrint(
-              "Failed to get frame of window $windowId, it may be hidden");
-        }
-        if (frame != null) {
-          ffi.cursorModel.moveLocal(0, 0);
-          final coords = RemoteWindowCoords(
-              frame,
-              CanvasCoords.fromCanvasModel(ffi.canvasModel),
-              CursorCoords.fromCursorModel(ffi.cursorModel),
-              displayRect);
-          returnValue = jsonEncode(coords.toJson());
-        }
-      }
+      final wc = WindowController.fromWindowId(windowId());
+      final frame = await wc.getFrame();
+      final tabs = tabController.state.value;
+      if (tabs.tabs.isEmpty) return null;
+      final page = tabs.selectedTabInfo.page;
+      if (page is! RemotePage) return null;
+      final ffi = page.ffi;
+      final display = ffi.ffiModel.displaysRect();
+      if (ffi.closed || display == null) return null;
+      return jsonEncode(RemoteWindowCoords(
+              ffi.id, frame, CanvasCoords.forWindow(ffi.canvasModel), display)
+          .toJson());
     } else if (call.method == kWindowEventSetFullscreen) {
       stateGlobal.setFullscreen(call.arguments == 'true');
     }

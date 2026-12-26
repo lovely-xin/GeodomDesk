@@ -3,6 +3,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/pages/terminal_tab_page.dart'
+    show hasOpenTerminalSibling;
 import 'package:flutter_hbb/mobile/widgets/remote_orientation.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -24,6 +26,76 @@ class _FakeFFI implements FFI {
 }
 
 void main() {
+  testWidgets('the button and countdown share a single reconnect attempt',
+      (tester) async {
+    final retry = SessionRetry();
+    var calls = 0;
+    final press = retry.schedule(() => calls++);
+    await tester.pump(const Duration(milliseconds: 999));
+    expect(calls, 0);
+    press();
+    press();
+    expect(calls, 1);
+    await tester.pump(const Duration(seconds: 1));
+    expect(calls, 1);
+    final latePress = retry.schedule(() => calls++);
+    await tester.pump(const Duration(seconds: 2));
+    expect(calls, 2);
+    latePress();
+    expect(calls, 2);
+  });
+
+  testWidgets('replacing or closing a dialog cancels only its own retry',
+      (tester) async {
+    final a = SessionRetry();
+    final b = SessionRetry();
+    final calls = <int>[];
+    final first = a.schedule(() => calls.add(1));
+    final second = a.schedule(() => calls.add(2));
+    b.schedule(() => calls.add(3));
+    first();
+    await tester.pump(const Duration(seconds: 1));
+    expect(calls, [3]);
+    a.cancel(reset: true);
+    final fresh = a.schedule(() => calls.add(4));
+    second();
+    await tester.pump(const Duration(milliseconds: 999));
+    expect(calls, [3]);
+    await tester.pump(const Duration(milliseconds: 1));
+    fresh();
+    expect(calls, [3, 4]);
+  });
+
+  testWidgets('automatic retry is bounded and a healthy session resets it',
+      (tester) async {
+    final retry = SessionRetry();
+    var calls = 0;
+    for (final wait in [1, 2, 4, 8, 16, 30, 30]) {
+      expect(retry.seconds, wait);
+      final previous = calls;
+      retry.schedule(() => calls++);
+      await tester.pump(Duration(milliseconds: 1000 * wait - 1));
+      expect(calls, previous);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(calls, previous + 1);
+    }
+    retry.schedule(() => calls++);
+    retry.cancel(reset: true);
+    await tester.pump(const Duration(minutes: 1));
+    expect(calls, 7);
+    expect(retry.seconds, 1);
+  });
+
+  test('persistent terminals count only open tabs on the same peer', () {
+    const keys = ['node_1_2', 'node_1_3', 'node_11_2', 'node_1_', 'node_1_x'];
+    final closing = {'node_1_2'};
+    expect(hasOpenTerminalSibling('node_1', keys, closing), isTrue);
+    closing.add('node_1_3');
+    expect(hasOpenTerminalSibling('node_1', keys, closing), isFalse);
+    expect(hasOpenTerminalSibling('node', keys, closing), isFalse);
+    expect(hasOpenTerminalSibling('node_11', keys, closing), isTrue);
+  });
+
   test('the quality monitor names the WebRTC transport only on web', () {
     final ffi = _FakeFFI();
     ffi.ffiModel.cachedPeerData.streamType = 'WebRTC';

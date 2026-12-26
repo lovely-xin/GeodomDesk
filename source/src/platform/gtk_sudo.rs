@@ -349,7 +349,6 @@ fn ui_parent(
                 saved_output = String::default();
                 let buf = String::from_utf8_lossy(&buf[..n]).trim().to_string();
                 let last_line = buf.lines().last().unwrap_or(&buf).trim().to_string();
-                log::info!("read from child: {}", buf);
 
                 // sudo-rs's notice for a rejected password, not an error: it asks again.
                 if (last_line.starts_with("sudo:") || last_line.starts_with("su:"))
@@ -420,7 +419,7 @@ fn ui_parent(
                 } else {
                     saved_output = buf.clone();
                     if !last_line.is_empty() && initial_password.is_some() {
-                        log::error!("received not empty line: {last_line}, clear initial password");
+                        log::debug!("Unexpected prompt, discarding initial password");
                         initial_password = None;
                         first = true;
                     }
@@ -744,7 +743,7 @@ fn password_prompt(
 }
 
 fn error_dialog_and_exit(err_msg: &str, exit_code: i32) {
-    log::error!("Error dialog: {err_msg}, exit code: {exit_code}");
+    log::error!("Authentication dialog failed (exit code: {exit_code})");
     let dialog = gtk::MessageDialog::builder()
         .message_type(gtk::MessageType::Error)
         .title(crate::get_app_name())

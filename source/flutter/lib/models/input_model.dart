@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'dart:ui' as ui;
@@ -35,6 +34,8 @@ class CanvasCoords {
   double x = 0;
   double y = 0;
   double scale = 1.0;
+  double? frameRatio;
+  Offset? inset;
   double scrollX = 0;
   double scrollY = 0;
   ScrollStyle scrollStyle = ScrollStyle.scrollauto;
@@ -49,6 +50,9 @@ class CanvasCoords {
       'scale': scale,
       'scrollX': scrollX,
       'scrollY': scrollY,
+      if (frameRatio != null) 'ratio': frameRatio,
+      if (inset != null) 'left': inset!.dx,
+      if (inset != null) 'top': inset!.dy,
       'scrollStyle': scrollStyle.toJson(),
       'size': {
         'w': size.width,
@@ -62,6 +66,11 @@ class CanvasCoords {
     model.x = json['x'];
     model.y = json['y'];
     model.scale = json['scale'];
+    model.frameRatio = (json['ratio'] as num?)?.toDouble();
+    if (json['left'] != null && json['top'] != null) {
+      model.inset = Offset((json['left'] as num).toDouble(),
+          (json['top'] as num).toDouble());
+    }
     model.scrollX = json['scrollX'];
     model.scrollY = json['scrollY'];
     model.scrollStyle =
@@ -69,6 +78,11 @@ class CanvasCoords {
     model.size = Size(json['size']['w'], json['size']['h']);
     return model;
   }
+
+  static CanvasCoords forWindow(CanvasModel model) =>
+      fromCanvasModel(model)
+        ..frameRatio = isWindows ? model.devicePixelRatio : 1.0
+        ..inset = Offset(CanvasModel.leftToEdge, CanvasModel.topToEdge);
 
   static CanvasCoords fromCanvasModel(CanvasModel model) {
     final coords = CanvasCoords();
@@ -83,44 +97,32 @@ class CanvasCoords {
   }
 }
 
-class CursorCoords {
-  Offset offset = Offset.zero;
-
-  CursorCoords();
-
-  Map<String, dynamic> toJson() {
-    return {
-      'offset_x': offset.dx,
-      'offset_y': offset.dy,
-    };
-  }
-
-  static CursorCoords fromJson(Map<String, dynamic> json) {
-    final model = CursorCoords();
-    model.offset = Offset(json['offset_x'], json['offset_y']);
-    return model;
-  }
-
-  static CursorCoords fromCursorModel(CursorModel model) {
-    final coords = CursorCoords();
-    coords.offset = model.offset;
-    return coords;
-  }
-}
-
 class RemoteWindowCoords {
   RemoteWindowCoords(
-      this.windowRect, this.canvas, this.cursor, this.remoteRect);
-  Rect windowRect;
-  CanvasCoords canvas;
-  CursorCoords cursor;
-  Rect remoteRect;
+      this.peerId, this.windowRect, this.canvas, this.remoteRect);
+  final String peerId;
+  final Rect windowRect;
+  final CanvasCoords canvas;
+  final Rect remoteRect;
   Offset relativeOffset = Offset.zero;
+
+  // Frame offsets on Windows are physical pixels. The destination may have
+  // its own scale, border or tab bar (for example, a fullscreen monitor).
+  Offset canvasPoint(Offset windowPoint, double sourceRatio, Offset sourceInset) {
+    final relative = windowPoint * sourceRatio - relativeOffset;
+    return relative / (canvas.frameRatio ?? sourceRatio) -
+        (canvas.inset ?? sourceInset);
+  }
+
+  // Same inverse transform as CursorModel._getNewPos, without changing
+  // the cursor or notifying listeners in the other window.
+  Offset toRemote(Offset point) =>
+      remoteRect.topLeft + (point - Offset(canvas.x, canvas.y)) / canvas.scale;
 
   Map<String, dynamic> toJson() {
     return {
       'canvas': canvas.toJson(),
-      'cursor': cursor.toJson(),
+      'peerId': peerId,
       'windowRect': rectToJson(windowRect),
       'remoteRect': rectToJson(remoteRect),
     };
@@ -145,10 +147,83 @@ class RemoteWindowCoords {
   }
 
   RemoteWindowCoords.fromJson(Map<String, dynamic> json)
-      : windowRect = rectFromJson(json['windowRect']),
+      : peerId = json['peerId'] ?? '',
+        windowRect = rectFromJson(json['windowRect']),
         canvas = CanvasCoords.fromJson(json['canvas']),
-        cursor = CursorCoords.fromJson(json['cursor']),
         remoteRect = rectFromJson(json['remoteRect']);
+}
+
+/// A snapshot belongs only to the drag that requested it. A peer can have
+/// several display windows, and other peers can be open at the same time.
+class RemoteDragWindows {
+  Rect? _frame;
+  List<RemoteWindowCoords> _windows = const [];
+  int _generation = 0;
+
+  void clear() {
+    _generation++;
+    _frame = null;
+    _windows = const [];
+  }
+
+  @protected
+  Future<List<RemoteWindowCoords>> readWindows() =>
+      rustDeskWinManager.getOtherRemoteWindowCoordsFromMain();
+
+  @protected
+  Future<Rect> readFrame() =>
+      WindowController.fromWindowId(kWindowId!).getFrame();
+
+  Future<void> refresh(String peerId) async {
+    clear();
+    if (peerId.isEmpty) return;
+    final generation = _generation;
+    try {
+      final others = await readWindows();
+      if (generation != _generation) return;
+      final matches = others
+          .where((w) =>
+              w.peerId == peerId &&
+              w.canvas.scale.isFinite &&
+              w.canvas.scale > 0 &&
+              (w.canvas.frameRatio ?? 1).isFinite &&
+              (w.canvas.frameRatio ?? 1) > 0 &&
+              !w.remoteRect.isEmpty)
+          .toList(growable: false);
+      if (matches.isEmpty) return;
+      final frame = await readFrame();
+      if (generation != _generation) return;
+      for (final w in matches) {
+        w.relativeOffset = w.windowRect.topLeft - frame.topLeft;
+      }
+      _frame = frame;
+      _windows = matches;
+    } catch (e) {
+      // A sibling may close between enumerating windows and getting its frame.
+      if (generation == _generation) {
+        debugPrint('Display window coordinates unavailable: $e');
+      }
+    }
+  }
+
+  RemoteWindowCoords? at(double x, double y, double ratio) {
+    final frame = _frame;
+    if (frame == null ||
+        InputModel.windowContainsPoint(frame, Offset(x, y), ratio)) {
+      return null;
+    }
+    x *= ratio;
+    y *= ratio;
+    for (final w in _windows) {
+      final dx = x - w.relativeOffset.dx;
+      final dy = y - w.relativeOffset.dy;
+      if (dx >= 0 && dy >= 0 &&
+          dx < w.windowRect.width && dy < w.windowRect.height) {
+        return w;
+      }
+    }
+    return null;
+  }
 }
 
 extension ToString on MouseButtons {
@@ -333,6 +408,31 @@ class ToReleaseKeys {
   }
 }
 
+/// A touch may end while its initial cursor movement is still pending.
+/// Only the owner that actually pressed can release the button.
+class TouchDrag {
+  TouchDrag._(this._input);
+  final InputModel _input;
+  bool _pressed = false;
+
+  bool get active => identical(_input._touchDrag, this);
+  bool get pressed => active && _pressed;
+
+  void press() {
+    if (!active || _pressed || !_input.canControlPointer) return;
+    _input._enqueueMouse({'type': 'down', 'buttons': MouseButtons.left.value});
+    _pressed = true;
+  }
+
+  void end() {
+    if (!active) return;
+    _input._touchDrag = null;
+    if (_pressed) {
+      _input._enqueueMouse({'type': 'up', 'buttons': MouseButtons.left.value});
+    }
+  }
+}
+
 class InputModel {
   // Side mouse button support for Linux.
   // Flutter's Linux embedder drops X11 button 8/9 events, so we capture them
@@ -430,10 +530,9 @@ class InputModel {
 
   // trackpad
   var _trackpadLastDelta = Offset.zero;
-  var _stopFling = true;
-  var _fling = false;
+  int? _panZoomPointer;
   Timer? _flingTimer;
-  final _flingBaseDelay = 30;
+  static const _flingPeriod = Duration(milliseconds: 30);
   final _trackpadAdjustPeerLinux = 0.06;
   // This is an experience value.
   final _trackpadAdjustMacToWin = 2.50;
@@ -460,7 +559,8 @@ class InputModel {
   final isPhysicalMouse = false.obs;
   int _lastButtons = 0;
   int _pressedMouseButtons = 0;
-  bool _mouseGestureCancelled = false;
+  int? _mousePointer;
+  int _mouseDevice = 0;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
 
@@ -482,8 +582,7 @@ class InputModel {
   Worker? _relativeMouseModeDisposer;
 
   bool _queryOtherWindowCoords = false;
-  Rect? _windowRect;
-  List<RemoteWindowCoords> _remoteWindowCoords = [];
+  final _dragWindows = RemoteDragWindows();
 
   late final SessionID sessionId;
 
@@ -524,7 +623,7 @@ class InputModel {
 
     // Sync relative mouse mode state to global state for UI components (e.g., tab bar hint).
     _relativeMouseModeDisposer = ever(relativeMouseMode, (bool value) {
-      _lastMouseTarget = null;
+      _cancelMouseGesture();
       final peerId = id;
       if (peerId.isNotEmpty) {
         stateGlobal.relativeMouseModeState[peerId] = value;
@@ -1360,47 +1459,80 @@ class InputModel {
         'buttons': 0,
       };
 
-  Map<String, dynamic> _getMouseEvent(PointerEvent evt, String type) {
-    final Map<String, dynamic> out = {};
+  static const _supportedButtons = [
+    kPrimaryMouseButton,
+    kSecondaryMouseButton,
+    kMiddleMouseButton,
+    kBackMouseButton,
+    kForwardMouseButton,
+  ];
+  static const _buttonMask = kPrimaryMouseButton |
+      kSecondaryMouseButton |
+      kMiddleMouseButton |
+      kBackMouseButton |
+      kForwardMouseButton;
 
-    bool hasStaleButtonsOnMouseUp =
-        type == _kMouseEventUp && evt.buttons == _lastButtons;
-
-    // Check update event type and set buttons to be sent.
-    int buttons = _lastButtons;
-    if (type == _kMouseEventMove) {
-      // flutter may emit move event if one button is pressed and another button
-      // is pressing or releasing.
-      if (evt.buttons != _lastButtons) {
-        // For simplicity
-        // Just consider 3 - 1 ((Left + Right buttons) - Left button)
-        // Do not consider 2 - 1 (Right button - Left button)
-        // or 6 - 5 ((Right + Mid buttons) - (Left + Mid buttons))
-        // and so on
-        buttons = evt.buttons - _lastButtons;
-        if (buttons > 0) {
-          type = _kMouseEventDown;
-        } else {
-          type = _kMouseEventUp;
-          buttons = -buttons;
-        }
+  // Flutter reports chords through move events. The wire format carries one
+  // button per edge. Release old buttons first, including a direct L -> R swap.
+  void _deliverMouse(PointerEvent event) {
+    final moving = event is PointerMoveEvent || event is PointerHoverEvent;
+    final relative = _relativeMouse.enabled.value;
+    if (relative) _relativeMouse.updatePointerRegionTopLeftGlobal(event);
+    final consumed = moving &&
+        _relativeMouse.handleRelativeMouseMove(event.localPosition);
+    final previous = _lastButtons;
+    // PointerUp ends the gesture even on platforms reporting a stale mask.
+    final current = event is PointerUpEvent || event is PointerHoverEvent
+        ? 0
+        : event.buttons & _buttonMask;
+    if (previous == current) {
+      if (moving && !consumed) {
+        handleMouse({'type': _kMouseEventMove, 'buttons': current},
+            _pointerPositionForRemoteCanvas(event),
+            edgeScroll: useEdgeScroll);
       }
-    } else {
-      if (evt.buttons != 0) {
-        buttons = evt.buttons;
+      return;
+    }
+    _lastButtons = current;
+    final released = previous & ~current & _pressedMouseButtons;
+    final pressed = current & ~previous;
+    if (released != 0) {
+      _deliverButtons(event, _kMouseEventUp, released, relative);
+    }
+    if (pressed != 0 && _mousePointer == event.pointer) {
+      _deliverButtons(event, _kMouseEventDown, pressed, relative);
+    }
+  }
+
+  void _deliverButtons(
+      PointerEvent event, String type, int mask, bool relative) {
+    for (final button in _supportedButtons) {
+      if ((mask & button) == 0) continue;
+      final message = <String, dynamic>{'type': type, 'buttons': button};
+      if (relative) {
+        if (!_relativeMouse.sendRelativeMouseButton(message)) {
+          _cancelMouseGesture();
+          return;
+        }
+      } else if (handleMouse(message, _pointerPositionForRemoteCanvas(event)) ==
+          null) {
+        continue;
+      }
+      if (type == _kMouseEventDown) {
+        _pressedMouseButtons |= button;
+      } else {
+        _pressedMouseButtons &= ~button;
       }
     }
-    _lastButtons = hasStaleButtonsOnMouseUp ? 0 : evt.buttons;
-
-    out['buttons'] = buttons;
-    out['type'] = type;
-    return out;
   }
 
   /// Send a mouse tap event(down and up).
   Future<void> tap(MouseButtons button) async {
-    await sendMouse('down', button);
-    await sendMouse('up', button);
+    if (!canControlPointer) return;
+    // Both messages are queued synchronously. Two taps in one callback
+    // must be down-up-down-up, including a fast touch double click.
+    _enqueueMouse({'type': 'down', 'buttons': button.value});
+    _enqueueMouse({'type': 'up', 'buttons': button.value});
   }
 
   Future<void> tapDown(MouseButtons button) async {
@@ -1456,7 +1588,8 @@ class InputModel {
     if (enter && isViewCamera) return;
     toReleaseKeys.release(handleKeyEvent);
     toReleaseRawKeys.release(handleRawKeyEvent);
-    _lastMouseTarget = null;
+    if (windowFocusLost) endPointerInput();
+    invalidateMouseTarget();
     _pointerInsideImage = enter;
     _lastWheelTsUs = 0;
 
@@ -1472,7 +1605,7 @@ class InputModel {
       resetModifiers();
     }
     _relativeMouse.onEnterOrLeaveImage(enter);
-    _flingTimer?.cancel();
+    _endTrackpad();
     if (!isInputSourceFlutter) {
       bind.sessionEnterOrLeave(
           sessionId: sessionId, enter: enter, windowFocusLost: windowFocusLost);
@@ -1489,7 +1622,7 @@ class InputModel {
     if (enabled) {
       invalidateMouseTarget();
     } else {
-      _cancelMouseGesture();
+      endPointerInput();
     }
   }
 
@@ -1603,7 +1736,25 @@ class InputModel {
     _relativeMouse.setRelativeMouseMode(false);
   }
 
+  TouchDrag? _touchDrag;
+  int _gestureEpoch = 0;
+  int get gestureEpoch => _gestureEpoch;
+
+  TouchDrag? beginTouchDrag() {
+    _touchDrag?.end();
+    if (!canControlPointer) return null;
+    return _touchDrag = TouchDrag._(this);
+  }
+
+  void endPointerInput() {
+    _gestureEpoch++;
+    _touchDrag?.end();
+    _endTrackpad();
+    _cancelMouseGesture();
+  }
+
   void disposeRelativeMouseMode() {
+    endPointerInput();
     _relativeMouse.dispose();
     onRelativeMouseModeDisabled = null;
     // Cancel the relative mouse mode observer and clean up global state.
@@ -1616,7 +1767,7 @@ class InputModel {
   }
 
   void onWindowBlur() {
-    _cancelMouseGesture();
+    endPointerInput();
     if (isLinux && !isWeb) disposeSideButtonTracking();
     _relativeMouse.onWindowBlur();
   }
@@ -1626,7 +1777,7 @@ class InputModel {
   }
 
   void onPointHoverImage(PointerHoverEvent e) {
-    _stopFling = true;
+    _cancelFling();
     if (isViewOnly && !showMyCursor) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
 
@@ -1640,27 +1791,23 @@ class InputModel {
 
     // Only update pointer region when relative mouse mode is enabled.
     // This avoids unnecessary tracking when not in relative mode.
-    if (_relativeMouse.enabled.value) {
-      _relativeMouse.updatePointerRegionTopLeftGlobal(e);
+    if (isViewCamera || !keyboardPerm) return;
+    if (_mousePointer != null) {
+      if (e.synthesized || e.device != _mouseDevice) return;
+      _cancelMouseGesture();
     }
-
-    if (!isPhysicalMouse.value) {
-      isPhysicalMouse.value = true;
-    }
-    if (isPhysicalMouse.value) {
-      if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
-        final canvasPosition = _pointerPositionForRemoteCanvas(e);
-        handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
-            edgeScroll: useEdgeScroll);
-      }
-    }
+    if (!isPhysicalMouse.value) isPhysicalMouse.value = true;
+    _deliverMouse(e);
   }
 
+  bool get canControlPointer =>
+      parent.target?.closed == false && !isViewOnly && !isViewCamera && keyboardPerm;
+
   void onPointerPanZoomStart(PointerPanZoomStartEvent e) {
+    _endTrackpad();
+    if (!canControlPointer) return;
+    _panZoomPointer = e.pointer;
     _lastScale = 1.0;
-    _stopFling = true;
-    if (isViewOnly) return;
-    if (isViewCamera) return;
     if (peerPlatform == kPeerPlatformAndroid) {
       handlePointerEvent('touch', kMouseEventTypePanStart, e.position);
     }
@@ -1668,13 +1815,17 @@ class InputModel {
 
   // https://docs.flutter.dev/release/breaking-changes/trackpad-gestures
   void onPointerPanZoomUpdate(PointerPanZoomUpdateEvent e) {
-    if (isViewOnly) return;
-    if (isViewCamera) return;
+    if (_panZoomPointer != e.pointer) return;
+    if (!canControlPointer) {
+      _endTrackpad();
+      return;
+    }
     if (peerPlatform != kPeerPlatformAndroid) {
       final scale = ((e.scale - _lastScale) * 1000).toInt();
       _lastScale = e.scale;
 
       if (scale != 0) {
+        _trackpadLastDelta = Offset.zero;
         bind.sessionSendPointer(
             sessionId: sessionId,
             msg: json.encode(
@@ -1739,60 +1890,48 @@ class InputModel {
     return delta;
   }
 
-  void _scheduleFling(double x, double y, int delay) {
-    if (isViewCamera) return;
-    if ((x == 0 && y == 0) || _stopFling) {
-      _fling = false;
-      return;
-    }
+  void _cancelFling() {
+    _flingTimer?.cancel();
+    _flingTimer = null;
+  }
 
-    _flingTimer = Timer(Duration(milliseconds: delay), () {
-      if (_stopFling) {
-        _fling = false;
+  void _endTrackpad() {
+    _cancelFling();
+    _panZoomPointer = null;
+    _trackpadLastDelta = Offset.zero;
+    _trackpadScrollUnsent = Offset.zero;
+  }
+
+  void _startFling(Offset delta) {
+    // Pointer events and timers share the UI isolate. Cancelling the timer is
+    // synchronous. Waiting for its callback here would stall the next gesture.
+    _cancelFling();
+    _flingTimer = Timer.periodic(_flingPeriod, (_) {
+      if (parent.target == null || !canControlPointer) {
+        _cancelFling();
         return;
       }
-
-      final d = 0.97;
-      x *= d;
-      y *= d;
-
-      // Try set delta (x,y) and delay.
-      var dx = x.toInt();
-      var dy = y.toInt();
-      if (parent.target?.ffiModel.pi.platform == kPeerPlatformLinux) {
-        dx = (x * _trackpadAdjustPeerLinux).toInt();
-        dy = (y * _trackpadAdjustPeerLinux).toInt();
-      }
-
-      var delay = _flingBaseDelay;
-
+      delta *= 0.97;
+      final step = peerPlatform == kPeerPlatformLinux
+          ? delta * _trackpadAdjustPeerLinux
+          : delta;
+      final dx = step.dx.toInt();
+      final dy = step.dy.toInt();
       if (dx == 0 && dy == 0) {
-        _fling = false;
+        _cancelFling();
         return;
       }
-
       bind.sessionEnqueueMouse(
           sessionId: sessionId,
           msg: '{"type": "trackpad", "x": "$dx", "y": "$dy"}');
-      _scheduleFling(x, y, delay);
     });
   }
 
-  void waitLastFlingDone() {
-    if (_fling) {
-      _stopFling = true;
-    }
-    for (var i = 0; i < 5; i++) {
-      if (!_fling) {
-        break;
-      }
-      sleep(Duration(milliseconds: 10));
-    }
-    _flingTimer?.cancel();
-  }
-
   void onPointerPanZoomEnd(PointerPanZoomEndEvent e) {
-    if (isViewCamera) return;
+    if (_panZoomPointer != e.pointer) return;
+    final delta = _trackpadLastDelta;
+    _endTrackpad();
+    if (!canControlPointer) return;
     if (peerPlatform == kPeerPlatformAndroid) {
       handlePointerEvent('touch', kMouseEventTypePanEnd, e.position);
       return;
@@ -1803,21 +1942,13 @@ class InputModel {
         msg: json.encode(
             PointerEventToRust(kPointerEventKindTouch, 'scale', 0).toJson()));
 
-    waitLastFlingDone();
-    _stopFling = false;
-
-    // 2.0 is an experience value
     double minFlingValue = 2.0 * _trackpadSpeedInner;
     if (isMacOS && peerPlatform == kPeerPlatformWindows) {
       minFlingValue *= _trackpadAdjustMacToWin;
     }
-    if (_trackpadLastDelta.dx.abs() > minFlingValue ||
-        _trackpadLastDelta.dy.abs() > minFlingValue) {
-      _fling = true;
-      _scheduleFling(
-          _trackpadLastDelta.dx, _trackpadLastDelta.dy, _flingBaseDelay);
+    if (delta.dx.abs() > minFlingValue || delta.dy.abs() > minFlingValue) {
+      _startFling(delta);
     }
-    _trackpadLastDelta = Offset.zero;
   }
 
   // iOS Magic Mouse duplicate event detection.
@@ -1852,38 +1983,24 @@ class InputModel {
     return dt >= 0 && dt < kTouchAfterMouseWindowMs;
   }
 
-  void _sendRelativeButton(PointerEvent event, String type) {
-    final message = _getMouseEvent(event, type);
-    if (!_relativeMouse.sendRelativeMouseButton(message)) return;
-    final buttons = message['buttons'] as int;
-    if (type == _kMouseEventDown) {
-      _pressedMouseButtons |= buttons;
-    } else {
-      // A press may have started before switching to relative mode.
-      _pressedMouseButtons &= ~buttons;
-    }
-  }
-
   void onPointCancelImage(PointerCancelEvent event) {
-    if (event.kind == ui.PointerDeviceKind.mouse) _cancelMouseGesture();
+    if (event.pointer == _mousePointer &&
+        event.kind == ui.PointerDeviceKind.mouse) {
+      _cancelMouseGesture();
+    }
+    if (event.pointer == _panZoomPointer) _endTrackpad();
   }
 
   void _cancelMouseGesture() {
     _lastMouseTarget = null;
     _queryOtherWindowCoords = false;
+    _dragWindows.clear();
+    _mousePointer = null;
     if (_lastButtons == 0 && _pressedMouseButtons == 0) return;
-    // Ignore a late drag/update after cancellation until a new press.
-    _mouseGestureCancelled = true;
     _lastButtons = 0;
     final pressed = _pressedMouseButtons;
     _pressedMouseButtons = 0;
-    for (final button in const [
-      kPrimaryMouseButton,
-      kSecondaryMouseButton,
-      kMiddleMouseButton,
-      kBackMouseButton,
-      kForwardMouseButton,
-    ]) {
+    for (final button in _supportedButtons) {
       if (pressed & button == 0) continue;
       bind.sessionEnqueueMouse(
           sessionId: sessionId,
@@ -1895,97 +2012,59 @@ class InputModel {
   }
 
   void onPointDownImage(PointerDownEvent e) {
-    _stopFling = true;
-    if (isDesktop) _queryOtherWindowCoords = true;
-    _remoteWindowCoords = [];
-    _windowRect = null;
+    _cancelFling();
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
 
     // Track mouse down events for duplicate detection on iOS.
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (e.kind == ui.PointerDeviceKind.mouse) {
-      if (!isPhysicalMouse.value) {
-        isPhysicalMouse.value = true;
-      }
-      _mouseGestureCancelled = false;
-      _lastMouseDownTimeMs = nowMs;
-      _lastMouseDownPos = e.position;
-    }
-
-    if (_relativeMouse.enabled.value) {
-      _relativeMouse.updatePointerRegionTopLeftGlobal(e);
-    }
-
     if (e.kind != ui.PointerDeviceKind.mouse) {
-      // Ignore duplicate touch events that follow a recent mouse click (iOS Magic Mouse issue).
-      if (isPhysicalMouse.value && _shouldIgnoreTouchAfterMouse(nowMs)) {
-        return;
-      }
-      if (isPhysicalMouse.value) {
+      if (isPhysicalMouse.value && !_shouldIgnoreTouchAfterMouse(nowMs)) {
+        _cancelMouseGesture();
         isPhysicalMouse.value = false;
       }
+      return;
     }
-    if (isPhysicalMouse.value) {
-      // In relative mouse mode, send button events without position.
-      // Use _relativeMouse.enabled.value consistently with the guard above.
-      if (_relativeMouse.enabled.value) {
-        _sendRelativeButton(e, _kMouseEventDown);
-      } else {
-        final canvasPosition = _pointerPositionForRemoteCanvas(e);
-        handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
-      }
-    }
+    if (!isPhysicalMouse.value) isPhysicalMouse.value = true;
+    _lastMouseDownTimeMs = nowMs;
+    _lastMouseDownPos = e.position;
+    _touchDrag?.end();
+    if (_mousePointer != null) _cancelMouseGesture();
+    if (!keyboardPerm || isViewOnly) return;
+    _mousePointer = e.pointer;
+    _mouseDevice = e.device;
+    _dragWindows.clear();
+    _queryOtherWindowCoords = isDesktop && kWindowId != null;
+    _deliverMouse(e);
   }
 
   void onPointUpImage(PointerUpEvent e) {
-    if (_mouseGestureCancelled) return;
-    if (isDesktop) _queryOtherWindowCoords = false;
-    if ((isViewOnly && !showMyCursor) || isViewCamera) {
-      if (e.kind == ui.PointerDeviceKind.mouse) _cancelMouseGesture();
+    if (_mousePointer != e.pointer || e.kind != ui.PointerDeviceKind.mouse) {
       return;
     }
-
-    if (_relativeMouse.enabled.value) {
-      _relativeMouse.updatePointerRegionTopLeftGlobal(e);
+    _queryOtherWindowCoords = false;
+    _dragWindows.clear();
+    if (isViewOnly || isViewCamera || !keyboardPerm || !isPhysicalMouse.value) {
+      _cancelMouseGesture();
+      return;
     }
-
-    if (e.kind != ui.PointerDeviceKind.mouse) return;
-    if (isPhysicalMouse.value) {
-      // In relative mouse mode, send button events without position.
-      // Use _relativeMouse.enabled.value consistently with the guard above.
-      if (_relativeMouse.enabled.value) {
-        _sendRelativeButton(e, _kMouseEventUp);
-      } else {
-        final canvasPosition = _pointerPositionForRemoteCanvas(e);
-        handleMouse(_getMouseEvent(e, _kMouseEventUp), canvasPosition);
-      }
-    }
+    _deliverMouse(e);
+    _mousePointer = null;
   }
 
   void onPointMoveImage(PointerMoveEvent e) {
-    if (_mouseGestureCancelled) return;
-    if (isViewOnly && !showMyCursor) return;
-    if (isViewCamera) return;
-    if (e.kind != ui.PointerDeviceKind.mouse) return;
-
-    if (_relativeMouse.enabled.value) {
-      _relativeMouse.updatePointerRegionTopLeftGlobal(e);
+    if (_mousePointer != e.pointer || e.kind != ui.PointerDeviceKind.mouse) {
+      return;
     }
-
+    if (isViewOnly || isViewCamera || !keyboardPerm || !isPhysicalMouse.value) {
+      _cancelMouseGesture();
+      return;
+    }
     if (_queryOtherWindowCoords) {
-      Future.delayed(Duration.zero, () async {
-        _windowRect = await fillRemoteCoordsAndGetCurFrame(_remoteWindowCoords);
-      });
       _queryOtherWindowCoords = false;
+      if (!_relativeMouse.enabled.value) unawaited(_dragWindows.refresh(id));
     }
-    if (isPhysicalMouse.value) {
-      if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
-        final canvasPosition = _pointerPositionForRemoteCanvas(e);
-        handleMouse(_getMouseEvent(e, _kMouseEventMove), canvasPosition,
-            edgeScroll: useEdgeScroll);
-      }
-    }
+    _deliverMouse(e);
   }
 
   /// Convert pointer coordinates into the visible remote canvas space.
@@ -2015,35 +2094,15 @@ class InputModel {
     );
   }
 
-  static Future<Rect?> fillRemoteCoordsAndGetCurFrame(
-      List<RemoteWindowCoords> remoteWindowCoords) async {
-    final coords =
-        await rustDeskWinManager.getOtherRemoteWindowCoordsFromMain();
-    final wc = WindowController.fromWindowId(kWindowId!);
-    try {
-      final frame = await wc.getFrame();
-      for (final c in coords) {
-        c.relativeOffset = Offset(
-            c.windowRect.left - frame.left, c.windowRect.top - frame.top);
-        remoteWindowCoords.add(c);
-      }
-      return frame;
-    } catch (e) {
-      // Unreachable code
-      debugPrint("Failed to get frame of window $kWindowId, it may be hidden");
-    }
-    return null;
-  }
-
   /// Handle scroll/wheel events.
   /// Note: Scroll events intentionally use absolute positioning even in relative mouse mode.
   /// This is because scroll events don't need relative positioning - they represent
   /// scroll deltas that are independent of cursor position. Games and 3D applications
   /// handle scroll events the same way regardless of mouse mode.
   void onPointerSignalImage(PointerSignalEvent e) {
-    if (isViewOnly) return;
-    if (isViewCamera) return;
+    if (!canControlPointer) return;
     if (e is PointerScrollEvent) {
+      _cancelFling();
       final rawDx = e.scrollDelta.dx;
       final rawDy = e.scrollDelta.dy;
       final dominantDelta = rawDx.abs() > rawDy.abs() ? rawDx.abs() : rawDy.abs();
@@ -2216,17 +2275,18 @@ class InputModel {
   }) {
     if (isViewCamera) return null;
     final buttons = evt['buttons'];
-    final isMatchingMouseUp = (isDesktop || isWebDesktop) &&
-        evt['type'] == _kMouseEventUp &&
+    final isMatchingMouseUp = evt['type'] == _kMouseEventUp &&
         buttons is int &&
         mouseButtonsToPeer(buttons).isNotEmpty &&
         _pressedMouseButtons & buttons != 0;
     double x = offset.dx;
-    double y = max(0.0, offset.dy);
+    // Keep negative desktop coordinates when dragging to an upper screen.
+    double y = (isDesktop || isWebDesktop) ? offset.dy : max(0.0, offset.dy);
     // Cursor ownership may change between a forwarded down and its up.
-    if (_checkPeerControlProtected(x, y) && !isMatchingMouseUp) {
-      return null;
-    }
+    final movedOnRelease =
+        isMatchingMouseUp && (lastMousePos.dx != x || lastMousePos.dy != y);
+    final peerHasControl = _checkPeerControlProtected(x, y);
+    if (peerHasControl && !isMatchingMouseUp) return null;
 
     var type = kMouseEventTypeDefault;
     var isMove = false;
@@ -2268,9 +2328,6 @@ class InputModel {
     // A release only needs the button. The image may have moved, resized or
     // disappeared since the press, including on secondary and middle drags.
     if (pos == null && !isMatchingMouseUp) return null;
-    if (isMatchingMouseUp) {
-      _pressedMouseButtons &= ~buttons;
-    }
     if (type != '' || pos == null) {
       evt['x'] = '0';
       evt['y'] = '0';
@@ -2283,11 +2340,15 @@ class InputModel {
     if (buttons is int) {
       evt['buttons'] = mouseButtonsToPeer(buttons);
       if ((isDesktop || isWebDesktop) &&
-          type == kMouseEventTypeDown &&
           pos != null &&
-          evt['buttons'] != '') {
+          evt['buttons'] != '' &&
+          (type == kMouseEventTypeDown ||
+              (movedOnRelease &&
+                  !peerHasControl &&
+                  _lastMouseTarget != null &&
+                  _inDisplay(pos)))) {
         // Button messages have no coordinates. A resize, scroll or zoom can
-        // change the point beneath a stationary mouse without a hover event.
+        // change a stationary target. A final move may also arrive with up.
         final last = _lastMouseTarget;
         if (last == null ||
             last.x.toInt() != pos.x.toInt() ||
@@ -2298,7 +2359,6 @@ class InputModel {
           });
           _lastMouseTarget = pos;
         }
-        _pressedMouseButtons |= buttons;
       }
     } else {
       // Log warning if buttons exists but is not an int (unexpected caller).
@@ -2325,6 +2385,12 @@ class InputModel {
     return evtToPeer;
   }
 
+  bool _inDisplay(Point point) {
+    final rect = parent.target?.ffiModel.rect;
+    return rect != null &&
+        rect.contains(Offset(point.x.toDouble(), point.y.toDouble()));
+  }
+
   void _enqueueMouse(Map<String, dynamic> event) {
     bind.sessionEnqueueMouse(
         sessionId: sessionId, msg: json.encode(modify(event)));
@@ -2342,26 +2408,15 @@ class InputModel {
     bool edgeScroll = false,
   }) {
     final canvasModel = parent.target!.canvasModel;
-    CanvasCoords? otherCanvas;
-    Rect? rect = parent.target!.ffiModel.rect;
-
+    final rect = parent.target!.ffiModel.rect;
     if (isMove) {
-      if (_remoteWindowCoords.isNotEmpty &&
-          _windowRect != null &&
-          !_isInCurrentWindow(x, y)) {
-        final coords =
-            findRemoteCoords(x, y, _remoteWindowCoords, devicePixelRatio);
-        if (coords != null) {
-          isMove = false;
-          otherCanvas = coords.canvas;
-          rect = coords.remoteRect;
-          x -= isWindows
-              ? coords.relativeOffset.dx / devicePixelRatio
-              : coords.relativeOffset.dx;
-          y -= isWindows
-              ? coords.relativeOffset.dy / devicePixelRatio
-              : coords.relativeOffset.dy;
-        }
+      final ratio = isWindows ? devicePixelRatio : 1.0;
+      final coords = _dragWindows.at(x, y, ratio);
+      if (coords != null) {
+        final local = coords.canvasPoint(Offset(x, y), ratio,
+            Offset(CanvasModel.leftToEdge, CanvasModel.topToEdge));
+        return _handlePointerDevicePos(kind, local.dx, local.dy, coords.canvas,
+            coords.remoteRect, evtType, onExit: onExit, buttons: buttons);
       }
     }
 
@@ -2381,10 +2436,8 @@ class InputModel {
       kind,
       x,
       y,
-      isMove,
-      // Auto-pan can change the origin in this event. Use the displayed
-      // transform, unless a drag is crossing another remote window.
-      otherCanvas ?? CanvasCoords.fromCanvasModel(canvasModel),
+      // Auto-pan can change the origin in this event.
+      CanvasCoords.fromCanvasModel(canvasModel),
       rect,
       evtType,
       onExit: onExit,
@@ -2392,44 +2445,24 @@ class InputModel {
     );
   }
 
-  bool _isInCurrentWindow(double x, double y) => windowContainsPoint(
-      _windowRect!, Offset(x, y), isWindows ? devicePixelRatio : 1.0);
-
   static bool windowContainsPoint(Rect frame, Offset point, double ratio) =>
       point.dx >= 0 &&
       point.dy >= 0 &&
-      point.dx <= frame.width / ratio &&
-      point.dy <= frame.height / ratio;
-
-  static RemoteWindowCoords? findRemoteCoords(double x, double y,
-      List<RemoteWindowCoords> remoteWindowCoords, double devicePixelRatio) {
-    if (isWindows) {
-      x *= devicePixelRatio;
-      y *= devicePixelRatio;
-    }
-    for (final c in remoteWindowCoords) {
-      if (x >= c.relativeOffset.dx &&
-          y >= c.relativeOffset.dy &&
-          x <= c.relativeOffset.dx + c.windowRect.width &&
-          y <= c.relativeOffset.dy + c.windowRect.height) {
-        return c;
-      }
-    }
-    return null;
-  }
+      point.dx * ratio < frame.width &&
+      point.dy * ratio < frame.height;
 
   Point? _handlePointerDevicePos(
     String kind,
     double x,
     double y,
-    bool moveInCanvas,
     CanvasCoords canvas,
     Rect? rect,
     String evtType, {
     bool onExit = false,
     int buttons = kPrimaryMouseButton,
   }) {
-    if (rect == null) {
+    if (rect == null || rect.isEmpty || !canvas.scale.isFinite ||
+        canvas.scale <= 0 || !x.isFinite || !y.isFinite) {
       return null;
     }
 

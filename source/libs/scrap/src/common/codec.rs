@@ -1078,8 +1078,7 @@ pub fn codec_thread_num(limit: usize) -> usize {
     }
     #[cfg(not(windows))]
     {
-        s.refresh_cpu_usage();
-        // https://man7.org/linux/man-pages/man3/getloadavg.3.html
+        // load_average reads the system counters directly. No per-core sample is needed.
         let avg = s.load_average();
         info = format!("cpu loadavg: {}", avg.one);
         res = (((max as f64) - avg.one) * 0.5).round() as usize;
@@ -1106,14 +1105,11 @@ pub fn codec_thread_num(limit: usize) -> usize {
     // libvpx: MAX_NUM_THREADS = 64
     // ffmpeg: MAX_AUTO_THREADS = 16
     res = std::cmp::min(res, limit);
-    // avoid frequent log
-    let log = match THREAD_LOG_TIME.lock().unwrap().clone() {
-        Some(instant) => instant.elapsed().as_secs() > 1,
-        None => true,
-    };
-    if log {
+    let mut last = THREAD_LOG_TIME.lock().unwrap();
+    if last.map_or(true, |t| t.elapsed().as_secs() > 1) {
+        *last = Some(Instant::now());
+        drop(last);
         log::info!("cpu num: {max}, {info}, available memory: {memory}G, codec thread: {res}");
-        *THREAD_LOG_TIME.lock().unwrap() = Some(Instant::now());
     }
     res
 }

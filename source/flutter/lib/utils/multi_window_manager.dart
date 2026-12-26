@@ -563,19 +563,22 @@ class RustDeskMultiWindowManager {
   // This function is called from the main window.
   // It will query the active remote windows to get their coords.
   Future<List<String>> getOtherRemoteWindowCoords(int wId) async {
-    List<String> coords = [];
-    for (final windowId in _remoteDesktopWindows) {
-      if (windowId != wId) {
-        if (_activeWindows.contains(windowId)) {
-          final res = await DesktopMultiWindow.invokeMethod(
-              windowId, kWindowEventRemoteWindowCoords, '');
-          if (res != null) {
-            coords.add(res);
-          }
-        }
+    // Freeze the candidates before the first await. A tab closing should not
+    // discard the other monitors or invalidate a collection being iterated.
+    final candidates = _remoteDesktopWindows
+        .where((id) => id != wId && _activeWindows.contains(id))
+        .toList(growable: false);
+    final replies = await Future.wait(candidates.map((id) async {
+      try {
+        final result = await DesktopMultiWindow.invokeMethod(
+            id, kWindowEventRemoteWindowCoords, '');
+        if (result is String && _activeWindows.contains(id)) return result;
+      } catch (e) {
+        debugPrint('Window $id unavailable during drag: $e');
       }
-    }
-    return coords;
+      return null;
+    }));
+    return replies.whereType<String>().toList(growable: false);
   }
 
   // This function is called from one remote window.

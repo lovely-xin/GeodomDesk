@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' show Point;
 import 'dart:ui' show Offset, PointerDeviceKind, Rect, Size;
@@ -37,17 +38,27 @@ class _Binding extends Fake implements RustdeskImpl {
   }
 
   final changes = <String>[];
+  final order = <String>[];
+  int scrolls = 0;
+
+  @override
+  Future<void> sessionSendPointer(
+      {required SessionID sessionId, required String msg, dynamic hint}) async {}
+
   final moves = <(String, String)>[];
 
   @override
   void sessionEnqueueMouse(
       {required SessionID sessionId, required String msg, dynamic hint}) {
     final event = jsonDecode(msg);
+    if (event['type'] == 'trackpad') scrolls++;
     if ((event['type'] ?? '') == '') {
       moves.add((event['x'] as String, event['y'] as String));
+      order.add('${event['x']},${event['y']}');
     }
     if (event['type'] == 'down' || event['type'] == 'up') {
       changes.add('${event['type']} ${event['buttons']}');
+      order.add(changes.last);
     }
   }
 
@@ -117,6 +128,8 @@ class _PhysicalInput extends InputModel {
 
 class _Session extends Fake implements FFI {
   @override
+  bool closed = false;
+  @override
   final _Canvas canvasModel = _Canvas();
   @override
   final FfiModel ffiModel = _Display();
@@ -130,12 +143,26 @@ class _Session extends Fake implements FFI {
   ConnType connType = ConnType.defaultConn;
 }
 
+class _DragWindows extends RemoteDragWindows {
+  var pending = Completer<List<RemoteWindowCoords>>();
+
+  @override
+  Future<List<RemoteWindowCoords>> readWindows() => pending.future;
+
+  @override
+  Future<Rect> readFrame() async => const Rect.fromLTWH(0, 0, 600, 600);
+}
+
 class _Input extends InputModel {
   _Input(FFI session) : super(WeakReference(session));
   @override
   bool get isViewOnly => false;
   @override
   bool get useEdgeScroll => false;
+  @override
+  bool keyboardPerm = true;
+  @override
+  String get peerPlatform => 'Windows';
 
   // The viewer can lose its entire image between a press and release.
   @override
@@ -285,6 +312,223 @@ void main() {
       'down wheel',
       'up wheel',
     ]);
+  });
+
+  test('two quick taps enqueue complete pairs before returning', () {
+    input.tap(MouseButtons.left);
+    input.tap(MouseButtons.left);
+    expect(binding.changes, ['down left', 'up left', 'down left', 'up left']);
+  });
+
+  test('a cancelled or superseded touch releases its own press exactly once',
+      () {
+    final tap = input.beginTouchDrag()!;
+    tap.press();
+    tap.press();
+    final newer = input.beginTouchDrag()!;
+    newer.press();
+    tap.end();
+    input.onWindowBlur();
+    newer.end();
+    expect(binding.changes, ['down left', 'up left', 'down left', 'up left']);
+    final pending = input.beginTouchDrag()!;
+    final current = input.gestureEpoch;
+    input.onMousePermissionChanged(false);
+    expect(input.gestureEpoch, isNot(current));
+    input.keyboardPerm = false;
+    expect(input.beginTouchDrag(), isNull);
+    input.keyboardPerm = true;
+    pending.press();
+    session.closed = true;
+    input.tap(MouseButtons.left);
+    expect(input.beginTouchDrag(), isNull);
+    expect(binding.changes.length, 4);
+  });
+
+  test('chord changes release stale bits before pressing new ones', () {
+    const names = ['left', 'right', 'wheel', 'back', 'forward'];
+    List<String> edges(int bits, String type) => [
+          for (int bit = 0; bit < names.length; bit++)
+            if ((bits & (1 << bit)) != 0) '$type ${names[bit]}',
+        ];
+    for (var before = 1; before < 32; before++) {
+      for (var after = 0; after < 32; after++) {
+        binding.changes.clear();
+        press(before);
+        input.onPointMoveImage(PointerMoveEvent(
+            kind: mouse, buttons: after, position: const Offset(9, 8)));
+        input.onPointUpImage(outside);
+        input.onWindowBlur();
+        expect(binding.changes, [
+          ...edges(before, 'down'),
+          ...edges(before & ~after, 'up'),
+          ...edges(after & ~before, 'down'),
+          ...edges(after, 'up'),
+        ], reason: '$before -> $after');
+      }
+    }
+  });
+
+  test('a late cancel from the old pointer cannot end a new drag', () {
+    input.onPointDownImage(const PointerDownEvent(
+        kind: mouse, pointer: 21, buttons: kPrimaryMouseButton));
+    input.onPointDownImage(const PointerDownEvent(
+        kind: mouse, pointer: 22, buttons: kMiddleMouseButton));
+    input.onPointCancelImage(
+        const PointerCancelEvent(kind: mouse, pointer: 21));
+    input.onPointMoveImage(
+        const PointerMoveEvent(kind: mouse, pointer: 21, buttons: 3));
+    input.onPointUpImage(const PointerUpEvent(kind: mouse, pointer: 21));
+    expect(binding.changes, ['down left', 'up left', 'down wheel']);
+    input.onPointUpImage(const PointerUpEvent(kind: mouse, pointer: 22));
+    expect(binding.changes.last, 'up wheel');
+  });
+
+  test('a release can carry the last drag position, but not after takeover', () {
+    press(kPrimaryMouseButton);
+    input.onPointUpImage(
+        const PointerUpEvent(kind: mouse, position: Offset(41, 27)));
+    expect(binding.order, ['8,8', 'down left', '41,27', 'up left']);
+    press(kSecondaryMouseButton);
+    session.cursorModel.isPeerControlProtected = true;
+    input.onPointUpImage(
+        const PointerUpEvent(kind: mouse, position: Offset(80, 90)));
+    expect(binding.order.skip(4), ['8,8', 'down right', 'up right']);
+  });
+
+  test('no button is revived by focus, restored permission or stale motion', () {
+    press(kPrimaryMouseButton | kSecondaryMouseButton);
+    input.keyboardPerm = false;
+    input.onMousePermissionChanged(false);
+    press(kMiddleMouseButton);
+    input.keyboardPerm = true;
+    input.onMousePermissionChanged(true);
+    input.onWindowFocus();
+    input.onPointMoveImage(
+        const PointerMoveEvent(kind: mouse, buttons: kMiddleMouseButton));
+    input.onPointUpImage(outside);
+    expect(binding.changes, ['down left', 'down right', 'up left', 'up right']);
+    session.cursorModel.isPeerControlProtected = true;
+    press(kMiddleMouseButton);
+    session.cursorModel.isPeerControlProtected = false;
+    input.onPointUpImage(
+        const PointerUpEvent(kind: mouse, position: Offset(8, 8)));
+    expect(binding.changes, hasLength(4));
+  });
+
+  testWidgets('a newer gesture cancels inertia and cannot inherit its delta',
+      (tester) async {
+    void pan() {
+      input.onPointerPanZoomStart(const PointerPanZoomStartEvent());
+      input.onPointerPanZoomUpdate(
+          const PointerPanZoomUpdateEvent(panDelta: Offset(0, 50)));
+      input.onPointerPanZoomEnd(const PointerPanZoomEndEvent());
+    }
+
+    pan();
+    pan();
+    await tester.pump(const Duration(milliseconds: 31));
+    expect(binding.scrolls, 3);
+    input.onPointerPanZoomStart(const PointerPanZoomStartEvent());
+    input.onPointerPanZoomEnd(const PointerPanZoomEndEvent());
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(binding.scrolls, 3);
+    pan();
+    input.onWindowBlur();
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(binding.scrolls, 4);
+    pan();
+    input.keyboardPerm = false;
+    input.onMousePermissionChanged(false);
+    pan();
+    input.keyboardPerm = true;
+    input.onMousePermissionChanged(true);
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(binding.scrolls, 5);
+    pan();
+    input.disposeRelativeMouseMode();
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(binding.scrolls, 6);
+  });
+
+  test('only the same peer can receive a cross-display drag', () async {
+    final other = _DragWindows();
+    final canvas = CanvasCoords()
+      ..scale = 2.0
+      ..x = -20.0
+      ..y = -40.0;
+    RemoteWindowCoords window(String peer) => RemoteWindowCoords.fromJson(
+        RemoteWindowCoords(peer, const Rect.fromLTWH(600, 0, 400, 600),
+                canvas, const Rect.fromLTWH(-800, 25, 800, 600))
+            .toJson());
+    other.pending.complete([window('unrelated'), window('same')]);
+    await other.refresh('same');
+    expect(other.at(299, 50, 2), isNull);
+    final sibling = other.at(300, 50, 2)!;
+    expect(sibling.peerId, 'same');
+    expect(sibling.toRemote(const Offset(20, 12)), const Offset(-780, 51));
+    expect(other.at(500, 50, 2), isNull);
+    other.clear();
+    expect(other.at(300, 50, 2), isNull);
+  });
+
+  test('mixed DPI, fullscreen and monitors above or left use target units',
+      () async {
+    final windows = _DragWindows();
+    RemoteWindowCoords tile(double x, double y, double ratio, Offset inset) =>
+        RemoteWindowCoords.fromJson(RemoteWindowCoords(
+                'same', Rect.fromLTWH(x, y, 600, 600),
+                CanvasCoords()
+                  ..frameRatio = ratio
+                  ..inset = inset,
+                const Rect.fromLTWH(0, 0, 600, 600))
+            .toJson());
+    windows.pending.complete([
+      tile(-600, 0, 1.5, const Offset(2, 34)),
+      tile(0, -600, 1.0, Offset.zero),
+      tile(0, 600, 2.0, const Offset(2, 34)),
+      tile(600, 0, 0, Offset.zero),
+    ]);
+    await windows.refresh('same');
+    Offset? map(double x, double y, double ratio) =>
+        windows.at(x, y, ratio)?.canvasPoint(
+            Offset(x, y), ratio, const Offset(1, 32));
+    expect(map(-150, 75, 2), const Offset(198, 66));
+    expect(map(80, -160, 1.25), const Offset(100, 400));
+    expect(map(180, 480, 1.5), const Offset(133, 26));
+    expect(map(320, 24, 2), isNull);
+  });
+
+  test('layout-generated hover cannot release a held mouse button', () {
+    press(kPrimaryMouseButton);
+    input.onPointHoverImage(
+        const PointerHoverEvent(kind: mouse, synthesized: true));
+    expect(binding.changes, ['down left']);
+    input.onPointUpImage(outside);
+    expect(binding.changes, ['down left', 'up left']);
+  });
+
+  test('drag snapshots cannot finish into a newer or cancelled drag', () async {
+    final windows = _DragWindows();
+    final delayed = windows.pending;
+    final first = windows.refresh('same');
+    windows.pending = Completer<List<RemoteWindowCoords>>();
+    final second = windows.refresh('same');
+    RemoteWindowCoords tile(double x) => RemoteWindowCoords(
+        'same', Rect.fromLTWH(x, 0, 200, 200), CanvasCoords(),
+        const Rect.fromLTWH(0, 0, 200, 200));
+    windows.pending.complete([tile(600)]);
+    await second;
+    delayed.complete([tile(-200)]);
+    await first;
+    expect(windows.at(-100, 10, 1), isNull);
+    expect(windows.at(620, 10, 1), isNotNull);
+    windows.pending = Completer<List<RemoteWindowCoords>>();
+    final third = windows.refresh('same');
+    windows.clear();
+    windows.pending.complete([tile(600)]);
+    await third;
+    expect(windows.at(620, 10, 1), isNull);
   });
 
   test('cancel and loss of focus release once without reviving a drag', () {

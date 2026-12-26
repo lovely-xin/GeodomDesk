@@ -76,519 +76,281 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
       _RawTouchGestureDetectorRegionState();
 }
 
-/// touchMode only:
-///   LongPress -> right click
-///   OneFingerPan -> start/end -> left down start/end
-///   onDoubleTapDown -> move to
-///   onLongPressDown => move to
-///
-/// mouseMode only:
-///   DoubleFiner -> right click
-///   HoldDrag -> left drag
+/// Remote touch input is distinct from the physical mouse listener. A drag
+/// owns just its own button press, even if another recognizer wins later.
 class _RawTouchGestureDetectorRegionState
     extends State<RawTouchGestureDetectorRegion> {
-  Offset _cacheLongPressPosition = Offset(0, 0);
-  // Timestamp of the last long press event.
-  int _cacheLongPressPositionTs = 0;
-  double _mouseScrollIntegral = 0; // mouse scroll speed controller
+  double _mouseScrollIntegral = 0;
   double _scale = 1;
-
-  // Workaround tap down event when two fingers are used to scale(mobile)
-  TapDownDetails? _lastTapDownDetails;
-
-  PointerDeviceKind? lastDeviceKind;
-
-  // For touch mode, onDoubleTap
-  // `onDoubleTap()` does not provide the position of the tap event.
-  Offset _lastPosOfDoubleTapDown = Offset.zero;
-  bool _touchModePanStarted = false;
-  Offset _doubleFinerTapPosition = Offset.zero;
-
-  // For mouse mode, we need to block the events when the cursor is in a blocked area.
-  // So we need to cache the last tap down position.
-  Offset? _lastTapDownPositionForMouseMode;
-  // Cache global position for onTap (which lacks position info).
-  Offset? _lastTapDownGlobalPosition;
+  Offset? _start;
+  int? _gestureEpoch;
+  TouchDrag? _pan;
+  TouchDrag? _hold;
 
   FFI get ffi => widget.ffi;
   FfiModel get ffiModel => widget.ffiModel;
   InputModel get inputModel => widget.inputModel;
-  bool get handleTouch => (isDesktop || isWebDesktop) || ffiModel.touchMode;
-  SessionID get sessionId => ffi.sessionId;
+  bool get handleTouch => isDesktop || isWebDesktop || ffiModel.touchMode;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
+  bool get _directMobile => handleTouch && ffiModel.isPeerMobile;
+  bool get _canPress => mounted && !widget.isCamera &&
+      _gestureEpoch == inputModel.gestureEpoch && inputModel.canControlPointer;
+
+  bool _allowed(Offset local, Offset global) =>
+      _canPress &&
+      !inputModel.shouldIgnoreTouchTap(global) &&
+      !ffi.cursorModel.shouldBlock(local.dx, local.dy);
+
+  void _endPan() {
+    _pan?.end();
+    _pan = null;
+    _start = null;
+    if (isDesktop || isWebDesktop) ffi.cursorModel.clearRemoteWindowCoords();
+  }
+
+  void _endHold() {
+    _hold?.end();
+    _hold = null;
+  }
+
+  @override
+  void didUpdateWidget(RawTouchGestureDetectorRegion oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.ffi, ffi)) {
+      _gestureEpoch = null;
+      oldWidget.ffi.cursorModel.clearRemoteWindowCoords();
+      _pan?.end();
+      _pan = null;
+      _start = null;
+      _endHold();
+    }
+  }
+
+  @override
+  void dispose() {
+    _endPan();
+    _endHold();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    return RawGestureDetector(
-      child: widget.child,
-      gestures: makeGestures(context),
+    return Listener(
+      onPointerDown: (event) {
+        if (kTouchBasedDeviceKinds.contains(event.kind)) {
+          _gestureEpoch = inputModel.gestureEpoch;
+        }
+      },
+      onPointerCancel: (event) {
+        if (kTouchBasedDeviceKinds.contains(event.kind)) {
+          _gestureEpoch = null;
+          _endPan();
+          _endHold();
+        }
+      },
+      child: RawGestureDetector(
+        gestures: makeGestures(context),
+        child: widget.child,
+      ),
     );
   }
 
-  bool isNotTouchBasedDevice() {
-    return !kTouchBasedDeviceKinds.contains(lastDeviceKind);
+  void _tap(Offset local, Offset global, {bool twice = false}) {
+    _start = null;
+    if (!_allowed(local, global)) return;
+    if (handleTouch && !ffi.cursorModel.queueMove(local.dx, local.dy)) return;
+    inputModel.tap(MouseButtons.left);
+    if (twice) inputModel.tap(MouseButtons.left);
   }
 
-  // Mobile, mouse mode.
-  // Check if should block the mouse tap event (`_lastTapDownPositionForMouseMode`).
-  bool shouldBlockMouseModeEvent() {
-    return _lastTapDownPositionForMouseMode != null &&
-        ffi.cursorModel.shouldBlock(_lastTapDownPositionForMouseMode!.dx,
-            _lastTapDownPositionForMouseMode!.dy);
-  }
-
-  onTapDown(TapDownDetails d) async {
-    lastDeviceKind = d.kind;
-    _lastTapDownGlobalPosition = d.globalPosition;
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (handleTouch) {
-      _lastPosOfDoubleTapDown = d.localPosition;
-      // Desktop or mobile "Touch mode"
-      _lastTapDownDetails = d;
+  void onTapUp(TapUpDetails d) {
+    if (_directMobile) {
+      _endPan();
     } else {
-      _lastTapDownPositionForMouseMode = d.localPosition;
+      _tap(d.localPosition, d.globalPosition);
     }
   }
 
-  onTapUp(TapUpDetails d) async {
-    final TapDownDetails? lastTapDownDetails = _lastTapDownDetails;
-    _lastTapDownDetails = null;
-    if (isNotTouchBasedDevice()) {
-      return;
+  void onDoubleTap(TapDownDetails d) {
+    _tap(d.localPosition, d.globalPosition, twice: true);
+  }
+
+  void onLongPressDown(LongPressDownDetails d) {
+    final point = d.localPosition;
+    _start = _allowed(point, d.globalPosition) ? point : null;
+    // Android needs the original press duration. It recognizes the double
+    // tap and long press natively, so do not synthesize a second click.
+    if (_directMobile && _start != null && _pan?.active != true &&
+        ffi.cursorModel.queueMove(point.dx, point.dy)) {
+      _pan = inputModel.beginTouchDrag();
+      _pan?.press();
     }
-    // Filter duplicate touch tap events on iOS (Magic Mouse issue).
-    if (inputModel.shouldIgnoreTouchTap(d.globalPosition)) {
+  }
+
+  void onLongPress() {
+    final point = _start;
+    if (point == null || !_canPress || ffiModel.isPeerMobile) return;
+    if (handleTouch && !ffi.cursorModel.queueMove(point.dx, point.dy)) return;
+    inputModel.tap(MouseButtons.right);
+  }
+
+  void onLongPressMoveUpdate(LongPressMoveUpdateDetails d) {
+    if (_directMobile && _pan?.pressed == true) {
+      ffi.cursorModel.queueMove(d.localPosition.dx, d.localPosition.dy);
+    }
+  }
+
+  void onTwoFingerTap(TapDownDetails d) {
+    _endPan();
+    if (isSpecialHoldDragActive || !_allowed(d.localPosition, d.globalPosition)) return;
+    if ((isMobile && !ffiModel.touchMode) ||
+        ((isDesktop || isWebDesktop) &&
+            ffi.cursorModel.isInRemoteRect(d.localPosition))) {
+      inputModel.tap(MouseButtons.right);
+    }
+  }
+
+  void onHoldDragStart(DragStartDetails d) {
+    if (handleTouch || isSpecialHoldDragActive ||
+        !_allowed(d.localPosition, d.globalPosition)) return;
+    _hold = inputModel.beginTouchDrag();
+    _hold?.press();
+  }
+
+  void onHoldDragUpdate(DragUpdateDetails d) {
+    if (_hold?.pressed == true && !isSpecialHoldDragActive) {
+      ffi.cursorModel.updatePan(d.delta, d.localPosition, false);
+    }
+  }
+
+  void onOneFingerPanStart(BuildContext context, DragStartDetails d) {
+    final point = d.localPosition;
+    if (!_allowed(point, d.globalPosition)) {
+      _endPan();
       return;
     }
     if (handleTouch) {
-      final isMoved =
-          await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
-      if (isMoved) {
-        // If pan already handled 'down', don't send it again.
-        if (lastTapDownDetails != null && !_touchModePanStarted) {
-          await inputModel.tapDown(MouseButtons.left);
-        }
-        await inputModel.tapUp(MouseButtons.left);
-      }
-    }
-  }
-
-  onTap() async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    // Filter duplicate touch tap events on iOS (Magic Mouse issue).
-    final lastPos = _lastTapDownGlobalPosition;
-    if (lastPos != null && inputModel.shouldIgnoreTouchTap(lastPos)) {
-      return;
-    }
-    if (!handleTouch) {
-      // Cannot use `_lastTapDownDetails` because Flutter calls `onTapUp` before `onTap`, clearing the cached details.
-      // Using `_lastTapDownPositionForMouseMode` instead.
-      if (shouldBlockMouseModeEvent()) {
+      if (!ffi.cursorModel.isInRemoteRect(point)) {
+        _endPan();
         return;
       }
-      // Mobile, "Mouse mode"
-      await inputModel.tap(MouseButtons.left);
-    }
-  }
-
-  onDoubleTapDown(TapDownDetails d) async {
-    lastDeviceKind = d.kind;
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (handleTouch) {
-      _lastPosOfDoubleTapDown = d.localPosition;
-      await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
-    } else {
-      _lastTapDownPositionForMouseMode = d.localPosition;
-    }
-  }
-
-  onDoubleTap() async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (ffiModel.touchMode && ffi.cursorModel.lastIsBlocked) {
-      return;
-    }
-    if (handleTouch &&
-        !ffi.cursorModel.isInRemoteRect(_lastPosOfDoubleTapDown)) {
-      return;
-    }
-    // Check if the position is in a blocked area when using the mouse mode.
-    if (!handleTouch) {
-      if (shouldBlockMouseModeEvent()) {
-        return;
-      }
-    }
-    await inputModel.tap(MouseButtons.left);
-    await inputModel.tap(MouseButtons.left);
-  }
-
-  onLongPressDown(LongPressDownDetails d) async {
-    lastDeviceKind = d.kind;
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (handleTouch) {
-      _lastPosOfDoubleTapDown = d.localPosition;
-      _cacheLongPressPosition = d.localPosition;
-      if (!ffi.cursorModel.isInRemoteRect(d.localPosition)) {
-        return;
-      }
-      _cacheLongPressPositionTs = DateTime.now().millisecondsSinceEpoch;
-      if (ffiModel.isPeerMobile) {
-        await ffi.cursorModel
-            .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
-        await inputModel.tapDown(MouseButtons.left);
-      }
-    } else {
-      _lastTapDownPositionForMouseMode = d.localPosition;
-    }
-  }
-
-  onLongPressUp() async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (handleTouch) {
-      await inputModel.tapUp(MouseButtons.left);
-    }
-  }
-
-  // for mobiles
-  onLongPress() async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (!ffi.ffiModel.isPeerMobile) {
-      if (handleTouch) {
-        final isMoved = await ffi.cursorModel
-            .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
-        if (!isMoved) {
-          return;
-        }
-      } else {
-        if (shouldBlockMouseModeEvent()) {
-          return;
-        }
-      }
-      await inputModel.tap(MouseButtons.right);
-    } else {
-      // It's better to send a message to tell the controlled device that the long press event is triggered.
-      // We're now using a `TimerTask` in `InputService.kt` to decide whether to trigger the long press event.
-      // It's not accurate and it's better to use the same detection logic in the controlling side.
-    }
-  }
-
-  onLongPressMoveUpdate(LongPressMoveUpdateDetails d) async {
-    if (!ffiModel.isPeerMobile || isNotTouchBasedDevice()) {
-      return;
-    }
-    if (handleTouch) {
-      if (!ffi.cursorModel.isInRemoteRect(d.localPosition)) {
-        return;
-      }
-      await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
-    }
-  }
-
-  onDoubleFinerTapDown(TapDownDetails d) async {
-    lastDeviceKind = d.kind;
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    _doubleFinerTapPosition = d.localPosition;
-    // ignore for desktop and mobile
-  }
-
-  onDoubleFinerTap(TapDownDetails d) async {
-    lastDeviceKind = d.kind;
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-
-    // mobile mouse mode or desktop touch screen
-    final isMobileMouseMode = isMobile && !ffiModel.touchMode;
-    // We can't use `d.localPosition` here because it's always (0, 0) on desktop.
-    final isDesktopInRemoteRect = (isDesktop || isWebDesktop) &&
-        ffi.cursorModel.isInRemoteRect(_doubleFinerTapPosition);
-    if (isMobileMouseMode || isDesktopInRemoteRect) {
-      await inputModel.tap(MouseButtons.right);
-    }
-  }
-
-  onHoldDragStart(DragStartDetails d) async {
-    lastDeviceKind = d.kind;
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (!handleTouch) {
-      if (isSpecialHoldDragActive) return;
-      await inputModel.sendMouse('down', MouseButtons.left);
-    }
-  }
-
-  onHoldDragUpdate(DragUpdateDetails d) async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (!handleTouch) {
-      if (isSpecialHoldDragActive) return;
-      await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
-    }
-  }
-
-  onHoldDragEnd(DragEndDetails d) async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (!handleTouch) {
-      await inputModel.sendMouse('up', MouseButtons.left);
-    }
-  }
-
-  onOneFingerPanStart(BuildContext context, DragStartDetails d) async {
-    final TapDownDetails? lastTapDownDetails = _lastTapDownDetails;
-    _lastTapDownDetails = null;
-    lastDeviceKind = d.kind ?? lastDeviceKind;
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (handleTouch) {
-      if (lastTapDownDetails != null) {
-        await ffi.cursorModel.move(lastTapDownDetails.localPosition.dx,
-            lastTapDownDetails.localPosition.dy);
-      }
-      if (ffi.cursorModel.shouldBlock(d.localPosition.dx, d.localPosition.dy)) {
-        return;
-      }
-      if (!ffi.cursorModel.isInRemoteRect(d.localPosition)) {
-        return;
-      }
-
-      _touchModePanStarted = true;
+      if (_pan?.active != true) _pan = inputModel.beginTouchDrag();
       if (isDesktop || isWebDesktop) {
         ffi.cursorModel.trySetRemoteWindowCoords();
       }
-
-      // Workaround for the issue that the first pan event is sent a long time after the start event.
-      // If the time interval between the start event and the first pan event is less than 500ms,
-      // we consider to use the long press position as the start position.
-      //
-      // TODO: We should find a better way to send the first pan event as soon as possible.
-      if (DateTime.now().millisecondsSinceEpoch - _cacheLongPressPositionTs <
-          500) {
-        await ffi.cursorModel
-            .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
+      if (!inputModel.relativeMouseMode.value && _pan?.pressed != true) {
+        final origin = _start ?? point;
+        if (!ffi.cursorModel.queueMove(origin.dx, origin.dy)) {
+          _endPan();
+          return;
+        }
+        _pan?.press();
       }
-      // In relative mouse mode, skip mouse down - only send movement via sendMobileRelativeMouseMove
-      if (!inputModel.relativeMouseMode.value) {
-        await inputModel.sendMouse('down', MouseButtons.left);
-      }
-      await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
     } else {
-      final offset = ffi.cursorModel.offset;
-      final cursorX = offset.dx;
-      final cursorY = offset.dy;
-      final visible =
-          ffi.cursorModel.getVisibleRect().inflate(1); // extend edges
-      final size = MediaQueryData.fromView(View.of(context)).size;
-      if (!visible.contains(Offset(cursorX, cursorY))) {
-        await ffi.cursorModel.move(size.width / 2, size.height / 2);
+      final visible = ffi.cursorModel.getVisibleRect().inflate(1);
+      if (!visible.contains(ffi.cursorModel.offset)) {
+        final size = MediaQueryData.fromView(View.of(context)).size;
+        ffi.cursorModel.queueMove(size.width / 2, size.height / 2);
       }
     }
   }
 
-  onOneFingerPanUpdate(DragUpdateDetails d) async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
+  void onOneFingerPanUpdate(DragUpdateDetails d) {
+    if (!_canPress || (handleTouch && _pan?.active != true)) return;
     if (ffi.cursorModel.shouldBlock(d.localPosition.dx, d.localPosition.dy)) {
       return;
     }
-    if (handleTouch && !_touchModePanStarted) {
-      return;
-    }
-    // In relative mouse mode, send delta directly without position tracking.
     if (inputModel.relativeMouseMode.value) {
-      await inputModel.sendMobileRelativeMouseMove(d.delta.dx, d.delta.dy);
+      inputModel.sendMobileRelativeMouseMove(d.delta.dx, d.delta.dy);
     } else {
-      await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
+      ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
     }
   }
 
-  onOneFingerPanEnd(DragEndDetails d) async {
-    _touchModePanStarted = false;
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if (isDesktop || isWebDesktop) {
-      ffi.cursorModel.clearRemoteWindowCoords();
-    }
-    if (handleTouch) {
-      // In relative mouse mode, skip mouse up - matches the skipped mouse down in onOneFingerPanStart
-      if (!inputModel.relativeMouseMode.value) {
-        await inputModel.sendMouse('up', MouseButtons.left);
-      }
-    }
+  void onTwoFingerScaleStart(ScaleStartDetails d) {
+    _endPan();
+    _scale = 1;
+    if (isSpecialHoldDragActive) _lastSpecialHoldDragFocalPoint = d.focalPoint;
   }
 
-  // Reset `_touchModePanStarted` if the one-finger pan gesture is cancelled
-  // or rejected by the gesture arena. Without this, the flag can remain
-  // stuck in the "started" state and cause issues such as the Magic Mouse
-  // double-click problem on iPad with magic mouse.
-  onOneFingerPanCancel() {
-    _touchModePanStarted = false;
-  }
-
-  // scale + pan event
-  onTwoFingerScaleStart(ScaleStartDetails d) {
-    _lastTapDownDetails = null;
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
+  void onTwoFingerScaleUpdate(ScaleUpdateDetails d) {
     if (isSpecialHoldDragActive) {
-      // Initialize the last focal point to calculate deltas manually.
-      _lastSpecialHoldDragFocalPoint = d.focalPoint;
-    }
-  }
-
-  onTwoFingerScaleUpdate(ScaleUpdateDetails d) async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-
-    // If in special drag mode, perform a pan instead of a scale.
-    if (isSpecialHoldDragActive) {
-      // Calculate delta manually to avoid the jumpy behavior.
       final delta = d.focalPoint - _lastSpecialHoldDragFocalPoint;
       _lastSpecialHoldDragFocalPoint = d.focalPoint;
-      await ffi.cursorModel.updatePan(delta * 2.0, d.focalPoint, handleTouch);
+      if (_canPress) ffi.cursorModel.updatePan(delta * 2.0, d.focalPoint, handleTouch);
       return;
     }
-
-    if (canvasLocked) return;
-
-    if ((isDesktop || isWebDesktop)) {
+    if (canvasLocked || !d.scale.isFinite || d.scale <= 0) return;
+    if (isDesktop || isWebDesktop) {
       final scale = ((d.scale - _scale) * 1000).toInt();
-      _scale = d.scale;
-
-      if (scale != 0) {
-        if (widget.isCamera) return;
-        await bind.sessionSendPointer(
-            sessionId: sessionId,
-            msg: json.encode(
-                PointerEventToRust(kPointerEventKindTouch, 'scale', scale)
-                    .toJson()));
-      }
+      if (scale != 0 && _canPress) _sendScale(scale);
     } else {
-      // mobile
       ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
-      _scale = d.scale;
       ffi.canvasModel.panX(d.focalPointDelta.dx);
       ffi.canvasModel.panY(d.focalPointDelta.dy);
     }
+    _scale = d.scale;
   }
 
-  onTwoFingerScaleEnd(ScaleEndDetails d) async {
-    if (isNotTouchBasedDevice()) {
-      return;
-    }
-    if ((isDesktop || isWebDesktop)) {
-      if (widget.isCamera) return;
-      await bind.sessionSendPointer(
-          sessionId: sessionId,
-          msg: json.encode(
-              PointerEventToRust(kPointerEventKindTouch, 'scale', 0).toJson()));
-    } else {
-      // mobile
-      _scale = 1;
-      // No idea why we need to set the view style to "" here.
-      // bind.sessionSetViewStyle(sessionId: sessionId, value: "");
-    }
-    if (!isSpecialHoldDragActive) {
-      await inputModel.sendMouse('up', MouseButtons.left);
+  void _sendScale(int scale) {
+    bind.sessionSendPointer(
+        sessionId: ffi.sessionId,
+        msg: json.encode(
+            PointerEventToRust(kPointerEventKindTouch, 'scale', scale).toJson()));
+  }
+
+  void onTwoFingerScaleEnd(ScaleEndDetails d) {
+    _scale = 1;
+    if ((isDesktop || isWebDesktop) && _canPress) _sendScale(0);
+  }
+
+  void _scroll(DragUpdateDetails d) {
+    if (!_canPress || ffiModel.isPeerAndroid) return;
+    _mouseScrollIntegral += d.delta.dy / 4;
+    if (_mouseScrollIntegral.abs() > 1) {
+      inputModel.scroll(_mouseScrollIntegral.sign.toInt());
+      _mouseScrollIntegral = 0;
     }
   }
 
-  get onHoldDragCancel => null;
-  get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
-      ? null
-      : (d) {
-          _mouseScrollIntegral += d.delta.dy / 4;
-          if (_mouseScrollIntegral > 1) {
-            inputModel.scroll(1);
-            _mouseScrollIntegral = 0;
-          } else if (_mouseScrollIntegral < -1) {
-            inputModel.scroll(-1);
-            _mouseScrollIntegral = 0;
-          }
-        };
-
-  makeGestures(BuildContext context) {
-    return <Type, GestureRecognizerFactory>{
-      // Official
-      TapGestureRecognizer:
-          GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
-              () => TapGestureRecognizer(), (instance) {
-        instance
-          ..onTapDown = onTapDown
-          ..onTapUp = onTapUp
-          ..onTap = onTap;
-      }),
-      DoubleTapGestureRecognizer:
-          GestureRecognizerFactoryWithHandlers<DoubleTapGestureRecognizer>(
-              () => DoubleTapGestureRecognizer(), (instance) {
-        instance
-          ..onDoubleTapDown = onDoubleTapDown
-          ..onDoubleTap = onDoubleTap;
-      }),
-      LongPressGestureRecognizer:
-          GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
-              () => LongPressGestureRecognizer(), (instance) {
-        instance
-          ..onLongPressDown = onLongPressDown
-          ..onLongPressUp = onLongPressUp
-          ..onLongPress = onLongPress
-          ..onLongPressMoveUpdate = onLongPressMoveUpdate;
-      }),
-      // Customized
-      HoldTapMoveGestureRecognizer:
-          GestureRecognizerFactoryWithHandlers<HoldTapMoveGestureRecognizer>(
-              () => HoldTapMoveGestureRecognizer(),
-              (instance) => instance
-                ..onHoldDragStart = onHoldDragStart
-                ..onHoldDragUpdate = onHoldDragUpdate
-                ..onHoldDragCancel = onHoldDragCancel
-                ..onHoldDragEnd = onHoldDragEnd),
-      DoubleFinerTapGestureRecognizer:
-          GestureRecognizerFactoryWithHandlers<DoubleFinerTapGestureRecognizer>(
-              () => DoubleFinerTapGestureRecognizer(), (instance) {
-        instance
-          ..onDoubleFinerTap = onDoubleFinerTap
-          ..onDoubleFinerTapDown = onDoubleFinerTapDown;
-      }),
-      CustomTouchGestureRecognizer:
-          GestureRecognizerFactoryWithHandlers<CustomTouchGestureRecognizer>(
-              () => CustomTouchGestureRecognizer(), (instance) {
-        instance.onOneFingerPanStart =
-            (DragStartDetails d) => onOneFingerPanStart(context, d);
-        instance
-          ..onOneFingerPanUpdate = onOneFingerPanUpdate
-          ..onOneFingerPanEnd = onOneFingerPanEnd
-          ..onOneFingerPanCancel = onOneFingerPanCancel
-          ..onTwoFingerScaleStart = onTwoFingerScaleStart
-          ..onTwoFingerScaleUpdate = onTwoFingerScaleUpdate
-          ..onTwoFingerScaleEnd = onTwoFingerScaleEnd
-          ..onThreeFingerVerticalDragUpdate = onThreeFingerVerticalDragUpdate;
-      }),
-    };
-  }
+  Map<Type, GestureRecognizerFactory> makeGestures(BuildContext context) => {
+        TapGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+                () => TapGestureRecognizer(supportedDevices: kTouchBasedDeviceKinds),
+                (instance) => instance.onTapUp = onTapUp),
+        LongPressGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+                () => LongPressGestureRecognizer(supportedDevices: kTouchBasedDeviceKinds),
+                (instance) => instance
+                  ..onLongPressDown = onLongPressDown
+                  ..onLongPressUp = _endPan
+                  ..onLongPress = onLongPress
+                  ..onLongPressMoveUpdate = onLongPressMoveUpdate),
+        if (!_directMobile)
+          RemoteTapPairRecognizer:
+              GestureRecognizerFactoryWithHandlers<RemoteTapPairRecognizer>(
+                  () => RemoteTapPairRecognizer(),
+                  (instance) => instance
+                    ..onDoubleTap = handleTouch ? null : onDoubleTap
+                    ..onTwoFingerTap = onTwoFingerTap
+                    ..onHoldDragStart = handleTouch ? null : onHoldDragStart
+                    ..onHoldDragUpdate = onHoldDragUpdate
+                    ..onHoldDragCancel = _endHold
+                    ..onHoldDragEnd = (_) => _endHold()),
+        CustomTouchGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<CustomTouchGestureRecognizer>(
+                () => CustomTouchGestureRecognizer(),
+                (instance) => instance
+                  ..onOneFingerPanStart =
+                      (d) => onOneFingerPanStart(context, d)
+                  ..onOneFingerPanUpdate = onOneFingerPanUpdate
+                  ..onOneFingerPanEnd = (_) => _endPan()
+                  ..onOneFingerPanCancel = _endPan
+                  ..onTwoFingerScaleStart = onTwoFingerScaleStart
+                  ..onTwoFingerScaleUpdate = onTwoFingerScaleUpdate
+                  ..onTwoFingerScaleEnd = onTwoFingerScaleEnd
+                  ..onThreeFingerVerticalDragUpdate = _scroll),
+      };
 }
 
 class RawPointerMouseRegion extends StatelessWidget {

@@ -742,19 +742,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           'scaleFactor': screen.scaleFactor,
         };
 
-    bool isChattyMethod(String methodName) {
-      switch (methodName) {
-        case kWindowBumpMouse: return true;
-      }
-
-      return false;
-    }
-
     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
-      if (!isChattyMethod(call.method)) {
-        debugPrint(
-          "[Main] call ${call.method} with args ${call.arguments} from window $fromWindowId");
-      }
       if (call.method == kWindowMainWindowOnTop) {
         windowOnTop(null);
       } else if (call.method == kWindowRefreshCurrentUser) {
@@ -791,13 +779,13 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         try {
           windowId = int.parse(args[0]);
         } catch (e) {
-          debugPrint("Failed to parse window id '${call.arguments}': $e");
+          debugPrint("Invalid window id (${e.runtimeType})");
         }
         WindowType? windowType;
         try {
           windowType = WindowType.values.byName(args[3]);
         } catch (e) {
-          debugPrint("Failed to parse window type '${call.arguments}': $e");
+          debugPrint("Invalid window type (${e.runtimeType})");
         }
         if (windowId != null && windowType != null) {
           await rustDeskWinManager.moveTabToNewWindow(
