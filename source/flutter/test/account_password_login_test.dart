@@ -16,6 +16,7 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<String?>? loginOptionsResponse;
   String token = '';
   final writes = <String>[];
+  String? failNextCommonWrite;
   final options = <String, String>{};
   final requests = <Completer<String>>[];
   final requestPaths = <String>[];
@@ -82,6 +83,10 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<void> mainSetCommon(
       {required String key, required String value, dynamic hint}) async {
     writes.add(key);
+    if (key == failNextCommonWrite) {
+      failNextCommonWrite = null;
+      throw StateError('Simulated cache write failure');
+    }
     options[key] = value;
   }
 
@@ -144,6 +149,7 @@ void main() {
     binding.requestPaths.clear();
     binding.writes.clear();
     binding.options.clear();
+    binding.failNextCommonWrite = null;
     binding.cachedGroup = null;
   });
 
@@ -406,19 +412,33 @@ void main() {
       expect(recent.syncing.value, isFalse);
       expect(binding.writes, isEmpty);
     }
+    // If the snapshot cannot be saved, its stale row must stay hidden.
+    final complete = response({'total': 1, 'data': [row]});
+    final stale = jsonEncode({'peers': [{'id': '123456789'}]});
+    binding.options[cache] = stale;
+    binding.failNextCommonWrite = cache;
     recent.schedule(force: true);
     await tester.pump();
-    recent.schedule(force: true);
-    recent.schedule(force: true);
-    expect(binding.requests.length, 3);
-    final complete = response({'total': 1, 'data': [row]});
     binding.requests.last.complete(complete);
     await tester.pump();
+    expect(recent.syncing.value, isFalse);
+    expect(binding.writes, [cache]);
+    expect(binding.options[cache], stale);
+    expect(jsonDecode(binding.options[removals]!), {'123456789': 1});
+    binding.writes.clear();
+
+    recent.schedule(force: true);
+    await tester.pump();
+    recent.schedule(force: true);
+    recent.schedule(force: true);
     expect(binding.requests.length, 4);
     binding.requests.last.complete(complete);
     await tester.pump();
+    expect(binding.requests.length, 5);
+    binding.requests.last.complete(complete);
+    await tester.pump();
     expect(binding.options[removals], '{}');
-    expect(binding.writes, [removals, cache]);
+    expect(binding.writes, [cache, removals]);
     expect(jsonDecode(binding.options[cache]!)['peers'][0]['alias'], '测试设备');
     expect(recent.syncing.value, isFalse);
   });
