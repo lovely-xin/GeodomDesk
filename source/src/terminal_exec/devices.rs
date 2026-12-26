@@ -1,5 +1,10 @@
 use super::{auth, cli, output, stage};
-use hbb_common::{anyhow::Context, bail, config::AbPeer, tokio, ResultType};
+use hbb_common::{
+    anyhow::Context,
+    bail,
+    config::{AbPeer, Config},
+    tokio, ResultType,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -15,6 +20,43 @@ type Device = HashMap<&'static str, String>;
 struct RecentPage {
     data: Vec<AbPeer>,
     total: usize,
+    snapshot: Option<String>,
+}
+
+#[derive(Default)]
+struct RecentPages {
+    rows: Vec<AbPeer>,
+    seen: HashSet<String>,
+    version: Option<(usize, Option<String>)>,
+    restarted: bool,
+}
+
+impl RecentPages {
+    fn next_page(&self) -> usize {
+        self.rows.len() / PAGE_SIZE + 1
+    }
+
+    fn append(&mut self, mut page: RecentPage) -> ResultType<bool> {
+        // A rename or reorder can change a page without changing the total.
+        // Restart once within the original deadline, never mix two snapshots.
+        if let Some((total, snapshot)) = &self.version {
+            if page.total != *total || &page.snapshot != snapshot {
+                if self.restarted {
+                    bail!("Recent device list changed while it was being read");
+                }
+                *self = Self {
+                    restarted: true,
+                    ..Default::default()
+                };
+                return Ok(false);
+            }
+        } else {
+            self.version = Some((page.total, page.snapshot.take()));
+        }
+        validate_page(&page, self.rows.len(), &mut self.seen)?;
+        self.rows.extend(page.data);
+        Ok(self.rows.len() == page.total)
+    }
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -35,13 +77,11 @@ fn recent_status(status: u16) -> RecentResponse {
 }
 
 async fn cloud_recent(token: &str) -> ResultType<Option<Vec<AbPeer>>> {
-    let mut rows = Vec::new();
-    let mut seen = HashSet::new();
-    let mut page: usize = 1;
-    let mut expected_total = None;
+    let mut pages = RecentPages::default();
     loop {
-        // Discovery needs active devices, not the deletion history used by sync.
-        let action = format!("recent/peers?current={page}&pageSize={PAGE_SIZE}");
+        let page = pages.next_page();
+        // Older servers ignore the projection and return the legacy row shape.
+        let action = format!("recent/peers?current={page}&pageSize={PAGE_SIZE}&view=devices");
         let (status, body) =
             crate::common::post_terminal_account(&action, "{}".to_owned(), Some(token)).await?;
         match recent_status(status) {
@@ -58,27 +98,22 @@ async fn cloud_recent(token: &str) -> ResultType<Option<Vec<AbPeer>>> {
         }
         let response: RecentPage =
             serde_json::from_str(&body).context("Invalid recent device response")?;
-        let total = *expected_total.get_or_insert(response.total);
-        validate_page(&response, total, rows.len(), &mut seen)?;
-        rows.extend(response.data);
-        if rows.len() == total {
-            return Ok(Some(rows));
+        if pages.append(response)? {
+            return Ok(Some(pages.rows));
         }
-        page += 1;
     }
 }
 
 fn validate_page(
     page: &RecentPage,
-    total: usize,
     offset: usize,
     seen: &mut HashSet<String>,
 ) -> ResultType<()> {
+    let total = page.total;
     if total > PAGE_SIZE * MAX_PAGES {
         bail!("Recent device service exceeded its pagination limit");
     }
-    if page.total != total
-        || offset > total
+    if offset > total
         || page.data.len() != (total - offset).min(PAGE_SIZE)
         || page
             .data
@@ -96,7 +131,12 @@ async fn recent_devices(token: &str) -> ResultType<(Vec<Device>, &'static str)> 
         .map_err(hbb_common::anyhow::Error::from)
         .and_then(|result| result);
     let unavailable = match cloud {
-        Ok(Some(peers)) => return Ok((crate::geodomdesk_recent::cli_cloud_peers(peers), "cloud")),
+        Ok(Some(peers)) => {
+            return Ok((
+                crate::geodomdesk_recent::cli_cloud_peers(peers, token),
+                "cloud",
+            ));
+        }
         Ok(None) => None,
         Err(error) if error.is::<stage::Stage>() => return Err(error),
         Err(error) => Some(error),
@@ -165,6 +205,10 @@ impl ListOptions {
         Ok(Some(options))
     }
 
+    fn filter(&self, peers: &mut Vec<Device>, local_id: &str) {
+        peers.retain(|peer| peer.get("id").is_some_and(|id| id != local_id) && self.matches(peer));
+    }
+
     fn matches(&self, peer: &Device) -> bool {
         let Some(query) = &self.query else {
             return true;
@@ -201,11 +245,23 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
         .await
         .map_err(|error| stage::wrap(error, "account_auth", "not_started"))?;
     let (mut peers, origin) = recent_devices(&token).await?;
+    if !peers.is_empty() {
+        // SyncConfig replaces process-wide settings. Only use it after the
+        // account request has finished, never during a paginated read.
+        let local_id = if options.online {
+            cli::sync_local_service_config().await;
+            Config::get_id_or(String::new())
+        } else {
+            match crate::ipc::get_config_async("id", 150).await {
+                Ok(Some(id)) if !id.is_empty() => id,
+                _ => Config::get_id_or(String::new()),
+            }
+        };
+        options.filter(&mut peers, &local_id);
+    }
     let mut unchecked = false;
-    peers.retain(|peer| options.matches(peer));
     let mut online_ids = HashSet::new();
     if options.online && !peers.is_empty() {
-        cli::sync_local_service_config().await;
         let lookup = tokio::time::timeout(Duration::from_secs(12), async {
             // Each presence request opens a TCP connection. Bound request size
             // as the desktop does, and stop after the requested matches.
@@ -299,19 +355,72 @@ mod tests {
             "total": 1, "data": [{"id":"123456781"}]
         }))
         .unwrap();
-        assert!(validate_page(&page, 1, 0, &mut seen).is_ok());
-        assert!(validate_page(&page, 1, 0, &mut seen).is_err());
-        assert!(validate_page(&page, 2, 0, &mut HashSet::new()).is_err());
+        assert!(validate_page(&page, 0, &mut seen).is_ok());
+        assert!(validate_page(&page, 0, &mut seen).is_err());
+        assert!(validate_page(&page, 2, &mut HashSet::new()).is_err());
         let partial = RecentPage {
+            snapshot: None,
             total: 3,
             data: page.data,
         };
-        assert!(validate_page(&partial, 3, 0, &mut HashSet::new()).is_err());
+        assert!(validate_page(&partial, 0, &mut HashSet::new()).is_err());
         let empty = RecentPage {
+            snapshot: None,
             total: 0,
             data: vec![],
         };
-        assert!(validate_page(&empty, 0, 0, &mut HashSet::new()).is_ok());
+        assert!(validate_page(&empty, 0, &mut HashSet::new()).is_ok());
+    }
+
+    #[test]
+    fn paging_restarts_once_on_edits_and_accepts_legacy_servers() {
+        let page = |snapshot: Option<&str>, start: usize, count: usize| RecentPage {
+            total: PAGE_SIZE + 1,
+            snapshot: snapshot.map(str::to_owned),
+            data: (start..start + count)
+                .map(|n| AbPeer {
+                    id: n.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let mut pages = RecentPages::default();
+        assert!(!pages.append(page(Some("v1"), 0, PAGE_SIZE)).unwrap());
+        assert_eq!(pages.next_page(), 2);
+        assert!(!pages.append(page(Some("v2"), PAGE_SIZE, 1)).unwrap());
+        assert_eq!(pages.next_page(), 1);
+        assert!(pages.rows.is_empty());
+        assert!(!pages.append(page(Some("v2"), 1, PAGE_SIZE)).unwrap());
+        assert!(pages.append(page(Some("v3"), 0, 1)).is_err());
+
+        let mut legacy = RecentPages::default();
+        assert!(!legacy.append(page(None, 0, PAGE_SIZE)).unwrap());
+        let mut edited = page(None, PAGE_SIZE, 0);
+        edited.total -= 1;
+        assert!(!legacy.append(edited).unwrap());
+        assert_eq!(legacy.next_page(), 1);
+
+        for version in [Some("stable"), None] {
+            let mut pages = RecentPages::default();
+            assert!(!pages.append(page(version, 1, PAGE_SIZE)).unwrap());
+            assert!(pages.append(page(version, 0, 1)).unwrap());
+            assert_eq!(pages.rows.len(), PAGE_SIZE + 1);
+        }
+    }
+
+    #[test]
+    fn device_query_excludes_this_host_before_presence_and_limit() {
+        let args = ["--query", "same", "--limit", "1"];
+        let options = ListOptions::parse(args.into_iter().map(str::to_owned))
+            .unwrap()
+            .unwrap();
+        let mut peers = ["123456781", "123456782"]
+            .map(|id| Device::from([("id", id.to_owned()), ("hostname", "same".into())]))
+            .to_vec();
+        options.filter(&mut peers, "123456781");
+        let result = list_result(peers, false, &HashSet::new(), 1, false);
+        assert_eq!(result["devices"][0]["id"], "123456782");
+        assert_eq!(result["truncated"], false);
     }
 
     #[test]
@@ -399,7 +508,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let peers = crate::geodomdesk_recent::cli_cloud_peers(page.data);
+        let peers = crate::geodomdesk_recent::cli_cloud_peers(page.data, "");
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0]["id"], "123456781");
         assert_eq!(peers[0]["alias"], "Workstation");

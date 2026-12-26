@@ -74,10 +74,43 @@ class RecentPeerSnapshot {
   }
 }
 
+// The native options bridge reads synchronously but writes asynchronously.
+// Serialize only local read-modify-write operations, never account HTTP traffic.
+class RecentLocalWrites {
+  Future<void> _tail = Future.value();
+
+  Future<T> run<T>(Future<T> Function() action) async {
+    final previous = _tail;
+    final done = Completer<void>();
+    _tail = done.future;
+    await previous;
+    try {
+      return await action();
+    } finally {
+      done.complete();
+    }
+  }
+
+  static void mark(Map<String, int> pending, Iterable<String> ids, int now) {
+    for (final id in ids) {
+      final last = pending[id];
+      // Distinguish another click in the same millisecond from a late ACK.
+      pending[id] = last != null && last >= now ? last + 1 : now;
+    }
+  }
+
+  static bool confirm(Map<String, int> pending, Map<String, int> sent) {
+    final count = pending.length;
+    pending.removeWhere((id, revision) => sent[id] == revision);
+    return count != pending.length;
+  }
+}
+
 class GeodomRecentSync with WidgetsBindingObserver {
   GeodomRecentSync(this.model);
 
   final AbModel model;
+  final _writes = RecentLocalWrites();
   final supported = false.obs;
   final syncing = false.obs;
   bool _running = false;
@@ -150,7 +183,11 @@ class GeodomRecentSync with WidgetsBindingObserver {
     final account = _account;
     bool current() => token.isNotEmpty && _token == token && _account == account;
     if (!current()) return;
-    if (available && (account.isEmpty || !await _bindAccount(account, current))) return;
+    if (available &&
+        (account.isEmpty || !await _writes.run(() => _bindAccount(account, current)))) {
+      return;
+    }
+    if (!current()) return;
     if (available) _ensureObserver();
     if (available && (!supported.value || _supportToken != token)) {
       _consecutiveFailures = 0;
@@ -170,29 +207,48 @@ class GeodomRecentSync with WidgetsBindingObserver {
     _nextProbe = DateTime.fromMillisecondsSinceEpoch(0);
   }
 
+  Future<void> _resetAccount() {
+    resetSupport();
+    return _writes.run(_discardCache);
+  }
+
+  Future<void> _discardCache() async {
+    try {
+      await bind.mainSetCommon(key: _recentCacheKey, value: '');
+    } catch (_) {
+      // Reads require the same account, enabled setting and token. A locked
+      // old file must not interrupt logout. Saving a new snapshot still throws.
+      debugPrint('Could not discard the previous recent device cache.');
+    }
+  }
+
   Future<void> setEnabled(bool value) async {
     final account = _account;
     final token = _token;
     if (account.isEmpty || token.isEmpty || (value && _supportToken != token)) return;
-    final disabled = _disabledAccounts;
-    if (value) {
-      disabled.remove(account);
-    } else {
-      disabled.add(account);
-    }
-    await bind.mainSetLocalOption(
-        key: _recentSyncDisabled, value: jsonEncode(disabled.toList()));
-    if (_account != account || _token != token) return;
-    _forgetSnapshot();
-    _next = DateTime.fromMillisecondsSinceEpoch(0);
-    if (!value) {
-      await bind.mainSetCommon(key: _recentCacheKey, value: '');
-    }
+    bool current() => _account == account && _token == token;
+    await _writes.run(() async {
+      if (!current()) return;
+      final disabled = _disabledAccounts;
+      if (value) {
+        disabled.remove(account);
+      } else {
+        disabled.add(account);
+      }
+      await bind.mainSetLocalOption(
+          key: _recentSyncDisabled, value: jsonEncode(disabled.toList()));
+      if (!current()) return;
+      _forgetSnapshot();
+      _next = DateTime.fromMillisecondsSinceEpoch(0);
+      if (!value) await _discardCache();
+    });
+    if (!current()) return;
     await bind.mainLoadRecentPeers();
-    schedule();
+    if (current()) schedule();
   }
 
   Future<bool> _bindAccount(String account, bool Function() current) async {
+    if (!current()) return false;
     final previousOwner = bind.mainGetLocalOption(key: _recentSyncAccount);
     if (bind.mainGetLocalOption(key: _recentSyncLocalOwner).isEmpty) {
       // Only the original directory can own untagged pre-upgrade devices.
@@ -210,7 +266,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
       if (!current()) return false;
       await bind.mainSetLocalOption(key: _recentSyncForgotten, value: '');
       if (!current()) return false;
-      await bind.mainSetCommon(key: _recentCacheKey, value: '');
+      await _discardCache();
       if (!current()) return false;
       await bind.mainSetLocalOption(key: _recentSyncAccount, value: account);
     }
@@ -226,32 +282,53 @@ class GeodomRecentSync with WidgetsBindingObserver {
     }
   }
 
-  Future<void> remove(String id) => removeMany([id]);
-
-  Future<void> removeMany(Iterable<String> ids) async {
-    if (!_canQueue) return;
-    final list = ids.where((id) => id.isNotEmpty).toList();
-    if (list.isEmpty) return;
-    final pending = _pending(_recentSyncRemovals);
-    final now = DateTime.now().millisecondsSinceEpoch;
-    for (final id in list) {
-      pending[id] = now;
+  // Use the same path for single and bulk deletion. A locked file is
+  // retriable locally and must not delete that device on other machines.
+  Future<bool> deleteDevices(Iterable<String> ids) async {
+    final account = _account;
+    final token = _token;
+    bool current() => _account == account && _token == token;
+    final selected = ids.toSet();
+    final removed = <String>[];
+    for (final id in selected) {
+      if (!current()) return false;
+      try {
+        await bind.mainRemovePeer(id: id);
+        removed.add(id);
+      } catch (_) {
+        // Finish independent rows and report a partial failure to the UI.
+      }
     }
-    await bind.mainSetLocalOption(
-        key: _recentSyncRemovals, value: jsonEncode(pending));
-    _next = DateTime.fromMillisecondsSinceEpoch(0);
-    schedule();
+    if (!current()) return false;
+    try {
+      if (removed.isNotEmpty) await _queue(_recentSyncRemovals, removed);
+      return current() && removed.length == selected.length;
+    } catch (_) {
+      return false;
+    } finally {
+      if (current()) await bind.mainLoadRecentPeers();
+    }
   }
 
-  Future<void> forgetCredential(String id) => _queue(_recentSyncForgotten, id);
+  Future<void> forgetCredential(String id) => _queue(_recentSyncForgotten, [id]);
 
-  Future<void> _queue(String key, String id) async {
+  Future<void> _queue(String key, Iterable<String> ids) async {
     if (!_canQueue) return;
-    final pending = _pending(key);
-    pending[id] = DateTime.now().millisecondsSinceEpoch;
-    await bind.mainSetLocalOption(key: key, value: jsonEncode(pending));
-    _next = DateTime.fromMillisecondsSinceEpoch(0);
-    schedule();
+    final list = ids.where((id) => id.isNotEmpty).toSet();
+    if (list.isEmpty) return;
+    final account = _account;
+    final token = _token;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    bool current() => _token == token && _account == account && _canQueue;
+    await _writes.run(() async {
+      if (!current()) return;
+      if (bind.mainGetLocalOption(key: _recentSyncAccount) != account &&
+          !await _bindAccount(account, current)) return;
+      final pending = _pending(key);
+      RecentLocalWrites.mark(pending, list, now);
+      await bind.mainSetLocalOption(key: key, value: jsonEncode(pending));
+    });
+    if (current()) schedule(force: true);
   }
 
   Future<void> _probeSupport() async {
@@ -451,8 +528,8 @@ class GeodomRecentSync with WidgetsBindingObserver {
             continue;
           }
           final remoteRevision = _timestamp(remote.geodomRecent);
-          if (_isRemoved(remote.geodomRecent) &&
-              remoteRevision >= entry.value &&
+          if (remoteRevision >= entry.value &&
+              remote.geodomRecentHashPresent &&
               remote.hash.isEmpty) {
             cleared[entry.key] = entry.value;
             continue;
@@ -486,8 +563,11 @@ class GeodomRecentSync with WidgetsBindingObserver {
           if (changes >= 32) break;
           final peer = record.peer;
           final timestamp = record.timestamp;
-          if ((pending.containsKey(peer.id) && !acknowledged.containsKey(peer.id)) ||
-              (forgotten.containsKey(peer.id) && !cleared.containsKey(peer.id))) continue;
+          // A confirmed delete must not re-upload a stale local row in this pass.
+          final removedAt = pending[peer.id];
+          if (removedAt != null &&
+              (timestamp <= removedAt || !acknowledged.containsKey(peer.id))) continue;
+          if (forgotten.containsKey(peer.id) && !cleared.containsKey(peer.id)) continue;
           final previous = saved[peer.id];
           if (previous == null && timestamp <= initialList.historyFloor) continue;
           if (previous != null && timestamp <= _timestamp(previous.geodomRecent))
@@ -501,7 +581,8 @@ class GeodomRecentSync with WidgetsBindingObserver {
                 (previous != null && previous.geodomRecent.isNotEmpty))
               'alias': peer.alias,
             'geodom_recent': peer.geodomRecent,
-            if (_savedCredential(peer.hash)) 'hash': peer.hash,
+            if (timestamp > (forgotten[peer.id] ?? 0) && _savedCredential(peer.hash))
+              'hash': peer.hash,
           };
           changes++;
           if (await send(update)) {
@@ -526,39 +607,54 @@ class GeodomRecentSync with WidgetsBindingObserver {
       });
       cleared.removeWhere(
           (id, _) => verifyCleared.contains(id) && latest[id]?.hash.isNotEmpty == true);
-      for (final completed in {
-        _recentSyncRemovals: acknowledged,
-        _recentSyncForgotten: cleared,
-      }.entries) {
-        if (!current()) return;
-        if (completed.value.isEmpty) continue;
-        final remaining = _pending(completed.key);
-        for (final entry in completed.value.entries) {
-          if (remaining[entry.key] == entry.value) remaining.remove(entry.key);
-        }
-        await bind.mainSetLocalOption(
-            key: completed.key, value: jsonEncode(remaining));
-      }
-      if (!current()) return;
-      if (!identical(latestList, _confirmed)) {
-        final cacheJson = jsonEncode({
-          'access_token': token,
-          'peers': latest.values
-              .map((e) => {
-                    ...e.toCustomJson(includingHash: true),
-                    'geodom_recent_hash_present': e.geodomRecentHashPresent,
-                  })
-              .toList(),
+      final newSnapshot = !identical(latestList, _confirmed);
+      if (acknowledged.isNotEmpty || cleared.isNotEmpty || newSnapshot) {
+        final cacheJson = newSnapshot
+            ? jsonEncode({
+                'access_token': token,
+                'peers': latest.values
+                    .map((e) => {
+                          ...e.toCustomJson(includingHash: true),
+                          'geodom_recent_hash_present': e.geodomRecentHashPresent,
+                        })
+                    .toList(),
+              })
+            : null;
+        final reload = await _writes.run(() async {
+          if (!current()) return false;
+          // Persist the new snapshot before releasing local removal markers.
+          // A failed write must leave the old cache hidden on the next launch.
+          var changed = false;
+          if (cacheJson != null && cacheJson != _legacyState) {
+            await bind.mainSetCommon(key: _recentCacheKey, value: cacheJson);
+            if (!current()) return false;
+            changed = true;
+          }
+          for (final completed in {
+            _recentSyncRemovals: acknowledged,
+            _recentSyncForgotten: cleared,
+          }.entries) {
+            if (completed.value.isEmpty) continue;
+            final remaining = _pending(completed.key);
+            if (RecentLocalWrites.confirm(remaining, completed.value)) {
+              await bind.mainSetLocalOption(
+                  key: completed.key, value: jsonEncode(remaining));
+              if (!current()) return false;
+              changed = true;
+            }
+          }
+          _savedFor = scope;
+          _legacyState = latestList.version == null ? cacheJson : null;
+          _confirmed = latestList.version == null ? null : latestList;
+          return changed;
         });
-        if (_legacyState != cacheJson) {
-          await bind.mainSetCommon(key: _recentCacheKey, value: cacheJson);
-          if (!current()) return;
-          await bind.mainLoadRecentPeers();
-          if (!current()) return;
-        }
-        _savedFor = scope;
-        _legacyState = latestList.version == null ? cacheJson : null;
-        _confirmed = latestList.version == null ? null : latestList;
+        if (!current()) return;
+        if (reload) await bind.mainLoadRecentPeers();
+      }
+      if (!failed && current() &&
+          ((pending.length > 32 && acknowledged.isNotEmpty) ||
+              (forgotten.length > 32 && cleared.isNotEmpty))) {
+        _next = DateTime.fromMillisecondsSinceEpoch(0);
       }
       if (!failed) synced = true;
     } catch (_) {
@@ -571,7 +667,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
           if (_next.millisecondsSinceEpoch != 0) {
             _next = DateTime.now().add(const Duration(seconds: 30));
           }
-        } else {
+        } else if (_next.millisecondsSinceEpoch != 0) {
           _consecutiveFailures = (_consecutiveFailures + 1).clamp(1, 4);
           const delays = [30, 60, 120, 300];
           _next = DateTime.now()

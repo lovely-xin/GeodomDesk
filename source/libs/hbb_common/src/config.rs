@@ -11,7 +11,6 @@ use std::{
 
 use anyhow::{anyhow, Result};
 use rand::Rng;
-use regex::Regex;
 use serde as de;
 use serde_derive::{Deserialize, Serialize};
 use serde_json;
@@ -1980,8 +1979,17 @@ impl PeerConfig {
     }
 
     pub fn remove(id: &str) {
+        if let Err(err) = Self::try_remove(id) {
+            log::warn!("Failed to remove peer profile: {err}");
+        }
+    }
+
+    pub fn try_remove(id: &str) -> std::io::Result<()> {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        fs::remove_file(Self::path(id)).ok();
+        match fs::remove_file(Self::path(id)) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     }
 
     pub fn is_current_scope(&self) -> bool {
@@ -2005,21 +2013,16 @@ impl PeerConfig {
     }
 
     fn scoped_path(id: &str, scope: Option<&str>) -> PathBuf {
-        //If the id contains invalid chars, encode it
-        let forbidden_paths = Regex::new(r".*[<>:/\\|\?\*].*");
-        let path: PathBuf;
-        if let Ok(forbidden_paths) = forbidden_paths {
-            let id_encoded = if forbidden_paths.is_match(id) {
-                "base64_".to_string() + base64::encode(id, base64::Variant::Original).as_str()
-            } else {
-                id.to_string()
-            };
-            path = Self::directory(scope).join(id_encoded);
+        // Keep the existing on-disk encoding without compiling a regex per row.
+        let directory = Self::directory(scope);
+        let path = if id.bytes().any(|b| br#"<>:/\|?*"#.contains(&b)) {
+            directory.join(format!(
+                "base64_{}",
+                base64::encode(id, base64::Variant::Original)
+            ))
         } else {
-            log::warn!("Regex create failed: {:?}", forbidden_paths.err());
-            // fallback for failing to create this regex.
-            path = Self::directory(scope).join(id.replace(":", "_"));
-        }
+            directory.join(id)
+        };
         Config::with_extension(path)
     }
 
@@ -2032,54 +2035,39 @@ impl PeerConfig {
     pub fn get_vec_id_modified_time_path(
         id_filters: &Option<Vec<String>>,
     ) -> Vec<(String, SystemTime, PathBuf)> {
-        if let Ok(peers) = Self::directory(Self::scope().as_deref()).read_dir() {
-            let mut vec_id_modified_time_path = peers
-                .into_iter()
-                .filter_map(|res| match res {
-                    Ok(res) => {
-                        let p = res.path();
-                        if p.is_file()
-                            && p.extension().map(|p| p.to_str().unwrap_or("")) == Some("toml")
-                        {
-                            Some(p)
-                        } else {
-                            None
-                        }
+        let Ok(entries) = Self::directory(Self::scope().as_deref()).read_dir() else {
+            return Vec::new();
+        };
+        let filters = id_filters
+            .as_ref()
+            .map(|ids| ids.iter().map(String::as_str).collect::<HashSet<_>>());
+        let mut paths = entries
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                if path.extension()? != "toml" {
+                    return None;
+                }
+                let stem = path.file_stem()?.to_str()?;
+                let id = match stem.strip_prefix("base64_") {
+                    Some(encoded) if !encoded.is_empty() => {
+                        let raw = base64::decode(encoded, base64::Variant::Original).ok()?;
+                        String::from_utf8(raw).ok()?
                     }
-                    _ => None,
-                })
-                .map(|p| {
-                    let id = p
-                        .file_stem()
-                        .map(|p| p.to_str().unwrap_or(""))
-                        .unwrap_or("")
-                        .to_owned();
-
-                    let id_decoded_string = if id.starts_with("base64_") && id.len() != 7 {
-                        let id_decoded =
-                            base64::decode(&id[7..], base64::Variant::Original).unwrap_or_default();
-                        String::from_utf8_lossy(&id_decoded).as_ref().to_owned()
-                    } else {
-                        id
-                    };
-                    (id_decoded_string, p)
-                })
-                .filter(|(id, _)| {
-                    let Some(filters) = id_filters else {
-                        return true;
-                    };
-                    filters.contains(id)
-                })
-                .map(|(id, p)| {
-                    let t = crate::get_modified_time(&p);
-                    (id, t, p)
-                })
-                .collect::<Vec<_>>();
-            vec_id_modified_time_path.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-            vec_id_modified_time_path
-        } else {
-            vec![]
-        }
+                    _ => stem.to_owned(),
+                };
+                if filters
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(id.as_str()))
+                {
+                    return None;
+                }
+                let meta = path.metadata().ok()?;
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                meta.is_file().then_some((id, modified, path))
+            })
+            .collect::<Vec<_>>();
+        paths.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        paths
     }
 
     #[inline]
@@ -2161,14 +2149,11 @@ impl PeerConfig {
         let peers: Vec<_> = all[from..to]
             .iter()
             .filter(|(_, _, path)| path.parent() == Some(directory.as_path()))
-            .map(|(id, t, p)| {
-                let c = Self::load_scoped(id, scope.clone());
-                if c.info.platform.is_empty() {
-                    fs::remove_file(p).ok();
-                }
-                (id.clone(), t.clone(), c)
+            .filter_map(|(id, t, _)| {
+                let peer = Self::load_scoped(id, scope.clone());
+                // An incomplete profile or a temporary read error is not a deletion.
+                (!peer.info.platform.is_empty()).then(|| (id.clone(), *t, peer))
             })
-            .filter(|p| !p.2.info.platform.is_empty())
             .collect();
         (peers, to)
     }
@@ -2847,15 +2832,22 @@ impl Ab {
         Config::path(filename)
     }
 
-    fn store_encrypted_atomic(path: PathBuf, json: &str, label: &str) {
+    fn store_encrypted_atomic(path: PathBuf, json: &str, label: &str) -> Result<()> {
         let data = compress(json.as_bytes());
         let max_len = 64 * 1024 * 1024;
-        if data.len() > max_len {
-            log::error!("{label} data too large, {} > {}", data.len(), max_len);
-            return;
+        if data.is_empty() || data.len() > max_len {
+            return Err(anyhow!(
+                "invalid compressed {label} cache size: {}",
+                data.len()
+            ));
         }
-        let Ok(data) = symmetric_crypt(&data, true) else { return; };
-        let temporary = path.with_extension(format!("tmp-{}-{}", std::process::id(), rand::random::<u64>()));
+        let data =
+            symmetric_crypt(&data, true).map_err(|_| anyhow!("failed to encrypt {label} cache"))?;
+        let temporary = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
         let result = (|| -> std::io::Result<()> {
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
@@ -2886,18 +2878,20 @@ impl Ab {
             }
             committed
         })();
-        if let Err(error) = result {
-            log::error!("Failed to store {label} cache: {error}");
-        }
+        result?;
+        Ok(())
     }
 
-    pub fn store_recent(json: String) {
+    pub fn store_recent(json: String) -> Result<()> {
         let path = Self::recent_path();
         if json.is_empty() {
-            let _ = fs::remove_file(&path);
-            return;
+            return match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.into()),
+            };
         }
-        Self::store_encrypted_atomic(path, &json, "recent");
+        Self::store_encrypted_atomic(path, &json, "recent")
     }
 
     pub fn load_recent() -> String {
@@ -2914,7 +2908,9 @@ impl Ab {
     }
 
     pub fn store(json: String) {
-        Self::store_encrypted_atomic(Self::path(), &json, "address book");
+        if let Err(err) = Self::store_encrypted_atomic(Self::path(), &json, "address book") {
+            log::error!("Failed to store address book cache: {err}");
+        }
     }
 
     pub fn load() -> Ab {
@@ -3290,6 +3286,25 @@ mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
     static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn recent_cache_commit_reports_replacement_failure_and_cleans_staging() {
+        let dir = std::env::temp_dir().join(format!("recent-cache-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("recent");
+        // A directory cannot be atomically replaced by the new file.
+        fs::create_dir(&path).unwrap();
+        assert!(Ab::store_encrypted_atomic(path.clone(), "{}", "recent").is_err());
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir(&path).unwrap();
+        Ab::store_encrypted_atomic(path.clone(), "{}", "recent").unwrap();
+        Ab::store_encrypted_atomic(path.clone(), "[]", "recent").unwrap();
+        let stored = symmetric_crypt(&fs::read(&path).unwrap(), false).unwrap();
+        assert_eq!(decompress(&stored), b"[]");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     struct ConfigStateTestGuard {
         original_config: Config,

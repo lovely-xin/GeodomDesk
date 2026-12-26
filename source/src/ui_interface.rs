@@ -840,17 +840,14 @@ pub fn discover() {
 }
 
 #[cfg(feature = "flutter")]
-pub fn peer_to_map(id: String, p: PeerConfig) -> HashMap<&'static str, String> {
+pub fn peer_to_map(id: String, mut p: PeerConfig) -> HashMap<&'static str, String> {
     use hbb_common::sodiumoxide::base64;
     HashMap::<&str, String>::from_iter([
         ("id", id),
-        ("username", p.info.username.clone()),
-        ("hostname", p.info.hostname.clone()),
-        ("platform", p.info.platform.clone()),
-        (
-            "alias",
-            p.options.get("alias").unwrap_or(&"".to_owned()).to_owned(),
-        ),
+        ("username", p.info.username),
+        ("hostname", p.info.hostname),
+        ("platform", p.info.platform),
+        ("alias", p.options.remove("alias").unwrap_or_default()),
         (
             "hash",
             base64::encode(p.password, base64::Variant::Original),

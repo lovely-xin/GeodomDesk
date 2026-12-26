@@ -32,6 +32,23 @@ Peer _peer({
 }
 
 void main() {
+  test('recent pages hide only the local ID, including late results', () {
+    final all = [
+      _peer(id: '123456781', hostname: 'same'),
+      _peer(id: '123456782', hostname: 'same'),
+    ];
+    for (final self in all) {
+      final visible = all.toList();
+      final remaining = ['123456783', self.id];
+      expect(hideLocalRecentPeer('', visible, remaining), isFalse);
+      expect(hideLocalRecentPeer(self.id, visible, remaining), isTrue);
+      expect(hideLocalRecentPeer(self.id, visible, remaining), isFalse);
+      expect(visible.single.id, isNot(self.id));
+      expect(remaining, ['123456783']);
+      expect(all.length, 2);
+    }
+  });
+
   test('search preserves recent order, source data and equal status groups', () {
     final peers = [
       _peer(id: '4', hostname: 'H'),

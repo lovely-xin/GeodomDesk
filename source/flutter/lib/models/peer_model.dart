@@ -207,6 +207,17 @@ bool applyPeerOnlineUpdates(Iterable<Peer> peers, Map<String, bool> updates) {
   return changed;
 }
 
+// A native list can be in flight while the current ID is being resolved.
+// Apply this only to the visible recent list, never the account snapshot.
+bool hideLocalRecentPeer(
+    String id, List<Peer> peers, List<String> restPeerIds) {
+  if (id.isEmpty) return false;
+  final count = peers.length + restPeerIds.length;
+  peers.removeWhere((peer) => peer.id == id);
+  restPeerIds.removeWhere((other) => other == id);
+  return count != peers.length + restPeerIds.length;
+}
+
 enum UpdateEvent { online, load }
 
 typedef GetInitPeers = RxList<Peer> Function();
@@ -220,6 +231,7 @@ class Peers extends ChangeNotifier {
   // so we can see peers in UI quickly. `restPeerIds` is the rest peers' ids.
   // And then load all peers later.
   List<String> restPeerIds = List.empty(growable: true);
+  String _localDeviceId = '';
   final GetInitPeers? getInitPeers;
   UpdateEvent event = UpdateEvent.load;
   static const _cbQueryOnlines = 'callback_query_onlines';
@@ -264,6 +276,18 @@ class Peers extends ChangeNotifier {
     }
   }
 
+  // Only a change from a known ID needs another load to reveal the old ID.
+  bool updateLocalDevice(String id) {
+    if (id.isEmpty || id == _localDeviceId) return false;
+    final reload = _localDeviceId.isNotEmpty;
+    _localDeviceId = id;
+    if (hideLocalRecentPeer(id, peers, restPeerIds)) {
+      event = UpdateEvent.load;
+      notifyListeners();
+    }
+    return reload;
+  }
+
   void _updatePeers(Map<String, dynamic> evt) {
     final onlineStates = _getOnlineStates();
     if (getInitPeers != null) {
@@ -272,10 +296,13 @@ class Peers extends ChangeNotifier {
       peers = _decodePeers(evt['peers']);
     }
 
-    restPeerIds = [];
-    if (evt['ids'] != null) {
-      restPeerIds = (evt['ids'] as String).split(',');
-    }
+    restPeerIds = (evt['ids'] as String?)
+            ?.split(',')
+            .map((id) => id.trim())
+            .where((id) => id.isNotEmpty)
+            .toList() ??
+        [];
+    hideLocalRecentPeer(_localDeviceId, peers, restPeerIds);
 
     for (var peer in peers) {
       final state = onlineStates[peer.id];

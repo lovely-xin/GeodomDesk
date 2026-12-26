@@ -474,12 +474,11 @@ class _PeerTabPageState extends State<PeerTabPage> {
                 !model.stillSelected(peers)) return;
             switch (tab) {
               case 0:
-                for (var p in peers) {
-                  await bind.mainRemovePeer(id: p.id);
+                if (!await gFFI.abModel.recentDevices
+                    .deleteDevices(peers.map((p) => p.id))) {
+                  showToast(translate('Failed'));
+                  return;
                 }
-                await gFFI.abModel.recentDevices
-                    .removeMany(peers.map((p) => p.id));
-                await bind.mainLoadRecentPeers();
                 break;
               case 1:
                 final selected = peers.map((p) => p.id).toSet();

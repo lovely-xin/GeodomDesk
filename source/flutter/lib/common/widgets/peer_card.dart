@@ -824,9 +824,10 @@ abstract class BasePeerCard extends StatelessWidget {
         onSubmit() async {
           switch (tab) {
             case PeerTabIndex.recent:
-              await bind.mainRemovePeer(id: id);
-              await gFFI.abModel.recentDevices.remove(id);
-              bind.mainLoadRecentPeers();
+              if (!await gFFI.abModel.recentDevices.deleteDevices([id])) {
+                showToast(translate('Failed'));
+                return;
+              }
               break;
             case PeerTabIndex.fav:
               final favs = (await bind.mainGetFav()).toList();

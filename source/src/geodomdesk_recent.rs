@@ -5,6 +5,7 @@ use serde_derive::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::PathBuf,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -129,32 +130,39 @@ struct CachedRecentPeers {
     owner: String,
     modified: Option<SystemTime>,
     len: u64,
-    peers: Vec<AbPeer>,
+    peers: Arc<Vec<AbPeer>>,
 }
 
 static RECENT_CACHE: std::sync::Mutex<Option<CachedRecentPeers>> = std::sync::Mutex::new(None);
 
-pub(crate) fn save_cache(raw: &str) {
+pub(crate) fn save_cache(raw: &str) -> hbb_common::ResultType<()> {
+    let trimmed = raw.trim();
+    let encoded = if trimmed.is_empty() {
+        String::new()
+    } else {
+        let mut cache: RecentCache = serde_json::from_str(trimmed)?;
+        let token = std::mem::take(&mut cache.access_token);
+        if token.is_empty() || token != LocalConfig::get_option("access_token") {
+            hbb_common::bail!("Recent session changed before committing the snapshot");
+        }
+        cache.token_digest =
+            Some(hbb_common::sodiumoxide::crypto::hash::sha256::hash(token.as_bytes()).0);
+        serde_json::to_string(&cache)?
+    };
+    Ab::store_recent(encoded)?;
     *RECENT_CACHE
         .lock()
         .unwrap_or_else(|poison| poison.into_inner()) = None;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        Ab::store_recent(String::new());
-        return;
-    }
-    if let Ok(mut cache) = serde_json::from_str::<RecentCache>(trimmed) {
-        if !cache.access_token.is_empty() {
-            let token = std::mem::take(&mut cache.access_token).into_bytes();
-            cache.token_digest = Some(hbb_common::sodiumoxide::crypto::hash::sha256::hash(&token).0);
-        }
-        if let Ok(encoded) = serde_json::to_string(&cache) {
-            Ab::store_recent(encoded);
-        }
-    }
+    Ok(())
 }
 
 pub(crate) fn account_peers() -> Vec<AbPeer> {
+    // The list takes ownership of its rows. Single-device lookups below
+    // share the immutable snapshot and clone only the selected record.
+    cached_account_peers().as_ref().clone()
+}
+
+fn cached_account_peers() -> Arc<Vec<AbPeer>> {
     let token = LocalConfig::get_option("access_token");
     let owner = LocalConfig::get_option(ACCOUNT_OPTION);
     let disabled: Vec<String> =
@@ -164,7 +172,7 @@ pub(crate) fn account_peers() -> Vec<AbPeer> {
         || disabled.contains(&owner)
         || signed_in_account().as_deref() != Some(owner.as_str())
     {
-        return Vec::new();
+        return Arc::default();
     }
     let token_digest = hbb_common::sodiumoxide::crypto::hash::sha256::hash(token.as_bytes()).0;
     let recent_path = Ab::recent_path();
@@ -188,13 +196,14 @@ pub(crate) fn account_peers() -> Vec<AbPeer> {
     let raw = Ab::load_recent();
     let cache: RecentCache = serde_json::from_str(&raw).unwrap_or_default();
     if !cache.token_digest.map_or_else(|| cache.access_token == token, |digest| digest == token_digest) {
-        return Vec::new();
+        return Arc::default();
     }
     let peers: Vec<AbPeer> = cache
         .peers
         .into_iter()
         .filter(|peer| device_id(&peer.id) && !peer.geodom_recent.is_empty())
         .collect();
+    let peers = Arc::new(peers);
     *RECENT_CACHE
         .lock()
         .unwrap_or_else(|poison| poison.into_inner()) = Some(CachedRecentPeers {
@@ -207,25 +216,44 @@ pub(crate) fn account_peers() -> Vec<AbPeer> {
     peers
 }
 
-pub(crate) fn merge_list(
-    local: Vec<HashMap<&'static str, String>>,
-    paths: &[(String, SystemTime, PathBuf)],
-    cloud: Vec<AbPeer>,
-) -> Vec<HashMap<&'static str, String>> {
-    if cloud.is_empty() {
-        return local;
+pub(crate) fn pending_removals() -> HashMap<String, u64> {
+    let raw = LocalConfig::get_option(REMOVALS_OPTION);
+    if raw.is_empty() || raw == "{}" {
+        return HashMap::new();
     }
-    let pending: HashMap<String, u64> =
-        serde_json::from_str(&LocalConfig::get_option(REMOVALS_OPTION)).unwrap_or_default();
-    merge_recent(local, paths, cloud, &pending)
+    let owner = LocalConfig::get_option(ACCOUNT_OPTION);
+    if owner.is_empty() || signed_in_account().as_deref() != Some(owner.as_str()) {
+        return HashMap::new();
+    }
+    serde_json::from_str(&raw).unwrap_or_default()
 }
 
-fn merge_recent(
+// A recent device belongs to the account. Hide it only on the matching host,
+// before Windows sends either the first batch or the remaining IDs to Flutter.
+pub(crate) fn filter_visible(
+    local_id: &str,
+    paths: &mut Vec<(String, SystemTime, PathBuf)>,
+    cloud: &mut Vec<AbPeer>,
+    pending: &HashMap<String, u64>,
+) {
+    paths.retain(|(id, modified, _)| {
+        id != local_id
+            && !pending
+                .get(id)
+                .is_some_and(|&deleted| deleted >= millis(*modified))
+    });
+    cloud.retain(|peer| peer.id != local_id);
+}
+
+pub(crate) fn merge_recent(
     local: Vec<HashMap<&'static str, String>>,
     paths: &[(String, SystemTime, PathBuf)],
     cloud: Vec<AbPeer>,
     pending: &HashMap<String, u64>,
 ) -> Vec<HashMap<&'static str, String>> {
+    if cloud.is_empty() && pending.is_empty() {
+        return local;
+    }
     let times: HashMap<_, _> = paths
         .iter()
         .map(|(id, time, _)| (id.as_str(), millis(*time)))
@@ -233,11 +261,15 @@ fn merge_recent(
     let mut peers: HashMap<_, _> = local
         .into_iter()
         .filter_map(|peer| {
+            if peer.get("platform").is_some_and(String::is_empty) {
+                return None;
+            }
             let id = peer.get("id")?.clone();
-            Some((
-                id.clone(),
-                (times.get(id.as_str()).copied().unwrap_or_default(), peer),
-            ))
+            let modified = times.get(id.as_str()).copied().unwrap_or_default();
+            if pending.get(&id).is_some_and(|&deleted| deleted >= modified) {
+                return None;
+            }
+            Some((id, (modified, peer)))
         })
         .collect();
     for peer in cloud {
@@ -247,28 +279,28 @@ fn merge_recent(
         let Some(profile) = parse(&peer.geodom_recent) else {
             continue;
         };
-        let local_timestamp = times.get(peer.id.as_str()).copied().unwrap_or_default();
+        // An unreadable or incomplete file has a modification time, not a visit.
+        let local_timestamp = peers.get(&peer.id).map_or(0, |(modified, _)| *modified);
         let pending_removal = pending
             .get(&peer.id)
             .map_or(false, |&timestamp| timestamp >= profile.timestamp);
-        if profile.removed || pending_removal {
-            if profile.timestamp > local_timestamp {
+        if pending_removal {
+            continue;
+        }
+        if profile.removed {
+            // A new visit must be strictly newer than the deletion.
+            if profile.timestamp >= local_timestamp {
                 peers.remove(&peer.id);
             }
             continue;
         }
-        let local_blank_placeholder = peers
-            .get(&peer.id)
-            .and_then(|(_, existing)| existing.get("platform"))
-            .map_or(false, String::is_empty);
-        if profile.timestamp <= local_timestamp && !local_blank_placeholder {
+        if profile.timestamp <= local_timestamp {
             continue;
         }
-        let sort_timestamp = local_timestamp.max(profile.timestamp);
         peers.insert(
             peer.id.clone(),
             (
-                sort_timestamp,
+                profile.timestamp,
                 HashMap::from([
                     ("id", peer.id),
                     ("username", peer.username),
@@ -287,8 +319,16 @@ fn merge_recent(
 /// Cloud rows have already been scoped by the verified bearer token. Local
 /// pending removals from a different desktop account must not affect this list.
 #[cfg(any(windows, target_os = "linux"))]
-pub(crate) fn cli_cloud_peers(cloud: Vec<AbPeer>) -> Vec<HashMap<&'static str, String>> {
-    merge_recent(Vec::new(), &[], cloud, &HashMap::new())
+pub(crate) fn cli_cloud_peers(
+    cloud: Vec<AbPeer>,
+    token: &str,
+) -> Vec<HashMap<&'static str, String>> {
+    let pending = if !token.is_empty() && token == LocalConfig::get_option("access_token") {
+        pending_removals()
+    } else {
+        HashMap::new()
+    };
+    merge_recent(Vec::new(), &[], cloud, &pending)
 }
 
 /// Discover only recent records owned by the account used for the CLI request.
@@ -307,8 +347,7 @@ pub(crate) fn cli_peers(
         return None;
     }
     let legacy_owner = LocalConfig::get_option(LOCAL_OWNER_OPTION);
-    let removals: HashMap<String, u64> =
-        serde_json::from_str(&LocalConfig::get_option(REMOVALS_OPTION)).unwrap_or_default();
+    let removals = pending_removals();
     let mut recent = Vec::new();
     let mut owned_paths = Vec::new();
     for (id, modified, path) in PeerConfig::get_vec_id_modified_time_path(&None) {
@@ -338,7 +377,12 @@ pub(crate) fn cli_peers(
         }
         owned_paths.push((id, modified, path));
     }
-    Some(merge_list(recent, &owned_paths, account_peers()))
+    Some(merge_recent(
+        recent,
+        &owned_paths,
+        account_peers(),
+        &removals,
+    ))
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -356,29 +400,38 @@ fn cli_recent_history_requires_matching_account() {
     assert!(!cli_account_matches("", "", Some("owner"), "owner"));
 }
 
-pub(crate) fn apply_settings(id: &str, local: &mut PeerConfig) {
+fn cached_device(id: &str) -> Option<(AbPeer, u64)> {
     if !device_id(id) {
-        return;
+        return None;
     }
-    let Some(peer) = account_peers().into_iter().find(|peer| peer.id == id) else {
-        return;
-    };
+    let snapshot = cached_account_peers();
+    let peer = snapshot.iter().find(|peer| peer.id == id)?;
+    if let Some(&deleted) = pending_removals().get(id) {
+        // Opening an ID directly while offline must not restore a deleted profile.
+        if parse(&peer.geodom_recent)?.timestamp <= deleted {
+            return None;
+        }
+    }
     let forgotten: HashMap<String, u64> =
         serde_json::from_str(&LocalConfig::get_option(FORGOTTEN_OPTION)).unwrap_or_default();
-    let forgotten_at = forgotten.get(id).copied().unwrap_or(0);
-    apply_peer(peer, millis(PeerConfig::last_modified(id)), forgotten_at, local);
+    Some((peer.clone(), forgotten.get(id).copied().unwrap_or(0)))
+}
+
+pub(crate) fn apply_settings(id: &str, local: &mut PeerConfig) {
+    if let Some((peer, forgotten_at)) = cached_device(id) {
+        apply_peer(
+            peer,
+            millis(PeerConfig::last_modified(id)),
+            forgotten_at,
+            local,
+        );
+    }
 }
 
 pub(crate) fn hydrate_for_edit(id: &str, local: &mut PeerConfig) {
-    if !device_id(id) {
-        return;
-    }
-    let Some(peer) = account_peers().into_iter().find(|peer| peer.id == id) else {
+    let Some((peer, forgotten_at)) = cached_device(id) else {
         return;
     };
-    let forgotten: HashMap<String, u64> =
-        serde_json::from_str(&LocalConfig::get_option(FORGOTTEN_OPTION)).unwrap_or_default();
-    let forgotten_at = forgotten.get(id).copied().unwrap_or(0);
     let owner = signed_in_account();
     hydrate_peer(
         peer,
@@ -473,6 +526,63 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn recents_hide_only_this_host_before_paging_and_keep_other_hosts_intact() {
+        let ids = ["123456781", "123456782"];
+        let paths = ids
+            .map(|id| (id.to_owned(), UNIX_EPOCH, PathBuf::new()))
+            .to_vec();
+        let cloud = ids
+            .map(|id| AbPeer {
+                id: id.to_owned(),
+                hostname: "same-name".to_owned(),
+                geodom_recent: r#"{"timestamp":60}"#.to_owned(),
+                ..AbPeer::default()
+            })
+            .to_vec();
+        for (local_id, other) in [(ids[0], ids[1]), (ids[1], ids[0])] {
+            let (mut files, mut rows) = (paths.clone(), cloud.clone());
+            filter_visible(local_id, &mut files, &mut rows, &HashMap::new());
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].0, other);
+            let visible = merge_recent(vec![], &files, rows, &HashMap::new());
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0]["id"], other);
+        }
+        let mut files = paths;
+        let removed = HashMap::from([(ids[1].to_owned(), 60)]);
+        filter_visible("", &mut files, &mut vec![], &removed);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, ids[0]);
+    }
+
+    #[test]
+    fn unreadable_files_cannot_hide_or_promote_a_cloud_visit() {
+        // Only the first file produced a usable local row during batch loading.
+        let local = HashMap::from([
+            ("id", "123456781".to_owned()),
+            ("platform", "Windows".to_owned()),
+        ]);
+        let paths = [("123456781", 200), ("123456782", 300), ("123456783", 400)]
+            .map(|(id, time)| {
+                (id.to_owned(), UNIX_EPOCH + Duration::from_millis(time), PathBuf::new())
+            });
+        let remote = |id: &str| AbPeer {
+            id: id.into(),
+            platform: "Linux".into(),
+            geodom_recent: r#"{"timestamp":100}"#.into(),
+            ..Default::default()
+        };
+        let rows = vec![remote("123456781"), remote("123456782"), remote("123456783")];
+        let pending = HashMap::from([("123456783".to_owned(), 100)]);
+        let merged = merge_recent(vec![local], &paths, rows, &pending);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["id"], "123456781");
+        assert_eq!(merged[0]["platform"], "Windows");
+        assert_eq!(merged[1]["id"], "123456782");
+        assert_eq!(merged[1]["platform"], "Linux");
+    }
+
+    #[test]
     fn cloud_records_fill_missing_devices_and_newer_removals_win() {
         let local = HashMap::from([
             ("id", "834502176".to_owned()),
@@ -494,10 +604,38 @@ mod tests {
             geodom_recent: r#"{"timestamp":70,"removed":true}"#.to_owned(),
             ..AbPeer::default()
         };
-        let merged = merge_list(vec![local], &paths, vec![remote, removal]);
+        let merged = merge_recent(vec![local], &paths, vec![remote, removal], &HashMap::new());
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0]["alias"], "Remote");
         assert!(!merged[0].contains_key("hash"));
+    }
+
+    #[test]
+    fn local_and_cloud_deletions_win_ties_but_never_hide_a_later_visit() {
+        let id = "123456782".to_owned();
+        let pending = HashMap::from([(id.clone(), 50)]);
+        let merge = |local_ms: u64, remote: u64, removed: bool, pending: &HashMap<String, u64>| {
+            let local = HashMap::from([("id", id.clone()), ("alias", "Local".to_owned())]);
+            let paths = [(
+                id.clone(),
+                UNIX_EPOCH + Duration::from_millis(local_ms),
+                PathBuf::new(),
+            )];
+            let cloud = AbPeer {
+                id: id.clone(),
+                alias: "Cloud".into(),
+                geodom_recent: serde_json::json!({"timestamp":remote,"removed":removed})
+                    .to_string(),
+                ..Default::default()
+            };
+            merge_recent(vec![local], &paths, vec![cloud], pending)
+        };
+        assert!(merge(50, 50, true, &HashMap::new()).is_empty());
+        assert!(merge(50, 30, false, &pending).is_empty());
+        assert!(merge(40, 50, false, &pending).is_empty());
+        assert_eq!(merge(51, 50, true, &pending)[0]["alias"], "Local");
+        assert_eq!(merge(51, 30, false, &pending)[0]["alias"], "Local");
+        assert_eq!(merge(40, 51, false, &pending)[0]["alias"], "Cloud");
     }
 
     #[test]
@@ -626,7 +764,7 @@ mod tests {
             geodom_recent: r#"{"timestamp":200}"#.to_owned(),
             ..AbPeer::default()
         };
-        let merged = merge_list(vec![local_blank], &paths, vec![remote]);
+        let merged = merge_recent(vec![local_blank], &paths, vec![remote], &HashMap::new());
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0]["platform"], "Linux");
         assert_eq!(merged[0]["alias"], "Prod");

@@ -479,8 +479,11 @@ class ServerModel with ChangeNotifier {
     final id = await bind.mainGetMyId();
     final display = id.isEmpty ? _emptyIdShow : formatID(id);
     if (!_disposed && display != _serverId.text) {
+      final reloadRecent =
+          parent.target?.recentPeersModel.updateLocalDevice(id) ?? false;
       _serverId.text = display;
       notifyListeners();
+      if (reloadRecent) await bind.mainLoadRecentPeers();
     }
   }
 

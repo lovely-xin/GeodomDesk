@@ -5,6 +5,26 @@ void main() {
   const first = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const second = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
+  test('concurrent edits survive delayed writes, a failure and late ACKs', () async {
+    final writes = RecentLocalWrites();
+    var saved = <String, int>{};
+    Future<void> stage(String id) => writes.run(() async {
+          final pending = Map.of(saved);
+          RecentLocalWrites.mark(pending, [id], 10);
+          await Future<void>.delayed(Duration.zero);
+          saved = pending;
+        });
+    await Future.wait(List.generate(32, (i) => stage('row-$i')));
+    expect(saved.length, 32);
+    final ack = Map.of(saved);
+    await expectLater(writes.run<void>(() async => throw StateError('write failed')),
+        throwsStateError);
+    await stage('row-0');
+    expect(RecentLocalWrites.confirm(saved, ack), isTrue);
+    expect(saved, {'row-0': 11});
+    expect(RecentLocalWrites.confirm(saved, ack), isFalse);
+  });
+
   test('recent sync only reuses a complete snapshot with a matching version', () async {
     final saved = await RecentPeerSnapshot.read((_) async => {
           'snapshot': first,

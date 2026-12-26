@@ -115,8 +115,7 @@ class AbModel {
     _listPullError.value = '';
     _pulledOnce = false;
     _maxPeerOneAb = 0;
-    recentDevices.resetSupport();
-    await bind.mainSetCommon(key: _recentCacheKey, value: '');
+    await recentDevices._resetAccount();
     await bind.mainClearAb();
     await bind.mainLoadRecentPeers();
     listInitialized = false;

@@ -1,9 +1,11 @@
 ---
 name: geodomdesk-cli
-description: "使用 GeodomDesk CLI 操作已授权的设备。区分随包版和独立版，优先经 TCP 隧道执行命令、传输文件或经中转设备访问服务，核对结果并释放连接。"
+description: "使用 GeodomDesk CLI 操作已授权的设备。区分随包版和独立版，优先经 TCP 隧道执行命令、传输文件或经中转设备访问服务，核对结果并释放连接。使用独立 GeodomLink 时管理互信设备、协作状态与本机映射。"
 ---
 
 # GeodomDesk CLI
+
+独立 GeodomLink 按[协作指南](references/geodomlink.md)操作。单独使用时直接调用该程序包中的 `geodomlink-cli`。以下流程用于 GeodomDesk。
 
 1. **确定目标。** 用 `--version`、`--help` 区分随包版和独立版，能力不变时复用结果。按用户指定的设备操作。未指定时从获准的在线设备选取，用 `device list --recent --online --json` 按需加 `--query` 和 `--limit`。核对完整 ID、平台和主机名，传入 `--expect-platform`、`--expect-hostname`。重名或 `truncated=true` 时扩大结果范围。缓存只作候选。
 2. **先选 TCP。** Windows、Linux 和中转优先使用 TCP 隧道。已知服务可用时直接握手。单个程序用 `tunnel run`，多轮、文件和大输出用 `tunnel open` 配合原生工具。支持内置 SSH 的版本可用 `--transport ssh`。跨机器时分别确认入口设备、每个受管网关与最终执行主机，见[TCP 隧道和中转](references/tcp-tunnels.md)。
