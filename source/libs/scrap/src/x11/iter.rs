@@ -8,8 +8,6 @@ use hbb_common::libc;
 use super::ffi::*;
 use super::{Display, Rect, Server};
 
-//TODO: Do I have to free the displays?
-
 pub struct DisplayIter {
     outer: xcb_screen_iterator_t,
     // The monitor iterator points into the reply, so the reply is freed only when moving on.
@@ -40,27 +38,20 @@ impl DisplayIter {
         xcb_window_t,
         *mut xcb_randr_get_monitors_reply_t,
     )> {
-        if outer.rem == 0 {
-            return None;
+        while outer.rem > 0 && !outer.data.is_null() {
+            unsafe {
+                let root = (*outer.data).root;
+                xcb_screen_next(outer);
+                let cookie = xcb_randr_get_monitors(server.raw(), root, 1);
+                let response = xcb_randr_get_monitors_reply(server.raw(), cookie, ptr::null_mut());
+                // The screen can disappear while the request is in flight.
+                if !response.is_null() {
+                    let inner = xcb_randr_get_monitors_monitors_iterator(response);
+                    return Some((inner, root, response));
+                }
+            }
         }
-
-        unsafe {
-            let root = (*outer.data).root;
-
-            let cookie = xcb_randr_get_monitors_unchecked(
-                server.raw(),
-                root,
-                1, //TODO: I don't know if this should be true or false.
-            );
-
-            let response = xcb_randr_get_monitors_reply(server.raw(), cookie, ptr::null_mut());
-
-            let inner = xcb_randr_get_monitors_monitors_iterator(response);
-
-            xcb_screen_next(outer);
-
-            Some((inner, root, response))
-        }
+        None
     }
 
     fn free_reply(&mut self) {
@@ -79,7 +70,7 @@ impl Iterator for DisplayIter {
         loop {
             if let Some((ref mut inner, root, _)) = self.inner {
                 // If there is something in the current screen, return that.
-                if inner.rem != 0 {
+                if inner.rem > 0 && !inner.data.is_null() {
                     unsafe {
                         let data = &*inner.data;
                         let name = get_atom_name(self.server.raw(), data.name);
@@ -126,9 +117,8 @@ fn get_atom_name(conn: *mut xcb_connection_t, atom: xcb_atom_t) -> String {
         return empty;
     }
     unsafe {
-        let mut e: *mut xcb_generic_error_t = std::ptr::null_mut();
-        let reply = xcb_get_atom_name_reply(conn, xcb_get_atom_name(conn, atom), &mut e as _);
-        if reply == std::ptr::null() {
+        let reply = xcb_get_atom_name_reply(conn, xcb_get_atom_name(conn, atom), ptr::null_mut());
+        if reply.is_null() {
             return empty;
         }
         let length = xcb_get_atom_name_name_length(reply);
@@ -144,7 +134,7 @@ fn get_atom_name(conn: *mut xcb_connection_t, atom: xcb_atom_t) -> String {
 }
 
 unsafe fn get_pixfmt(conn: *mut xcb_connection_t, root: xcb_window_t) -> Option<Pixfmt> {
-    let geo_cookie = xcb_get_geometry_unchecked(conn, root);
+    let geo_cookie = xcb_get_geometry(conn, root);
     let geo = xcb_get_geometry_reply(conn, geo_cookie, ptr::null_mut());
     if geo.is_null() {
         return None;

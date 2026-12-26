@@ -81,7 +81,8 @@ struct UserDelay {
     consecutive_bad_samples: usize,
     fps_bad_samples: u8, // fresh bad replies since the last FPS reduction
     good_samples: usize, // since the last reduction, capped at 3
-    clean_replies: u8,   // fresh low-queue replies available for still-image recovery
+    clean_replies: u8,   // consecutive healthy replies, independent of the bitrate window
+    clean_in_window: u8, // fresh replies available for still-image recovery
     replies_after_bitrate_reduction: Option<u8>,
     fps_before_congestion: Option<u32>, // level to return to once replies are good again
     samples_since_restore: Option<u8>,  // set by a restore, cleared once it proved stable
@@ -107,11 +108,13 @@ impl UserDelay {
     ) -> u32 {
         // A spike stays in the average for several samples; confirm congestion with fresh samples.
         let delay = delay.saturating_sub(self.rtt_calculator.get_rtt().unwrap_or_default());
-        self.clean_replies = if braked || delay >= 50 {
-            0
+        if braked || delay >= 50 {
+            self.clean_replies = 0;
+            self.clean_in_window = 0;
         } else {
-            self.clean_replies.saturating_add(1)
-        };
+            self.clean_replies = self.clean_replies.saturating_add(1);
+            self.clean_in_window = self.clean_in_window.saturating_add(1);
+        }
         if let Some(samples) = self.samples_since_restore.as_mut() {
             *samples = samples.saturating_add(1);
         }
@@ -692,6 +695,7 @@ impl VideoQoS {
         }
         user.delay.stall_ticks = user.delay.stall_ticks.saturating_add(1);
         user.delay.clean_replies = 0;
+        user.delay.clean_in_window = 0;
         user.delay.add_delay(elapsed.min(u32::MAX as u128) as u32);
         // Halve for every second the probe stays out beyond the first: two seconds
         // halve, three quarter, and so on down to the floor.
@@ -810,7 +814,8 @@ impl VideoQoS {
     fn reset_send_counters(&mut self) {
         self.displays.values_mut().for_each(|d| d.send_counter = 0);
         for user in self.users.values_mut() {
-            user.delay.clean_replies = 0;
+            // Accounting an interval is not a congestion signal.
+            user.delay.clean_in_window = 0;
         }
     }
 
@@ -864,7 +869,7 @@ impl VideoQoS {
         } else if max_delay < 50 {
             // Once capture goes idle only the encoder's bounded refinements can
             // sharpen the last image. Each idle step needs new evidence from all viewers.
-            if dynamic_screen || self.users.values().all(|u| u.delay.clean_replies >= 3) {
+            if dynamic_screen || self.users.values().all(|u| u.delay.clean_in_window >= 3) {
                 v = current_ratio * 1.15;
             }
         } else if max_delay < 100 {
@@ -986,6 +991,35 @@ mod tests {
         }
         assert_eq!(qos.fps(), FPS);
         qos
+    }
+
+    #[test]
+    fn bitrate_windows_do_not_interrupt_healthy_input_wakes() {
+        let mut qos = stable_qos();
+        qos.abr_config = true;
+        qos.users.get_mut(&1).unwrap().adaptive = true;
+        qos.new_display("monitor0".into());
+        qos.set_support_changing_quality("monitor0", true);
+        for _ in 0..(ADJUST_RATIO_INTERVAL * 5) {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 10);
+            assert!(qos.allow_input_wake());
+            qos.update_display_data("monitor0", 4);
+            assert!(qos.allow_input_wake(), "healthy after bitrate accounting");
+        }
+
+        // Real delay, a missing response and its first late reply
+        // must still inhibit opportunistic capture.
+        qos.user_network_delay(1, 240);
+        assert!(!qos.allow_input_wake());
+        for _ in 0..6 {
+            qos.user_network_delay(1, 10);
+        }
+        assert!(qos.allow_input_wake());
+        qos.user_delay_response_elapsed(1, 2500);
+        assert!(!qos.allow_input_wake());
+        qos.user_network_delay(1, 10);
+        assert!(!qos.allow_input_wake());
     }
 
     #[test]

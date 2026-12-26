@@ -463,6 +463,13 @@ jobs:
           python3 -c 'import build; build.ffi_bindgen_function_refactor()'
           python3 ./build.py --flutter --skip-cargo --hwcodec --unix-file-copy-paste
           python3 -B ../distribution/packaging/run_rust_tests.py --source . --release --features "$features"
+          # Reuse the media test binary, with synthetic displays only.
+          x11_tests=(cargo test --locked --release -p scrap --features drm,hwcodec --lib -- x11::capturer::tests::)
+          DESK_ISOLATED_DISPLAY=1 xvfb-run -a -s "-nolisten tcp -screen 0 1920x1080x24" "${x11_tests[@]}"
+          DESK_ISOLATED_DISPLAY=1 DESK_EXPECT_NO_SHM=1 xvfb-run -a -s "-nolisten tcp -screen 0 641x480x16 -extension MIT-SHM" "${x11_tests[@]}"
+          hint_tests=(cargo test --locked --release --features "$features hbb_common/isolated-test-config" --lib -- --ignored --exact server::video_service::x11_wake::tests::isolated_x11_hint)
+          DESK_ISOLATED_DISPLAY=1 xvfb-run -a -s "-nolisten tcp -screen 0 800x600x24" "${hint_tests[@]}"
+          DESK_ISOLATED_DISPLAY=1 DESK_EXPECT_NO_DAMAGE=1 xvfb-run -a -s "-nolisten tcp -screen 0 800x600x24 -extension DAMAGE" "${hint_tests[@]}"
           python3 -B -m unittest discover -s ../distribution/tests -p test_terminal_cli.py -v
           mkdir -p ../ubuntu-artifact
           python3 ../distribution/packaging/repack_deb.py --input "rustdesk-$VERSION.deb" --output ../ubuntu-artifact/geodomdesk.deb --version "$VERSION" --build-number "$BUILD_NUMBER" --cli target/release/geodomdesk-cli

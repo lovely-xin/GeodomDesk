@@ -19,11 +19,11 @@
 // https://slhck.info/video/2017/03/01/rate-control.html
 
 use super::{display_service::check_display_changed, service::ServiceTmpl, video_qos::VideoQoS, *};
+use crate::common::media_timing::{trace_enabled, Durations};
 #[cfg(target_os = "linux")]
 use crate::common::SimpleCallOnReturn;
 #[cfg(target_os = "linux")]
 use crate::platform::linux::is_x11;
-use crate::common::media_timing::{trace_enabled, Durations};
 use crate::privacy_mode::{get_privacy_mode_conn_id, INVALID_PRIVACY_MODE_CONN_ID};
 #[cfg(windows)]
 use crate::{
@@ -63,6 +63,8 @@ mod encode_budget;
 pub(super) mod first_frame;
 mod receipts;
 mod static_refresh;
+#[cfg(all(target_os = "linux", feature = "x11-damage"))]
+mod x11_wake;
 pub(super) use receipts::VideoReceipts;
 
 #[cfg(windows)]
@@ -819,6 +821,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
     let mut quality_retry_at = Instant::now();
     let mut pacer = CapturePacer::default();
+    #[cfg(all(target_os = "linux", feature = "x11-damage"))]
+    let mut changes = x11_wake::Watch::default();
     let mut budget = encode_budget::EncodeBudget::default();
     let mut timing = trace_enabled().then(CaptureTiming::default);
     let mut last_report = Instant::now();
@@ -1151,7 +1155,10 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
         let can_advance = adaptive && spf == requested_period && encoder_warmed_up;
-        let wait = pacer.after_capture(iteration, spf, end, can_advance && !changed && !sent);
+        let empty = can_advance && !changed && !sent;
+        let wait = pacer.after_capture(iteration, spf, end, empty);
+        #[cfg(all(target_os = "linux", feature = "x11-damage"))]
+        let wait = changes.remaining(empty, end, wait);
         log::trace!("capture loop {:?}, wait {:?}", end - iteration, wait);
         if !wait.is_zero() {
             if can_advance {
@@ -1159,7 +1166,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                     if let Some(sample) = timing.as_mut() {
                         sample.input_wakes += 1;
                     }
-                    pacer.advance(Instant::now());
+                    let now = Instant::now();
+                    pacer.advance(now);
+                    #[cfg(all(target_os = "linux", feature = "x11-damage"))]
+                    if pacer.input_check.is_some() {
+                        changes.arm(now);
+                    }
                 }
             } else {
                 std::thread::sleep(wait);
@@ -1786,7 +1798,10 @@ mod tests {
             );
             assert!(p.input_check.is_none());
             let start = t + ms(later);
-            assert_eq!(start + p.after_capture(start, ms(32), start, true), t + ms(64));
+            assert_eq!(
+                start + p.after_capture(start, ms(32), start, true),
+                t + ms(64)
+            );
         }
     }
 
@@ -1817,7 +1832,10 @@ mod tests {
         let start = t + ms(6);
         assert_eq!(p.after_capture(start, ms(16), start, true), ms(12));
         let start = t + ms(18);
-        assert_eq!(start + p.after_capture(start, ms(16), start, true), t + ms(32));
+        assert_eq!(
+            start + p.after_capture(start, ms(16), start, true),
+            t + ms(32)
+        );
 
         // Do not add a closely spaced second probe or overdrive a high-refresh source.
         for (period, input) in [(32, 15), (8, 1), (66, 1)] {
