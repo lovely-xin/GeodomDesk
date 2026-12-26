@@ -90,20 +90,18 @@ pub(crate) fn signed_in_account() -> Option<String> {
     recent_session().1
 }
 
+fn account_name(info: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct User {
+        name: String,
+    }
+    let name = serde_json::from_str::<User>(info).ok()?.name;
+    (!name.is_empty()).then_some(name)
+}
+
 pub(crate) fn recent_session() -> (String, Option<String>) {
-    let token = LocalConfig::get_option("access_token");
-    let name = if token.is_empty() {
-        None
-    } else {
-        serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option("user_info"))
-            .ok()
-            .and_then(|user| {
-                user.get("name")?
-                    .as_str()
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-            })
-    };
+    let [token, info] = LocalConfig::option_snapshot(["access_token", "user_info"]);
+    let name = if token.is_empty() { None } else { account_name(&info) };
     (token, name)
 }
 
@@ -171,20 +169,20 @@ pub(crate) fn save_cache(raw: &str) -> hbb_common::ResultType<()> {
 pub(crate) fn account_peers() -> Vec<AbPeer> {
     // The list takes ownership of its rows. Single-device lookups below
     // share the immutable snapshot and clone only the selected record.
-    cached_account_peers().as_ref().clone()
+    cached_account_peers().map(|(_, peers)| peers.as_ref().clone()).unwrap_or_default()
 }
 
-fn cached_account_peers() -> Arc<Vec<AbPeer>> {
-    let token = LocalConfig::get_option("access_token");
-    let owner = LocalConfig::get_option(ACCOUNT_OPTION);
-    let disabled: Vec<String> =
-        serde_json::from_str(&LocalConfig::get_option(DISABLED_OPTION)).unwrap_or_default();
+fn cached_account_peers() -> Option<(String, Arc<Vec<AbPeer>>)> {
+    let [token, info, owner, disabled] = LocalConfig::option_snapshot([
+        "access_token", "user_info", ACCOUNT_OPTION, DISABLED_OPTION,
+    ]);
+    let disabled: Vec<String> = serde_json::from_str(&disabled).unwrap_or_default();
     if token.is_empty()
         || owner.is_empty()
         || disabled.contains(&owner)
-        || signed_in_account().as_deref() != Some(owner.as_str())
+        || account_name(&info).as_deref() != Some(owner.as_str())
     {
-        return Arc::default();
+        return None;
     }
     let token_digest = hbb_common::sodiumoxide::crypto::hash::sha256::hash(token.as_bytes()).0;
     let recent_path = Ab::recent_path();
@@ -202,13 +200,13 @@ fn cached_account_peers() -> Arc<Vec<AbPeer>> {
             && cached.modified == modified
             && cached.len == len
         {
-            return cached.peers.clone();
+            return Some((token, cached.peers.clone()));
         }
     }
     let raw = Ab::load_recent();
     let cache: RecentCache = serde_json::from_str(&raw).unwrap_or_default();
     if !cache.token_digest.map_or_else(|| cache.access_token == token, |digest| digest == token_digest) {
-        return Arc::default();
+        return None;
     }
     let peers: Vec<AbPeer> = cache
         .peers
@@ -225,16 +223,21 @@ fn cached_account_peers() -> Arc<Vec<AbPeer>> {
         len,
         peers: peers.clone(),
     });
-    peers
+    Some((token, peers))
 }
 
 pub(crate) fn pending_removals() -> HashMap<String, u64> {
-    let raw = LocalConfig::get_option(REMOVALS_OPTION);
-    if raw.is_empty() || raw == "{}" {
-        return HashMap::new();
-    }
-    let owner = LocalConfig::get_option(ACCOUNT_OPTION);
-    if owner.is_empty() || signed_in_account().as_deref() != Some(owner.as_str()) {
+    removals_for(None)
+}
+
+fn removals_for(expected_token: Option<&str>) -> HashMap<String, u64> {
+    let [raw, owner, token, info] = LocalConfig::option_snapshot([
+        REMOVALS_OPTION, ACCOUNT_OPTION, "access_token", "user_info",
+    ]);
+    if raw.is_empty() || raw == "{}" || token.is_empty()
+        || expected_token.is_some_and(|expected| expected != token)
+        || account_name(&info).as_deref() != Some(owner.as_str())
+    {
         return HashMap::new();
     }
     serde_json::from_str(&raw).unwrap_or_default()
@@ -407,11 +410,7 @@ pub(crate) fn cli_cloud_peers(
     cloud: Vec<AbPeer>,
     token: &str,
 ) -> Vec<HashMap<&'static str, String>> {
-    let pending = if !token.is_empty() && token == LocalConfig::get_option("access_token") {
-        pending_removals()
-    } else {
-        HashMap::new()
-    };
+    let pending = removals_for(Some(token));
     RecentIndex::new(cloud, &pending).finish()
 }
 
@@ -489,16 +488,22 @@ fn cached_device(id: &str) -> Option<(AbPeer, u64)> {
     if !device_id(id) {
         return None;
     }
-    let snapshot = cached_account_peers();
+    let (token, snapshot) = cached_account_peers()?;
     let peer = snapshot.iter().find(|peer| peer.id == id)?;
-    if let Some(&deleted) = pending_removals().get(id) {
+    let [current, removed, forgotten] =
+        LocalConfig::option_snapshot(["access_token", REMOVALS_OPTION, FORGOTTEN_OPTION]);
+    if current != token {
+        return None;
+    }
+    let removals: HashMap<String, u64> = serde_json::from_str(&removed).unwrap_or_default();
+    if let Some(&deleted) = removals.get(id) {
         // Opening an ID directly while offline must not restore a deleted profile.
         if parse(&peer.geodom_recent)?.timestamp <= deleted {
             return None;
         }
     }
     let forgotten: HashMap<String, u64> =
-        serde_json::from_str(&LocalConfig::get_option(FORGOTTEN_OPTION)).unwrap_or_default();
+        serde_json::from_str(&forgotten).unwrap_or_default();
     Some((peer.clone(), forgotten.get(id).copied().unwrap_or(0)))
 }
 

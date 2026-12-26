@@ -262,10 +262,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
     if (previousOwner != account) {
       if (!current()) return false;
       _forgetSnapshot();
-      await bind.mainSetLocalOption(key: _recentSyncRemovals, value: '');
-      if (!current()) return false;
-      await bind.mainSetLocalOption(key: _recentSyncForgotten, value: '');
-      if (!current()) return false;
+      // The native owner write swaps both offline queues under one lock.
       await _discardCache();
       if (!current()) return false;
       await bind.mainSetLocalOption(key: _recentSyncAccount, value: account);

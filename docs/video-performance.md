@@ -32,6 +32,8 @@
 
 ## Linux 纹理回归
 
+打开同一个诊断开关后，接收日志的 `submitted_fps` 表示每秒送往显示层的帧数。Linux 纹理插件会把每个纹理的累计计数写到标准错误。取同一 `handle` 两行的差值对照，`posted` 是写入，`replaced` 是绘制前被更新画面替换，`consumed` 是 Flutter 取走的新画面，`repaints` 是复用上一帧的重绘。`consumed` 大于零后，`first_wait_us` 和 `peak_wait_us` 分别表示有新画面待取到 Flutter 首次取走的耗时和最长等待（微秒）。覆盖待取画面不重置计时。提交明显多于取走时检查渲染负载。取走后还要经过合成、系统显示与屏幕刷新。
+
 用同一段滚动内容在 60 Hz 和 120 Hz 下反复移动、停下，核对源端与观看端最后一幅画面。再测试调整窗口大小、关闭标签并立即重连。Ubuntu 构建会检查帧交接和安装包内的渲染接口。在 Linux 的 Flutter CMake 构建目录启用 `BUILD_TESTING` 后，目标 `rgba_mailbox_test` 检查停顿后的末帧、重绘、行对齐和并发写入。
 
 ## 回归要点

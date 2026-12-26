@@ -10,8 +10,6 @@ use crate::clipboard::try_empty_clipboard_files;
 use crate::clipboard::{update_clipboard, ClipboardSide};
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use crate::clipboard_file::*;
-#[cfg(target_os = "android")]
-use crate::keyboard::client::map_key_to_control_key;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use crate::platform::WallPaperRemover;
 #[cfg(windows)]
@@ -25,8 +23,6 @@ use crate::{
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::{common::DEVICE_NAME, flutter::connection_manager::start_channel};
 use cidr_utils::cidr::IpCidr;
-#[cfg(target_os = "android")]
-use hbb_common::protobuf::EnumOrUnknown;
 use hbb_common::{
     config::{
         self, decode_permanent_password_h1_from_storage,
@@ -73,6 +69,8 @@ use crate::virtual_display_manager;
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 type VideoSender = mpsc::UnboundedSender<(Option<video_service::FrameReceipt>, Arc<Message>)>;
 
+#[cfg(any(target_os = "android", all(test, not(target_os = "ios"))))]
+mod android_input;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod held_input;
 #[cfg(target_os = "linux")]
@@ -227,6 +225,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         x |= a[i] ^ b[i];
     }
     x == 0
+}
+
+// The display service also sends a snapshot on subscription. Keep delivering
+// its metadata, but avoid tearing down a working encoder for the same layout.
+fn update_display_layout(last: &mut Vec<DisplayInfo>, next: &[DisplayInfo]) -> bool {
+    if !next.is_empty() && last.as_slice() == next {
+        return false;
+    }
+    *last = next.to_vec();
+    true
 }
 
 fn peer_close_timeout(
@@ -398,6 +406,7 @@ impl Drop for OwnedWindowsToken {
 pub struct Connection<'a> {
     inner: ConnInner,
     display_idx: usize,
+    display_layout: Vec<DisplayInfo>,
     stream: &'a mut Stream,
     server: super::ServerPtrWeak,
     hash: Hash,
@@ -476,7 +485,7 @@ pub struct Connection<'a> {
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
     #[cfg(target_os = "android")]
-    pressed_modifiers: HashSet<rdev::Key>,
+    pressed_modifiers: android_input::Modifiers,
     closed: bool,
     sent_final_message: bool,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -659,6 +668,7 @@ impl Connection<'_> {
             // Defer display enumeration until login succeeds. Monitor login replaces this
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
+            display_layout: Vec::new(),
             stream,
             server,
             hash,
@@ -874,8 +884,7 @@ impl Connection<'_> {
                             conn.chat_unanswered = false; // seen
                             conn.file_transferred = false; //seen
                             manual_disconnect = true;
-                            conn.send_close_reason_no_retry("").await;
-                            conn.on_close("connection manager", true).await;
+                            conn.close_no_retry("connection manager", true, "").await;
                             break;
                         }
                         // The connection manager's window went away rather than a person
@@ -915,7 +924,7 @@ impl Connection<'_> {
                                 continue;
                             }
                             if &name == "keyboard" {
-                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                #[cfg(not(target_os = "ios"))]
                                 if conn.keyboard && !enabled {
                                     conn.release_input();
                                 }
@@ -1201,8 +1210,7 @@ impl Connection<'_> {
                 Ok(conns) = hbbs_rx.recv() => {
                     if conns.contains(&id) {
                         manual_disconnect = true;
-                        conn.send_close_reason_no_retry("Closed manually by web console").await;
-                        conn.on_close("web console", true).await;
+                        conn.close_no_retry("web console", true, "Closed manually by web console").await;
                         break;
                     }
                 }
@@ -1297,17 +1305,18 @@ impl Connection<'_> {
                         Some(message::Union::Misc(m)) => {
                             match &m.union {
                                 Some(misc::Union::StopService(_)) => {
-                                    conn.send_close_reason_no_retry("").await;
-                                    conn.on_close("stop service", false).await;
+                                    conn.close_no_retry("stop service", false, "").await;
                                     break;
                                 }
                                 _ => {},
                             }
                         }
-                        Some(message::Union::PeerInfo(_pi)) => {
-                            conn.refresh_video_display(None);
+                        Some(message::Union::PeerInfo(pi)) => {
+                            if update_display_layout(&mut conn.display_layout, &pi.displays) {
+                                conn.refresh_video_display(None);
+                            }
                             #[cfg(target_os = "macos")]
-                            conn.retina.set_displays(&_pi.displays);
+                            conn.retina.set_displays(&pi.displays);
                         }
                         Some(message::Union::CursorPosition(pos)) => {
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1382,8 +1391,7 @@ impl Connection<'_> {
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
                         if instant.elapsed().as_secs() > minute * 60 {
-                            conn.send_close_reason_no_retry("Connection failed due to inactivity").await;
-                            conn.on_close("auto disconnect", true).await;
+                            conn.close_no_retry("auto disconnect", true, "Connection failed due to inactivity").await;
                             break;
                         }
                     }
@@ -2467,6 +2475,7 @@ impl Connection<'_> {
                     }
                     // A separate primary lookup here could race with display hot-plug.
                     self.display_idx = primary_display_idx;
+                    self.display_layout.clone_from(&displays);
                     pi.displays = displays;
                     pi.current_display = self.display_idx as _;
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3609,55 +3618,8 @@ impl Connection<'_> {
                     if !self.peer_keyboard_enabled() {
                         return true;
                     }
-                    let key = match me.mode.enum_value() {
-                        Ok(KeyboardMode::Map) => {
-                            Some(crate::keyboard::keycode_to_rdev_key(me.chr()))
-                        }
-                        Ok(KeyboardMode::Translate) => {
-                            if let Some(key_event::Union::Chr(code)) = me.union {
-                                Some(crate::keyboard::keycode_to_rdev_key(code & 0x0000FFFF))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
-                    .filter(crate::keyboard::is_modifier);
-
-                    let is_press =
-                        (me.press || me.down) && !(crate::is_modifier(&me) || key.is_some());
-
-                    if let Some(key) = key {
-                        if is_press {
-                            self.pressed_modifiers.insert(key);
-                        } else {
-                            self.pressed_modifiers.remove(&key);
-                        }
-                    }
-
-                    let mut modifiers = vec![];
-
-                    for key in self.pressed_modifiers.iter() {
-                        if let Some(control_key) = map_key_to_control_key(key) {
-                            modifiers.push(EnumOrUnknown::new(control_key));
-                        }
-                    }
-
-                    me.modifiers = modifiers;
-
-                    let encode_result = me.write_to_bytes();
-
-                    match encode_result {
-                        Ok(data) => {
-                            let result = call_main_service_key_event(&data);
-                            if let Err(e) = result {
-                                log::debug!("call_main_service_key_event fail: {}", e);
-                            }
-                        }
-                        Err(e) => {
-                            log::debug!("encode key event fail: {}", e);
-                        }
-                    }
+                    self.pressed_modifiers.apply(&mut me);
+                    Self::send_android_key(&me);
                 }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 Some(message::Union::KeyEvent(me)) => {
@@ -5393,7 +5355,7 @@ impl Connection<'_> {
         }
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                #[cfg(not(target_os = "ios"))]
                 if self.peer_keyboard_enabled() && q == BoolOption::Yes {
                     self.release_input();
                 }
@@ -5724,7 +5686,7 @@ impl Connection<'_> {
             return;
         }
         self.closed = true;
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         self.release_input();
         #[cfg(windows)]
         self.privacy_preparation.take();
@@ -5767,7 +5729,12 @@ impl Connection<'_> {
     }
 
     // The `reason` should be consistent with `check_if_retry` if not empty
-    async fn send_close_reason_no_retry(&mut self, reason: &str) {
+    async fn close_no_retry(&mut self, source: &str, lock: bool, reason: &str) {
+        // A stalled viewer can keep our ordered socket full until the write timeout.
+        // Revoke reuse and release local input before waiting to notify the viewer.
+        raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
+        self.on_close(source, lock).await;
+
         let mut misc = Misc::new();
         if reason.is_empty() {
             misc.set_close_reason("Closed manually by the peer".to_string());
@@ -5780,7 +5747,6 @@ impl Connection<'_> {
             Ok(()) => self.sent_final_message = true,
             Err(err) => log::debug!("Failed to send CloseReason: {err}"),
         }
-        raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
     }
 
     async fn handle_read_job_init_result(
@@ -6146,6 +6112,23 @@ impl Connection<'_> {
         }
     }
 
+    #[cfg(target_os = "android")]
+    fn send_android_key(event: &KeyEvent) {
+        match event.write_to_bytes() {
+            Ok(data) => {
+                if let Err(err) = call_main_service_key_event(&data) {
+                    log::debug!("Android key dispatch failed: {err}");
+                }
+            }
+            Err(err) => log::debug!("Android key encoding failed: {err}"),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn release_input(&mut self) {
+        self.pressed_modifiers.release(Self::send_android_key);
+    }
+
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn release_input(&self) {
         // Keep releases ordered behind the input already accepted from this peer.
@@ -6297,9 +6280,8 @@ impl Connection<'_> {
             self.post_session_scope_violation_alarm(message);
         }
         if Config::get_bool_option(keys::OPTION_ALLOW_SCOPE_VIOLATION_CLOSE) {
-            self.send_close_reason_no_retry("Connection not allowed")
+            self.close_no_retry("Session scope violation", true, "Connection not allowed")
                 .await;
-            self.on_close("Session scope violation", true).await;
             return false;
         }
         true
@@ -7708,6 +7690,25 @@ mod test {
 
     fn unauthorized_count() -> usize {
         UNAUTHORIZED_CONNS.lock().unwrap().len()
+    }
+
+    #[test]
+    fn display_snapshot_only_refreshes_new_or_unknown_layouts() {
+        let mut display = DisplayInfo {
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        };
+        let mut last = vec![display.clone()]; // login snapshot
+        assert!(!update_display_layout(&mut last, &[display.clone()]));
+        display.x = -1920;
+        assert!(update_display_layout(&mut last, &[display.clone()]));
+        assert!(!update_display_layout(&mut last, &[display.clone()]));
+        display.height = 1200;
+        assert!(update_display_layout(&mut last, &[display.clone()]));
+        assert!(update_display_layout(&mut last, &[]));
+        assert!(update_display_layout(&mut last, &[]));
+        assert!(update_display_layout(&mut last, &[display]));
     }
 
     #[tokio::test]

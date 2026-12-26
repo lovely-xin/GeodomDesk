@@ -13,13 +13,15 @@
 using Result = RgbaMailbox::Result;
 
 static void RepeatedPaintAndResize() {
-  RgbaMailbox box;
+  RgbaMailbox box(true);
   uint32_t w, h;
   const auto blank = box.Read(&w, &h);
   assert(blank[3] == 0 && w == 1 && h == 1);
   uint8_t rgba[] = {7, 6, 5, 4, 0, 0, 0, 0, 3, 2, 1, 0};
   assert(box.Submit(rgba, 12, 1, 2, 8) == Result::kNotify);
   const auto first = box.Read(&w, &h);
+  const auto first_stats = box.Snapshot();
+  assert(first_stats.first_wait_us == first_stats.peak_wait_us);
   assert(w == 1 && h == 2 && first[4] == 3 && first[7] == 0);
   assert(box.Submit(rgba, 12, 3, 1, 1) == Result::kNotify);
   rgba[0] = 22;
@@ -35,6 +37,11 @@ static void RepeatedPaintAndResize() {
   const auto last = box.Read(&w, &h);
   assert(last[0] == 22 && w == 3 && h == 1);
   assert(last == box.Read(&w, &h) && last[0] == 22);
+  const auto stats = box.Snapshot();
+  assert(stats.posted == 3 && stats.replaced == 1);
+  assert(stats.first_wait_us == first_stats.first_wait_us);
+  assert(stats.first_wait_us <= stats.peak_wait_us);
+  assert(stats.consumed == 2 && stats.repaints == 1);
   assert(box.Submit(rgba, 12, 1, 1, 4) == Result::kNotify);
   box.Close();
   assert(box.Submit(rgba, 12, 1, 1, 4) == Result::kRejected);
@@ -42,7 +49,7 @@ static void RepeatedPaintAndResize() {
 }
 
 static void SlowPaint() {
-  RgbaMailbox box;
+  RgbaMailbox box(true);
   constexpr size_t kTotal = 20000;
   std::atomic<bool> done{false};
   std::thread writer([&]() {
@@ -72,6 +79,8 @@ static void SlowPaint() {
   }
   writer.join();
   assert(last == kTotal);
+  const auto stats = box.Snapshot();
+  assert(stats.posted == kTotal && stats.consumed + stats.replaced == kTotal);
 }
 
 int main() {

@@ -29,7 +29,6 @@ import android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTER
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.RequiresApi
 import java.util.*
-import java.lang.Character
 import kotlin.math.abs
 import kotlin.math.max
 import hbb.MessageOuterClass.KeyEvent
@@ -107,6 +106,7 @@ class InputService : AccessibilityService() {
     private var isWheelActionsPolling = false
     private var isWaitingLongPress = false
 
+    private val keyboardHandler = Handler(Looper.getMainLooper())
     private var fakeEditTextForTextStateCalculation: EditText? = null
 
     private var lastX = 0
@@ -132,7 +132,6 @@ class InputService : AccessibilityService() {
             mouseY = y * SCREEN_INFO.scale
             if (isWaitingLongPress) {
                 val delta = abs(oldX - mouseX) + abs(oldY - mouseY)
-                Log.d(logTag,"delta:$delta")
                 if (delta > 8) {
                     isWaitingLongPress = false
                 }
@@ -326,7 +325,6 @@ class InputService : AccessibilityService() {
             val longPressStroke = GestureDescription.StrokeDescription(path, 0, duration)
             val builder = GestureDescription.Builder()
             builder.addStroke(longPressStroke)
-            Log.d(logTag, "performClick x:$x y:$y time:$duration")
             dispatchGesture(builder.build(), null, null)
         } catch (e: Exception) {
             Log.e(logTag, "performClick, error:$e")
@@ -388,7 +386,6 @@ class InputService : AccessibilityService() {
             stroke?.let {
                 val builder = GestureDescription.Builder()
                 builder.addStroke(it)
-                Log.d(logTag, "doDispatchGesture x:$x y:$y time:$duration")
                 dispatchGesture(builder.build(), null, null)
             }
         } catch (e: Exception) {
@@ -425,7 +422,6 @@ class InputService : AccessibilityService() {
             )
             val builder = GestureDescription.Builder()
             builder.addStroke(stroke)
-            Log.d(logTag, "end gesture x:$x y:$y time:$duration")
             dispatchGesture(builder.build(), null, null)
         } catch (e: Exception) {
             Log.e(logTag, "endGesture error:$e")
@@ -445,76 +441,45 @@ class InputService : AccessibilityService() {
 
     @RequiresApi(Build.VERSION_CODES.N)
     fun onKeyEvent(data: ByteArray) {
-        val keyEvent = KeyEvent.parseFrom(data)
-        val keyboardMode = keyEvent.getMode()
-
-        var textToCommit: String? = null
-
-        // [down] indicates the key's state(down or up).
-        // [press] indicates a click event(down and up).
-        // https://github.com/rustdesk/rustdesk/blob/3a7594755341f023f56fa4b6a43b60d6b47df88d/flutter/lib/models/input_model.dart#L688
-        if (keyEvent.hasSeq()) {
-            textToCommit = keyEvent.getSeq()
-        } else if (keyboardMode == KeyboardMode.Legacy) {
-            if (keyEvent.hasChr() && (keyEvent.getDown() || keyEvent.getPress())) {
-                val chr = keyEvent.getChr()
-                if (chr != null) {
-                    textToCommit = String(Character.toChars(chr))
-                }
+        val key = KeyEvent.parseFrom(data)
+        val text = when {
+            key.hasSeq() -> key.getSeq()
+            key.getMode() == KeyboardMode.Legacy && key.hasChr() &&
+                !KeyEventConverter.hasShortcut(key) -> {
+                if (!key.getDown() && !key.getPress()) return
+                RemoteTextEdit.character(key.getChr()) ?: return
             }
-        } else if (keyboardMode == KeyboardMode.Translate) {
-        } else {
+            else -> null
         }
-
-        Log.d(logTag, "onKeyEvent $keyEvent textToCommit:$textToCommit")
-
-        var ke: KeyEventAndroid? = null
-        if (Build.VERSION.SDK_INT < 33 || textToCommit == null) {
-            ke = KeyEventConverter.toAndroidKeyEvent(keyEvent)
-        }
-        ke?.let { event ->
-            if (tryHandleVolumeKeyEvent(event)) {
-                return
-            } else if (tryHandlePowerKeyEvent(event)) {
-                return
-            }
-        }
+        val event = if (text == null) KeyEventConverter.toAndroidKeyEvent(key) else null
+        val up = if (event != null && RemoteTextEdit.needsUp(key.getPress(), text)) {
+            KeyEventAndroid.changeAction(event, KeyEventAndroid.ACTION_UP)
+        } else null
+        // Volume acts on down and power on up, even for a single click message.
+        if (event != null && (tryHandleVolumeKeyEvent(event) || tryHandlePowerKeyEvent(up ?: event))) return
 
         if (Build.VERSION.SDK_INT >= 33) {
-            getInputMethod()?.let { inputMethod ->
-                inputMethod.getCurrentInputConnection()?.let { inputConnection ->
-                    if (textToCommit != null) {
-                        textToCommit?.let { text ->
-                            inputConnection.commitText(text, 1, null)
-                        }
-                    } else {
-                        ke?.let { event ->
-                            inputConnection.sendKeyEvent(event)
-                            if (keyEvent.getPress()) {
-                                val actionUpEvent = KeyEventAndroid(KeyEventAndroid.ACTION_UP, event.keyCode)
-                                inputConnection.sendKeyEvent(actionUpEvent)
-                            }
-                        }
-                    }
-                }
+            val connection = getInputMethod()?.getCurrentInputConnection() ?: return
+            if (text != null) {
+                connection.commitText(text, 1, null)
+            } else if (event != null) {
+                connection.sendKeyEvent(event)
+                if (up != null) connection.sendKeyEvent(up)
             }
-        } else {
-            val handler = Handler(Looper.getMainLooper())
-            handler.post {
-                ke?.let { event ->
-                    val possibleNodes = possibleAccessibiltyNodes()
-                    Log.d(logTag, "possibleNodes:$possibleNodes")
-                    for (item in possibleNodes) {
-                        val success = trySendKeyEvent(event, item, textToCommit)
-                        if (success) {
-                            if (keyEvent.getPress()) {
-                                val actionUpEvent = KeyEventAndroid(KeyEventAndroid.ACTION_UP, event.keyCode)
-                                trySendKeyEvent(actionUpEvent, item, textToCommit)
-                            }
-                            break
-                        }
-                    }
+            return
+        }
+
+        keyboardHandler.post {
+            if (ctx !== this) return@post
+            val nodes = possibleAccessibiltyNodes()
+            try {
+                for (node in nodes) {
+                    if (!trySendKeyEvent(event, node, text)) continue
+                    if (up != null) trySendKeyEvent(up, node, null)
+                    break
                 }
+            } finally {
+                for (node in nodes) node.recycle()
             }
         }
     }
@@ -557,13 +522,7 @@ class InputService : AccessibilityService() {
     }
 
     private fun insertAccessibilityNode(list: LinkedList<AccessibilityNodeInfo>, node: AccessibilityNodeInfo) {
-        if (node == null) {
-            return
-        }
-        if (list.contains(node)) {
-            return
-        }
-        list.add(node)
+        if (!list.contains(node)) list.add(node)
     }
 
     private fun findChildNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
@@ -607,11 +566,10 @@ class InputService : AccessibilityService() {
         val latestList = LinkedList<AccessibilityNodeInfo>()
 
         val focusInput = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        var focusAccessibilityInput = findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+        val focusAccessibilityInput = findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
 
         val rootInActiveWindow = getRootInActiveWindow()
 
-        Log.d(logTag, "focusInput:$focusInput focusAccessibilityInput:$focusAccessibilityInput rootInActiveWindow:$rootInActiveWindow")
 
         if (focusInput != null) {
             if (focusInput.isFocusable() && focusInput.isEditable()) {
@@ -630,7 +588,6 @@ class InputService : AccessibilityService() {
         }
 
         val childFromFocusInput = findChildNode(focusInput)
-        Log.d(logTag, "childFromFocusInput:$childFromFocusInput")
 
         if (childFromFocusInput != null) {
             insertAccessibilityNode(linkedList, childFromFocusInput)
@@ -640,7 +597,6 @@ class InputService : AccessibilityService() {
         if (childFromFocusAccessibilityInput != null) {
             insertAccessibilityNode(linkedList, childFromFocusAccessibilityInput)
         }
-        Log.d(logTag, "childFromFocusAccessibilityInput:$childFromFocusAccessibilityInput")
 
         if (rootInActiveWindow != null) {
             insertAccessibilityNode(linkedList, rootInActiveWindow)
@@ -653,121 +609,52 @@ class InputService : AccessibilityService() {
         return linkedList
     }
 
-    private fun trySendKeyEvent(event: KeyEventAndroid, node: AccessibilityNodeInfo, textToCommit: String?): Boolean {
-        node.refresh()
-        this.fakeEditTextForTextStateCalculation?.setSelection(0,0)
-        this.fakeEditTextForTextStateCalculation?.setText(null)
-
-        val text = node.getText()
-        var isShowingHint = false
-        if (Build.VERSION.SDK_INT >= 26) {
-            isShowingHint = node.isShowingHintText()
-        }
-
-        var textSelectionStart = node.textSelectionStart
-        var textSelectionEnd = node.textSelectionEnd
-
-        if (text != null) {
-            if (textSelectionStart > text.length) {
-                textSelectionStart = text.length
-            }
-            if (textSelectionEnd > text.length) {
-                textSelectionEnd = text.length
-            }
-            if (textSelectionStart > textSelectionEnd) {
-                textSelectionStart = textSelectionEnd
-            }
-        }
-
-        var success = false
-
-        Log.d(logTag, "existing text:$text textToCommit:$textToCommit textSelectionStart:$textSelectionStart textSelectionEnd:$textSelectionEnd")
-
-        if (textToCommit != null) {
-            if ((textSelectionStart == -1) || (textSelectionEnd == -1)) {
-                val newText = textToCommit
-                this.fakeEditTextForTextStateCalculation?.setText(newText)
-                success = updateTextForAccessibilityNode(node)
-            } else if (text != null) {
-                this.fakeEditTextForTextStateCalculation?.setText(text)
-                this.fakeEditTextForTextStateCalculation?.setSelection(
-                    textSelectionStart,
-                    textSelectionEnd
-                )
-                this.fakeEditTextForTextStateCalculation?.text?.insert(textSelectionStart, textToCommit)
-                success = updateTextAndSelectionForAccessibiltyNode(node)
-            }
+    private fun trySendKeyEvent(
+        event: KeyEventAndroid?, node: AccessibilityNodeInfo, text: String?
+    ): Boolean {
+        if (!node.refresh()) return false
+        val before = RemoteTextEdit.read(
+            node.text, Build.VERSION.SDK_INT >= 26 && node.isShowingHintText,
+            node.textSelectionStart, node.textSelectionEnd
+        )
+        val after = if (text != null) {
+            before.replace(text)
         } else {
-            if (isShowingHint) {
-                this.fakeEditTextForTextStateCalculation?.setText(null)
-            } else {
-                this.fakeEditTextForTextStateCalculation?.setText(text)
-            }
-            if (textSelectionStart != -1 && textSelectionEnd != -1) {
-                Log.d(logTag, "setting selection $textSelectionStart $textSelectionEnd")
-                this.fakeEditTextForTextStateCalculation?.setSelection(
-                    textSelectionStart,
-                    textSelectionEnd
-                )
-            }
-
-            this.fakeEditTextForTextStateCalculation?.let {
-                // This is essential to make sure layout object is created. OnKeyDown may not work if layout is not created.
+            val editor = fakeEditTextForTextStateCalculation ?: return false
+            if (event == null) return false
+            try {
+                editor.setText(before.text)
+                editor.setSelection(before.start, before.end)
+                // TextView needs a layout to handle navigation and editing keys.
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
-
-                it.layout(rect.left, rect.top, rect.right, rect.bottom)
-                it.onPreDraw()
+                editor.layout(rect.left, rect.top, rect.right, rect.bottom)
+                editor.onPreDraw()
                 if (event.action == KeyEventAndroid.ACTION_DOWN) {
-                    val succ = it.onKeyDown(event.getKeyCode(), event)
-                    Log.d(logTag, "onKeyDown $succ")
-                } else if (event.action == KeyEventAndroid.ACTION_UP) {
-                    val success = it.onKeyUp(event.getKeyCode(), event)
-                    Log.d(logTag, "keyup $success")
-                } else {}
-            }
-
-            success = updateTextAndSelectionForAccessibiltyNode(node)
-        }
-        return success
-    }
-
-    fun updateTextForAccessibilityNode(node: AccessibilityNodeInfo): Boolean {
-        var success = false
-        this.fakeEditTextForTextStateCalculation?.text?.let {
-            val arguments = Bundle()
-            arguments.putCharSequence(
-                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                it.toString()
-            )
-            success = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
-        }
-        return success
-    }
-
-    fun updateTextAndSelectionForAccessibiltyNode(node: AccessibilityNodeInfo): Boolean {
-        var success = updateTextForAccessibilityNode(node)
-
-        if (success) {
-            val selectionStart = this.fakeEditTextForTextStateCalculation?.selectionStart
-            val selectionEnd = this.fakeEditTextForTextStateCalculation?.selectionEnd
-
-            if (selectionStart != null && selectionEnd != null) {
-                val arguments = Bundle()
-                arguments.putInt(
-                    AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT,
-                    selectionStart
-                )
-                arguments.putInt(
-                    AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT,
-                    selectionEnd
-                )
-                success = node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, arguments)
-                Log.d(logTag, "Update selection to $selectionStart $selectionEnd success:$success")
+                    editor.onKeyDown(event.keyCode, event)
+                } else {
+                    editor.onKeyUp(event.keyCode, event)
+                }
+                RemoteTextEdit.read(editor.text, false, editor.selectionStart, editor.selectionEnd)
+            } finally {
+                editor.setText(null)
             }
         }
-
-        return success
+        val changed = after.text != before.text
+        if (changed) {
+            val args = Bundle()
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, after.text)
+            if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false
+        } else if (before.start == after.start && before.end == after.end) {
+            return node.isEditable
+        }
+        val args = Bundle()
+        args.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, after.start)
+        args.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, after.end)
+        // A widget may accept the edit without supporting cursor updates. Never
+        // repeat a committed edit on another accessibility node.
+        val selected = node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+        return changed || selected
     }
 
 
@@ -789,12 +676,11 @@ class InputService : AccessibilityService() {
         // Size here doesn't matter, we won't show this view.
         fakeEditTextForTextStateCalculation?.layoutParams = LayoutParams(100, 100)
         fakeEditTextForTextStateCalculation?.onPreDraw()
-        val layout = fakeEditTextForTextStateCalculation?.getLayout()
-        Log.d(logTag, "fakeEditTextForTextStateCalculation layout:$layout")
         Log.d(logTag, "onServiceConnected!")
     }
 
     override fun onDestroy() {
+        keyboardHandler.removeCallbacksAndMessages(null)
         ctx = null
         // Keep this fallback even though onUnbind usually notifies first.
         notifyInputState()
@@ -802,6 +688,7 @@ class InputService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        keyboardHandler.removeCallbacksAndMessages(null)
         ctx = null
         notifyInputState()
         return super.onUnbind(intent)

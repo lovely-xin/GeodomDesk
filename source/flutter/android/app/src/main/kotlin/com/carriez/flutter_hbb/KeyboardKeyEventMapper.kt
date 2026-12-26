@@ -15,39 +15,30 @@ object KeyEventConverter {
             if (keyboardMode == KeyboardMode.Map || keyboardMode == KeyboardMode.Translate) {
                 chrValue = keyEventProto.getChr()
             } else {
-                chrValue = convertUnicodeToKeyCode(keyEventProto.getChr() as Int)
+                chrValue = convertUnicodeToKeyCode(keyEventProto.getChr())
             }
         } else if (keyEventProto.hasControlKey()) {
             chrValue = convertControlKeyToKeyCode(keyEventProto.getControlKey())
         }
 
-        var modifiersList = keyEventProto.getModifiersList()
-
-        if (modifiersList != null) {
-            for (modifier in keyEventProto.getModifiersList()) {
-                val modifierValue = convertModifier(modifier)
-                modifiers = modifiers or modifierValue
-            }
+        for (modifier in keyEventProto.getModifiersList()) {
+            modifiers = modifiers or convertModifier(modifier)
         }
-
-        var action = 0
-        if (keyEventProto.getDown() || keyEventProto.getPress()) {
-            action = KeyEvent.ACTION_DOWN
+        val action = if (keyEventProto.getDown() || keyEventProto.getPress()) {
+            KeyEvent.ACTION_DOWN
         } else {
-            action = KeyEvent.ACTION_UP
+            KeyEvent.ACTION_UP
         }
-
-        return KeyEvent(0, 0, action, chrValue, 0, modifiers)
+        return KeyEvent(0, 0, action, chrValue, 0, KeyEvent.normalizeMetaState(modifiers))
     }
 
     private fun convertModifier(controlKey: hbb.MessageOuterClass.ControlKey): Int {
-        // Add logic to map ControlKey values to Android KeyEvent key codes.
-        // You'll need to provide the mapping for each key.
         return when (controlKey) {
             ControlKey.Alt -> KeyEvent.META_ALT_ON
             ControlKey.Control -> KeyEvent.META_CTRL_ON
             ControlKey.CapsLock -> KeyEvent.META_CAPS_LOCK_ON
             ControlKey.Meta -> KeyEvent.META_META_ON
+            ControlKey.RWin -> KeyEvent.META_META_RIGHT_ON
             ControlKey.NumLock -> KeyEvent.META_NUM_LOCK_ON
             ControlKey.RShift -> KeyEvent.META_SHIFT_RIGHT_ON
             ControlKey.Shift -> KeyEvent.META_SHIFT_ON
@@ -57,28 +48,29 @@ object KeyEventConverter {
         }
     }
 
-    private val tag = "KeyEventConverter"
+    fun hasShortcut(event: hbb.MessageOuterClass.KeyEvent) = event.getModifiersList().any {
+        it == ControlKey.Control || it == ControlKey.RControl ||
+            it == ControlKey.Alt || it == ControlKey.RAlt ||
+            it == ControlKey.Meta || it == ControlKey.RWin
+    }
 
     private fun convertUnicodeToKeyCode(unicode: Int): Int {
+        if (unicode !in 0..0xffff || unicode in 0xd800..0xdfff) return KeyEvent.KEYCODE_UNKNOWN
         val charMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
-        android.util.Log.d(tag, "unicode: $unicode")
         val events = charMap.getEvents(charArrayOf(unicode.toChar()))
-        if (events != null && events.size > 0) {
-            android.util.Log.d(tag, "keycode ${events[0].keyCode}")
-            return events[0].keyCode
-        }
-        return 0
+        return events?.firstOrNull {
+            it.action == KeyEvent.ACTION_DOWN && !KeyEvent.isModifierKey(it.keyCode)
+        }?.keyCode ?: KeyEvent.KEYCODE_UNKNOWN
     }
 
     private fun convertControlKeyToKeyCode(controlKey: hbb.MessageOuterClass.ControlKey): Int {
-        // Add logic to map ControlKey values to Android KeyEvent key codes.
-        // You'll need to provide the mapping for each key.
         return when (controlKey) {
             ControlKey.Alt -> KeyEvent.KEYCODE_ALT_LEFT
             ControlKey.Backspace -> KeyEvent.KEYCODE_DEL
             ControlKey.Control -> KeyEvent.KEYCODE_CTRL_LEFT
             ControlKey.CapsLock -> KeyEvent.KEYCODE_CAPS_LOCK
             ControlKey.Meta -> KeyEvent.KEYCODE_META_LEFT
+            ControlKey.RWin -> KeyEvent.KEYCODE_META_RIGHT
             ControlKey.NumLock -> KeyEvent.KEYCODE_NUM_LOCK
             ControlKey.RShift -> KeyEvent.KEYCODE_SHIFT_RIGHT
             ControlKey.Shift -> KeyEvent.KEYCODE_SHIFT_LEFT

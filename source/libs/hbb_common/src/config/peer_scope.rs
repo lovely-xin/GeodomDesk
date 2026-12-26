@@ -4,7 +4,7 @@ use super::{store_path, try_load_path, PeerConfig, PeerInfoSerde, PEER_CONFIG_WR
 use std::collections::HashMap;
 
 const OWNER: &str = "geodom-recent-sync-local-owner";
-const PREVIOUS: &str = "geodom-recent-sync-account";
+pub(super) const PREVIOUS: &str = "geodom-recent-sync-account";
 const SECONDARY: &str = "极点科技：";
 
 fn name(options: &HashMap<String, String>) -> Option<String> {
@@ -51,9 +51,41 @@ pub(super) fn scope(options: &HashMap<String, String>) -> Option<String> {
     {
         return None;
     }
+    Some(account_key(&name))
+}
+
+fn account_key(name: &str) -> String {
     // Opaque, case-stable path components also work on Windows volumes.
     let digest = sodiumoxide::crypto::hash::sha256::hash(name.as_bytes());
-    Some(sodiumoxide::hex::encode(digest.0))
+    sodiumoxide::hex::encode(digest.0)
+}
+
+// Keep the legacy active keys for existing readers. Archive only outstanding
+// operations, in the same config write as the owner change. The login token
+// and profile may already be for the *next* account when this runs.
+pub(super) fn switch_recent_owner(options: &mut HashMap<String, String>, next: &str) {
+    let previous = options.get(PREVIOUS).map(String::as_str).unwrap_or_default();
+    if previous == next {
+        return;
+    }
+    let previous = (!previous.is_empty()).then(|| account_key(previous));
+    let next = (!next.is_empty()).then(|| account_key(next));
+    for key in ["geodom-recent-sync-removals", "geodom-recent-sync-forgotten"] {
+        let active = options.remove(key);
+        if let Some(owner) = &previous {
+            let archive = format!("{key}-{owner}");
+            if let Some(value) = active.filter(|s| !s.is_empty() && s != "{}") {
+                options.insert(archive, value);
+            } else {
+                options.remove(&archive);
+            }
+        }
+        if let Some(owner) = &next {
+            if let Some(value) = options.remove(&format!("{key}-{owner}")) {
+                options.insert(key.to_owned(), value);
+            }
+        }
+    }
 }
 
 /// Pin a trust exchange to the account that initiated it, including late replies.

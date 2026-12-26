@@ -14,6 +14,12 @@
 
 namespace {
 
+bool TraceEnabled() {
+  static const bool enabled =
+      g_strcmp0(g_getenv("GEODOMDESK_MEDIA_TRACE"), "1") == 0;
+  return enabled;
+}
+
 // The raster thread owns the read side. GObject does not run C++ member
 // constructors, so allocate and destroy the mailbox explicitly.
 struct DeskPixels {
@@ -26,7 +32,7 @@ struct DeskPixelsClass {
 G_DEFINE_TYPE(DeskPixels, desk_pixels, fl_pixel_buffer_texture_get_type())
 
 void desk_pixels_init(DeskPixels* self) {
-  self->frames = new RgbaMailbox();
+  self->frames = new RgbaMailbox(TraceEnabled());
 }
 
 void desk_pixels_class_init(DeskPixelsClass* klass) {
@@ -50,12 +56,33 @@ struct Sink {
   DeskPixels* texture = nullptr;
   bool retry_notify = false;
   std::mutex mutex;
+  uintptr_t handle = 0;
+  gint64 report_at = 0;
+
+  // Sample cumulative totals on the producer, never log on the raster thread.
+  // Consumed means Flutter fetched new pixels, not physical scan-out.
+  void Report(DeskPixels* source, bool final_sample) {
+    if (!TraceEnabled()) return;
+    const auto now = g_get_monotonic_time();
+    if (!final_sample && now < report_at) return;
+    report_at = now + G_USEC_PER_SEC;
+    const auto s = source->frames->Snapshot();
+    g_printerr("video texture handle=%" G_GUINT64_FORMAT " time_us=%" G_GINT64_FORMAT
+               " posted=%" G_GUINT64_FORMAT " replaced=%" G_GUINT64_FORMAT
+               " consumed=%" G_GUINT64_FORMAT " repaints=%" G_GUINT64_FORMAT
+               " first_wait_us=%" G_GUINT64_FORMAT " peak_wait_us=%" G_GUINT64_FORMAT "\n",
+               static_cast<guint64>(handle), now, static_cast<guint64>(s.posted),
+               static_cast<guint64>(s.replaced), static_cast<guint64>(s.consumed),
+               static_cast<guint64>(s.repaints), static_cast<guint64>(s.first_wait_us),
+               static_cast<guint64>(s.peak_wait_us));
+  }
 
   bool Post(const uint8_t* data, size_t len, int w, int h, int align) {
     std::lock_guard<std::mutex> lock(mutex);
     if (!texture) return false;
     auto result = texture->frames->Submit(data, len, w, h, align);
     if (result == RgbaMailbox::Result::kRejected) return false;
+    Report(texture, false);
     // Keep one outstanding paint request. If the engine could not enqueue
     // it, let the next submission signal again even with a pending frame.
     if (result == RgbaMailbox::Result::kReplaced && !retry_notify) return true;
@@ -71,6 +98,7 @@ struct Sink {
       old = std::exchange(texture, nullptr);
     }
     if (!old) return;
+    Report(old, true);
     old->frames->Close();
     fl_texture_registrar_unregister_texture(registrar, FL_TEXTURE(old));
     g_object_unref(old);
@@ -120,6 +148,7 @@ struct Channel {
     do {
       ++next_handle;
     } while (!next_handle || handles.count(next_handle));
+    sink->handle = next_handle;
     handles.emplace(next_handle, std::move(sink));
     keys.emplace(key, next_handle);
     return id;

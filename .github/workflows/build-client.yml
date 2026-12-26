@@ -598,6 +598,7 @@ jobs:
           flutter pub get --enforce-lockfile
           dart run flutter_launcher_icons -f ../../distribution/config/android-icons.yaml
           flutter build apk --debug --no-pub --target-platform android-arm64 --build-name "$VERSION" --build-number "$BUILD_NUMBER"
+          (cd android && bash gradlew :app:testDebugUnitTest --tests com.carriez.flutter_hbb.RemoteTextEditTest -Ptarget-platform=android-arm64)
           apk=build/app/outputs/flutter-apk/app-debug.apk
           tools="$ANDROID_HOME/build-tools/36.0.0"
           "$tools/apksigner" verify "$apk"

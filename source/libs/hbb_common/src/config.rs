@@ -2478,13 +2478,17 @@ impl LocalConfig {
     }
 
     pub fn get_option(k: &str) -> String {
-        get_or(
-            &OVERWRITE_LOCAL_SETTINGS,
-            &LOCAL_CONFIG.read().unwrap().options,
-            &DEFAULT_LOCAL_SETTINGS,
-            k,
-        )
-        .unwrap_or_default()
+        let [value] = Self::option_snapshot([k]);
+        value
+    }
+
+    /// Read related local settings without observing half an account switch.
+    pub fn option_snapshot<const N: usize>(keys: [&str; N]) -> [String; N] {
+        let config = LOCAL_CONFIG.read().unwrap();
+        keys.map(|key| {
+            get_or(&OVERWRITE_LOCAL_SETTINGS, &config.options, &DEFAULT_LOCAL_SETTINGS, key)
+                .unwrap_or_default()
+        })
     }
 
     // Usually get_option should be used.
@@ -2508,6 +2512,8 @@ impl LocalConfig {
             let mut config = LOCAL_CONFIG.write().unwrap();
             if account_change {
                 peer_scope::bind_owner(&mut config.options);
+            } else if k == peer_scope::PREVIOUS {
+                peer_scope::switch_recent_owner(&mut config.options, "");
             }
             if config.options.remove(&k).is_some() {
                 config.store();
@@ -2526,6 +2532,8 @@ impl LocalConfig {
         if v2 != config.options.get(&k) {
             if account_change {
                 peer_scope::bind_owner(&mut config.options);
+            } else if k == peer_scope::PREVIOUS {
+                peer_scope::switch_recent_owner(&mut config.options, &v);
             }
             if v2.is_none() {
                 config.options.remove(&k);

@@ -442,7 +442,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             self.fps_control(direct, &fps, &mut peer).await;
                             if !frame_times.is_empty() && crate::common::media_timing::trace_enabled() {
-                                log::info!("video receive p95 round={} displays={frame_times:?} cap={:?} adaptive={}",
+                                log::info!("video receive p95 round={} displays={frame_times:?} cap={:?} adaptive={} submitted_fps={fps:?} traffic={speed}",
                                     self.first_frame_timer.as_ref().map(|p| p.0).unwrap_or_default(),
                                     self.last_auto_fps, self.last_adaptive);
                             }

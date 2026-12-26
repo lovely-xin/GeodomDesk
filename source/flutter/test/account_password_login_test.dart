@@ -385,6 +385,34 @@ void main() {
     expect(group.groupLoadError.value, isEmpty);
   });
 
+  testWidgets('switching companies leaves offline edits for the native owner change',
+      (tester) async {
+    const owner = 'geodom-recent-sync-account';
+    const first = '同名';
+    const next = '极点科技：同名';
+    binding.token = 'current';
+    binding.options.addAll({
+      owner: first,
+      'geodom-recent-sync-local-owner': first,
+      'geodom-recent-sync-removals': jsonEncode({'123456789': 10}),
+      'geodom-recent-sync-forgotten': jsonEncode({'987654321': 20}),
+    });
+    final recent = gFFI.abModel.recentDevices;
+    gFFI.userModel.userName.value = next;
+    addTearDown(() {
+      gFFI.userModel.userName.value = '';
+      recent.resetSupport();
+    });
+    await recent.setSupport(true, 'expired');
+    expect(binding.writes, isEmpty);
+    await recent.setSupport(true, binding.token);
+    expect(binding.writes, ['geodom-recent-cache', owner]);
+    expect(binding.options[owner], next);
+    binding.writes.clear();
+    await recent.setSupport(true, binding.token);
+    expect(binding.writes, isEmpty);
+  });
+
   testWidgets('recent sync keeps deletions on short or repeated pages and coalesces refresh',
       (tester) async {
     binding.token = 'current';
