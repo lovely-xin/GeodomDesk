@@ -33,6 +33,15 @@ message VideoFrame {
     EncodedVideoFrames av1s = 13;
   }
   int32 display = 14;
+  VideoReceipt receipt = 1000; // only after explicit window negotiation
+}
+
+// A processing receipt, not proof of display. Echo exactly once per packet.
+message VideoReceipt {
+  int32 display = 1;
+  uint32 epoch = 2;
+  uint32 sequence = 3;
+  bool slow = 4;
 }
 
 message DisplayInfo {
@@ -78,6 +87,7 @@ message LoginRequest {
     Terminal terminal = 16;
   }
   bool video_ack_required = 9;
+  uint32 video_receipt_window = 1000; // 0: original behavior, 1..3: indexed, if accepted
   uint64 session_id = 10;
   string version = 11;
   OSLogin os_login = 12;
@@ -105,6 +115,8 @@ message Features {
   bool terminal = 2;
   bool port_forward_mux = 3;
   bool terminal_exec = 4;
+  bool adaptive_video = 1000; // supports advisory frame rates and input-paced capture
+  uint32 video_receipt_window = 1001;
 }
 
 message CodecAbility {
@@ -701,6 +713,7 @@ message OptionMessage {
   BoolOption disable_camera = 17;
   BoolOption terminal_persistent = 18;
   BoolOption show_my_cursor = 19;
+  bool adaptive_fps = 1000; // custom_fps is an automatic budget, not a manual ceiling
 }
 
 message TestDelay {
@@ -840,6 +853,7 @@ message Misc {
     string close_reason = 9;
     bool refresh_video = 10;
     bool video_received = 12;
+    VideoReceipt video_receipt = 1000;
     BackNotification back_notification = 13;
     bool restart_remote_device = 14;
     bool uac = 15;
