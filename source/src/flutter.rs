@@ -369,6 +369,7 @@ pub type FlutterGpuTextureRendererPluginCApiGetAdapterLuid = unsafe extern "C" f
 
 pub(super) type TextureRgbaPtr = usize;
 
+#[derive(Default)]
 struct DisplaySessionInfo {
     // TextureRgba pointer in flutter native.
     texture_rgba_ptr: TextureRgbaPtr,
@@ -376,6 +377,49 @@ struct DisplaySessionInfo {
     #[cfg(feature = "vram")]
     gpu_output_ptr: usize,
     notify_render_type: Option<RenderType>,
+    // A static desktop may send just one frame while Flutter creates the
+    // texture. Remember the missing output, never a decoder buffer or GPU ptr.
+    missed: Option<(RenderType, (usize, usize))>,
+}
+
+impl DisplaySessionInfo {
+    fn attached(&self) -> bool {
+        #[cfg(feature = "vram")]
+        if self.gpu_output_ptr != 0 {
+            return true;
+        }
+        self.texture_rgba_ptr != 0
+    }
+
+    fn ready(&self, kind: RenderType, size: (usize, usize)) -> bool {
+        match kind {
+            // Peer metadata can lag the first frame. After it arrives,
+            // reject a mismatched size to keep pointer coordinates correct.
+            RenderType::PixelBuffer => {
+                self.texture_rgba_ptr != 0 && (self.size == (0, 0) || self.size == size)
+            }
+            #[cfg(feature = "vram")]
+            RenderType::Texture => self.gpu_output_ptr != 0,
+        }
+    }
+
+    fn accept(&mut self, kind: RenderType, size: (usize, usize)) -> bool {
+        let ready = self.ready(kind, size);
+        self.missed = (!ready).then_some((kind, size));
+        ready
+    }
+
+    fn take_refresh(&mut self) -> bool {
+        if self
+            .missed
+            .is_some_and(|(kind, size)| self.ready(kind, size))
+        {
+            self.missed = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 // Video Texture Renderer in Flutter
@@ -444,107 +488,53 @@ impl Default for VideoRenderer {
 }
 
 impl VideoRenderer {
-    #[inline]
-    fn set_size(&mut self, display: usize, width: usize, height: usize) {
-        let mut sessions_lock = self.map_display_sessions.write().unwrap();
-        if let Some(info) = sessions_lock.get_mut(&display) {
-            info.size = (width, height);
-            info.notify_render_type = None;
-        } else {
-            sessions_lock.insert(
-                display,
-                DisplaySessionInfo {
-                    texture_rgba_ptr: usize::default(),
-                    size: (width, height),
-                    #[cfg(feature = "vram")]
-                    gpu_output_ptr: usize::default(),
-                    notify_render_type: None,
-                },
-            );
+    // Reserve the slot before asking the peer to switch. An immediate
+    // keyframe can precede both the size notification and texture registration.
+    fn select_displays(&self, selected: &[usize]) {
+        if !self.is_support_multi_ui_session {
+            return;
+        }
+        let mut slots = self.map_display_sessions.write().unwrap();
+        slots.retain(|display, info| {
+            if selected.contains(display) {
+                return true;
+            }
+            info.missed = None;
+            info.attached()
+        });
+        for &display in selected {
+            slots.entry(display).or_default();
         }
     }
 
-    fn register_pixelbuffer_texture(&self, display: usize, ptr: usize) {
-        let mut sessions_lock = self.map_display_sessions.write().unwrap();
-        if ptr == 0 {
-            if let Some(info) = sessions_lock.get_mut(&display) {
-                if info.texture_rgba_ptr != usize::default() {
-                    info.texture_rgba_ptr = usize::default();
-                }
-                #[cfg(feature = "vram")]
-                if info.gpu_output_ptr != usize::default() {
-                    return;
-                }
-            }
-            sessions_lock.remove(&display);
-        } else {
-            if let Some(info) = sessions_lock.get_mut(&display) {
-                if info.texture_rgba_ptr != usize::default()
-                    && info.texture_rgba_ptr != ptr as TextureRgbaPtr
-                {
-                    log::warn!(
-                        "texture_rgba_ptr is not null and not equal to ptr, replace {} to {}",
-                        info.texture_rgba_ptr,
-                        ptr
-                    );
-                }
-                info.texture_rgba_ptr = ptr as _;
-                info.notify_render_type = None;
-            } else {
-                if ptr != 0 {
-                    sessions_lock.insert(
-                        display,
-                        DisplaySessionInfo {
-                            texture_rgba_ptr: ptr as _,
-                            size: (0, 0),
-                            #[cfg(feature = "vram")]
-                            gpu_output_ptr: usize::default(),
-                            notify_render_type: None,
-                        },
-                    );
-                }
-            }
-        }
+    fn set_size(&self, display: usize, width: usize, height: usize) -> bool {
+        let mut slots = self.map_display_sessions.write().unwrap();
+        let info = slots.entry(display).or_default();
+        info.size = (width, height);
+        info.notify_render_type = None;
+        info.take_refresh()
     }
 
-    #[cfg(feature = "vram")]
-    pub fn register_gpu_output(&self, display: usize, ptr: usize) {
-        let mut sessions_lock = self.map_display_sessions.write().unwrap();
-        if ptr == 0 {
-            if let Some(info) = sessions_lock.get_mut(&display) {
-                if info.gpu_output_ptr != usize::default() {
-                    info.gpu_output_ptr = usize::default();
-                }
-                if info.texture_rgba_ptr != usize::default() {
-                    return;
-                }
-            }
-            sessions_lock.remove(&display);
-        } else {
-            if let Some(info) = sessions_lock.get_mut(&display) {
-                if info.gpu_output_ptr != usize::default() && info.gpu_output_ptr != ptr {
-                    log::error!(
-                        "gpu_output_ptr is not null and not equal to ptr, relace {} to {}",
-                        info.gpu_output_ptr,
-                        ptr
-                    );
-                }
-                info.gpu_output_ptr = ptr as _;
-                info.notify_render_type = None;
-            } else {
-                if ptr != usize::default() {
-                    sessions_lock.insert(
-                        display,
-                        DisplaySessionInfo {
-                            texture_rgba_ptr: usize::default(),
-                            size: (0, 0),
-                            gpu_output_ptr: ptr,
-                            notify_render_type: None,
-                        },
-                    );
-                }
-            }
+    fn register_output(&self, display: usize, kind: RenderType, ptr: usize) -> bool {
+        let mut slots = self.map_display_sessions.write().unwrap();
+        let info = slots.entry(display).or_default();
+        let output = match kind {
+            RenderType::PixelBuffer => &mut info.texture_rgba_ptr,
+            #[cfg(feature = "vram")]
+            RenderType::Texture => &mut info.gpu_output_ptr,
+        };
+        if *output != 0 && ptr != 0 && *output != ptr {
+            log::warn!("Replacing {kind:?} output for display {display}");
         }
+        *output = ptr;
+        if ptr == 0 {
+            if !info.attached() {
+                slots.remove(&display);
+            }
+            return false;
+        }
+        info.notify_render_type = None;
+        info.take_refresh()
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -558,23 +548,8 @@ impl VideoRenderer {
         let Some(info) = opt_info else {
             return false;
         };
-        if info.texture_rgba_ptr == usize::default() {
+        if !info.accept(RenderType::PixelBuffer, (rgba.w, rgba.h)) {
             return false;
-        }
-
-        if info.size.0 != rgba.w || info.size.1 != rgba.h {
-            log::error!(
-                "width/height mismatch: ({},{}) != ({},{})",
-                info.size.0,
-                info.size.1,
-                rgba.w,
-                rgba.h
-            );
-            // Peer info's handling is async and may be late than video frame's handling
-            // Allow peer info not set, but not allow wrong width/height for correct local cursor position
-            if info.size != (0, 0) {
-                return false;
-            }
         }
         if let Some(func) = &self.on_rgba_func {
             unsafe {
@@ -607,7 +582,7 @@ impl VideoRenderer {
         let Some(info) = opt_info else {
             return false;
         };
-        if info.gpu_output_ptr == usize::default() {
+        if !info.accept(RenderType::Texture, (0, 0)) {
             return false;
         }
         if let Some(func) = &self.on_texture_func {
@@ -627,6 +602,121 @@ impl VideoRenderer {
             .values_mut()
             .map(|v| v.notify_render_type = None)
             .count();
+    }
+}
+
+#[cfg(test)]
+mod display_target_tests {
+    use super::*;
+
+    fn test_renderer() -> VideoRenderer {
+        VideoRenderer {
+            map_display_sessions: Default::default(),
+            is_support_multi_ui_session: true,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            on_rgba_func: None,
+            #[cfg(feature = "vram")]
+            on_texture_func: None,
+        }
+    }
+
+    #[test]
+    fn a_static_frame_before_texture_creation_requests_one_refresh() {
+        let r = test_renderer();
+        r.select_displays(&[1]);
+        let rgba = RenderType::PixelBuffer;
+        for _ in 0..3 {
+            assert!(!r
+                .map_display_sessions
+                .write()
+                .unwrap()
+                .get_mut(&1)
+                .unwrap()
+                .accept(rgba, (1920, 1080)));
+        }
+        assert!(!r.set_size(1, 1920, 1080));
+        assert!(!r.register_output(0, rgba, 19));
+        assert!(r.register_output(1, rgba, 20));
+        assert!(!r.register_output(1, rgba, 20));
+        assert!(!r.set_size(1, 1920, 1080));
+        assert!(!r.register_output(1, rgba, 0));
+        assert!(!r.register_output(1, rgba, 21));
+        assert!(r
+            .map_display_sessions
+            .write()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .accept(rgba, (1920, 1080)));
+    }
+
+    #[test]
+    fn late_layout_only_recovers_the_latest_missed_frame() {
+        let r = test_renderer();
+        let rgba = RenderType::PixelBuffer;
+        assert!(!r.register_output(0, rgba, 19));
+        assert!(!r.set_size(0, 800, 600));
+        {
+            let mut slots = r.map_display_sessions.write().unwrap();
+            let info = slots.get_mut(&0).unwrap();
+            assert!(!info.accept(rgba, (1920, 1080)));
+            assert!(info.accept(rgba, (800, 600)));
+        }
+        assert!(!r.set_size(0, 1920, 1080));
+        assert!(!r
+            .map_display_sessions
+            .write()
+            .unwrap()
+            .get_mut(&0)
+            .unwrap()
+            .accept(rgba, (1280, 720)));
+        assert!(!r.set_size(0, 1024, 768));
+        assert!(r.set_size(0, 1280, 720));
+        assert!(!r.set_size(0, 1280, 720));
+    }
+
+    #[test]
+    fn rapid_switch_discards_unbound_outputs_and_keeps_other_views() {
+        let r = test_renderer();
+        let other = test_renderer();
+        let rgba = RenderType::PixelBuffer;
+        r.select_displays(&[0, 1]);
+        other.select_displays(&[0]);
+        for view in [&r, &other] {
+            assert!(!view
+                .map_display_sessions
+                .write()
+                .unwrap()
+                .get_mut(&0)
+                .unwrap()
+                .accept(rgba, (1920, 1080)));
+        }
+        assert!(!r.register_output(1, rgba, 19));
+        r.select_displays(&[1]);
+        assert!(!r.map_display_sessions.read().unwrap().contains_key(&0));
+        r.select_displays(&[0]);
+        assert!(!r.register_output(0, rgba, 23));
+        assert!(other.register_output(0, rgba, 23));
+        assert!(!r.register_output(1, rgba, 0));
+        assert_eq!(r.map_display_sessions.read().unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "vram")]
+    #[test]
+    fn gpu_frame_waits_for_gpu_target_not_pixelbuffer() {
+        let r = test_renderer();
+        r.select_displays(&[0]);
+        assert!(!r
+            .map_display_sessions
+            .write()
+            .unwrap()
+            .get_mut(&0)
+            .unwrap()
+            .accept(RenderType::Texture, (0, 0)));
+        assert!(!r.register_output(0, RenderType::PixelBuffer, 42));
+        assert!(r.register_output(0, RenderType::Texture, 43));
+        assert!(!r.register_output(0, RenderType::Texture, 0));
+        assert!(r.map_display_sessions.read().unwrap().contains_key(&0));
     }
 }
 
@@ -1956,58 +2046,54 @@ pub fn session_next_rgba(session_id: SessionID, display: usize) {
     }
 }
 
-#[inline]
-pub fn session_set_size(session_id: SessionID, display: usize, width: usize, height: usize) {
+fn update_display_target(
+    session_id: SessionID,
+    display: usize,
+    update: impl FnOnce(&mut SessionHandler) -> bool,
+) {
     for s in sessions::get_sessions() {
-        if let Some(h) = s
-            .ui_handler
-            .session_handlers
-            .write()
-            .unwrap()
-            .get_mut(&session_id)
-        {
-            // If the session is the first connection, displays is not set yet.
-            // `displays`` is set while switching displays or adding a new session.
-            if !h.displays.contains(&display) {
-                h.displays.push(display);
-            }
-            h.renderer.set_size(display, width, height);
-            break;
+        let refresh = {
+            let mut handlers = s.ui_handler.session_handlers.write().unwrap();
+            let Some(h) = handlers.get_mut(&session_id) else {
+                continue;
+            };
+            update(h) && (h.displays.is_empty() || h.displays.contains(&display))
+        };
+        // Never call the session while either render/handler lock is held.
+        if refresh && supports_external_textures() {
+            log::debug!("Display {display} ready after missed frame, requesting refresh");
+            s.refresh_video(display as i32);
         }
+        break;
     }
 }
 
 #[inline]
-pub fn session_register_pixelbuffer_texture(session_id: SessionID, display: usize, ptr: usize) {
-    for s in sessions::get_sessions() {
-        if let Some(h) = s
-            .ui_handler
-            .session_handlers
-            .read()
-            .unwrap()
-            .get(&session_id)
-        {
-            h.renderer.register_pixelbuffer_texture(display, ptr);
-            break;
+pub fn session_set_size(session_id: SessionID, display: usize, width: usize, height: usize) {
+    update_display_target(session_id, display, |h| {
+        // The initial connection has no selection until the first size event.
+        if !h.displays.contains(&display) {
+            h.displays.push(display);
         }
-    }
+        h.renderer.set_size(display, width, height)
+    });
+}
+
+#[inline]
+pub fn session_register_pixelbuffer_texture(session_id: SessionID, display: usize, ptr: usize) {
+    update_display_target(session_id, display, |h| {
+        h.renderer
+            .register_output(display, RenderType::PixelBuffer, ptr)
+    });
 }
 
 #[inline]
 pub fn session_register_gpu_texture(_session_id: SessionID, _display: usize, _output_ptr: usize) {
     #[cfg(feature = "vram")]
-    for s in sessions::get_sessions() {
-        if let Some(h) = s
-            .ui_handler
-            .session_handlers
-            .read()
-            .unwrap()
-            .get(&_session_id)
-        {
-            h.renderer.register_gpu_output(_display, _output_ptr);
-            break;
-        }
-    }
+    update_display_target(_session_id, _display, |h| {
+        h.renderer
+            .register_output(_display, RenderType::Texture, _output_ptr)
+    });
 }
 
 #[inline]
@@ -2462,6 +2548,9 @@ pub mod sessions {
             let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
             if let Some(h) = write_lock.get_mut(&session_id) {
                 h.displays = value.iter().map(|x| *x as usize).collect::<_>();
+                if is_desktop && supports_external_textures() {
+                    h.renderer.select_displays(&h.displays);
+                }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 let displays_refresh = value.clone();
                 if value.len() == 1 {
