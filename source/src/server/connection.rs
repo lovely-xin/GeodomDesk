@@ -278,6 +278,8 @@ pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<VideoSender>,
+    // Set only on a new display subscription, never on the original connection.
+    pub(super) display_switch: bool,
 }
 
 struct InputMouse {
@@ -531,7 +533,19 @@ pub struct Connection<'a> {
 
 impl ConnInner {
     pub(crate) fn new(id: i32, tx: Option<Sender>, tx_video: Option<VideoSender>) -> Self {
-        Self { id, tx, tx_video }
+        Self {
+            id,
+            tx,
+            tx_video,
+            display_switch: false,
+        }
+    }
+
+    pub(super) fn for_display_switch(&self) -> Self {
+        Self {
+            display_switch: true,
+            ..self.clone()
+        }
     }
 
     pub(super) fn send_video(
@@ -657,11 +671,7 @@ impl Connection<'_> {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
         let mut conn = Connection {
-            inner: ConnInner {
-                id,
-                tx: Some(tx),
-                tx_video: Some(tx_video),
-            },
+            inner: ConnInner::new(id, Some(tx), Some(tx_video)),
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
             trusted_device: None,
@@ -4978,7 +4988,7 @@ impl Connection<'_> {
         if !crate::common::is_support_multi_ui_session(&self.lr.version) {
             lock.subscribe(&old_service_name, self.inner.clone(), false);
         }
-        lock.subscribe(&new_service_name, self.inner.clone(), true);
+        lock.subscribe(&new_service_name, self.inner.for_display_switch(), true);
         self.display_idx = display_idx;
         true
     }
@@ -5056,15 +5066,16 @@ impl Connection<'_> {
                     lock.add_service(Box::new(video_service::new(video_source, *display)));
                 }
             }
+            let selection = self.inner.for_display_switch();
             if !add.is_empty() {
-                lock.capture_displays(self.inner.clone(), video_source, &valid_add, true, false);
+                lock.capture_displays(selection, video_source, &valid_add, true, false);
             } else if !sub.is_empty() {
-                lock.capture_displays(self.inner.clone(), video_source, &valid_sub, false, true);
+                lock.capture_displays(selection, video_source, &valid_sub, false, true);
                 // 'sub' is the keep-list for the server's exclude-only mode.
                 self.video_receipts
                     .retain_displays(|d| valid_sub.contains(&d));
             } else {
-                lock.capture_displays(self.inner.clone(), video_source, &valid_set, true, true);
+                lock.capture_displays(selection, video_source, &valid_set, true, true);
                 self.video_receipts
                     .retain_displays(|d| valid_set.contains(&d));
             }

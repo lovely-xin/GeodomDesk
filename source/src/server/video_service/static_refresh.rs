@@ -12,6 +12,7 @@ use std::{
 };
 
 const INITIAL_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
+const SWITCH_SETTLE: Duration = Duration::from_millis(300);
 const MAX_REPEAT_FPS: u32 = 30;
 const MAX_REPEAT_FAILURES: usize = 3;
 const MAX_REPEAT_NO_OUTPUTS: usize = 100;
@@ -171,8 +172,25 @@ impl<'a> StaticRefresh<'a> {
         );
     }
 
+    pub(super) fn on_stream_start(&mut self, recording: bool) {
+        // Older viewers can decode the first frame before the new texture is
+        // attached. AV1 has no normal static refresh. Allow one inter-frame
+        // from this stream's own YUV buffer. Any new capture clears the budget.
+        if self.sp.take_display_switch()
+            && self.source.is_monitor()
+            && self.codec_format == CodecFormat::AV1
+            && self.source_ready
+            && !recording
+        {
+            self.repeat_output_limit = 1;
+        }
+    }
+
     pub(super) fn on_quality_increase(&mut self, quality: f32) {
-        if !self.source_ready || self.repeat_output_counter == 0 {
+        if !self.source_ready
+            || self.repeat_output_counter == 0
+            || self.codec_format == CodecFormat::AV1
+        {
             return;
         }
         // Preserve outstanding work across backend quality bands. Once idle,
@@ -220,7 +238,6 @@ impl<'a> StaticRefresh<'a> {
             self.hardware_backend,
         ));
         if !self.source.is_monitor()
-            || self.codec_format == CodecFormat::AV1
             || !self.source_ready
             || (self.repeat_failures >= MAX_REPEAT_FAILURES
                 && !matches!(
@@ -234,7 +251,9 @@ impl<'a> StaticRefresh<'a> {
                 let elapsed = self.last_encode.elapsed();
                 #[cfg(test)]
                 let elapsed = self.elapsed_since_encode;
-                let interval = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
+                let interval = if self.codec_format == CodecFormat::AV1 {
+                    SWITCH_SETTLE.max(spf)
+                } else if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
                     || (self.repeat_output_counter == 0 && self.repeat_no_outputs == 0)
                 {
                     INITIAL_REPEAT_INTERVAL.max(spf)
@@ -245,6 +264,13 @@ impl<'a> StaticRefresh<'a> {
             }
         {
             return Ok(false);
+        }
+        if self.codec_format == CodecFormat::AV1 {
+            // Consume the attempt even on no output or an encoder error.
+            self.repeat_output_limit = 0;
+            if yuv.is_empty() {
+                return Ok(false);
+            }
         }
         let frame = if yuv.is_empty() {
             None
@@ -586,6 +612,82 @@ mod tests {
             attempt(&mut refresh, &calls, &[], Duration::from_millis(16));
             assert_eq!(calls.get(), 1);
         }
+    }
+
+    #[test]
+    fn av1_idle_switch_has_one_delayed_opportunity_per_subscription() {
+        let sp = GenericService::new("switch-test".to_owned(), true);
+        let recorder = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let viewer = ConnInner::new(1, None, Some(tx));
+        sp.on_subscribe(viewer.for_display_switch());
+        assert!(!sp.take_display_switch());
+        sp.snapshot(|_| Ok(())).unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let spf = Duration::from_millis(16);
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::AV1,
+            &sp,
+            &recorder,
+            1,
+            1,
+            1,
+        );
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_encoded(true);
+        refresh.on_stream_start(false);
+        refresh.elapsed_since_encode = SWITCH_SETTLE - Duration::from_millis(1);
+        attempt(&mut refresh, &calls, &[1], spf);
+        assert_eq!(calls.get(), 0);
+        refresh.elapsed_since_encode = SWITCH_SETTLE;
+        attempt(&mut refresh, &calls, &[1], spf);
+        assert_eq!(rx.len(), 1);
+        refresh.on_quality_increase(BR_BEST * 2.0);
+        for _ in 0..3 {
+            refresh.elapsed_since_encode = Duration::from_secs(10);
+            attempt(&mut refresh, &calls, &[1], spf);
+        }
+        assert_eq!(calls.get(), 1);
+        assert!(!sp.take_display_switch());
+        sp.on_unsubscribe(1);
+        sp.on_subscribe(viewer.for_display_switch());
+        sp.on_unsubscribe(1);
+        sp.on_subscribe(viewer);
+        sp.snapshot(|_| Ok(())).unwrap();
+        assert!(!sp.take_display_switch());
+    }
+
+    #[test]
+    fn av1_redraw_excludes_recording_cameras_failure_and_later_captures() {
+        let sp = GenericService::new("switch-cancel".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let calls = Rc::new(Cell::new(0));
+        let m = VideoSource::Monitor;
+        for (source, recording, sent, next, data) in [
+            (VideoSource::Camera, false, true, false, &[1][..]),
+            (m, true, true, false, &[1][..]),
+            (m, false, false, false, &[1][..]),
+            (m, false, true, true, &[1][..]),
+            (m, false, true, false, &[][..]),
+        ] {
+            sp.on_subscribe(ConnInner::new(1, None, None).for_display_switch());
+            let mut refresh = new_refresh(source, CodecFormat::AV1, &sp, &recorder, 0, 1, 1);
+            refresh.on_frame(&EncodeInput::YUV(&[1]));
+            refresh.on_encoded(sent);
+            refresh.on_stream_start(recording);
+            if next {
+                refresh.on_frame(&EncodeInput::YUV(&[1]));
+                refresh.on_encoded(true);
+            }
+            for frame in [data, &[1][..]] {
+                refresh.elapsed_since_encode = Duration::from_secs(10);
+                attempt(&mut refresh, &calls, frame, Duration::from_millis(33));
+            }
+            assert!(!sp.take_display_switch());
+            sp.on_unsubscribe(1);
+        }
+        assert_eq!(calls.get(), 0);
     }
 
     #[test]

@@ -974,6 +974,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         sample.conversion.push(start.elapsed());
                     }
                     static_refresh.on_frame(&frame);
+                    let starting = first_frame;
                     let result = handle_one_frame(
                         display_idx,
                         &sp,
@@ -995,6 +996,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
                     static_refresh.on_frame_encoded(&result);
+                    if starting {
+                        static_refresh.on_stream_start(client_record || record_incoming);
+                    }
                     sent = result.sent;
                     send_counter += 1;
                 }

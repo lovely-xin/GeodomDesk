@@ -181,6 +181,17 @@ impl ServiceTmpl<ConnInner> {
             .clone()
     }
 
+    // Only inspect the subscribers that received this stream's first frame.
+    // A pending join still needs its own snapshot. Dropping a subscription also
+    // drops its unconsumed hint, even if the same display is reused later.
+    pub(super) fn take_display_switch(&self) -> bool {
+        let mut switched = false;
+        for subscriber in self.0.write().unwrap().subscribes.values_mut() {
+            switched |= std::mem::take(&mut subscriber.display_switch);
+        }
+        switched
+    }
+
     pub(super) fn send_video_frame(&self, msg: Message) -> bool {
         let lock = self.0.read().unwrap();
         if lock.subscribes.is_empty() {
