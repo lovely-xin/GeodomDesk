@@ -119,8 +119,8 @@ class _LegacyBinding extends _ChatBinding {
   }
 
   @override
-  Future<void> sessionSendMouse(
-      {required SessionID sessionId, required String msg, dynamic hint}) async {
+  void sessionEnqueueMouse(
+      {required SessionID sessionId, required String msg, dynamic hint}) {
     expect(jsonDecode(msg)['relative_mouse_mode'], '0');
   }
 }

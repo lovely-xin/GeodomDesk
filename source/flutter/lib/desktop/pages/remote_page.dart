@@ -507,12 +507,9 @@ class _RemotePageState extends State<RemotePage>
     stateGlobal.isFocused.value = false;
     _syncMacOSKeyboardGrab();
 
-    // When window loses focus, temporarily release relative mouse mode constraints
-    // to allow user to interact with other applications normally.
-    // The cursor will be re-hidden and re-centered when window regains focus.
-    if (_ffi.inputModel.relativeMouseMode.value) {
-      _ffi.inputModel.onWindowBlur();
-    }
+    // A blur can consume the local button-up. Release only this window's
+    // buttons along with the relative cursor constraints.
+    _ffi.inputModel.onWindowBlur();
   }
 
   int? _lastRefreshRate;
@@ -657,9 +654,7 @@ class _RemotePageState extends State<RemotePage>
       _syncMacOSKeyboardGrab();
     }
     // Release cursor constraints when minimized
-    if (_ffi.inputModel.relativeMouseMode.value) {
-      _ffi.inputModel.onWindowBlur();
-    }
+    _ffi.inputModel.onWindowBlur();
   }
 
   @override

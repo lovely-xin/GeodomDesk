@@ -2024,7 +2024,9 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
     super::flutter::session_send_pointer(session_id, msg);
 }
 
-/// Send mouse event from Flutter to the remote peer.
+/// Enqueue in UI event order. A normal bridge call uses independent worker
+/// tasks, so a press could reach the session before the preceding move.
+/// Only prepare and enqueue here. Socket I/O stays on the session loop.
 ///
 /// # Relative Mouse Mode Message Contract
 ///
@@ -2052,8 +2054,13 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
 ///
 /// If these assumptions are violated (e.g., `relative_mouse_mode` is added to normal events),
 /// legitimate mouse events may be silently dropped by the early-return logic below.
-pub fn session_send_mouse(session_id: SessionID, msg: String) {
-    if let Ok(m) = serde_json::from_str::<HashMap<String, String>>(&msg) {
+pub fn session_enqueue_mouse(session_id: SessionID, msg: String) -> SyncReturn<()> {
+    enqueue_mouse(session_id, &msg);
+    SyncReturn(())
+}
+
+fn enqueue_mouse(session_id: SessionID, msg: &str) {
+    if let Ok(m) = serde_json::from_str::<HashMap<String, String>>(msg) {
         // Relative mouse mode marker validation (Flutter-only).
         // This only validates and filters markers; the server tracks per-connection
         // relative-movement processing state but not mode activation/deactivation.

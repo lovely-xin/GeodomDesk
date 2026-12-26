@@ -491,8 +491,7 @@ class RelativeMouseModel {
 
     // Best-effort marker for Rust rdev grab loop (ESC behavior) and peer/server state.
     // This uses a no-op delta so it does not move the remote cursor.
-    // Intentionally fire-and-forget: we don't block enabling on this marker message.
-    // Failures are logged but do not disable relative mouse mode.
+    // Enqueue before the first movement. No remote acknowledgement is needed.
     _sendMouseMessageToSession(
       {
         'relative_mouse_mode': '1',
@@ -501,10 +500,7 @@ class RelativeMouseModel {
         'y': '0',
       },
       disableRelativeOnError: false,
-    ).catchError((e) {
-      debugPrint('[RelMouse] Failed to send enable marker: $e');
-      return false;
-    });
+    );
   }
 
   // Flag to skip the first mouse move event after recenter (it's the recenter itself).
@@ -587,7 +583,7 @@ class RelativeMouseModel {
     }
   }
 
-  Future<void> _flushPendingDelta() async {
+  void _flushPendingDelta() {
     if (!isDesktop) return;
     if (_pendingDeltaX == 0 && _pendingDeltaY == 0) return;
 
@@ -596,7 +592,7 @@ class RelativeMouseModel {
     _pendingDeltaX = 0;
     _pendingDeltaY = 0;
 
-    final ok = await _sendMouseMessageToSession({
+    final ok = _sendMouseMessageToSession({
       'type': 'move_relative',
       'x': '$x',
       'y': '$y',
@@ -660,21 +656,24 @@ class RelativeMouseModel {
   }
 
   /// Send mouse button event without position (for relative mouse mode).
-  Future<void> sendRelativeMouseButton(Map<String, dynamic> evt) async {
-    if (!enabled.value) return;
+  bool sendRelativeMouseButton(Map<String, dynamic> evt) {
+    if (!enabled.value) return false;
     _ensurePointerLockEngaged();
 
     final rawType = evt['type'];
     final rawButtons = evt['buttons'];
-    if (rawType is! String || rawButtons is! int) return;
+    if (rawType is! String || rawButtons is! int) return false;
 
     final type = _mouseEventTypeToPeer(rawType);
-    if (type.isEmpty) return;
+    if (type.isEmpty) return false;
 
     final buttons = mouseButtonsToPeer(rawButtons);
-    if (buttons.isEmpty) return;
+    if (buttons.isEmpty) return false;
 
-    await _sendMouseMessageToSession({
+    // Flush the accumulated motion ahead of the button transition.
+    _flushPendingDelta();
+    if (!enabled.value) return false;
+    return _sendMouseMessageToSession({
       'type': type,
       'buttons': buttons,
     });
@@ -691,16 +690,16 @@ class RelativeMouseModel {
     }
   }
 
-  Future<bool> _sendMouseMessageToSession(
+  bool _sendMouseMessageToSession(
     Map<String, dynamic> msg, {
     bool disableRelativeOnError = true,
     bool bypassKeyboardPerm = false,
-  }) async {
+  }) {
     if (!bypassKeyboardPerm && !keyboardPerm()) return false;
     if (isViewCamera()) return false;
 
     try {
-      await bind.sessionSendMouse(
+      bind.sessionEnqueueMouse(
         sessionId: sessionId,
         msg: json.encode(modify(msg)),
       );

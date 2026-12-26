@@ -460,6 +460,7 @@ class InputModel {
   final isPhysicalMouse = false.obs;
   int _lastButtons = 0;
   int _pressedMouseButtons = 0;
+  bool _mouseGestureCancelled = false;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
 
@@ -1389,10 +1390,6 @@ class InputModel {
       }
     }
     _lastButtons = hasStaleButtonsOnMouseUp ? 0 : evt.buttons;
-    if (isDesktop && _relativeMouse.enabled.value && type == _kMouseEventUp) {
-      // A relative up can finish a press sent before the mode switch.
-      _pressedMouseButtons &= ~buttons;
-    }
 
     out['buttons'] = buttons;
     out['type'] = type;
@@ -1416,7 +1413,7 @@ class InputModel {
   /// Send scroll event with scroll distance [y].
   Future<void> scroll(int y) async {
     if (isViewCamera) return;
-    await bind.sessionSendMouse(
+    bind.sessionEnqueueMouse(
         sessionId: sessionId,
         msg: json
             .encode(modify({'id': id, 'type': 'wheel', 'y': y.toString()})));
@@ -1441,7 +1438,7 @@ class InputModel {
   /// Used for side button releases that must go through even if permissions
   /// changed after the matching down was sent.
   Future<void> _sendMouseUnchecked(String type, MouseButtons button) async {
-    await bind.sessionSendMouse(
+    bind.sessionEnqueueMouse(
         sessionId: sessionId,
         msg: json.encode(modify({'type': type, 'buttons': button.value})));
   }
@@ -1487,7 +1484,7 @@ class InputModel {
     if (isViewCamera) return;
     var x2 = x.toInt();
     var y2 = y.toInt();
-    await bind.sessionSendMouse(
+    bind.sessionEnqueueMouse(
         sessionId: sessionId,
         msg: json.encode(modify({'x': '$x2', 'y': '$y2'})));
   }
@@ -1510,7 +1507,7 @@ class InputModel {
     _mobileDeltaRemainderX -= x;
     _mobileDeltaRemainderY -= y;
     if (x == 0 && y == 0) return;
-    await bind.sessionSendMouse(
+    bind.sessionEnqueueMouse(
         sessionId: sessionId,
         msg: json.encode(modify({
           'type': 'move_relative',
@@ -1594,6 +1591,7 @@ class InputModel {
   }
 
   void onWindowBlur() {
+    _cancelMouseGesture();
     _relativeMouse.onWindowBlur();
   }
 
@@ -1690,7 +1688,7 @@ class InputModel {
             Offset(x.toDouble(), y.toDouble()));
       } else {
         if (isViewCamera) return;
-        bind.sessionSendMouse(
+        bind.sessionEnqueueMouse(
             sessionId: sessionId,
             msg: '{"type": "trackpad", "x": "$x", "y": "$y"}');
       }
@@ -1747,7 +1745,7 @@ class InputModel {
         return;
       }
 
-      bind.sessionSendMouse(
+      bind.sessionEnqueueMouse(
           sessionId: sessionId,
           msg: '{"type": "trackpad", "x": "$dx", "y": "$dy"}');
       _scheduleFling(x, y, delay);
@@ -1828,8 +1826,49 @@ class InputModel {
     return dt >= 0 && dt < kTouchAfterMouseWindowMs;
   }
 
+  void _sendRelativeButton(PointerEvent event, String type) {
+    final message = _getMouseEvent(event, type);
+    if (!_relativeMouse.sendRelativeMouseButton(message)) return;
+    final buttons = message['buttons'] as int;
+    if (type == _kMouseEventDown) {
+      _pressedMouseButtons |= buttons;
+    } else {
+      // A press may have started before switching to relative mode.
+      _pressedMouseButtons &= ~buttons;
+    }
+  }
+
+  void onPointCancelImage(PointerCancelEvent event) {
+    if (event.kind == ui.PointerDeviceKind.mouse) _cancelMouseGesture();
+  }
+
+  void _cancelMouseGesture() {
+    _pointerMovedAfterEnter = false;
+    _queryOtherWindowCoords = false;
+    if (_lastButtons == 0 && _pressedMouseButtons == 0) return;
+    // Ignore a late drag/update after cancellation until a new press.
+    _mouseGestureCancelled = true;
+    _lastButtons = 0;
+    final pressed = _pressedMouseButtons;
+    _pressedMouseButtons = 0;
+    for (final button in const [
+      kPrimaryMouseButton,
+      kSecondaryMouseButton,
+      kMiddleMouseButton,
+      kBackMouseButton,
+      kForwardMouseButton,
+    ]) {
+      if (pressed & button == 0) continue;
+      bind.sessionEnqueueMouse(
+          sessionId: sessionId,
+          msg: json.encode({
+            'type': kMouseEventTypeUp,
+            'buttons': mouseButtonsToPeer(button),
+          }));
+    }
+  }
+
   void onPointDownImage(PointerDownEvent e) {
-    debugPrint("onPointDownImage ${e.kind}");
     _stopFling = true;
     if (isDesktop) _queryOtherWindowCoords = true;
     _remoteWindowCoords = [];
@@ -1843,6 +1882,7 @@ class InputModel {
       if (!isPhysicalMouse.value) {
         isPhysicalMouse.value = true;
       }
+      _mouseGestureCancelled = false;
       _lastMouseDownTimeMs = nowMs;
       _lastMouseDownPos = e.position;
     }
@@ -1864,8 +1904,7 @@ class InputModel {
       // In relative mouse mode, send button events without position.
       // Use _relativeMouse.enabled.value consistently with the guard above.
       if (_relativeMouse.enabled.value) {
-        _relativeMouse
-            .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventDown));
+        _sendRelativeButton(e, _kMouseEventDown);
       } else {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventDown), canvasPosition);
@@ -1874,9 +1913,12 @@ class InputModel {
   }
 
   void onPointUpImage(PointerUpEvent e) {
+    if (_mouseGestureCancelled) return;
     if (isDesktop) _queryOtherWindowCoords = false;
-    if (isViewOnly && !showMyCursor) return;
-    if (isViewCamera) return;
+    if ((isViewOnly && !showMyCursor) || isViewCamera) {
+      if (e.kind == ui.PointerDeviceKind.mouse) _cancelMouseGesture();
+      return;
+    }
 
     if (_relativeMouse.enabled.value) {
       _relativeMouse.updatePointerRegionTopLeftGlobal(e);
@@ -1887,8 +1929,7 @@ class InputModel {
       // In relative mouse mode, send button events without position.
       // Use _relativeMouse.enabled.value consistently with the guard above.
       if (_relativeMouse.enabled.value) {
-        _relativeMouse
-            .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventUp));
+        _sendRelativeButton(e, _kMouseEventUp);
       } else {
         final canvasPosition = _pointerPositionForRemoteCanvas(e);
         handleMouse(_getMouseEvent(e, _kMouseEventUp), canvasPosition);
@@ -1897,6 +1938,7 @@ class InputModel {
   }
 
   void onPointMoveImage(PointerMoveEvent e) {
+    if (_mouseGestureCancelled) return;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
@@ -2015,7 +2057,7 @@ class InputModel {
       } else if (dy < 0) {
         dy = accel;
       }
-      bind.sessionSendMouse(
+      bind.sessionEnqueueMouse(
           sessionId: sessionId,
           msg: '{"type": "wheel", "x": "$dx", "y": "$dy"}');
     }
@@ -2187,13 +2229,13 @@ class InputModel {
       moveCanvas: moveCanvas,
       edgeScroll: edgeScroll,
     );
-    if (pos == null) {
-      return null;
-    }
+    // A release only needs the button. The image may have moved, resized or
+    // disappeared since the press, including on secondary and middle drags.
+    if (pos == null && !isMatchingMouseUp) return null;
     if (isMatchingMouseUp) {
       _pressedMouseButtons &= ~buttons;
     }
-    if (type != '') {
+    if (type != '' || pos == null) {
       evt['x'] = '0';
       evt['y'] = '0';
     } else {
@@ -2230,7 +2272,7 @@ class InputModel {
     final evtToPeer = processEventToPeer(evt, offset,
         onExit: onExit, moveCanvas: moveCanvas, edgeScroll: edgeScroll);
     if (evtToPeer != null) {
-      bind.sessionSendMouse(
+      bind.sessionEnqueueMouse(
           sessionId: sessionId, msg: json.encode(modify(evtToPeer)));
     }
     return evtToPeer;

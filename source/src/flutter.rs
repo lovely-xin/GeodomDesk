@@ -2737,6 +2737,63 @@ pub mod sessions {
         }
 
         #[test]
+        fn pointer_events_enter_the_session_in_call_order_before_returning() {
+            use crate::input::{
+                MOUSE_BUTTON_LEFT, MOUSE_TYPE_DOWN, MOUSE_TYPE_MOVE, MOUSE_TYPE_UP,
+            };
+            use flutter_rust_bridge::SyncReturn;
+
+            let id = SessionID::new_v4();
+            let key = ("ordered-pointer".to_owned(), ConnType::DEFAULT_CONN);
+            let session = FlutterSession::default();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            *session.sender.write().unwrap() = Some(tx);
+            session
+                .session_handlers
+                .write()
+                .unwrap()
+                .insert(id, Default::default());
+            SESSIONS.write().unwrap().insert(key.clone(), session);
+            let left = MOUSE_BUTTON_LEFT << 3;
+            // First click after a resize, then a drag across the origin.
+            for (msg, expected) in [
+                (r#"{"x":"620","y":"372"}"#, (MOUSE_TYPE_MOVE, 620, 372)),
+                (
+                    r#"{"type":"down","buttons":"left"}"#,
+                    (MOUSE_TYPE_DOWN | left, 0, 0),
+                ),
+                (
+                    r#"{"type":"up","buttons":"left"}"#,
+                    (MOUSE_TYPE_UP | left, 0, 0),
+                ),
+                (r#"{"x":"0","y":"0"}"#, (MOUSE_TYPE_MOVE, 0, 0)),
+                (
+                    r#"{"type":"down","buttons":"left"}"#,
+                    (MOUSE_TYPE_DOWN | left, 0, 0),
+                ),
+                (
+                    r#"{"x":"-3","y":"5","buttons":"left"}"#,
+                    (MOUSE_TYPE_MOVE | left, -3, 5),
+                ),
+                (
+                    r#"{"type":"up","buttons":"left"}"#,
+                    (MOUSE_TYPE_UP | left, 0, 0),
+                ),
+            ] {
+                let SyncReturn(()) = crate::flutter_ffi::session_enqueue_mouse(id, msg.into());
+                let Data::Message(m) = rx.try_recv().unwrap() else {
+                    panic!("expected mouse message")
+                };
+                let Some(message::Union::MouseEvent(mouse)) = m.union else {
+                    panic!("expected mouse event")
+                };
+                assert_eq!((mouse.mask, mouse.x, mouse.y), expected);
+            }
+            assert!(rx.try_recv().is_err());
+            SESSIONS.write().unwrap().remove(&key);
+        }
+
+        #[test]
         fn closing_last_desktop_window_stops_same_peer_connections_before_ui_cleanup() {
             let mut receivers = Vec::new();
             let (desktop_id, display_id) = (SessionID::new_v4(), SessionID::new_v4());
