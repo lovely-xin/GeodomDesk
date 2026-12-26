@@ -12,6 +12,7 @@ import 'package:flutter_hbb/common/widgets/peer_card.dart';
 
 @visibleForTesting
 List<Peer> mergeAutocompletePeers({
+  String localDeviceId = '',
   Iterable<Peer> addressBookPeers = const [],
   Iterable<Peer> groupPeers = const [],
   Iterable<Peer> lanPeers = const [],
@@ -19,9 +20,16 @@ List<Peer> mergeAutocompletePeers({
   Iterable<String> restRecentPeerIds = const [],
 }) {
   final combinedPeers = <String, Peer>{};
+  final local = trimID(localDeviceId);
+  // A saved address or LAN entry can reintroduce a hidden recent device.
+  // Compare the numeric ID only, preserving aliases and server-qualified IDs.
+  bool skip(String id) =>
+      id.isEmpty ||
+      id == local ||
+      (local.isNotEmpty && id.length > local.length && trimID(id) == local);
 
   void addPeer(Peer peer) {
-    if (peer.id.isEmpty) {
+    if (skip(peer.id)) {
       return;
     }
     final existingPeer = combinedPeers[peer.id];
@@ -45,7 +53,7 @@ List<Peer> mergeAutocompletePeers({
     addPeer(peer);
   }
   for (final id in restRecentPeerIds) {
-    if (id.isNotEmpty && !combinedPeers.containsKey(id)) {
+    if (!skip(id) && !combinedPeers.containsKey(id)) {
       combinedPeers[id] = Peer.fromJson({'id': id});
     }
   }
@@ -172,6 +180,7 @@ class AllPeersLoader extends ChangeNotifier {
   void _mergeAllPeers() {
     if (_disposed || !_focused) return;
     _peers = mergeAutocompletePeers(
+      localDeviceId: gFFI.recentPeersModel.localDeviceId,
       addressBookPeers: gFFI.abModel.allPeers(),
       groupPeers: gFFI.groupModel.peers,
       lanPeers: gFFI.lanPeersModel.peers,

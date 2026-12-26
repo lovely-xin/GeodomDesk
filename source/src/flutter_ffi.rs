@@ -1578,6 +1578,12 @@ pub fn main_load_recent_peers() {
     use std::sync::atomic::AtomicUsize;
     static LATEST: AtomicUsize = AtomicUsize::new(0);
     let request = LATEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let ready = peer_config_path_ready();
+    let local_id = if ready {
+        config::Config::get_id_or(String::new())
+    } else {
+        String::new()
+    };
     let started = crate::geodomdesk_recent::recent_session();
     let current = || {
         LATEST.load(Ordering::Relaxed) == request
@@ -1587,6 +1593,7 @@ pub fn main_load_recent_peers() {
         let peers = serde_json::to_string(peers).unwrap_or_default();
         let mut data = HashMap::from([("name", "load_recent_peers".to_owned()), ("peers", peers)]);
         data.insert("recentRequest", request.to_string());
+        data.insert("recentLocalId", local_id.clone());
         if let Some(ids) = ids {
             data.insert("ids", ids);
             data.insert("preview", "1".to_owned());
@@ -1597,19 +1604,14 @@ pub fn main_load_recent_peers() {
         }
     };
 
-    if !peer_config_path_ready() {
+    if !ready {
         push_to_flutter(&[], None);
         return;
     }
     let mut paths = PeerConfig::get_vec_id_modified_time_path(&None);
     let mut cloud = crate::geodomdesk_recent::account_peers();
     let pending = crate::geodomdesk_recent::pending_removals();
-    crate::geodomdesk_recent::filter_visible(
-        &config::Config::get_id_or(String::new()),
-        &mut paths,
-        &mut cloud,
-        &pending,
-    );
+    crate::geodomdesk_recent::filter_visible(&local_id, &mut paths, &mut cloud, &pending);
     crate::geodomdesk_recent::read_pages(paths, cloud, &pending, current, push_to_flutter);
 }
 

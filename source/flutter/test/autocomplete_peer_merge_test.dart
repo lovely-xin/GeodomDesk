@@ -67,6 +67,29 @@ void main() {
     }
   });
 
+  test('connection suggestions cannot re-add this device from another list', () {
+    final self = _peer(id: '123456781', alias: 'Desk', online: true);
+    final other = _peer(id: '123456782', alias: 'Desk');
+    final saved = [self, other];
+    final remote = _peer(id: '123456781@other');
+    List<Peer> suggestions(String id) => mergeAutocompletePeers(
+          localDeviceId: id,
+          addressBookPeers: saved,
+          groupPeers: [self, remote],
+          lanPeers: [_peer(id: '123 456 781')],
+          recentPeers: [self],
+          restRecentPeerIds: [self.id, other.id, '123456783'],
+        );
+
+    expect(suggestions('').first.id, self.id);
+    final filtered = suggestions('123 456 781');
+    expect(filtered.map((p) => p.id), [other.id, remote.id, '123456783']);
+    expect(autocompleteOnlineQueryIds(filtered, limit: 2), [other.id, remote.id]);
+    expect(suggestions(other.id).first.id, self.id);
+    expect(saved, [self, other]);
+    expect(self.online, isTrue);
+  });
+
   test('search preserves recent order, source data and equal status groups', () {
     final peers = [
       _peer(id: '4', hostname: 'H'),

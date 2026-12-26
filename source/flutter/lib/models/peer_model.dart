@@ -249,6 +249,11 @@ class Peers extends ChangeNotifier {
   // And then load all peers later.
   List<String> restPeerIds = List.empty(growable: true);
   String _localDeviceId = '';
+  String _snapshotDeviceId = '';
+  // Outgoing-only windows can receive a list before opening the server page.
+  String get localDeviceId =>
+      _localDeviceId.isEmpty ? _snapshotDeviceId : _localDeviceId;
+
   final _recentPages = RecentPageOrder();
   final GetInitPeers? getInitPeers;
   UpdateEvent event = UpdateEvent.load;
@@ -297,13 +302,15 @@ class Peers extends ChangeNotifier {
   // Only a change from a known ID needs another load to reveal the old ID.
   bool updateLocalDevice(String id) {
     if (id.isEmpty || id == _localDeviceId) return false;
-    final reload = _localDeviceId.isNotEmpty;
+    final previous = localDeviceId;
     _localDeviceId = id;
-    if (hideLocalRecentPeer(id, peers, restPeerIds)) {
-      event = UpdateEvent.load;
-      notifyListeners();
-    }
-    return reload;
+    if (previous == id) return false;
+    hideLocalRecentPeer(id, peers, restPeerIds);
+    // Refresh focused autocomplete even when the only match was in the LAN
+    // or address book list and native code already hid the recent row.
+    event = UpdateEvent.load;
+    notifyListeners();
+    return previous.isNotEmpty;
   }
 
   void _updatePeers(Map<String, dynamic> evt) {
@@ -322,7 +329,9 @@ class Peers extends ChangeNotifier {
             .where((id) => id.isNotEmpty)
             .toList() ??
         [];
-    hideLocalRecentPeer(_localDeviceId, peers, restPeerIds);
+    final local = evt['recentLocalId'];
+    if (local is String) _snapshotDeviceId = local;
+    hideLocalRecentPeer(localDeviceId, peers, restPeerIds);
 
     for (var peer in peers) {
       final state = onlineStates[peer.id];
