@@ -87,12 +87,24 @@ pub(crate) fn record(id: &str, modified: SystemTime, peer: &PeerConfig) -> Optio
 }
 
 pub(crate) fn signed_in_account() -> Option<String> {
-    if LocalConfig::get_option("access_token").is_empty() {
-        return None;
-    }
-    let user: serde_json::Value =
-        serde_json::from_str(&LocalConfig::get_option("user_info")).ok()?;
-    user.get("name")?.as_str().filter(|name| !name.is_empty()).map(str::to_owned)
+    recent_session().1
+}
+
+pub(crate) fn recent_session() -> (String, Option<String>) {
+    let token = LocalConfig::get_option("access_token");
+    let name = if token.is_empty() {
+        None
+    } else {
+        serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option("user_info"))
+            .ok()
+            .and_then(|user| {
+                user.get("name")?
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+            })
+    };
+    (token, name)
 }
 
 pub(crate) fn mark_new_peer(peer: &mut PeerConfig) {
@@ -245,75 +257,147 @@ pub(crate) fn filter_visible(
     cloud.retain(|peer| peer.id != local_id);
 }
 
-pub(crate) fn merge_recent(
-    local: Vec<HashMap<&'static str, String>>,
-    paths: &[(String, SystemTime, PathBuf)],
+type RecentRow = HashMap<&'static str, String>;
+#[cfg(any(feature = "flutter", test))]
+type RecentPath = (String, SystemTime, PathBuf);
+
+// Keep deletion times until all local pages have been considered. A device
+// can be visited again, but an old file must never undo a newer deletion.
+struct RecentIndex(HashMap<String, (u64, Option<RecentRow>)>);
+
+impl RecentIndex {
+    fn new(cloud: Vec<AbPeer>, pending: &HashMap<String, u64>) -> Self {
+        let mut entries = HashMap::with_capacity(cloud.len());
+        for peer in cloud {
+            if !device_id(&peer.id) {
+                continue;
+            }
+            let Some(profile) = parse(&peer.geodom_recent) else {
+                continue;
+            };
+            let ts = profile.timestamp;
+            if pending.get(&peer.id).is_some_and(|&deleted| deleted >= ts) {
+                continue;
+            }
+            let slot = entries.entry(peer.id.clone()).or_insert((0, None));
+            if ts > slot.0 || (ts == slot.0 && profile.removed) {
+                let row = (!profile.removed).then(|| {
+                    HashMap::from([
+                        ("id", peer.id),
+                        ("username", peer.username),
+                        ("hostname", peer.hostname),
+                        ("platform", peer.platform),
+                        ("alias", peer.alias),
+                    ])
+                });
+                *slot = (ts, row);
+            }
+        }
+        Self(entries)
+    }
+
+    fn needs_local(&self, id: &str, ts: u64) -> bool {
+        self.0.get(id).map_or(true, |(cloud_ts, row)| {
+            ts > *cloud_ts || (ts == *cloud_ts && row.is_some())
+        })
+    }
+
+    fn add_local(&mut self, id: String, ts: u64, row: RecentRow) {
+        if !row.get("platform").is_some_and(String::is_empty) && self.needs_local(&id, ts) {
+            self.0.insert(id, (ts, Some(row)));
+        }
+    }
+
+    #[cfg(any(feature = "flutter", test))]
+    fn prefix(&self, next: SystemTime, limit: usize) -> Vec<RecentRow> {
+        // Local mtimes have finer precision than the wire timestamp. Do not
+        // split a millisecond tie across the first and the remaining pages.
+        let boundary = millis(next);
+        let mut stable: Vec<_> = self
+            .0
+            .iter()
+            .filter_map(|(id, (ts, row))| {
+                (*ts > boundary).then_some((std::cmp::Reverse(*ts), id, row.as_ref()?))
+            })
+            .collect();
+        type Ranked<'a> = (std::cmp::Reverse<u64>, &'a String, &'a RecentRow);
+        let order = |a: &Ranked, b: &Ranked| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1));
+        if stable.len() > limit {
+            stable.select_nth_unstable_by(limit, order);
+            stable.truncate(limit);
+        }
+        stable.sort_unstable_by(order);
+        stable.into_iter().map(|(_, _, row)| row.clone()).collect()
+    }
+
+    fn finish(self) -> Vec<RecentRow> {
+        let mut peers: Vec<_> = self
+            .0
+            .into_iter()
+            .filter_map(|(id, (ts, row))| Some((std::cmp::Reverse(ts), id, row?)))
+            .collect();
+        peers.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        peers.into_iter().map(|(_, _, row)| row).collect()
+    }
+}
+
+// Read expensive local profiles in bounded pages. The first event is only
+// a stable prefix, never an unfinished snapshot for sync or the address book.
+#[cfg(feature = "flutter")]
+pub(crate) fn read_pages(
+    mut paths: Vec<RecentPath>,
     cloud: Vec<AbPeer>,
     pending: &HashMap<String, u64>,
-) -> Vec<HashMap<&'static str, String>> {
-    if cloud.is_empty() && pending.is_empty() {
-        return local;
+    current: impl Fn() -> bool,
+    mut send: impl FnMut(&[RecentRow], Option<String>),
+) {
+    use crate::ui_interface::peer_to_map;
+    const PAGE: usize = PeerConfig::BATCH_LOADING_COUNT;
+    if !current() {
+        return;
     }
-    let times: HashMap<_, _> = paths
-        .iter()
-        .map(|(id, time, _)| (id.as_str(), millis(*time)))
-        .collect();
-    let mut peers: HashMap<_, _> = local
-        .into_iter()
-        .filter_map(|peer| {
-            if peer.get("platform").is_some_and(String::is_empty) {
-                return None;
+    let mut index = if cloud.is_empty() && pending.is_empty() {
+        None
+    } else {
+        let entries = RecentIndex::new(cloud, pending);
+        // A newer cloud visit or a deletion already decides these rows.
+        paths.retain(|(id, time, _)| entries.needs_local(id, millis(*time)));
+        Some(entries)
+    };
+    let mut local = Vec::new();
+    let mut from = 0;
+    while from < paths.len() {
+        if !current() {
+            return;
+        }
+        let (batch, next) = PeerConfig::batch_peers(&paths, from, None);
+        for (id, time, peer) in batch {
+            if let Some(entries) = &mut index {
+                entries.add_local(id.clone(), millis(time), peer_to_map(id, peer));
+            } else {
+                local.push(peer_to_map(id, peer));
             }
-            let id = peer.get("id")?.clone();
-            let modified = times.get(id.as_str()).copied().unwrap_or_default();
-            if pending.get(&id).is_some_and(|&deleted| deleted >= modified) {
-                return None;
+        }
+        if from == 0 && next < paths.len() && current() {
+            if let Some(entries) = &index {
+                let first = entries.prefix(paths[next].1, PAGE);
+                if !first.is_empty() {
+                    send(&first, Some(String::new()));
+                }
+            } else if !local.is_empty() {
+                let rest = paths[next..]
+                    .iter()
+                    .map(|p| p.0.as_str())
+                    .collect::<Vec<_>>();
+                send(&local, Some(rest.join(",")));
             }
-            Some((id, (modified, peer)))
-        })
-        .collect();
-    for peer in cloud {
-        if !device_id(&peer.id) {
-            continue;
         }
-        let Some(profile) = parse(&peer.geodom_recent) else {
-            continue;
-        };
-        // An unreadable or incomplete file has a modification time, not a visit.
-        let local_timestamp = peers.get(&peer.id).map_or(0, |(modified, _)| *modified);
-        let pending_removal = pending
-            .get(&peer.id)
-            .map_or(false, |&timestamp| timestamp >= profile.timestamp);
-        if pending_removal {
-            continue;
-        }
-        if profile.removed {
-            // A new visit must be strictly newer than the deletion.
-            if profile.timestamp >= local_timestamp {
-                peers.remove(&peer.id);
-            }
-            continue;
-        }
-        if profile.timestamp <= local_timestamp {
-            continue;
-        }
-        peers.insert(
-            peer.id.clone(),
-            (
-                profile.timestamp,
-                HashMap::from([
-                    ("id", peer.id),
-                    ("username", peer.username),
-                    ("hostname", peer.hostname),
-                    ("platform", peer.platform),
-                    ("alias", peer.alias),
-                ]),
-            ),
-        );
+        from = next;
     }
-    let mut peers: Vec<_> = peers.into_iter().collect();
-    peers.sort_by(|(a, (at, _)), (b, (bt, _))| bt.cmp(at).then_with(|| a.cmp(b)));
-    peers.into_iter().map(|(_, (_, peer))| peer).collect()
+    if current() {
+        let rows = index.map_or(local, RecentIndex::finish);
+        send(&rows, None);
+    }
 }
 
 /// Cloud rows have already been scoped by the verified bearer token. Local
@@ -328,7 +412,7 @@ pub(crate) fn cli_cloud_peers(
     } else {
         HashMap::new()
     };
-    merge_recent(Vec::new(), &[], cloud, &pending)
+    RecentIndex::new(cloud, &pending).finish()
 }
 
 /// Discover only recent records owned by the account used for the CLI request.
@@ -337,21 +421,25 @@ pub(crate) fn cli_peers(
     token: &str,
     verified_owner: Option<&str>,
 ) -> Option<Vec<HashMap<&'static str, String>>> {
-    let owner = signed_in_account()?;
-    if !cli_account_matches(
-        token,
-        &LocalConfig::get_option("access_token"),
-        verified_owner,
-        &owner,
-    ) {
+    let session = recent_session();
+    let owner = session.1.as_deref()?;
+    if !cli_account_matches(token, &session.0, verified_owner, owner) {
         return None;
     }
     let legacy_owner = LocalConfig::get_option(LOCAL_OWNER_OPTION);
     let removals = pending_removals();
+    let cloud = account_peers();
+    let mut index =
+        (!cloud.is_empty() || !removals.is_empty()).then(|| RecentIndex::new(cloud, &removals));
     let mut recent = Vec::new();
-    let mut owned_paths = Vec::new();
     for (id, modified, path) in PeerConfig::get_vec_id_modified_time_path(&None) {
-        if !device_id(&id) {
+        let ts = millis(modified);
+        if !device_id(&id)
+            || removals.get(&id).is_some_and(|&removed| removed >= ts)
+            || index
+                .as_ref()
+                .is_some_and(|rows| !rows.needs_local(&id, ts))
+        {
             continue;
         }
         // PeerConfig::load may rewrite a credential record during migration.
@@ -361,28 +449,25 @@ pub(crate) fn cli_peers(
         else {
             continue;
         };
-        if !owns_peer(&peer, &owner, &legacy_owner) {
+        if !owns_peer(&peer, owner, &legacy_owner) || peer.info.platform.is_empty() {
             continue;
         }
-        if removals.get(&id).is_some_and(|removed| *removed >= millis(modified)) {
-            continue;
+        let row = HashMap::from([
+            ("id", id.clone()),
+            ("hostname", peer.info.hostname),
+            ("platform", peer.info.platform),
+            (
+                "alias",
+                peer.options.get("alias").cloned().unwrap_or_default(),
+            ),
+        ]);
+        if let Some(entries) = &mut index {
+            entries.add_local(id, ts, row);
+        } else {
+            recent.push(row);
         }
-        if !peer.info.platform.is_empty() {
-            recent.push(HashMap::from([
-                ("id", id.clone()),
-                ("hostname", peer.info.hostname),
-                ("platform", peer.info.platform),
-                ("alias", peer.options.get("alias").cloned().unwrap_or_default()),
-            ]));
-        }
-        owned_paths.push((id, modified, path));
     }
-    Some(merge_recent(
-        recent,
-        &owned_paths,
-        account_peers(),
-        &removals,
-    ))
+    (recent_session() == session).then(|| index.map_or(recent, RecentIndex::finish))
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -524,6 +609,107 @@ fn apply_peer(peer: AbPeer, local_timestamp: u64, forgotten_at: u64, local: &mut
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn merge_recent(
+        local: Vec<RecentRow>,
+        paths: &[RecentPath],
+        cloud: Vec<AbPeer>,
+        pending: &HashMap<String, u64>,
+    ) -> Vec<RecentRow> {
+        if cloud.is_empty() && pending.is_empty() {
+            return local;
+        }
+        let times: HashMap<_, _> = paths
+            .iter()
+            .map(|(id, time, _)| (id.as_str(), millis(*time)))
+            .collect();
+        let mut index = RecentIndex::new(cloud, pending);
+        for peer in local {
+            let Some(id) = peer.get("id") else { continue };
+            let ts = times.get(id.as_str()).copied().unwrap_or_default();
+            if !pending.get(id).is_some_and(|&deleted| deleted >= ts) {
+                index.add_local(id.clone(), ts, peer);
+            }
+        }
+        index.finish()
+    }
+
+    fn remote(id: &str, timestamp: u64, removed: bool) -> AbPeer {
+        AbPeer {
+            id: id.to_owned(),
+            alias: "Cloud".to_owned(),
+            geodom_recent: serde_json::json!({"timestamp":timestamp,"removed":removed}).to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn preview_is_a_prefix_of_the_final_list_even_at_a_millisecond_tie() {
+        let mut entries = RecentIndex::new(
+            vec![
+                remote("123456784", 40, false),
+                remote("123456783", 40, false),
+                remote("123456782", 31, false),
+                remote("123456781", 28, false),
+                remote("123456780", 52, true),
+            ],
+            &HashMap::new(),
+        );
+        assert!(!entries.needs_local("123456784", 39));
+        assert!(!entries.needs_local("123456780", 52));
+        assert!(entries.needs_local("123456781", 28));
+        let boundary = UNIX_EPOCH + Duration::from_micros(28_999);
+        let first = entries.prefix(boundary, 2);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0]["id"], "123456783");
+        let preview = entries.prefix(boundary, 100);
+        assert_eq!(preview.len(), 3);
+        for id in ["123456781", "123456777"] {
+            entries.add_local(
+                id.into(),
+                28,
+                HashMap::from([("id", id.into()), ("alias", "Local".into())]),
+            );
+        }
+        let final_rows = entries.finish();
+        assert_eq!(&final_rows[..first.len()], first);
+        assert_eq!(&final_rows[..preview.len()], preview);
+        assert_eq!(final_rows[3]["id"], "123456777");
+        assert_eq!(final_rows[4]["alias"], "Local");
+    }
+
+    #[test]
+    fn duplicate_rows_cannot_revive_a_deletion_regardless_of_arrival_order() {
+        let id = "123456780";
+        for reverse in [true, false] {
+            let mut cloud = vec![
+                remote(id, 52, true),
+                remote(id, 52, false),
+                remote(id, 49, false),
+            ];
+            if reverse {
+                cloud.reverse();
+            }
+            let entries = RecentIndex::new(cloud, &HashMap::new());
+            assert!(!entries.needs_local(id, 52));
+            assert!(entries.needs_local(id, 53));
+            assert!(entries.finish().is_empty());
+        }
+    }
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn cancelled_snapshot_cannot_emit_even_the_cloud_only_result() {
+        let mut sent = false;
+        read_pages(
+            Vec::new(),
+            vec![remote("123456780", 52, false)],
+            &HashMap::new(),
+            || false,
+            |_, _| sent = true,
+        );
+        assert!(!sent);
+    }
 
     #[test]
     fn recents_hide_only_this_host_before_paging_and_keep_other_hosts_intact() {

@@ -218,6 +218,23 @@ bool hideLocalRecentPeer(
   return count != peers.length + restPeerIds.length;
 }
 
+// Messages already queued for the Flutter isolate can outlive the native read.
+// Older bridges without a sequence number still deliver complete lists.
+class RecentPageOrder {
+  int _latest = 0;
+
+  bool accepts(Map<String, dynamic> event, {required bool populated}) {
+    final value = event['recentRequest'];
+    if (value == null) return true;
+    final request = int.tryParse(value.toString());
+    if (request == null) return false;
+    final preview = event['preview'] == '1';
+    if (request < _latest || (preview && request == _latest)) return false;
+    _latest = request;
+    return !preview || !populated;
+  }
+}
+
 enum UpdateEvent { online, load }
 
 typedef GetInitPeers = RxList<Peer> Function();
@@ -232,6 +249,7 @@ class Peers extends ChangeNotifier {
   // And then load all peers later.
   List<String> restPeerIds = List.empty(growable: true);
   String _localDeviceId = '';
+  final _recentPages = RecentPageOrder();
   final GetInitPeers? getInitPeers;
   UpdateEvent event = UpdateEvent.load;
   static const _cbQueryOnlines = 'callback_query_onlines';
@@ -289,6 +307,8 @@ class Peers extends ChangeNotifier {
   }
 
   void _updatePeers(Map<String, dynamic> evt) {
+    // Do not collapse a populated or scrolled list to the startup page.
+    if (!_recentPages.accepts(evt, populated: peers.isNotEmpty)) return;
     final onlineStates = _getOnlineStates();
     if (getInitPeers != null) {
       peers = getInitPeers?.call() ?? [];

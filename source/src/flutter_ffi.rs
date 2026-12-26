@@ -1572,90 +1572,45 @@ fn peer_config_path_ready() -> bool {
     }
 }
 
-fn load_recent_peers(
-    vec_id_modified_time_path: &Vec<(String, SystemTime, std::path::PathBuf)>,
-    to_end: bool,
-    all_peers: &mut Vec<HashMap<&str, String>>,
-    from: usize,
-) -> usize {
-    let to = if to_end {
-        Some(vec_id_modified_time_path.len())
-    } else {
-        None
-    };
-    let mut peers_next = PeerConfig::batch_peers(vec_id_modified_time_path, from, to);
-    // There may be less peers than the batch size.
-    // But no need to consider this case, because it is a rare case.
-    let peers = peers_next.0.drain(..).map(|(id, _, p)| peer_to_map(id, p));
-    all_peers.extend(peers);
-    peers_next.1
-}
-
 pub fn main_load_recent_peers() {
-    let push_to_flutter = |peers, ids| {
+    // Independent bridge calls may overlap on different workers. A previous
+    // account or a slower refresh must never replace a newer list.
+    use std::sync::atomic::AtomicUsize;
+    static LATEST: AtomicUsize = AtomicUsize::new(0);
+    let request = LATEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let started = crate::geodomdesk_recent::recent_session();
+    let current = || {
+        LATEST.load(Ordering::Relaxed) == request
+            && crate::geodomdesk_recent::recent_session() == started
+    };
+    let push_to_flutter = |peers: &[HashMap<&str, String>], ids: Option<String>| {
+        let peers = serde_json::to_string(peers).unwrap_or_default();
         let mut data = HashMap::from([("name", "load_recent_peers".to_owned()), ("peers", peers)]);
+        data.insert("recentRequest", request.to_string());
         if let Some(ids) = ids {
             data.insert("ids", ids);
+            data.insert("preview", "1".to_owned());
         }
-        let _res = flutter::push_global_event(
-            flutter::APP_TYPE_MAIN,
-            serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
-        );
+        let event = serde_json::to_string(&data).unwrap_or_default();
+        if current() {
+            let _ = flutter::push_global_event(flutter::APP_TYPE_MAIN, event);
+        }
     };
 
-    if peer_config_path_ready() {
-        let mut vec_id_modified_time_path = PeerConfig::get_vec_id_modified_time_path(&None);
-        let mut cloud = crate::geodomdesk_recent::account_peers();
-        let pending = crate::geodomdesk_recent::pending_removals();
-        crate::geodomdesk_recent::filter_visible(
-            &config::Config::get_id_or(String::new()),
-            &mut vec_id_modified_time_path,
-            &mut cloud,
-            &pending,
-        );
-        if vec_id_modified_time_path.is_empty() && cloud.is_empty() {
-            push_to_flutter("".to_owned(), None);
-            return;
-        }
-
-        let load_two_times = cloud.is_empty() && vec_id_modified_time_path.len() > PeerConfig::BATCH_LOADING_COUNT
-            && cfg!(target_os = "windows");
-        let mut all_peers = vec![];
-        if load_two_times {
-            let next_from = load_recent_peers(&vec_id_modified_time_path, false, &mut all_peers, 0);
-            let rest_ids = if next_from < vec_id_modified_time_path.len() {
-                Some(
-                    vec_id_modified_time_path[next_from..]
-                        .iter()
-                        .map(|(id, _, _)| id.clone())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                )
-            } else {
-                None
-            };
-            push_to_flutter(
-                serde_json::ser::to_string(&all_peers).unwrap_or("".to_owned()),
-                rest_ids,
-            );
-            let _ = load_recent_peers(&vec_id_modified_time_path, true, &mut all_peers, next_from);
-        } else {
-            let _ = load_recent_peers(&vec_id_modified_time_path, true, &mut all_peers, 0);
-        }
-        let all_peers = crate::geodomdesk_recent::merge_recent(
-            all_peers,
-            &vec_id_modified_time_path,
-            cloud,
-            &pending,
-        );
-        // Don't check if `all_peers` is empty, because we need this message to update the state in the flutter side.
-        push_to_flutter(
-            serde_json::ser::to_string(&all_peers).unwrap_or("".to_owned()),
-            None,
-        );
-    } else {
-        push_to_flutter("".to_owned(), None)
+    if !peer_config_path_ready() {
+        push_to_flutter(&[], None);
+        return;
     }
+    let mut paths = PeerConfig::get_vec_id_modified_time_path(&None);
+    let mut cloud = crate::geodomdesk_recent::account_peers();
+    let pending = crate::geodomdesk_recent::pending_removals();
+    crate::geodomdesk_recent::filter_visible(
+        &config::Config::get_id_or(String::new()),
+        &mut paths,
+        &mut cloud,
+        &pending,
+    );
+    crate::geodomdesk_recent::read_pages(paths, cloud, &pending, current, push_to_flutter);
 }
 
 pub fn main_load_recent_peers_for_ab(filter: String) -> String {

@@ -32,6 +32,24 @@ Peer _peer({
 }
 
 void main() {
+  test('a late preview cannot collapse a refreshed list or undo a logout', () {
+    final order = RecentPageOrder();
+    bool accept(int id, {bool preview = false, bool populated = false}) =>
+        order.accepts({
+          'recentRequest': '$id',
+          if (preview) 'preview': '1',
+        }, populated: populated);
+
+    expect(accept(1, preview: true), isTrue);
+    expect(accept(1, populated: true), isTrue);
+    expect(accept(2, preview: true, populated: true), isFalse);
+    expect(accept(1), isFalse);
+    expect(accept(3), isTrue);
+    expect(accept(2), isFalse);
+    expect(accept(3, preview: true), isFalse);
+    expect(order.accepts({}, populated: false), isTrue);
+  });
+
   test('recent pages hide only the local ID, including late results', () {
     final all = [
       _peer(id: '123456781', hostname: 'same'),
