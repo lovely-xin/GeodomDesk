@@ -10,6 +10,8 @@ import '../models/platform_model.dart';
 /// Both pages share the mobile FFI. Dispatch the native close before any
 /// platform await, and never close the reused session ID a second time.
 Future<void> closeMobileRemote(String peer, UniqueKey wakeLock, int epoch) async {
+  // A new page can already own the FFI. Release only this page's key.
+  WakelockManager.disable(wakeLock);
   final ffi = gFFI;
   if (ffi.sessionEpoch != epoch) {
     if (ffi.id != peer) removeSharedStates(peer);
@@ -20,7 +22,6 @@ Future<void> closeMobileRemote(String peer, UniqueKey wakeLock, int epoch) async
   ffi.inputModel.listenToMouse(false);
   ffi.imageModel.disposeImage();
   ffi.cursorModel.disposeImages();
-  WakelockManager.disable(wakeLock);
   ffi.chatModel.onVoiceCallClosed("End connection");
   final closing = ffi.close(closeSession: false);
   // A delayed platform reply must not block session cleanup or system bars.

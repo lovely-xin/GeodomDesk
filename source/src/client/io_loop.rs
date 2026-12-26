@@ -1658,14 +1658,33 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         }
         let mode = client::adaptive_video::mode();
-        let adaptive = mode.enabled
-            && direct
-            && balanced
-            && manual.is_none()
-            && self.peer_info.adaptive_video
-            && hz > 0
-            && self.video_threads.len() == 1
-            && !self.handler.is_view_camera();
+        let blocked = if !mode.enabled {
+            Some("classic")
+        } else if !direct {
+            Some("relay")
+        } else if manual.is_some() {
+            Some("manual-fps")
+        } else if !balanced {
+            Some("quality-or-recording")
+        } else if !self.peer_info.adaptive_video {
+            Some("peer")
+        } else if hz == 0 {
+            Some("no-active-view")
+        } else if self.video_threads.len() != 1 {
+            Some("display-count")
+        } else if self.handler.is_view_camera() {
+            Some("camera")
+        } else {
+            None
+        };
+        let adaptive = blocked.is_none();
+        if crate::common::media_timing::trace_enabled() && !self.video_threads.is_empty() {
+            log::info!(
+                "video policy hz={hz} displays={} adaptive={} manual={manual:?}",
+                self.video_threads.len(),
+                blocked.unwrap_or("eligible"),
+            );
+        }
         if !adaptive {
             self.adaptive.reset();
         }
@@ -3522,6 +3541,19 @@ mod tests {
         assert_eq!(read(packet(&mut far).await), (30, true));
         remote.fps_control(true, &frames, &mut peer).await;
         assert_eq!(read(packet(&mut far).await), (60, true));
+
+        // Minimize cancels input wakes and the high ceiling. A visible view
+        // with unknown timing can wake but must not probe above 30.
+        remote.handler.lc.write().unwrap().display_hz = 0;
+        remote.fps_control(true, &frames, &mut peer).await;
+        assert_eq!(read(packet(&mut far).await), (30, false));
+        remote.handler.lc.write().unwrap().display_hz = 30;
+        remote.fps_control(true, &frames, &mut peer).await;
+        assert_eq!(read(packet(&mut far).await), (30, true));
+        for _ in 0..5 {
+            remote.fps_control(true, &frames, &mut peer).await;
+        }
+        assert_eq!(remote.last_auto_fps, Some(30));
         remote.fps_control(false, &frames, &mut peer).await;
         assert_eq!(read(packet(&mut far).await), (30, false));
     }

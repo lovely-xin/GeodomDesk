@@ -28,6 +28,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 
 import '../consts.dart';
+import 'common/session_display.dart';
 import 'common/widgets/overlay.dart';
 import 'common/widgets/geodom_update_dialog.dart';
 import 'mobile/pages/file_manager_page.dart';
@@ -2779,53 +2780,22 @@ class SimpleWrapper<T> {
   SimpleWrapper(this.value);
 }
 
-/// Wakelock manager with reference counting for desktop.
-/// Ensures wakelock is only disabled when all sessions are closed/minimized.
-///
-/// Note: Each isolate has its own WakelockPlus instance with independent assertion.
-/// As long as one isolate has wakelock enabled, the screen stays awake.
-/// This manager handles multiple tabs within the same isolate.
 class WakelockManager {
-  static final Set<UniqueKey> _enabledKeys = {};
-  // Don't use WakelockPlus.enabled, it causes error on Android:
-  // Unhandled Exception: FormatException: Message corrupted
-  //
-  // On Linux, multiple enable() calls create only one inhibit, but each disable()
-  // only releases if _cookie != null. So we need our own _enabled state to avoid
-  // calling disable() when not enabled.
-  // See: https://github.com/fluttercommunity/wakelock_plus/blob/0c74e5bbc6aefac57b6c96bb7ef987705ed559ec/wakelock_plus/lib/src/wakelock_plus_linux_plugin.dart#L48
-  static bool _enabled = false;
+  // Querying WakelockPlus.enabled can fail on Android. Track only completed
+  // requests here. Linux desktops may not have a screensaver D-Bus service.
+  static final _lock = SessionWakeLock(
+    (enabled) => enabled ? WakelockPlus.enable() : WakelockPlus.disable(),
+    (error) => debugPrint('Wakelock unavailable (${error.runtimeType})'),
+  );
 
   static void enable(UniqueKey key, {bool isServer = false}) {
-    // Check if we should keep awake during outgoing sessions
-    if (!isServer) {
-      final keepAwake =
-          mainGetLocalBoolOptionSync(kOptionKeepAwakeDuringOutgoingSessions);
-      if (!keepAwake) {
-        return; // Don't enable wakelock if user disabled keep awake
-      }
-    }
-    if (isDesktop) {
-      _enabledKeys.add(key);
-    }
-    if (!_enabled) {
-      _enabled = true;
-      WakelockPlus.enable();
-    }
+    _lock.request(
+        key,
+        isServer ||
+            mainGetLocalBoolOptionSync(kOptionKeepAwakeDuringOutgoingSessions));
   }
 
-  static void disable(UniqueKey key) {
-    if (isDesktop) {
-      _enabledKeys.remove(key);
-      if (_enabledKeys.isNotEmpty) {
-        return;
-      }
-    }
-    if (_enabled) {
-      WakelockPlus.disable();
-      _enabled = false;
-    }
-  }
+  static void disable(UniqueKey key) => _lock.request(key, false);
 }
 
 /// call this to reload current window.

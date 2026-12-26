@@ -1156,6 +1156,9 @@ fn run(vs: VideoService) -> ResultType<()> {
         if !wait.is_zero() {
             if can_advance {
                 if frame_controller.wait_for_input(wait, spf) {
+                    if let Some(sample) = timing.as_mut() {
+                        sample.input_wakes += 1;
+                    }
                     pacer.advance(Instant::now());
                 }
             } else {
@@ -1173,6 +1176,7 @@ struct CaptureTiming {
     conversion: Durations,
     encode: Durations,
     receipt: Durations,
+    input_wakes: u32,
 }
 
 impl CaptureTiming {
@@ -1182,7 +1186,8 @@ impl CaptureTiming {
         let encode = self.encode.take_p95_us();
         let wait = self.receipt.take_p95_us();
         if capture.is_some() || encode.is_some() || wait.is_some() {
-            log::info!("video capture display={display} period_us={} p95_us capture={capture:?} conversion={conversion:?} encode={encode:?} wait={wait:?}", period.as_micros());
+            let wakes = std::mem::take(&mut self.input_wakes);
+            log::info!("video capture display={display} period_us={} p95_us capture={capture:?} conversion={conversion:?} encode={encode:?} wait={wait:?} input_wakes={wakes}", period.as_micros());
         }
     }
 }

@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 
 import '../../consts.dart';
+import '../../common/session_display.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/remote_input.dart';
 import '../../common.dart';
@@ -154,10 +155,10 @@ class _RemotePageState extends State<RemotePage>
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
-      WidgetsBinding.instance.addObserver(this);
       _tabStateSubscription =
           widget.tabController?.state.listen(_onMacOSTabStateChanged);
     }
+    WidgetsBinding.instance.addObserver(this);
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
       _publishRefreshRate(force: true);
@@ -192,6 +193,8 @@ class _RemotePageState extends State<RemotePage>
       displays: widget.displays,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _publishRefreshRate();
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       _ffi.dialogManager
           .showLoading(translate('Connecting...'), onCancel: closeConnection);
@@ -518,10 +521,15 @@ class _RemotePageState extends State<RemotePage>
   void _publishRefreshRate({bool force = false}) {
     if (!mounted || isWeb) return;
     final hz = View.of(context).display.refreshRate;
-    final rate = !_minimized && hz.isFinite && hz > 0 ? hz.round() : 0;
+    final rate = sessionRefreshRate(hz, minimized: _minimized);
     if (!force && rate == _lastRefreshRate) return;
     _lastRefreshRate = rate;
     bind.sessionSetDisplayRefreshRate(sessionId: sessionId, hz: rate);
+  }
+
+  @override
+  void didChangeMetrics() {
+    _publishRefreshRate();
   }
 
   @override
@@ -683,8 +691,8 @@ class _RemotePageState extends State<RemotePage>
         _releaseMacOSRemoteInput();
       }
       _tabStateSubscription?.cancel();
-      WidgetsBinding.instance.removeObserver(this);
     }
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
     debugPrint("REMOTE PAGE dispose session $sessionId ${widget.id}");
 
