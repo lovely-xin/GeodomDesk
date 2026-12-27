@@ -129,21 +129,18 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
         i += 1;
     }
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    if args.is_empty() {
-        #[cfg(target_os = "linux")]
-        let should_check_start_tray = crate::check_process("--server", false);
-        // We can use `crate::check_process("--server", false)` on Windows.
-        // Because `--server` process is the System user's process. We can't get the arguments in `check_process()`.
-        // We can assume that self service running means the server is also running on Windows.
-        #[cfg(target_os = "windows")]
-        let should_check_start_tray = crate::platform::is_self_service_running()
-            && crate::platform::is_cur_exe_the_installed();
-        if should_check_start_tray && !crate::check_process("--tray", true) {
-            #[cfg(target_os = "linux")]
-            hbb_common::allow_err!(crate::platform::check_autostart_config());
-            hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
-        }
+    #[cfg(target_os = "linux")]
+    if args.is_empty() && crate::check_process("--server", false) {
+        crate::tray::ensure_running();
+    }
+    // The Windows service runs as SYSTEM, so we cannot read its arguments.
+    #[cfg(target_os = "windows")]
+    if args.is_empty()
+        && crate::platform::is_self_service_running()
+        && crate::platform::is_cur_exe_the_installed()
+        && !crate::check_process("--tray", true)
+    {
+        hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
     }
     #[cfg(not(debug_assertions))]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -403,9 +400,11 @@ pub fn core_main() -> Option<CoreMainAction> {
                 return None;
             }
         } else if args[0] == "--tray" {
-            if !crate::check_process("--tray", true) {
-                crate::tray::start_tray();
+            #[cfg(not(target_os = "linux"))]
+            if crate::check_process("--tray", true) {
+                return None;
             }
+            crate::tray::start_tray();
             return None;
         } else if args[0] == "--install-service" {
             log::info!("start --install-service");
@@ -422,15 +421,7 @@ pub fn core_main() -> Option<CoreMainAction> {
         } else if args[0] == "--server" {
             log::info!("start --server with user {}", crate::username());
             #[cfg(target_os = "linux")]
-            {
-                hbb_common::allow_err!(crate::platform::check_autostart_config());
-                std::process::Command::new("pkill")
-                    .arg("-f")
-                    .arg(&format!("{} --tray", crate::get_app_name().to_lowercase()))
-                    .status()
-                    .ok();
-                hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
-            }
+            crate::tray::ensure_running();
             #[cfg(windows)]
             crate::privacy_mode::restore_reg_connectivity(true, false);
             #[cfg(any(target_os = "linux", target_os = "windows"))]

@@ -5,9 +5,13 @@ use crate::ipc::Data;
 use hbb_common::tokio;
 use hbb_common::{allow_err, log};
 use base::config::keys;
-use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 use std::time::Duration;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::ensure_running;
 
 pub fn start_tray() {
     if crate::ui_interface::get_builtin_option(keys::OPTION_HIDE_TRAY) == "Y" {
@@ -18,8 +22,8 @@ pub fn start_tray() {
     }
 
     #[cfg(target_os = "linux")]
-    crate::server::check_zombie();
-
+    allow_err!(linux::run());
+    #[cfg(not(target_os = "linux"))]
     allow_err!(make_tray());
 }
 
@@ -51,9 +55,11 @@ fn make_tray() -> hbb_common::ResultType<()> {
     }
 
     let (icon_rgba, icon_width, icon_height) = {
-        let image = load_icon_from_asset()
-            .unwrap_or(image::load_from_memory(icon).context("Failed to open icon path")?)
-            .into_rgba8();
+        let image = match load_icon_from_asset() {
+            Some(custom) => custom,
+            None => image::load_from_memory(icon).context("Failed to open icon path")?,
+        }
+        .into_rgba8();
         let (width, height) = image.dimensions();
         let rgba = image.into_raw();
         (rgba, width, height)
@@ -101,7 +107,8 @@ fn make_tray() -> hbb_common::ResultType<()> {
             )
         }
     };
-    let mut _tray_icon: Arc<Mutex<Option<TrayIcon>>> = Default::default();
+    // All tray events and IPC updates are consumed on this event loop.
+    let mut _tray_icon: Option<TrayIcon> = None;
 
     let menu_channel = MenuEvent::receiver();
     let tray_channel = TrayEvent::receiver();
@@ -119,10 +126,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
         crate::platform::macos::handle_application_should_open_untitled_file();
         #[cfg(target_os = "windows")]
         {
-            // Do not use "start uni link" way, it may not work on some Windows, and pop out error
-            // dialog, I found on one user's desktop, but no idea why, Windows is shit.
-            // Use `run_me` instead.
-            // `allow_multiple_instances` in `flutter/windows/runner/main.cpp` allows only one instance without args.
+            // The Windows runner reuses the main window on argument-free launch.
             crate::run_me::<&str>(vec![]).ok();
         }
         #[cfg(target_os = "linux")]
@@ -177,9 +181,14 @@ fn make_tray() -> hbb_common::ResultType<()> {
             }
             let tray = builder.build();
             match tray {
-                Ok(tray) => _tray_icon = Arc::new(Mutex::new(Some(tray))),
+                Ok(tray) => _tray_icon = Some(tray),
                 Err(err) => {
                     log::error!("Failed to create tray icon: {}", err);
+                    #[cfg(target_os = "linux")]
+                    {
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
                 }
             };
 
@@ -216,19 +225,11 @@ fn make_tray() -> hbb_common::ResultType<()> {
                 }
             } else if let Some(quit_i) = &quit_i {
                 if event.id == quit_i.id() {
-                    /* failed in windows, seems no permission to check system process
-                    if !crate::check_process("--server", false) {
-                        *control_flow = ControlFlow::Exit;
-                        return;
-                    }
-                    */
                     // Remove the icon first: on success `uninstall_service()` ends
                     // this process with `std::process::exit`, which skips the
                     // destructor that would remove it, leaving a ghost icon behind.
                     #[cfg(windows)]
                     let _ = _tray_icon
-                        .lock()
-                        .unwrap()
                         .as_mut()
                         .map(|t| t.set_visible(false));
                     if !crate::platform::uninstall_service(false, false) {
@@ -238,8 +239,6 @@ fn make_tray() -> hbb_common::ResultType<()> {
                     // in the UAC prompt. Show the icon again.
                     #[cfg(windows)]
                     let _ = _tray_icon
-                        .lock()
-                        .unwrap()
                         .as_mut()
                         .map(|t| t.set_visible(true));
                 } else if event.id == open_i.id() {
@@ -277,8 +276,6 @@ fn make_tray() -> hbb_common::ResultType<()> {
             match data {
                 Data::ControlledSessionCount(count) => {
                     _tray_icon
-                        .lock()
-                        .unwrap()
                         .as_mut()
                         .map(|t| t.set_tooltip(Some(tooltip(count))));
                 }
