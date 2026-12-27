@@ -1,7 +1,7 @@
 use super::{tests::new_refresh, *};
 use crate::server::{connection::ConnInner, service::Service};
 use base::message_proto::VideoFrame;
-use hbb_common::tokio::sync::mpsc;
+use hbb_common::{bail, tokio::sync::mpsc, ResultType};
 use scrap::{
     codec::{EncoderApi, EncoderCfg, BR_BALANCED},
     EncodeYuvFormat,
@@ -90,16 +90,14 @@ fn encoder(outcomes: &[Outcome]) -> (Encoder, Rc<RefCell<State>>) {
 
 fn attempt(refresh: &mut StaticRefresh<'_>, encoder: &mut Encoder) {
     refresh.elapsed_since_encode = Duration::from_secs(1);
-    refresh
-        .try_encode(
-            &[1],
-            Duration::from_millis(100),
-            BR_BALANCED,
-            Instant::now(),
-            0,
-            encoder,
-        )
-        .unwrap();
+    refresh.try_encode(
+        &[1],
+        Duration::from_millis(100),
+        BR_BALANCED,
+        Instant::now(),
+        0,
+        encoder,
+    );
 }
 
 #[test]
@@ -122,16 +120,14 @@ fn failures_pause_refresh_until_a_real_frame_succeeds() {
     refresh.on_frame(&EncodeInput::YUV(&[1]));
     refresh.on_encoded(true);
     attempt(&mut refresh, &mut encoder);
-    refresh
-        .try_encode(
-            &[1],
-            Duration::from_millis(100),
-            BR_BALANCED,
-            Instant::now(),
-            0,
-            &mut encoder,
-        )
-        .unwrap();
+    assert!(!refresh.try_encode(
+        &[1],
+        Duration::from_millis(100),
+        BR_BALANCED,
+        Instant::now(),
+        0,
+        &mut encoder,
+    ));
     assert_eq!(
         state.borrow().calls,
         1,
@@ -247,24 +243,24 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
         assert!(result.vpx_no_output);
         refresh.on_frame_encoded(&result);
         assert_eq!(rx.len(), 0);
-        for (elapsed_ms, expected_calls, expected_outputs) in
-            [(99, 2, 0), (100, 3, 0), (100, 4, 1)]
+        for (elapsed_ms, expected_calls, expected_outputs) in [(99, 2, 0), (100, 3, 0), (100, 4, 1)]
         {
             refresh.elapsed_since_encode = Duration::from_millis(elapsed_ms);
-            refresh
-                .try_encode(
-                    &latest_yuv,
-                    Duration::from_nanos(33_333_333),
-                    BR_BALANCED,
-                    Instant::now(),
-                    expected_calls as i64 * 100,
-                    &mut encoder,
-                )
-                .unwrap();
+            refresh.try_encode(
+                &latest_yuv,
+                Duration::from_nanos(33_333_333),
+                BR_BALANCED,
+                Instant::now(),
+                expected_calls as i64 * 100,
+                &mut encoder,
+            );
             assert_eq!(state.borrow().calls, expected_calls, "{codec:?}");
             assert_eq!(rx.len(), expected_outputs);
         }
-        assert_eq!(state.borrow().inputs, vec![vec![1], vec![2], vec![2], vec![2]]);
+        assert_eq!(
+            state.borrow().inputs,
+            vec![vec![1], vec![2], vec![2], vec![2]]
+        );
         assert_eq!(state.borrow().disabled, 0);
         sp.on_unsubscribe(1);
     }
@@ -375,16 +371,14 @@ fn repeat_intervals_are_codec_specific_after_the_first_attempt() {
                 (repeat_interval_ms, 2),
             ] {
                 refresh.elapsed_since_encode = Duration::from_millis(elapsed_ms);
-                refresh
-                    .try_encode(
-                        &[1],
-                        Duration::from_millis(spf_ms),
-                        BR_BALANCED,
-                        Instant::now(),
-                        0,
-                        &mut encoder,
-                    )
-                    .unwrap();
+                refresh.try_encode(
+                    &[1],
+                    Duration::from_millis(spf_ms),
+                    BR_BALANCED,
+                    Instant::now(),
+                    0,
+                    &mut encoder,
+                );
                 assert_eq!(state.borrow().calls, expected_calls, "{codec:?}");
             }
         }
@@ -426,16 +420,7 @@ fn repeat_timing_uses_the_capture_loop_start() {
             // Capture processing finishes partway through the current loop.
             let capture_end = loop_start + Duration::from_millis(5);
             refresh.elapsed_since_encode = capture_end.duration_since(refresh.last_encode);
-            refresh
-                .try_encode(
-                    &[1],
-                    spf,
-                    BR_BALANCED,
-                    loop_start,
-                    0,
-                    &mut encoder,
-                )
-                .unwrap();
+            refresh.try_encode(&[1], spf, BR_BALANCED, loop_start, 0, &mut encoder);
             assert_eq!(state.borrow().calls, index + 1);
         }
     }
