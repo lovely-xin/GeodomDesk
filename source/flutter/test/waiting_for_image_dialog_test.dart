@@ -44,6 +44,26 @@ void main() {
     await initGlobalFFI();
   });
 
+  testWidgets('manual reconnect stays available without starting a countdown',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      home: const Scaffold(),
+    ));
+    final manager = gFFI.dialogManager;
+    var requests = 0;
+    msgBox(gFFI.sessionId, 'error-manual-reconnect', 'Connection Error',
+        'Disconnected', '', manager, reconnect: () => requests++);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 35));
+    expect(requests, 0);
+    expect(find.text('Reconnect'), findsOneWidget);
+    await tester.tap(find.text('Reconnect'));
+    expect(requests, 1);
+    manager.dismissAll();
+    await tester.pump(const Duration(seconds: 2));
+  });
+
   // A reconnect to an already selected Windows session reports the wait twice.
   testWidgets('no waiting dialog is left after a repeated wait is dismissed',
       (tester) async {

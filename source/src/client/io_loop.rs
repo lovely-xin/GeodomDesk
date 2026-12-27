@@ -29,6 +29,8 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+// Longer than an idle ping. Only used together with a closed UDP port.
+const KCP_REFUSED_GRACE: Duration = Duration::from_secs(3);
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -324,7 +326,13 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
-                                        self.handler.on_establish_connection_error(err.to_string());
+                                        if kcp.is_some() && err.kind() == std::io::ErrorKind::BrokenPipe
+                                            && self.legacy_approval_session()
+                                        {
+                                            self.offer_manual_reconnect();
+                                        } else {
+                                            self.handler.on_establish_connection_error(err.to_string());
+                                        }
                                         break;
                                     }
                                     Ok(ref bytes) => {
@@ -343,6 +351,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                 if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
+                                } else if (kcp.is_some() || (peer.is_webrtc() && !peer.webrtc_disconnected()))
+                                    && self.legacy_approval_session()
+                                {
+                                    self.offer_manual_reconnect();
                                 } else {
                                     log::info!("Reset by the peer");
                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
@@ -397,12 +409,19 @@ impl<T: InvokeUiSession> Remote<T> {
                             // this loop, so one in progress delays this tick - bounded on WebRTC
                             // by the timeout the stream was built with, not bounded at all on
                             // KCP. The 30s watchdog above shares the loop and the same delay.
+                            let silence = kcp.as_ref().and_then(|k| k.peer_silent_for());
+                            if let (Some(udp), Some(quiet)) = (&kcp, silence) {
+                                if quiet >= KCP_REFUSED_GRACE && udp.port_refused_since_last_packet(quiet)
+                                    && self.legacy_approval_session()
+                                {
+                                    peer_gone = true;
+                                    self.offer_manual_reconnect();
+                                    break;
+                                }
+                            }
                             peer_gone = webrtc_suspect_since
-                                .map_or(false, |since| since.elapsed() >= WEBRTC_SUSPECT_GRACE)
-                                || kcp
-                                    .as_ref()
-                                    .and_then(|k| k.peer_silent_for())
-                                    .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT);
+                                .is_some_and(|since| since.elapsed() >= WEBRTC_SUSPECT_GRACE)
+                                || silence.is_some_and(|silent| silent >= KCP_PEER_SILENCE_LIMIT);
                             if peer_gone {
                                 log::info!("Peer stopped answering, reconnecting");
                                 #[cfg(feature = "flutter")]
@@ -512,6 +531,28 @@ impl<T: InvokeUiSession> Remote<T> {
                 );
             }
         }
+    }
+
+    // Before 1.5.4 the peer could drop a queued CloseReason on WebRTC or
+    // KCP. A reset alone cannot tell us who closed it. In an explicit
+    // approval session, do not send a new prompt without another click.
+    fn legacy_approval_session(&self) -> bool {
+        let lc = self.handler.lc.read().unwrap();
+        self.is_connected
+            && lc.conn_type == ConnType::DEFAULT_CONN
+            && lc.skips_saved_password()
+            && !lc.is_restarting_remote_device()
+            && (1..hbb_common::get_version_number("1.5.4")).contains(&lc.version)
+    }
+
+    fn offer_manual_reconnect(&self) {
+        log::info!("Legacy approved session transport closed, waiting for manual reconnect");
+        self.handler.msgbox(
+            "error-manual-reconnect",
+            "Connection Error",
+            "Disconnected",
+            "",
+        );
     }
 
     fn handle_disconnected(&self, round: u32) {
@@ -3454,6 +3495,57 @@ mod tests {
         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
         let remote = Remote::new(Session::<FlutterHandler>::default(), receiver, sender);
         (remote, peer.unwrap(), far)
+    }
+
+    #[tokio::test]
+    async fn only_established_legacy_approval_desktops_need_a_new_click() {
+        let (mut remote, _peer, _far) = remote_and_peer().await;
+        let lc = remote.handler.lc.clone();
+        lc.write().unwrap().version = hbb_common::get_version_number("1.5.1");
+        remote.is_connected = true;
+        assert!(!remote.legacy_approval_session()); // normal login
+        assert!(lc.write().unwrap().set_login_method("request-approval"));
+        remote.is_connected = false;
+        assert!(!remote.legacy_approval_session()); // still negotiating
+        remote.is_connected = true;
+        for (version, manual) in [
+            ("", false),
+            ("1.5.1", true),
+            ("1.5.3-r14101", true),
+            ("1.5.4", false),
+            ("1.5.5", false),
+            ("2.0.0", false),
+        ] {
+            lc.write().unwrap().version = hbb_common::get_version_number(version);
+            assert_eq!(remote.legacy_approval_session(), manual, "{version}");
+        }
+        lc.write().unwrap().version = hbb_common::get_version_number("1.5.3");
+        for ty in [
+            ConnType::TERMINAL,
+            ConnType::FILE_TRANSFER,
+            ConnType::PORT_FORWARD,
+            ConnType::VIEW_CAMERA,
+        ] {
+            lc.write().unwrap().conn_type = ty;
+            assert!(!remote.legacy_approval_session());
+        }
+        lc.write().unwrap().conn_type = ConnType::DEFAULT_CONN;
+        lc.write().unwrap().mark_restarting_remote_device();
+        assert!(!remote.legacy_approval_session());
+        lc.write().unwrap().clear_restarting_remote_device();
+        assert!(remote.legacy_approval_session());
+        assert!(!client::check_if_retry(
+            "error-manual-reconnect",
+            "Connection Error",
+            "Disconnected",
+            false
+        ));
+        assert!(client::check_if_retry(
+            "error",
+            "Connection Error",
+            "Reset by the peer",
+            false
+        ));
     }
 
     async fn arrives(far: &mut Stream) -> bool {

@@ -1300,14 +1300,16 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   if (type.contains("hasclose")) {
     buttons.insert(0, dialogButton('Close', onPressed: cancel));
   }
-  if (reconnect != null &&
-      title == "Connection Error" &&
-      reconnectTimeout != null) {
-    buttons.insert(0, _CountDownButton(
-      text: 'Reconnect',
-      second: reconnectTimeout,
-      onPressed: reconnect,
-    ));
+  if (reconnect != null && title == "Connection Error") {
+    buttons.insert(
+        0,
+        reconnectTimeout == null
+            ? dialogButton('Reconnect', onPressed: reconnect, isOutline: true)
+            : _CountDownButton(
+                text: 'Reconnect',
+                second: reconnectTimeout,
+                onPressed: reconnect,
+              ));
   }
   if (link.isNotEmpty) {
     buttons.insert(0, dialogButton('JumpLink', onPressed: jumplink));

@@ -25,6 +25,29 @@ pub struct KcpStream {
     endpoint: KcpEndpoint,
     conn_id: ConnId,
     stop_sender: Option<oneshot::Sender<()>>,
+    refusal: Arc<UdpRefusal>,
+}
+
+// A connected UDP socket can report a closed port on either send or receive.
+// This is a hint only. A subsequent valid packet invalidates the timestamp
+// without adding a lock or an atomic operation on the packet path.
+#[derive(Default)]
+struct UdpRefusal(std::sync::Mutex<Option<tokio::time::Instant>>);
+
+impl UdpRefusal {
+    fn observe(&self, error: &std::io::Error) {
+        use std::io::ErrorKind::{ConnectionRefused, ConnectionReset};
+        if matches!(error.kind(), ConnectionRefused | ConnectionReset) {
+            *self.0.lock().unwrap() = Some(tokio::time::Instant::now());
+        }
+    }
+
+    fn since_last_packet(&self, silent: std::time::Duration) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() < silent)
+    }
 }
 
 fn datagram_too_large(error: &std::io::Error) -> bool {
@@ -97,6 +120,10 @@ impl KcpStream {
         self.endpoint.peer_silent_for(&self.conn_id)
     }
 
+    pub(crate) fn port_refused_since_last_packet(&self, silent: std::time::Duration) -> bool {
+        self.refusal.since_last_packet(silent)
+    }
+
     pub(crate) fn video_sender(&self) -> kcp_sys::endpoint::VideoSender {
         self.endpoint.video_sender(&self.conn_id)
     }
@@ -131,7 +158,8 @@ impl KcpStream {
                 input.send(packet.into()).await?;
             }
         }
-        let mut stopped = Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        let (mut stopped, refusal) =
+            Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
         endpoint
             .run_until(Self::wait_for_udp_stop(stopped.clone()))
             .await;
@@ -146,6 +174,7 @@ impl KcpStream {
                     endpoint,
                     conn_id,
                     stop_sender: Some(stop_sender),
+                    refusal,
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
             ))
@@ -169,7 +198,8 @@ impl KcpStream {
                 .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
         );
         let (stop_sender, stop_receiver) = oneshot::channel();
-        let mut stopped = Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        let (mut stopped, refusal) =
+            Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
         endpoint
             .run_until(Self::wait_for_udp_stop(stopped.clone()))
             .await;
@@ -184,6 +214,7 @@ impl KcpStream {
                     endpoint,
                     conn_id,
                     stop_sender: Some(stop_sender),
+                    refusal,
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
             ))
@@ -201,7 +232,10 @@ impl KcpStream {
         input: mpsc::Sender<KcpPacket>,
         mut output: mpsc::Receiver<KcpPacket>,
         stop_receiver: oneshot::Receiver<()>,
-    ) -> watch::Receiver<bool> {
+    ) -> (watch::Receiver<bool>, Arc<UdpRefusal>) {
+        let refusal = Arc::new(UdpRefusal::default());
+        let send_refusal = refusal.clone();
+        let recv_refusal = refusal.clone();
         let (stop_tx, stop_rx) = watch::channel(false);
         let stop_tx = Arc::new(stop_tx);
         let stop_rx_tx = stop_tx.clone();
@@ -235,6 +269,7 @@ impl KcpStream {
                             sent = send_udp.send(&bytes) => sent,
                         };
                         if let Err(error) = sent {
+                            send_refusal.observe(&error);
                             if datagram_too_large(&error) {
                                 if let Some(n) = KCP_SEND_ERR_LOG.due() {
                                     log::debug!("KCP datagram exceeds path MTU x{n}: {error}");
@@ -292,6 +327,7 @@ impl KcpStream {
                                 }
                             }
                             Err(e) => {
+                                recv_refusal.observe(&e);
                                 if let Some(n) = KCP_RECV_ERR_LOG.due() {
                                     log::debug!("KCP recv error x{n} (treated as loss), last: {e}");
                                 }
@@ -302,7 +338,7 @@ impl KcpStream {
                 }
             }
         });
-        stop_rx
+        (stop_rx, refusal)
     }
 }
 
@@ -318,6 +354,25 @@ impl Drop for KcpStream {
 pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn only_a_port_refusal_newer_than_the_last_packet_counts() {
+        use std::io::{Error, ErrorKind};
+        let hint = UdpRefusal::default();
+        let quiet = Duration::from_secs(8);
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock, ErrorKind::Other] {
+            hint.observe(&Error::from(kind));
+            assert!(!hint.since_last_packet(quiet));
+        }
+        for kind in [ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset] {
+            let hint = UdpRefusal::default();
+            hint.observe(&Error::from(kind));
+            assert!(hint.since_last_packet(quiet));
+            // A later gap must not resurrect a refusal before the last good packet.
+            *hint.0.lock().unwrap() = Some(tokio::time::Instant::now() - quiet);
+            assert!(!hint.since_last_packet(Duration::from_secs(3)));
+        }
+    }
 
     async fn connected_pair() -> (Arc<UdpSocket>, Arc<UdpSocket>) {
         let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();

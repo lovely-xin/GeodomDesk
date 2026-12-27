@@ -109,25 +109,28 @@ class CachedPeerData {
 /// closing dialog must not be able to reconnect a later session.
 class SessionRetry {
   Timer? _timer;
+  int _generation = 0;
   int _seconds = 1;
   int get seconds => _seconds;
 
-  VoidCallback schedule(VoidCallback action) {
+  VoidCallback schedule(VoidCallback action, {bool automatic = true}) {
     cancel();
-    late final Timer timer;
+    final generation = _generation;
     void run() {
-      if (!identical(_timer, timer)) return;
+      if (generation != _generation) return;
       cancel();
       action();
     }
 
-    timer = Timer(Duration(seconds: _seconds), run);
-    _timer = timer;
-    _seconds = min(30, _seconds * 2);
+    if (automatic) {
+      _timer = Timer(Duration(seconds: _seconds), run);
+      _seconds = min(30, _seconds * 2);
+    }
     return run;
   }
 
   void cancel({bool reset = false}) {
+    _generation++;
     _timer?.cancel();
     _timer = null;
     if (reset) _seconds = 1;
@@ -954,15 +957,19 @@ class FfiModel with ChangeNotifier {
       _privacyFailure = null;
     }
 
-    // The peer-gone detector reconnects under `restarting-show` rather than an error title, so
-    // it needs naming here too. By its own title, not the type: an explicitly restarted remote
-    // device reaches the same type from a path this change does not touch.
+    final retryable = evt['hasRetry'] == 'true' ||
+        (type == 'error' &&
+            title == 'Connection Error' &&
+            shouldAutoRetryOnOffline(type, title, text));
+    // A file picker can cover a transport interruption. It must not turn a
+    // rejection, a manual close or a login prompt into an automatic retry.
     if (isAndroid &&
         _androidDocumentPickerActive &&
         (title == 'Connection Error' ||
             (type == 'restarting-show' && title == 'Connecting...'))) {
-      _androidDocumentPickerInterruptedConnection = true;
-      return;
+      _androidDocumentPickerInterruptedConnection =
+          type == 'restarting-show' || (type == 'error' && retryable);
+      if (_androidDocumentPickerInterruptedConnection) return;
     }
 
     // Disable relative mouse mode on any error-type message to ensure cursor is released.
@@ -1029,15 +1036,10 @@ class FfiModel with ChangeNotifier {
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
     } else if (title == 'Privacy mode') {
-      final hasRetry = evt['hasRetry'] == 'true';
       showPrivacyFailedDialog(
-          sessionId, type, title, text, link, hasRetry, dialogManager);
+          sessionId, type, title, text, link, retryable, dialogManager);
     } else {
-      var hasRetry = evt['hasRetry'] == 'true';
-      if (!hasRetry) {
-        hasRetry = shouldAutoRetryOnOffline(type, title, text);
-      }
-      showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
+      showMsgBox(sessionId, type, title, text, link, retryable, dialogManager);
     }
   }
 
@@ -1180,17 +1182,20 @@ class FfiModel with ChangeNotifier {
       {bool? hasCancel}) {
     final attempt = _attempt;
     if (!_isCurrent(attempt)) return;
-    _cancelReconnect(resetBackoff: !hasRetry);
+    final manual =
+        type == 'error-manual-reconnect' && title == 'Connection Error';
+    final automatic = hasRetry && !manual;
+    _cancelReconnect(resetBackoff: !automatic);
     final seconds = _retry.seconds;
-    final retry = hasRetry
+    final retry = automatic || manual
         ? _retry.schedule(() {
             if (_isCurrent(attempt)) reconnect(dialogManager, sessionId, false);
-          })
+          }, automatic: automatic)
         : null;
     msgBox(sessionId, type, title, text, link, dialogManager,
         hasCancel: hasCancel,
         reconnect: retry,
-        reconnectTimeout: hasRetry ? seconds : null,
+        reconnectTimeout: automatic ? seconds : null,
         onDismiss: () {
           if (_isCurrent(attempt)) _cancelReconnect();
         },

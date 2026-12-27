@@ -66,6 +66,27 @@ void main() {
     expect(calls, [3, 4]);
   });
 
+  testWidgets('a new approval waits for a click, never a countdown',
+      (tester) async {
+    final retry = SessionRetry();
+    final calls = <String>[];
+    final old = retry.schedule(() => calls.add('old'));
+    retry.cancel(reset: true);
+    final press = retry.schedule(() => calls.add('clicked'), automatic: false);
+    old();
+    await tester.pump(const Duration(minutes: 1));
+    expect(calls, isEmpty);
+    expect(retry.seconds, 1);
+    press();
+    press();
+    expect(calls, ['clicked']);
+    final stale = retry.schedule(() => calls.add('stale'), automatic: false);
+    retry.schedule(() => calls.add('next'));
+    stale();
+    await tester.pump(const Duration(seconds: 1));
+    expect(calls, ['clicked', 'next']);
+  });
+
   testWidgets('automatic retry is bounded and a healthy session resets it',
       (tester) async {
     final retry = SessionRetry();
