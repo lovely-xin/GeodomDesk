@@ -827,7 +827,9 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut timing = trace_enabled().then(CaptureTiming::default);
     let mut last_report = Instant::now();
 
-    while sp.ok() {
+    // Joining is a normal stream boundary, not a capture failure. Finish
+    // without error backoff and leave the existing connections subscribed.
+    while sp.can_capture_video(first_frame) {
         let iteration = Instant::now();
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
@@ -1062,7 +1064,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
                 }
                 if !sent {
-                    sent = static_refresh.try_encode(&yuv, spf, quality, now, ms, &mut encoder)?;
+                    sent = static_refresh.try_encode(&yuv, spf, quality, now, ms, &mut encoder);
                 }
             }
             Err(err) => {
@@ -1104,7 +1106,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
 
         #[cfg(windows)]
-        if first_packet.timed_out(now, sent) && sp.ok() {
+        if first_packet.timed_out(now, sent) && sp.can_capture_video(first_frame) {
             check_privacy_mode_changed(&sp, display_idx, &c)?;
             if c.is_gdi() {
                 // Restart just this display's encoder and capture if even the local
@@ -1142,6 +1144,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero()
                     || frame_controller.wait(remaining.min(Duration::from_millis(300)))
+                    || !sp.can_capture_video(false)
                 {
                     break;
                 }
@@ -1472,19 +1475,12 @@ fn handle_one_frame(
     width: usize,
     height: usize,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
-    sp.snapshot(|sps| {
-        // so that new sub and old sub share the same encoder after switch
-        if sps.has_subscribes() {
-            log::info!("switch due to new subscriber");
-            bail!("SWITCH");
-        }
-        Ok(())
-    })?;
-
     let mut sent = false;
     let mut vpx_no_output = false;
-    let first = *first_frame;
-    *first_frame = false;
+    let first = std::mem::take(first_frame);
+    if first {
+        sp.begin_video_stream();
+    }
     let before_encode = timing.as_ref().map(|_| Instant::now());
     let encoded = encoder.encode_to_message(frame, ms);
     if let (Some(sample), Some(start)) = (timing, before_encode) {
@@ -1975,6 +1971,71 @@ mod tests {
         assert!(!monitor.wait(Duration::ZERO));
         drop(monitor.receipt(generation, 11));
         assert!(monitor.wait(Duration::ZERO));
+    }
+
+    #[test]
+    fn idle_join_needs_no_damage_or_receipt_from_the_first_viewer() {
+        use crate::server::service::Service;
+        use hbb_common::tokio::sync::mpsc;
+
+        let service = GenericService::new("idle-join".to_owned(), true);
+        let controller = service.frame_controller();
+        let (first, mut rx) = mpsc::unbounded_channel();
+        let (later, mut pending) = mpsc::unbounded_channel();
+        assert!(!service.can_capture_video(true));
+        service.on_subscribe(ConnInner::new(701, None, Some(first)));
+        assert!(service.can_capture_video(true));
+        service.begin_video_stream();
+        assert!(service.can_capture_video(false));
+        assert!(service.send_video_frame(Message::new()));
+        let old_receipt = rx.try_recv().unwrap();
+        service.on_subscribe(ConnInner::new(702, None, Some(later)));
+        assert!(!controller.wait(Duration::ZERO));
+        assert!(!service.can_capture_video(false));
+        assert!(service.can_capture_video(true));
+        service.begin_video_stream();
+        assert!(service.can_capture_video(false));
+        assert!(service.send_video_frame(Message::new()));
+        drop(old_receipt);
+        drop(pending.try_recv().unwrap());
+        assert!(!controller.wait(Duration::ZERO));
+        drop(rx.try_recv().unwrap());
+        assert!(controller.wait(Duration::ZERO));
+        service.on_unsubscribe(701);
+        service.on_unsubscribe(702);
+        assert!(!service.can_capture_video(true));
+    }
+
+    #[test]
+    fn cancelled_join_and_replacement_do_not_inherit_delta_frames() {
+        use crate::server::service::Service;
+        use hbb_common::tokio::sync::mpsc;
+
+        let service = GenericService::new("join-race".to_owned(), true);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (a, mut first) = mpsc::unbounded_channel();
+        let (b, mut second) = mpsc::unbounded_channel();
+        service.on_subscribe(ConnInner::new(703, None, Some(tx)));
+        service.begin_video_stream();
+        service.on_subscribe(ConnInner::new(704, None, Some(a.clone())));
+        service.on_unsubscribe(704);
+        assert!(service.can_capture_video(false));
+        service.on_subscribe(ConnInner::new(704, None, Some(a)));
+        // A frame already being encoded can finish for the original viewer.
+        assert!(service.send_video_frame(Message::new()));
+        drop(rx.try_recv().unwrap());
+        service.on_unsubscribe(703);
+        assert!(!service.can_capture_video(false));
+        assert!(!service.send_video_frame(Message::new()));
+        service.on_subscribe(ConnInner::new(705, None, Some(b)));
+        assert!(first.is_empty() && second.is_empty());
+        service.begin_video_stream();
+        assert!(service.send_video_frame(Message::new()));
+        drop(first.try_recv().unwrap());
+        drop(second.try_recv().unwrap());
+        service.on_unsubscribe(704);
+        service.on_unsubscribe(705);
+        assert!(!service.can_capture_video(false));
     }
 
     #[test]

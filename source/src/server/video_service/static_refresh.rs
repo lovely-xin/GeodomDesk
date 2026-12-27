@@ -1,6 +1,5 @@
 use super::{GenericService, VideoSource};
 use base::message_proto::Message;
-use hbb_common::{bail, ResultType};
 use scrap::{
     codec::{Encoder, EncoderCfg, BR_BALANCED, BR_BEST, BR_SPEED},
     record::Recorder,
@@ -230,7 +229,7 @@ impl<'a> StaticRefresh<'a> {
         now: Instant,
         ms: i64,
         encoder: &mut Encoder,
-    ) -> ResultType<bool> {
+    ) -> bool {
         let spf = spf.max(Duration::from_secs(1) / MAX_REPEAT_FPS);
         self.repeat_output_limit = self.repeat_output_limit.max(max_repeat_frames(
             self.codec_format,
@@ -263,13 +262,13 @@ impl<'a> StaticRefresh<'a> {
                 elapsed < interval
             }
         {
-            return Ok(false);
+            return false;
         }
         if self.codec_format == CodecFormat::AV1 {
             // Consume the attempt even on no output or an encoder error.
             self.repeat_output_limit = 0;
             if yuv.is_empty() {
-                return Ok(false);
+                return false;
             }
         }
         let frame = if yuv.is_empty() {
@@ -280,13 +279,6 @@ impl<'a> StaticRefresh<'a> {
         #[cfg(all(windows, feature = "vram"))]
         let frame = frame.or_else(|| self.has_texture.then_some(EncodeInput::Repeat));
         if let Some(frame) = frame {
-            self.sp.snapshot(|sps| {
-                if sps.has_subscribes() {
-                    bail!("SWITCH");
-                }
-                Ok(())
-            })?;
-
             let result = encoder.encode_to_message(frame, ms);
             self.last_encode = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9) {
                 Instant::now()
@@ -301,7 +293,7 @@ impl<'a> StaticRefresh<'a> {
             let mut vf = match result {
                 Ok(vf) if vf.union.is_none() => {
                     self.repeat_no_outputs += 1;
-                    return Ok(false);
+                    return false;
                 }
                 Ok(vf) => vf,
                 Err(error) => {
@@ -321,7 +313,7 @@ impl<'a> StaticRefresh<'a> {
                             self.repeat_failures
                         );
                     }
-                    return Ok(false);
+                    return false;
                 }
             };
             self.refined_quality = self.refined_quality.max(quality);
@@ -336,9 +328,9 @@ impl<'a> StaticRefresh<'a> {
                 .as_mut()
                 .map(|r| r.write_message(&msg, self.width, self.height));
             // Static refinement must not count as motion for adaptive bitrate.
-            return Ok(self.sp.send_video_frame(msg));
+            return self.sp.send_video_frame(msg);
         }
-        Ok(false)
+        false
     }
 }
 
@@ -347,7 +339,7 @@ mod tests {
     use super::*;
     use crate::server::{connection::ConnInner, service::Service};
     use base::message_proto::VideoFrame;
-    use hbb_common::tokio::sync::mpsc;
+    use hbb_common::{tokio::sync::mpsc, ResultType};
     use scrap::{
         codec::{EncoderApi, EncoderCfg, BR_BALANCED},
         vpxcodec::{VpxEncoderConfig, VpxVideoCodecId},
@@ -447,16 +439,7 @@ mod tests {
         let mut encoder = Encoder {
             codec: Box::new(CountingEncoder(Rc::clone(calls))),
         };
-        refresh
-            .try_encode(
-                yuv,
-                spf,
-                BR_BALANCED,
-                Instant::now(),
-                0,
-                &mut encoder,
-            )
-            .unwrap();
+        refresh.try_encode(yuv, spf, BR_BALANCED, Instant::now(), 0, &mut encoder);
     }
 
     #[test]
@@ -496,9 +479,7 @@ mod tests {
         for _ in 0..4 {
             refresh.on_quality_increase(BR_BEST);
             refresh.elapsed_since_encode = Duration::from_secs(1);
-            refresh
-                .try_encode(&[1], spf, BR_BEST, Instant::now(), 0, &mut encoder)
-                .unwrap();
+            refresh.try_encode(&[1], spf, BR_BEST, Instant::now(), 0, &mut encoder);
         }
         assert_eq!(calls.get(), limit + EXTRA_REFINEMENTS);
         assert_eq!(refresh.refined_quality, BR_BEST);
@@ -622,7 +603,7 @@ mod tests {
         let viewer = ConnInner::new(1, None, Some(tx));
         sp.on_subscribe(viewer.for_display_switch());
         assert!(!sp.take_display_switch());
-        sp.snapshot(|_| Ok(())).unwrap();
+        sp.begin_video_stream();
         let calls = Rc::new(Cell::new(0));
         let spf = Duration::from_millis(16);
         let mut refresh = new_refresh(
@@ -654,8 +635,38 @@ mod tests {
         sp.on_subscribe(viewer.for_display_switch());
         sp.on_unsubscribe(1);
         sp.on_subscribe(viewer);
-        sp.snapshot(|_| Ok(())).unwrap();
+        sp.begin_video_stream();
         assert!(!sp.take_display_switch());
+    }
+
+    #[test]
+    fn pending_viewer_never_receives_an_existing_static_refinement() {
+        let sp = GenericService::new("refinement-join".to_owned(), true);
+        let recorder = Arc::new(Mutex::new(None));
+        let (a, first) = mpsc::unbounded_channel();
+        let (b, waiting) = mpsc::unbounded_channel();
+        sp.on_subscribe(ConnInner::new(706, None, Some(a)));
+        sp.begin_video_stream();
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::VP9,
+            &sp,
+            &recorder,
+            0,
+            1,
+            1,
+        );
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_encoded(true);
+        refresh.elapsed_since_encode = Duration::from_secs(1);
+        sp.on_subscribe(ConnInner::new(707, None, Some(b)));
+        let calls = Rc::new(Cell::new(0));
+        attempt(&mut refresh, &calls, &[1], Duration::from_millis(33));
+        assert_eq!(first.len(), 1);
+        assert!(waiting.is_empty());
+        assert!(!sp.can_capture_video(false));
+        sp.on_unsubscribe(706);
+        sp.on_unsubscribe(707);
     }
 
     #[test]
@@ -724,16 +735,14 @@ mod tests {
         refresh.on_encoded(true);
         for _ in 0..=expected {
             refresh.elapsed_since_encode = Duration::from_secs(1);
-            refresh
-                .try_encode(
-                    &[1],
-                    Duration::from_millis(33),
-                    quality,
-                    Instant::now(),
-                    0,
-                    &mut encoder,
-                )
-                .unwrap();
+            refresh.try_encode(
+                &[1],
+                Duration::from_millis(33),
+                quality,
+                Instant::now(),
+                0,
+                &mut encoder,
+            );
         }
         assert_eq!(rx.len(), expected);
         sp.on_unsubscribe(1);
@@ -807,16 +816,14 @@ mod tests {
             }
             for _ in 0..attempts {
                 refresh.elapsed_since_encode = Duration::from_secs(1);
-                refresh
-                    .try_encode(
-                        &[1],
-                        Duration::from_millis(33),
-                        quality,
-                        Instant::now(),
-                        0,
-                        &mut encoder,
-                    )
-                    .unwrap();
+                refresh.try_encode(
+                    &[1],
+                    Duration::from_millis(33),
+                    quality,
+                    Instant::now(),
+                    0,
+                    &mut encoder,
+                );
             }
             assert_eq!(rx.len(), expected);
         }

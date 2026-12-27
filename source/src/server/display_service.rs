@@ -636,7 +636,7 @@ fn displays_to_msg(displays: Vec<DisplayInfo>) -> Message {
     let mut pi = PeerInfo {
         ..Default::default()
     };
-    pi.displays = displays.clone();
+    pi.displays = displays;
 
     #[cfg(windows)]
     if crate::platform::is_installed() {
@@ -707,11 +707,10 @@ fn get_displays_msg() -> Option<Message> {
 fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
     while sp.ok() {
         sp.snapshot(|sps| {
-            if !TEMP_IGNORE_DISPLAYS_CHANGED.load(Ordering::Relaxed) {
-                if sps.has_subscribes() {
-                    SYNC_DISPLAYS.lock().unwrap().is_synced = false;
-                    bail!("new subscriber");
-                }
+            if sps.has_subscribes() && !TEMP_IGNORE_DISPLAYS_CHANGED.load(Ordering::Relaxed) {
+                // The poll below sends the layout after the new viewers are
+                // admitted. Restarting this service would only delay it.
+                SYNC_DISPLAYS.lock().unwrap().is_synced = false;
             }
             Ok(())
         })?;

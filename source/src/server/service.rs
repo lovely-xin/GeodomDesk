@@ -181,6 +181,19 @@ impl ServiceTmpl<ConnInner> {
             .clone()
     }
 
+    // A late viewer needs a fresh encoder even if capture keeps returning
+    // WouldBlock. Check this together with the normal service liveness test.
+    pub(super) fn can_capture_video(&self, first_frame: bool) -> bool {
+        let lock = self.0.read().unwrap();
+        lock.active && lock.has_subscribes() && (first_frame || lock.new_subscribes.is_empty())
+    }
+
+    // Admit the whole waiting group only at the first encoder input. A join
+    // racing with a delta frame or a static refinement waits for the next stream.
+    pub(super) fn begin_video_stream(&self) {
+        self.0.write().unwrap().swap_new_subscribes();
+    }
+
     // Only inspect the subscribers that received this stream's first frame.
     // A pending join still needs its own snapshot. Dropping a subscription also
     // drops its unconsumed hint, even if the same display is reused later.
