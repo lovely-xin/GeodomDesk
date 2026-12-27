@@ -14,13 +14,13 @@ SOURCE_DIR = Path(__file__).resolve().parents[2] / "source"
 LIB_FILTERS = [
     "terminal_exec::",
     "auth_2fa::tests::",
+    "client::connection_diagnostics::",
     "client::transport_race::",
     "client::peer_online::tests::",
     "client::native_udp_probe_tests::",
     "client::webrtc_race_tests::",
     "client::retry_tests::",
     "port_forward_mux::",
-    "server::port_forward_mux::",
     "server::connection::test::tcp_pending_manual_disconnect_has_a_one_second_grace_period",
     "server::connection::test::display_snapshot_only_refreshes_new_or_unknown_layouts",
     "receives_manual_disconnect_reason",
@@ -35,6 +35,7 @@ LIB_FILTERS = [
     "client::auto_login_tests::",
     "geodomdesk_update::tests::",
     "flutter::sessions::tests::",
+    "flutter::display_target_tests::",
     "flutter::rgba_slot::tests::",
     "server::connection::test::session_scope_",
     "flutter::async_tasks::tests::",
@@ -42,6 +43,7 @@ LIB_FILTERS = [
     "server::portable_service::",
     "server::uinput::service::session_tests::",
     "platform::linux::desktop::tests::",
+    "tray::linux::tests::",
     "port_forward::",
     "rendezvous_mediator::tests::",
     "kcp_stream::tests::",
@@ -130,10 +132,9 @@ def main(argv=None):
             media_filters.append("drmtap_dl::tests::")
         if "hwcodec" in features:
             media_filters.append("hwcodec::rgb_tests::")
-        if media_filters:
-            media_features = sorted(features & {"drm", "hwcodec", "linux-pkg-config"})
-            run_step([*base_flags, "-p", "scrap", "--features", ",".join(media_features),
-                      "--lib", "--", *media_filters], source)
+        media_features = sorted(features & {"drm", "hwcodec", "linux-pkg-config"})
+        run_step([*base_flags, "-p", "scrap", "--features", ",".join(media_features),
+                  "--lib", "--", *media_filters], source)
         if sys.platform == "win32":
             run_step([*base_flags, "-p", "clipboard", "--lib"], source)
 
