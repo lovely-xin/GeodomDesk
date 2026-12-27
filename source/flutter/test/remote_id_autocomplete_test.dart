@@ -114,6 +114,14 @@ void main() {
     await tester.drag(find.byType(ListView).last, const Offset(0, -320));
     await tester.pumpAndSettle();
     expect(cards.evaluate().length, inInclusiveRange(1, 40));
+    final list = tester.widget<ListView>(find.byType(ListView).last).controller!;
+    expect(list.offset, greaterThan(0));
+    peerSearchText.value = 'Studio';
+    await tester.pumpAndSettle();
+    expect(gFFI.peerTabModel.currentTabCachedPeers, hasLength(998));
+    expect(list.offset, 0);
+    clearPeerSearch();
+    await tester.pumpAndSettle();
     final clear =
         find.descendant(of: field, matching: find.byIcon(Icons.close_rounded));
     await tester.tap(clear);

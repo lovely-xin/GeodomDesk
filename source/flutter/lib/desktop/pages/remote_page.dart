@@ -16,7 +16,6 @@ import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/toolbar.dart';
 import '../../models/model.dart';
-import '../../models/input_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../common/shared_state.dart';
@@ -1005,54 +1004,35 @@ class _RemotePageState extends State<RemotePage>
     }
   }
 
-  Widget _buildRawTouchAndPointerRegion(
-    Widget child,
-    PointerEnterEventListener? onEnter,
-    PointerExitEventListener? onExit,
-  ) {
+  Widget _buildRawTouchAndPointerRegion(Widget child) {
     return RawTouchGestureDetectorRegion(
-      child: _buildRawPointerMouseRegion(child, onEnter, onExit),
       ffi: _ffi,
-    );
-  }
-
-  Widget _buildRawPointerMouseRegion(
-    Widget child,
-    PointerEnterEventListener? onEnter,
-    PointerExitEventListener? onExit,
-  ) {
-    return RawPointerMouseRegion(
-      onEnter: onEnter,
-      onExit: onExit,
-      onPointerDown: (event) {
-        // A double check for blur status on Windows and macOS.
-        // Note: If there's an `onPointerDown` event is triggered, `_isWindowBlur` is expected being false.
-        // Sometimes the system does not send the necessary focus event to flutter. We should manually
-        // handle this inconsistent status by setting `_isWindowBlur` to false. So we can
-        // ensure the grab-key thread is running when our users are clicking the remote canvas.
-        if ((isWindows || isMacOS) && _isWindowBlur) {
-          debugPrint(
-              "Unexpected status: onPointerDown is triggered while the remote window is in blur status");
-          _isWindowBlur = false;
-        }
-        if (isMacOS) {
-          // Regions without matching enter/exit callbacks cannot safely own
-          // keyboard state.
-          if (onEnter == null || onExit == null) return;
-          if (!stateGlobal.isFocused.value) {
-            stateGlobal.isFocused.value = true;
+      child: RawPointerMouseRegion(
+        onEnter: enterView,
+        onExit: leaveView,
+        onPointerDown: (event) {
+          // A canvas click can precede the native window's focus event.
+          if ((isWindows || isMacOS) && _isWindowBlur) {
+            debugPrint(
+                "Unexpected status: onPointerDown is triggered while the remote window is in blur status");
+            _isWindowBlur = false;
           }
-          _cursorOverImage.value = true;
-          _macOSLocalFocusLost = false;
-          stateGlobal.getInputSource(force: true);
-          _syncMacOSKeyboardGrab(
-              reassert: !isInputSourceFlutter, allowInactiveLifecycle: true);
-        } else if (!_rawKeyFocusNode.hasFocus) {
-          _rawKeyFocusNode.requestFocus();
-        }
-      },
-      inputModel: _ffi.inputModel,
-      child: child,
+          if (isMacOS) {
+            if (!stateGlobal.isFocused.value) {
+              stateGlobal.isFocused.value = true;
+            }
+            _cursorOverImage.value = true;
+            _macOSLocalFocusLost = false;
+            stateGlobal.getInputSource(force: true);
+            _syncMacOSKeyboardGrab(
+                reassert: !isInputSourceFlutter, allowInactiveLifecycle: true);
+          } else if (!_rawKeyFocusNode.hasFocus) {
+            _rawKeyFocusNode.requestFocus();
+          }
+        },
+        inputModel: _ffi.inputModel,
+        child: child,
+      ),
     );
   }
 
@@ -1065,9 +1045,9 @@ class _RemotePageState extends State<RemotePage>
         onExit: (evt) {
           if (!isWeb) bind.hostStopSystemKeyPropagate(stopped: true);
         },
-        child: _ViewStyleUpdater(
-          canvasModel: _ffi.canvasModel,
-          inputModel: _ffi.inputModel,
+        child: DesktopViewport(
+          canvas: _ffi.canvasModel,
+          input: _ffi.inputModel,
           child: Builder(builder: (context) {
             final peerDisplay = CurrentDisplayState.find(widget.id);
             return Obx(
@@ -1082,9 +1062,7 @@ class _RemotePageState extends State<RemotePage>
                           cursorOverImage: _cursorOverImage,
                           keyboardEnabled: _keyboardEnabled,
                           remoteCursorMoved: _remoteCursorMoved,
-                          listenerBuilder: (child) =>
-                              _buildRawTouchAndPointerRegion(
-                                  child, enterView, leaveView),
+                          listenerBuilder: _buildRawTouchAndPointerRegion,
                           ffi: _ffi,
                         ),
                       );
@@ -1104,14 +1082,7 @@ class _RemotePageState extends State<RemotePage>
                   zoomCursor: _zoomCursor,
                 )));
     }
-    paints.add(
-      Positioned(
-        top: 10,
-        right: 10,
-        child: _buildRawTouchAndPointerRegion(
-            QualityMonitor(_ffi.qualityMonitorModel), null, null),
-      ),
-    );
+    paints.add(QualityMonitor(_ffi.qualityMonitorModel));
     return Stack(
       children: paints,
     );
@@ -1119,76 +1090,6 @@ class _RemotePageState extends State<RemotePage>
 
   @override
   bool get wantKeepAlive => true;
-}
-
-/// Tracks view size and DPR to update CanvasModel.updateViewStyle()
-/// and InputModel.updateImageWidgetSize() only when either changes.
-/// This avoids scheduling post-frame callbacks on every LayoutBuilder rebuild.
-class _ViewStyleUpdater extends StatefulWidget {
-  final CanvasModel canvasModel;
-  final InputModel inputModel;
-  final Widget child;
-
-  const _ViewStyleUpdater({
-    Key? key,
-    required this.canvasModel,
-    required this.inputModel,
-    required this.child,
-  }) : super(key: key);
-
-  @override
-  State<_ViewStyleUpdater> createState() => _ViewStyleUpdaterState();
-}
-
-class _ViewStyleUpdaterState extends State<_ViewStyleUpdater> {
-  Size? _lastSize;
-  double? _lastDevicePixelRatio;
-  bool _callbackScheduled = false;
-
-  @override
-  void didUpdateWidget(covariant _ViewStyleUpdater oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.canvasModel != widget.canvasModel) {
-      _lastSize = null;
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final maxWidth = constraints.maxWidth;
-        final maxHeight = constraints.maxHeight;
-        // Guard against infinite constraints (e.g., unconstrained ancestor).
-        if (!maxWidth.isFinite || !maxHeight.isFinite) {
-          return widget.child;
-        }
-        final newSize = Size(maxWidth, maxHeight);
-        if (_lastSize != newSize || _lastDevicePixelRatio != devicePixelRatio) {
-          _lastSize = newSize;
-          _lastDevicePixelRatio = devicePixelRatio;
-          // Schedule the update for after the current frame to avoid setState during build.
-          // Use _callbackScheduled flag to prevent accumulating multiple callbacks
-          // when size changes rapidly before any callback executes.
-          if (!_callbackScheduled) {
-            _callbackScheduled = true;
-            SchedulerBinding.instance.addPostFrameCallback((_) {
-              _callbackScheduled = false;
-              final currentSize = _lastSize;
-              final currentDpr = _lastDevicePixelRatio;
-              if (mounted && currentSize != null && currentDpr != null) {
-                widget.canvasModel.setDesktopViewport(currentSize, currentDpr);
-                widget.inputModel.updateImageWidgetSize(currentSize);
-                widget.canvasModel.updateViewStyle();
-              }
-            });
-          }
-        }
-        return widget.child;
-      },
-    );
-  }
 }
 
 class ImagePaint extends StatefulWidget {

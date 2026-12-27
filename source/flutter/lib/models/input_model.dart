@@ -562,7 +562,9 @@ class InputModel {
   int? _mousePointer;
   int _mouseDevice = 0;
   Offset lastMousePos = Offset.zero;
-  int _lastWheelTsUs = 0;
+  int? _lastWheelTsUs;
+  double _wheelRemainder = 0;
+  (int, bool, bool, bool, bool, bool)? _wheelSource;
 
   // Wheel acceleration thresholds.
   static const int _wheelAccelFastThresholdUs = 40000; // 40ms
@@ -1545,11 +1547,8 @@ class InputModel {
 
   /// Send scroll event with scroll distance [y].
   Future<void> scroll(int y) async {
-    if (isViewCamera) return;
-    bind.sessionEnqueueMouse(
-        sessionId: sessionId,
-        msg: json
-            .encode(modify({'id': id, 'type': 'wheel', 'y': y.toString()})));
+    if (!canControlPointer || y == 0) return;
+    _enqueueMouse({'type': 'wheel', 'y': '$y'});
   }
 
   /// Reset key modifiers to false, including [shift], [ctrl], [alt] and [command].
@@ -1591,7 +1590,6 @@ class InputModel {
     if (windowFocusLost) endPointerInput();
     invalidateMouseTarget();
     _pointerInsideImage = enter;
-    _lastWheelTsUs = 0;
 
     // Track active model for side button events (Linux).
     if (enter) {
@@ -1616,7 +1614,12 @@ class InputModel {
 
   // A button event carries no position. Do not reuse a hover across a display
   // change, a peer taking control or an out-of-band absolute movement.
-  void invalidateMouseTarget() => _lastMouseTarget = null;
+  void invalidateMouseTarget() {
+    _lastMouseTarget = null;
+    _lastWheelTsUs = null;
+    _wheelRemainder = 0;
+    _wheelSource = null;
+  }
 
   void onMousePermissionChanged(bool enabled) {
     if (enabled) {
@@ -1992,7 +1995,7 @@ class InputModel {
   }
 
   void _cancelMouseGesture() {
-    _lastMouseTarget = null;
+    invalidateMouseTarget();
     _queryOtherWindowCoords = false;
     _dragWindows.clear();
     _mousePointer = null;
@@ -2094,58 +2097,62 @@ class InputModel {
     );
   }
 
-  /// Handle scroll/wheel events.
-  /// Note: Scroll events intentionally use absolute positioning even in relative mouse mode.
-  /// This is because scroll events don't need relative positioning - they represent
-  /// scroll deltas that are independent of cursor position. Games and 3D applications
-  /// handle scroll events the same way regardless of mouse mode.
   void onPointerSignalImage(PointerSignalEvent e) {
-    if (!canControlPointer) return;
-    if (e is PointerScrollEvent) {
-      _cancelFling();
-      final rawDx = e.scrollDelta.dx;
-      final rawDy = e.scrollDelta.dy;
-      final dominantDelta = rawDx.abs() > rawDy.abs() ? rawDx.abs() : rawDy.abs();
-      final isSmooth = dominantDelta < 1;
-      final nowUs = DateTime.now().microsecondsSinceEpoch;
-      final dtUs = _lastWheelTsUs == 0 ? 0 : nowUs - _lastWheelTsUs;
-      _lastWheelTsUs = nowUs;
-      int accel = 1;
-      if (!isSmooth &&
-          dtUs > 0 &&
-          dtUs <= _wheelAccelMediumThresholdUs &&
-          (isWindows || isLinux) &&
-          peerPlatform == kPeerPlatformMacOS) {
-        final velocity = dominantDelta / dtUs;
-        if (velocity >= _wheelBurstVelocityThreshold) {
-          if (dtUs < _wheelAccelFastThresholdUs) {
-            accel = 3;
-          } else {
-            accel = 2;
-          }
-        }
+    if (e is! PointerScrollEvent || !canControlPointer) return;
+    final delta = e.scrollDelta;
+    if (!delta.isFinite || delta == Offset.zero) return;
+    _cancelFling();
+
+    // Wheel packets carry deltas, not a target. The image may have moved
+    // under a stationary pointer. Never warp a relative mouse or pan on scroll.
+    Point? target;
+    if ((isDesktop || isWebDesktop) && !_relativeMouse.enabled.value) {
+      final p = e.position;
+      if (_checkPeerControlProtected(p.dx, p.dy)) return;
+      target = handlePointerDevicePos(
+          kPointerEventKindMouse, p.dx, p.dy, false, kMouseEventTypeDefault);
+      if (target == null) {
+        invalidateMouseTarget();
+        return;
       }
-      var dx = rawDx.toInt();
-      var dy = rawDy.toInt();
-      if (rawDx.abs() > rawDy.abs()) {
-        dy = 0;
-      } else {
-        dx = 0;
-      }
-      if (dx > 0) {
-        dx = -accel;
-      } else if (dx < 0) {
-        dx = accel;
-      }
-      if (dy > 0) {
-        dy = -accel;
-      } else if (dy < 0) {
-        dy = accel;
-      }
-      bind.sessionEnqueueMouse(
-          sessionId: sessionId,
-          msg: '{"type": "wheel", "x": "$dx", "y": "$dy"}');
     }
+
+    final horizontal = delta.dx.abs() > delta.dy.abs();
+    final raw = horizontal ? delta.dx : delta.dy;
+    final now = e.timeStamp.inMicroseconds;
+    final source = (e.device, horizontal, ctrl, shift, alt, command);
+    final last = _lastWheelTsUs;
+    final interval = last == null ? 0 : now - last;
+    final sameBurst = source == _wheelSource &&
+        interval >= 0 && interval <= 200000;
+    _lastWheelTsUs = now;
+    _wheelSource = source;
+    // Some precision wheels report fractions of a logical pixel. Keep
+    // fractions within one gesture, without sending empty wheel events.
+    var amount = raw;
+    if (raw.abs() < 1 && sameBurst && raw.sign == _wheelRemainder.sign) {
+      amount += _wheelRemainder;
+    }
+    _wheelRemainder = amount.remainder(1);
+    if (amount.abs() < 1) return;
+
+    var steps = 1;
+    if (raw.abs() >= 1 &&
+        sameBurst &&
+        interval > 0 &&
+        interval <= _wheelAccelMediumThresholdUs &&
+        (isWindows || isLinux) &&
+        peerPlatform == kPeerPlatformMacOS &&
+        raw.abs() / interval >= _wheelBurstVelocityThreshold) {
+      steps = interval < _wheelAccelFastThresholdUs ? 3 : 2;
+    }
+    if (target != null) _positionBeforeAction(target);
+    final units = raw > 0 ? -steps : steps;
+    _enqueueMouse({
+      'type': 'wheel',
+      'x': horizontal ? '$units' : '0',
+      'y': horizontal ? '0' : '$units',
+    });
   }
 
   void refreshMousePos() {
@@ -2349,16 +2356,7 @@ class InputModel {
                   _inDisplay(pos)))) {
         // Button messages have no coordinates. A resize, scroll or zoom can
         // change a stationary target. A final move may also arrive with up.
-        final last = _lastMouseTarget;
-        if (last == null ||
-            last.x.toInt() != pos.x.toInt() ||
-            last.y.toInt() != pos.y.toInt()) {
-          _enqueueMouse({
-            'x': '${pos.x.toInt()}',
-            'y': '${pos.y.toInt()}',
-          });
-          _lastMouseTarget = pos;
-        }
+        _positionBeforeAction(pos);
       }
     } else {
       // Log warning if buttons exists but is not an int (unexpected caller).
@@ -2389,6 +2387,15 @@ class InputModel {
     final rect = parent.target?.ffiModel.rect;
     return rect != null &&
         rect.contains(Offset(point.x.toDouble(), point.y.toDouble()));
+  }
+
+  void _positionBeforeAction(Point pos) {
+    final last = _lastMouseTarget;
+    final x = pos.x.toInt();
+    final y = pos.y.toInt();
+    if (last != null && last.x.toInt() == x && last.y.toInt() == y) return;
+    _enqueueMouse({'x': '$x', 'y': '$y'});
+    _lastMouseTarget = pos;
   }
 
   void _enqueueMouse(Map<String, dynamic> event) {

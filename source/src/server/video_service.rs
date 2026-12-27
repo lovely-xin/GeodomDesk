@@ -846,6 +846,13 @@ fn run(vs: VideoService) -> ResultType<()> {
         )?;
         let adaptive = allow_wake && vs.source.is_monitor() && !record_incoming;
         let spf = budget.period(requested_period, adaptive);
+        let allow_detail = adaptive
+            && spf == requested_period
+            && spf <= Duration::from_millis(40)
+            && quality >= scrap::codec::BR_BALANCED;
+        if !allow_detail {
+            static_refresh.cancel_motion();
+        }
         if quality > previous_quality {
             static_refresh.on_quality_increase(quality);
         }
@@ -991,13 +998,16 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
+                    let mut spare = false;
                     if adaptive && result.sent {
                         if let Some(started) = before_conversion {
                             let end = Instant::now();
-                            budget.observe(end, requested_period, end.duration_since(started));
+                            let work = end.duration_since(started);
+                            budget.observe(end, requested_period, work);
+                            spare = allow_detail && work < spf * 4 / 5;
                         }
                     }
-                    static_refresh.on_frame_encoded(&result);
+                    static_refresh.on_frame_encoded(&result, spare);
                     if starting {
                         static_refresh.on_stream_start(client_record || record_incoming);
                     }

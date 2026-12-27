@@ -124,17 +124,32 @@ class _PeerTabPageState extends State<PeerTabPage> {
               final width = bounds.maxWidth - end;
               final tabs =
                   visibleContextMenuListener(_createSwitchBar(context));
-              final controls = _rightActions(model, portrait, width, android);
-              if (android) {
-                // Keep the row count stable when filtering hides Select.
-                final slots = model.visibleEnabledOrderedIndexs.length +
-                    controls.length +
-                    (model.currentTabCachedPeers.isEmpty ? 1 : 0);
-                split = bounds.maxHeight >= 2 * kMinInteractiveDimension &&
-                    slots * kMinInteractiveDimension > width - (portrait ? 2 : 8);
-              } else {
-                split = !portrait && width < 440;
-              }
+              final controls = _rightActions(model, portrait, android);
+              // Reserve Select while filtering so an empty result never shifts
+              // the search field or hides the keyboard.
+              final slots = controls.length +
+                  (model.currentTabCachedPeers.isEmpty ? 1 : 0);
+              final available = width - (portrait ? 2 : 0);
+              final rowSlots = model.visibleEnabledOrderedIndexs.length + slots + 1;
+              split = bounds.maxHeight >= height * 2 &&
+                  (android
+                      ? rowSlots * kMinInteractiveDimension > available - 8
+                      : width < 440);
+              final free = available -
+                  slots * (android ? kMinInteractiveDimension : 30) - 8;
+              final searchWidth = split && free >= (android ? 160 : 120)
+                  ? free
+                  : !split && !portrait && width >= 820
+                      ? 192.0
+                      : null;
+              controls.insert(
+                0,
+                Padding(
+                  padding: EdgeInsetsDirectional.only(
+                      end: searchWidth == null ? 0 : 8),
+                  child: PeerSearchBar(expandedWidth: searchWidth),
+                ),
+              );
               // Keep the same search field when the soft keyboard changes the
               // available height. Replacing Row with Column drops its focus.
               toolbar = Flex(
@@ -668,13 +683,9 @@ class _PeerTabPageState extends State<PeerTabPage> {
       gFFI.abModel.current.canWrite();
 
   List<Widget> _rightActions(
-      PeerTabModel model, bool portrait, double width, bool android) {
+      PeerTabModel model, bool portrait, bool android) {
     final tab = model.currentTab;
     final actions = <Widget>[
-      if (portrait)
-        const PeerSearchBar()
-      else
-        PeerSearchBar(expanded: width >= 820).marginOnly(right: 8),
       if (tab == PeerTabIndex.ab.index)
         _createRefresh(PeerTabIndex.ab, gFFI.abModel.currentAbLoading),
       if (tab == PeerTabIndex.group.index)
@@ -699,7 +710,7 @@ class _PeerTabPageState extends State<PeerTabPage> {
     const searchWidth = 120;
     const otherActionWidth = 28;
     final rightWidth = screenWidth - 24 - leftActionsSize - searchWidth -
-        (actions.length == 2 ? otherActionWidth : 0);
+        actions.length * otherActionWidth;
     final slots = rightWidth ~/ otherActionWidth;
     if (slots >= dynamicActions.length) return [...actions, ...dynamicActions];
 
@@ -747,9 +758,9 @@ class _PeerTabPageState extends State<PeerTabPage> {
 }
 
 class PeerSearchBar extends StatefulWidget {
-  const PeerSearchBar({super.key, this.expanded = false});
+  const PeerSearchBar({super.key, this.expandedWidth});
 
-  final bool expanded;
+  final double? expandedWidth;
 
   @override
   State<PeerSearchBar> createState() => _PeerSearchBarState();
@@ -786,7 +797,10 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.expanded && !_open && peerSearchTextController.text.isEmpty) {
+    if (widget.expandedWidth == null &&
+        !_open &&
+        !_focusNode.hasFocus &&
+        peerSearchTextController.text.isEmpty) {
       return _hoverAction(
         context: context,
         toolTip: translate('Search'),
@@ -800,13 +814,7 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
     final theme = Theme.of(context);
     final color = theme.colorScheme.onSurface.withOpacity(.65);
     final android = MyTheme.usesAndroidControls(context);
-    final width = widget.expanded
-        ? 192.0
-        : android
-            ? 168.0
-            : isMobile
-                ? 120.0
-                : 148.0;
+    final width = widget.expandedWidth ?? (android ? 168.0 : isMobile ? 120.0 : 148.0);
     final height = android
         ? kMinInteractiveDimension
         : max(32.0, MediaQuery.textScalerOf(context).scale(14) + 16);
@@ -819,6 +827,9 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
           controller: peerSearchTextController,
           focusNode: _focusNode,
           onChanged: (value) => peerSearchText.value = value,
+          textInputAction: TextInputAction.search,
+          autocorrect: false,
+          enableSuggestions: false,
           textAlignVertical: TextAlignVertical.center,
           maxLines: 1,
           style: const TextStyle(fontSize: 14),
@@ -845,7 +856,7 @@ class _PeerSearchBarState extends State<PeerSearchBar> {
             suffixIcon: ValueListenableBuilder<TextEditingValue>(
               valueListenable: peerSearchTextController,
               builder: (context, value, _) =>
-                  widget.expanded && value.text.isEmpty
+                  widget.expandedWidth != null && value.text.isEmpty
                       ? const SizedBox.shrink()
                       : IconButton(
                           padding: EdgeInsets.zero,

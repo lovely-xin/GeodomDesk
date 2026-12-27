@@ -102,6 +102,7 @@ class _PeersViewState extends State<_PeersView>
   bool? _publicServer;
 
   final _scrollController = ScrollController();
+  String _lastQuery = '';
 
   @override
   void initState() {
@@ -254,10 +255,22 @@ class _PeersViewState extends State<_PeersView>
     return Obx(() {
       final sortedBy =
           widget.peerTabIndex == PeerTabIndex.recent ? null : peerSort.value;
+      final query = peerSearchText.value;
+      if (_lastQuery != query) {
+        _lastQuery = query;
+        // Only a new query moves the viewport. Status polling and sync must
+        // preserve the user's place in long lists.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _lastQuery != query) return;
+          for (final position in _scrollController.positions) {
+            if (position.hasPixels && position.pixels != 0) position.jumpTo(0);
+          }
+        });
+      }
       final peers = matchPeers(
         model.peers,
         widget.peerTabIndex,
-        peerSearchText.value,
+        query,
         sortedBy,
         widget.peerFilter,
       );
@@ -316,6 +329,7 @@ class _PeersViewState extends State<_PeersView>
           );
         }
         return PeerGrid(
+          controller: _scrollController,
           compact: view == PeerUiType.tile,
           spacing: space,
           itemCount: peers.length,
@@ -369,12 +383,14 @@ double _textHeightExtra(BuildContext context, int lines) {
 class PeerGrid extends StatelessWidget {
   const PeerGrid({
     super.key,
+    this.controller,
     required this.compact,
     required this.spacing,
     required this.itemCount,
     required this.itemBuilder,
   });
 
+  final ScrollController? controller;
   final bool compact;
   final double spacing;
   final int itemCount;
@@ -389,6 +405,7 @@ class PeerGrid extends StatelessWidget {
       final minWidth = compact ? 210.0 : 224.0;
       final columns = (constraints.maxWidth / (minWidth + spacing)).floor();
       return GridView.builder(
+        controller: controller,
         primary: false,
         padding: EdgeInsetsDirectional.only(end: spacing, bottom: spacing),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(

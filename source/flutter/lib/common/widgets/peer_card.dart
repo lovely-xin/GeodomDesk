@@ -30,13 +30,11 @@ bool? hideUsernameOnCard;
 class _PeerCard extends StatefulWidget {
   final Peer peer;
   final PeerTabIndex tab;
-  final Function(BuildContext, String) connect;
   final PopupMenuEntryBuilder popupMenuEntryBuilder;
 
   const _PeerCard(
       {required this.peer,
       required this.tab,
-      required this.connect,
       required this.popupMenuEntryBuilder,
       Key? key})
       : super(key: key);
@@ -51,7 +49,7 @@ class _PeerCardState extends State<_PeerCard> {
   final double _cardRadius = 12;
   final double _tileRadius = 6;
   var _openingMenu = false;
-  var _menuPos = RelativeRect.fill;
+  bool _openingSession = false;
 
   @override
   Widget build(BuildContext context) {
@@ -59,32 +57,32 @@ class _PeerCardState extends State<_PeerCard> {
         stateGlobal.isPortrait.isTrue ? _buildPortrait() : _buildLandscape());
   }
 
+  Future<void> _openSession() async {
+    if (_openingSession) return;
+    _openingSession = true;
+    try {
+      await connectInPeerTab(context, widget.peer, widget.tab);
+    } finally {
+      _openingSession = false;
+    }
+  }
+
   Widget gestureDetector({required Widget child}) {
-    final PeerTabModel peerTabModel = Provider.of(context);
-    final peer = super.widget.peer;
+    final model = Provider.of<PeerTabModel>(context);
+    void select() => model.select(widget.peer);
+    final selecting = model.multiSelectionMode;
     return GestureDetector(
-        // Web card actions have their own semantics; preserve pointer double-clicks.
-        excludeFromSemantics: isWebDesktop,
-        onDoubleTap: peerTabModel.multiSelectionMode
-            ? null
-            : () => widget.connect(context, peer.id),
-        onTap: () {
-          if (peerTabModel.multiSelectionMode) {
-            peerTabModel.select(peer);
-          } else {
-            if (isMobile) {
-              widget.connect(context, peer.id);
-            } else {
-              peerTabModel.select(peer);
-            }
-          }
-        },
-        onLongPress: () => peerTabModel.select(peer),
-        child: child);
+      excludeFromSemantics: isWebDesktop,
+      // A double-tap recognizer defers the first tap even on a touch screen.
+      onDoubleTap: isMobile || selecting ? null : _openSession,
+      onTap: isMobile && !selecting ? _openSession : select,
+      onLongPress: select,
+      child: child,
+    );
   }
 
   Widget _buildPortrait() {
-    final peer = super.widget.peer;
+    final peer = widget.peer;
     final android = MyTheme.usesAndroidControls(context);
     return Card(
         elevation: android ? 0 : null,
@@ -237,10 +235,7 @@ class _PeerCardState extends State<_PeerCard> {
         ),
       ),
       if (peer.tags.isNotEmpty) _tags(peer),
-      if (portrait || android)
-        checkBoxOrActionMorePortrait(peer)
-      else
-        checkBoxOrActionMoreLandscape(peer, isTile: true),
+      _cardAction(peer, touch: portrait || android, tile: true),
     ]);
     if (portrait) return row;
     return DecoratedBox(
@@ -320,100 +315,59 @@ class _PeerCardState extends State<_PeerCard> {
             if (_shouldBuildPasswordIcon(peer))
               Icon(Icons.key, size: 14, color: muted),
             if (peer.tags.isNotEmpty) _tags(peer),
-            if (android)
-              checkBoxOrActionMorePortrait(peer)
-            else
-              checkBoxOrActionMoreLandscape(peer, isTile: false),
+            _cardAction(peer, touch: android),
           ]),
         ]),
       ),
     );
   }
 
-  Widget checkBoxOrActionMorePortrait(Peer peer) {
-    final PeerTabModel peerTabModel = Provider.of(context);
-    final selected = peerTabModel.isPeerSelected(peer.id);
-    if (peerTabModel.multiSelectionMode) {
-      final checkbox = Padding(
-        padding: const EdgeInsets.all(12),
-        child: selected
-            ? Icon(
-                Icons.check_box,
-                color: MyTheme.accent,
-              )
-            : Icon(Icons.check_box_outline_blank),
+  Widget _cardAction(Peer peer, {required bool touch, bool tile = false}) {
+    final model = Provider.of<PeerTabModel>(context);
+    if (!model.multiSelectionMode) {
+      return Builder(builder: (buttonContext) {
+        void open() => _showPeerMenu(buttonContext, peer.id);
+        if (touch && !isWebDesktop) {
+          return SizedBox.square(
+            dimension: kMinInteractiveDimension,
+            child: IconButton(
+              tooltip: translate('More'),
+              onPressed: open,
+              icon: const Icon(Icons.more_vert),
+            ),
+          );
+        }
+        return Semantics(
+          container: true,
+          button: true,
+          label: translate('More'),
+          child: build_more(buttonContext, onTap: open),
+        );
+      });
+    }
+
+    final selected = model.isPeerSelected(peer.id);
+    Widget checkbox = selected
+        ? const Icon(Icons.check_box, color: MyTheme.accent)
+        : const Icon(Icons.check_box_outline_blank);
+    if (isWebDesktop) {
+      checkbox = Semantics(
+        container: true,
+        label: formatID(peer.id),
+        checked: selected,
+        onTap: () => model.select(peer),
+        child: checkbox,
       );
-      return isWebDesktop
-          ? Semantics(
-              container: true,
-              label: formatID(peer.id),
-              checked: selected,
-              onTap: () => peerTabModel.select(peer),
-              child: checkbox)
-          : checkbox;
-    } else {
-      if (isWebDesktop) return _actionMore(peer);
-      return InkWell(
-          child: const Padding(
-              padding: EdgeInsets.all(12), child: Icon(Icons.more_vert)),
-          onTapDown: (e) {
-            final x = e.globalPosition.dx;
-            final y = e.globalPosition.dy;
-            _menuPos = RelativeRect.fromLTRB(x, y, x, y);
-          },
-          onTap: () {
-            _showPeerMenu(peer.id);
-          });
     }
-  }
-
-  Widget checkBoxOrActionMoreLandscape(Peer peer, {required bool isTile}) {
-    final PeerTabModel peerTabModel = Provider.of(context);
-    final selected = peerTabModel.isPeerSelected(peer.id);
-    if (peerTabModel.multiSelectionMode) {
-      final icon = selected
-          ? Icon(
-              Icons.check_box,
-              color: MyTheme.accent,
-            )
-          : Icon(Icons.check_box_outline_blank);
-      final checkbox = isWebDesktop
-          ? Semantics(
-              container: true,
-              label: formatID(peer.id),
-              checked: selected,
-              onTap: () => peerTabModel.select(peer),
-              child: icon)
-          : icon;
-      bool last = peerTabModel.isShiftDown && peer.id == peerTabModel.lastId;
-      double right = isTile ? 4 : 0;
-      if (last) {
-        return Container(
-          decoration: BoxDecoration(
-              border: Border.all(color: MyTheme.accent, width: 1)),
-          child: checkbox,
-        ).marginOnly(right: right);
-      } else {
-        return checkbox.marginOnly(right: right);
-      }
-    } else {
-      return _actionMore(peer);
+    if (touch) return Padding(padding: const EdgeInsets.all(12), child: checkbox);
+    if (model.isShiftDown && peer.id == model.lastId) {
+      checkbox = DecoratedBox(
+        decoration: BoxDecoration(border: Border.all(color: MyTheme.accent)),
+        child: checkbox,
+      );
     }
+    return tile ? checkbox.marginOnly(right: 4) : checkbox;
   }
-
-  Widget _actionMore(Peer peer) => Semantics(
-      container: true,
-      button: true,
-      label: translate('More'),
-      child: Builder(
-          builder: (context) => build_more(context, onTap: () {
-                final box = context.findRenderObject() as RenderBox;
-                final position =
-                    box.localToGlobal(box.size.center(Offset.zero));
-                _menuPos = RelativeRect.fromLTRB(
-                    position.dx, position.dy, position.dx, position.dy);
-                _showPeerMenu(peer.id);
-              })));
 
   bool _shouldBuildPasswordIcon(Peer peer) {
     if (gFFI.peerTabModel.currentTab != PeerTabIndex.ab.index) return false;
@@ -421,13 +375,19 @@ class _PeerCardState extends State<_PeerCard> {
     return peer.password.isNotEmpty;
   }
 
-  Future<void> _showPeerMenu(String id) async {
+  Future<void> _showPeerMenu(BuildContext button, String id) async {
     if (_openingMenu) return;
     _openingMenu = true;
-    final position = _menuPos;
     try {
       final items = await widget.popupMenuEntryBuilder(context);
-      if (!mounted || widget.peer.id != id || items.isEmpty) return;
+      if (!button.mounted || !mounted || widget.peer.id != id || items.isEmpty) {
+        return;
+      }
+      final box = button.findRenderObject() as RenderBox;
+      final overlay = Navigator.of(button).overlay!.context.findRenderObject()
+          as RenderBox;
+      final center = box.localToGlobal(box.size.center(Offset.zero), ancestor: overlay);
+      final position = RelativeRect.fromRect(center & Size.zero, Offset.zero & overlay.size);
       await mod_menu.showMenu(
         context: context,
         position: position,
@@ -454,8 +414,6 @@ abstract class BasePeerCard extends StatelessWidget {
     return _PeerCard(
       peer: peer,
       tab: tab,
-      connect: (BuildContext context, String id) =>
-          connectInPeerTab(context, peer, tab),
       popupMenuEntryBuilder: _buildPopupMenuEntry,
     );
   }
@@ -501,7 +459,6 @@ abstract class BasePeerCard extends StatelessWidget {
     }
     menuItems.add(MenuEntryDivider<String>());
     menuItems.add(_requestApprovalAction(context));
-    // menuItems.add(await _openNewConnInOptAction(peer.id));
     if (!isWeb) {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
     }
@@ -717,34 +674,6 @@ abstract class BasePeerCard extends StatelessWidget {
       dismissOnClicked: true,
     );
   }
-
-  Future<MenuEntryBase<String>> _openNewConnInAction(
-      String id, String label, String key) async {
-    return MenuEntrySwitch<String>(
-      switchType: SwitchType.scheckbox,
-      text: translate(label),
-      getter: () async => mainGetPeerBoolOptionSync(id, key),
-      setter: (bool v) async {
-        await bind.mainSetPeerOption(
-            id: id, key: key, value: bool2option(key, v));
-        showToast(translate('Successful'));
-      },
-      padding: menuPadding,
-      dismissOnClicked: true,
-    );
-  }
-
-  _openInTabsAction(String id) async =>
-      await _openNewConnInAction(id, 'Open in New Tab', kOptionOpenInTabs);
-
-  _openInWindowsAction(String id) async => await _openNewConnInAction(
-      id, 'Open in new window', kOptionOpenInWindows);
-
-  // ignore: unused_element
-  _openNewConnInOptAction(String id) async =>
-      mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs)
-          ? await _openInWindowsAction(id)
-          : await _openInTabsAction(id);
 
   @protected
   Future<bool> _isForceAlwaysRelay(String id) async {
@@ -1484,7 +1413,7 @@ class TagPainter extends CustomPainter {
       radius != oldDelegate.radius || !listEquals(colors, oldDelegate.colors);
 }
 
-void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
+Future<void> connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
     {bool isFileTransfer = false,
     bool isViewCamera = false,
     bool isTcpTunneling = false,
@@ -1494,8 +1423,7 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
   var password = '';
   bool isSharedPassword = false;
   if (tab == PeerTabIndex.ab) {
-    // If recent peer's alias is empty, set it to ab's alias
-    // Because the platform is not set, it may not take effect, but it is more important not to display if the connection is not successful
+    final book = gFFI.abModel.current;
     if (peer.alias.isNotEmpty &&
         (await bind.mainGetPeerOption(id: peer.id, key: "alias")).isEmpty) {
       await bind.mainSetPeerAlias(
@@ -1503,7 +1431,8 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
         alias: peer.alias,
       );
     }
-    if (!gFFI.abModel.current.isPersonal()) {
+    if (!context.mounted || !identical(book, gFFI.abModel.current)) return;
+    if (!book.isPersonal()) {
       if (peer.password.isNotEmpty) {
         password = peer.password;
         isSharedPassword = true;
@@ -1517,7 +1446,7 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       }
     }
   }
-  connect(context, peer.id,
+  await connect(context, peer.id,
       loginMethod: loginMethod,
       password: password,
       isSharedPassword: isSharedPassword,

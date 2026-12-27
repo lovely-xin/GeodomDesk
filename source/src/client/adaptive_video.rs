@@ -2,7 +2,7 @@
 //! is changed here. Measurements use the receiver's monotonic clock.
 use std::time::{Duration, Instant};
 
-const BASE: usize = 30;
+pub(super) const BASE: usize = 30;
 
 pub(crate) struct VideoMode {
     pub enabled: bool,
@@ -34,6 +34,7 @@ pub(super) struct AdaptiveVideo {
     target: usize,
     healthy: u8,
     slow: u8,
+    quiet: u8,
     cooldown: u8,
     limit: Option<&'static str>,
 }
@@ -46,6 +47,7 @@ impl Default for AdaptiveVideo {
             target: BASE,
             healthy: 0,
             slow: 0,
+            quiet: 0,
             cooldown: 0,
             limit: None,
         }
@@ -97,30 +99,30 @@ impl AdaptiveVideo {
         let delay = self
             .delay
             .and_then(|(at, ms)| (at.elapsed() < Duration::from_millis(3500)).then_some(ms));
-        // A still screen is neither fast nor slow. Stop high-rate polling after
-        // sustained inactivity, without asking for a keyframe or a reconfigure.
-        if submitted <= 0 {
+        let period = Duration::from_secs(1) / self.target as u32;
+        let congested = peak_wait >= period * 3 || combined > (self.target / 6).max(2);
+        let slow = !delay.is_some_and(|ms| ms <= 80) || throughput < self.target || congested;
+
+        // Cursor blinks and static refinements can produce a handful of frames
+        // per second. Don't charge a reading pause to the congestion backoff.
+        if submitted <= 0 || (submitted < 10 && !slow) {
             self.limit = None;
             self.healthy = 0;
-            self.slow = self.slow.saturating_add(1);
-            if self.slow >= 3 {
+            self.slow = 0;
+            self.quiet = self.quiet.saturating_add(1);
+            if self.quiet >= 3 {
                 self.target = base;
             }
             return self.target;
         }
+        self.quiet = 0;
         self.cooldown = self.cooldown.saturating_sub(1);
-        let period = Duration::from_secs(1) / self.target as u32;
         let next = if self.target < 60 {
             ceiling.min(60)
         } else {
             ceiling
         };
         let running = submitted as usize * 5 >= self.target * 4;
-        let congested = peak_wait >= period * 3 || combined > (self.target / 6).max(2);
-        let slow = !delay.is_some_and(|ms| ms <= 80)
-            || throughput < self.target
-            || congested
-            || (submitted < 10 && self.target > base);
         let probe_delay = if next > 60 { 15 } else { 45 };
         // Explain local limits only. A requested ceiling is not a measurement
         // of the source refresh rate, achieved FPS or available bandwidth.
@@ -138,7 +140,7 @@ impl AdaptiveVideo {
         if slow {
             self.healthy = 0;
             self.slow = self.slow.saturating_add(1);
-            if self.slow >= 2 {
+            if self.slow >= 2 && self.target > base {
                 self.target = if self.target > 60 { 60 } else { base };
                 self.cooldown = 5;
                 self.slow = 0;
@@ -203,6 +205,32 @@ mod tests {
         assert_eq!(v.target(sample(60, 1), false), 30);
         assert_eq!(v.target(sample(24, 24), false), 24);
         assert_eq!(v.target(sample(0, 24), false), 30);
+    }
+
+    #[test]
+    fn reading_pauses_are_not_congestion_or_evidence_of_capacity() {
+        let mut v = AdaptiveVideo::default();
+        for _ in 0..3 {
+            assert_eq!(v.target(sample(60, 30), false), 30);
+        }
+        v.probe(8);
+        assert_eq!(v.target(sample(60, 27), false), 30);
+        assert_eq!(v.target(sample(60, 28), false), 60);
+        for fps in [0, 5, 40, 8, 1] {
+            assert_eq!(v.target(sample(60, fps), false), 60);
+        }
+        assert_eq!(v.target(sample(60, 0), false), 30);
+        assert_eq!(v.target(sample(60, 26), false), 30);
+        assert_eq!(v.target(sample(60, 30), false), 60);
+
+        // A real backlog during low activity still triggers the normal brake.
+        for cap in [60, 30] {
+            let mut blocked = sample(60, 4);
+            blocked.peak_wait = Duration::from_millis(110);
+            assert_eq!(v.target(blocked, false), cap);
+        }
+        assert_eq!(v.target(sample(60, 30), false), 30);
+        assert_eq!(v.target(sample(60, 30), false), 30);
     }
 
     #[test]

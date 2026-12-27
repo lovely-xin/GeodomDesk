@@ -12,6 +12,10 @@ use std::{
 
 const INITIAL_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
 const SWITCH_SETTLE: Duration = Duration::from_millis(300);
+// Screen-content AV1 refreshes different blocks in successive inter frames.
+// Only a sustained burst of real updates earns this small stop-time budget.
+const AV1_MOTION_FRAMES: u8 = 6;
+const AV1_DETAIL_FRAMES: usize = 5;
 const MAX_REPEAT_FPS: u32 = 30;
 const MAX_REPEAT_FAILURES: usize = 3;
 const MAX_REPEAT_NO_OUTPUTS: usize = 100;
@@ -32,25 +36,22 @@ enum HardwareBackend {
 
 fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend) -> usize {
     use HardwareBackend::*;
-    // Measured entries sample quality 0.1, BR_SPEED, BR_BALANCED, and BR_BEST.
-    // For measured entries, Original values come from AI-run tests. Active values
-    // were adjusted by comparing 1080p screenshots captured every 10 repeat outputs.
+    // Output budgets for low, speed, balanced and best quality at each backend.
     let (low, low_to_balanced, balanced_to_best, best) = match (codec, backend) {
-        (CodecFormat::VP8, _) => (20, 20, 20, 30), // Original: (20, 20, 20, 30)
-        (CodecFormat::VP9, _) => (40, 20, 20, 20), // Original: (40, 20, 20, 20)
-        (CodecFormat::H264, Nvenc) => (80, 50, 60, 30), // Original: (270, 50, 60, 30)
-        (CodecFormat::H264, Qsv) => (80, 70, 130, 110), // Original: (80, 70, 130, 110)
-        (CodecFormat::H264, Amf) => (150, 150, 170, 110), // Original: (560, 150, 170, 110)
-        (CodecFormat::H264, Vaapi) => (150, 100, 90, 60), // Original: (330, 100, 90, 60)
-        (CodecFormat::H265, Nvenc) => (160, 90, 60, 30), // Original: (160, 90, 60, 30)
-        (CodecFormat::H265, Qsv) => (150, 30, 30, 30), // Original: (150, 30, 30, 30)
-        (CodecFormat::H265, Amf) => (200, 200, 200, 120), // Original: (580, 200, 200, 120)
+        (CodecFormat::VP8, _) => (20, 20, 20, 30),
+        (CodecFormat::VP9, _) => (40, 20, 20, 20),
+        (CodecFormat::H264, Nvenc) => (80, 50, 60, 30),
+        (CodecFormat::H264, Qsv) => (80, 70, 130, 110),
+        (CodecFormat::H264, Amf) => (150, 150, 170, 110),
+        (CodecFormat::H264, Vaapi) => (150, 100, 90, 60),
+        (CodecFormat::H265, Nvenc) => (160, 90, 60, 30),
+        (CodecFormat::H265, Qsv) => (150, 30, 30, 30),
+        (CodecFormat::H265, Amf) => (200, 200, 200, 120),
         // The capture loop already repeats ten frames to drain VideoToolbox latency.
-        (CodecFormat::H265, VideoToolbox) => (90, 90, 50, 90), // Original: (230, 90, 50, 90)
+        (CodecFormat::H265, VideoToolbox) => (90, 90, 50, 90),
         (CodecFormat::H264, MediaCodec) => (50, 20, 20, 10),
         (CodecFormat::H265, MediaCodec) => (90, 20, 20, 20),
-        (CodecFormat::H264, _) => (90, 60, 60, 30),
-        (CodecFormat::H265, _) => (90, 60, 60, 30),
+        (CodecFormat::H264 | CodecFormat::H265, _) => (90, 60, 60, 30),
         (CodecFormat::AV1 | CodecFormat::Unknown, _) => return 0,
     };
     if quality >= BR_BEST {
@@ -82,6 +83,7 @@ pub(super) struct StaticRefresh<'a> {
     last_encode: Instant,
     #[cfg(test)]
     elapsed_since_encode: Duration,
+    motion_frames: u8,
     repeat_output_counter: usize,
     repeat_output_limit: usize,
     refined_quality: f32,
@@ -136,6 +138,7 @@ impl<'a> StaticRefresh<'a> {
             last_encode: Instant::now(),
             #[cfg(test)]
             elapsed_since_encode: Duration::ZERO,
+            motion_frames: 0,
             repeat_output_counter: 0,
             repeat_output_limit: 0,
             refined_quality: 0.0,
@@ -160,7 +163,38 @@ impl<'a> StaticRefresh<'a> {
         }
     }
 
-    pub(super) fn on_frame_encoded(&mut self, result: &FrameEncodeResult) {
+    fn elapsed(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.elapsed_since_encode
+        }
+        #[cfg(not(test))]
+        {
+            self.last_encode.elapsed()
+        }
+    }
+
+    pub(super) fn cancel_motion(&mut self) {
+        self.motion_frames = 0;
+        // Keep the one-time display switch recovery independent of QoS.
+        if self.codec_format == CodecFormat::AV1 && self.repeat_output_limit > 1 {
+            self.repeat_output_limit = 0;
+        }
+    }
+
+    pub(super) fn on_frame_encoded(&mut self, result: &FrameEncodeResult, spare: bool) {
+        if self.codec_format == CodecFormat::AV1 && self.source.is_monitor() {
+            self.motion_frames = if !result.sent || !spare {
+                0
+            } else if self.elapsed() > INITIAL_REPEAT_INTERVAL {
+                1
+            } else {
+                self.motion_frames.saturating_add(1)
+            };
+            if self.motion_frames >= AV1_MOTION_FRAMES {
+                self.repeat_output_limit = AV1_DETAIL_FRAMES;
+            }
+        }
         // VP8/VP9 rate control may drop a frame without an encoding error.
         // The latest input is still cached, so allow repeats even without output;
         // otherwise the final update may never be sent once capture becomes idle.
@@ -173,8 +207,8 @@ impl<'a> StaticRefresh<'a> {
 
     pub(super) fn on_stream_start(&mut self, recording: bool) {
         // Older viewers can decode the first frame before the new texture is
-        // attached. AV1 has no normal static refresh. Allow one inter-frame
-        // from this stream's own YUV buffer. Any new capture clears the budget.
+        // attached. Allow one inter frame from this stream's YUV buffer.
+        // A new capture always supersedes the switch recovery.
         if self.sp.take_display_switch()
             && self.source.is_monitor()
             && self.codec_format == CodecFormat::AV1
@@ -221,6 +255,21 @@ impl<'a> StaticRefresh<'a> {
         }
     }
 
+    fn repeat_interval(&self, spf: Duration) -> Duration {
+        let first = self.repeat_output_counter == 0;
+        if self.codec_format == CodecFormat::AV1 && first {
+            SWITCH_SETTLE.max(spf)
+        } else if matches!(
+            self.codec_format,
+            CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1
+        ) || (first && self.repeat_no_outputs == 0)
+        {
+            INITIAL_REPEAT_INTERVAL.max(spf)
+        } else {
+            spf
+        }
+    }
+
     pub(super) fn try_encode(
         &mut self,
         yuv: &[u8],
@@ -245,29 +294,14 @@ impl<'a> StaticRefresh<'a> {
                 ))
             || self.repeat_no_outputs >= MAX_REPEAT_NO_OUTPUTS
             || self.repeat_output_counter >= self.repeat_output_limit
-            || {
-                #[cfg(not(test))]
-                let elapsed = self.last_encode.elapsed();
-                #[cfg(test)]
-                let elapsed = self.elapsed_since_encode;
-                let interval = if self.codec_format == CodecFormat::AV1 {
-                    SWITCH_SETTLE.max(spf)
-                } else if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
-                    || (self.repeat_output_counter == 0 && self.repeat_no_outputs == 0)
-                {
-                    INITIAL_REPEAT_INTERVAL.max(spf)
-                } else {
-                    spf
-                };
-                elapsed < interval
-            }
+            || self.elapsed() < self.repeat_interval(spf)
         {
             return false;
         }
         if self.codec_format == CodecFormat::AV1 {
-            // Consume the attempt even on no output or an encoder error.
-            self.repeat_output_limit = 0;
+            self.motion_frames = 0;
             if yuv.is_empty() {
+                self.repeat_output_limit = 0;
                 return false;
             }
         }
@@ -279,6 +313,7 @@ impl<'a> StaticRefresh<'a> {
         #[cfg(all(windows, feature = "vram"))]
         let frame = frame.or_else(|| self.has_texture.then_some(EncodeInput::Repeat));
         if let Some(frame) = frame {
+            let detail_start = (self.codec_format == CodecFormat::AV1).then(Instant::now);
             let result = encoder.encode_to_message(frame, ms);
             self.last_encode = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9) {
                 Instant::now()
@@ -289,6 +324,14 @@ impl<'a> StaticRefresh<'a> {
             #[cfg(test)]
             {
                 self.elapsed_since_encode = Duration::ZERO;
+            }
+            // Never spin on a stale source or block the next real update. A
+            // failed switch recovery also consumes its single opportunity.
+            if self.codec_format == CodecFormat::AV1
+                && (!matches!(&result, Ok(vf) if vf.union.is_some())
+                    || detail_start.is_some_and(|start| start.elapsed() > spf))
+            {
+                self.repeat_output_limit = 0;
             }
             let mut vf = match result {
                 Ok(vf) if vf.union.is_none() => {
@@ -593,6 +636,52 @@ mod tests {
             attempt(&mut refresh, &calls, &[], Duration::from_millis(16));
             assert_eq!(calls.get(), 1);
         }
+    }
+
+    #[test]
+    fn av1_only_refines_a_recent_motion_stop_without_pressure() {
+        let sp = GenericService::new("detail".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let calls = Rc::new(Cell::new(0));
+        let spf = Duration::from_millis(33);
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::AV1,
+            &sp,
+            &recorder,
+            0,
+            1,
+            1,
+        );
+        let frame = FrameEncodeResult {
+            sent: true,
+            vpx_no_output: false,
+        };
+        let motion = |refresh: &mut StaticRefresh<'_>, interval| {
+            for _ in 0..AV1_MOTION_FRAMES {
+                refresh.elapsed_since_encode = interval;
+                refresh.on_frame(&EncodeInput::YUV(&[1]));
+                refresh.on_frame_encoded(&frame, true);
+            }
+        };
+        motion(&mut refresh, Duration::from_millis(450)); // blinking caret
+        assert_eq!(refresh.repeat_output_limit, 0);
+        motion(&mut refresh, spf);
+        refresh.elapsed_since_encode = SWITCH_SETTLE - Duration::from_millis(1);
+        attempt(&mut refresh, &calls, &[1], spf);
+        assert_eq!(calls.get(), 0);
+        for _ in 0..AV1_DETAIL_FRAMES + 2 {
+            refresh.elapsed_since_encode = SWITCH_SETTLE;
+            attempt(&mut refresh, &calls, &[1], spf);
+        }
+        assert_eq!(calls.get(), AV1_DETAIL_FRAMES);
+        motion(&mut refresh, spf);
+        refresh.cancel_motion();
+        assert_eq!(refresh.repeat_output_limit, 0);
+        motion(&mut refresh, spf);
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame_encoded(&frame, false);
+        assert_eq!(refresh.repeat_output_limit, 0);
     }
 
     #[test]

@@ -52,6 +52,10 @@ class _Binding extends Fake implements RustdeskImpl {
       {required SessionID sessionId, required String msg, dynamic hint}) {
     final event = jsonDecode(msg);
     if (event['type'] == 'trackpad') scrolls++;
+    if (event['type'] == 'wheel') {
+      final modifier = event.containsKey('ctrl') ? 'ctrl ' : '';
+      order.add('${modifier}wheel ${event['x']},${event['y']}');
+    }
     if ((event['type'] ?? '') == '') {
       moves.add((event['x'] as String, event['y'] as String));
       order.add('${event['x']},${event['y']}');
@@ -239,6 +243,48 @@ void main() {
     click();
     expect(binding.moves, [('172', '154'), ('172', '170')]);
     expect(binding.changes, ['down left', 'up left', 'down left', 'up left']);
+  });
+
+  test('a wheel follows a stationary pointer across a pan and respects takeover', () {
+    final physical = _PhysicalInput(session);
+    addTearDown(physical.disposeRelativeMouseMode);
+    final pixel = Offset(CanvasModel.leftToEdge + 140, CanvasModel.topToEdge + 90);
+    void wheel() => physical.onPointerSignalImage(PointerScrollEvent(
+        position: pixel, scrollDelta: const Offset(0, 120)));
+    wheel();
+    wheel();
+    session.canvasModel.y = -80;
+    wheel();
+    session.cursorModel.isPeerControlProtected = true;
+    wheel();
+    expect(binding.order, [
+      '140,90', 'wheel 0,-1', 'wheel 0,-1', '140,170', 'wheel 0,-1',
+    ]);
+  });
+
+  test('fractional wheel motion never crosses modifiers, axes or focus', () {
+    void wheel(double y, {double x = 0, int ms = 0}) =>
+        input.onPointerSignalImage(PointerScrollEvent(
+            timeStamp: Duration(milliseconds: ms),
+            position: const Offset(8, 8),
+            scrollDelta: Offset(x, y)));
+    wheel(.6);
+    wheel(.5);
+    wheel(.5);
+    input.ctrl = true;
+    wheel(.6);
+    wheel(0, x: -.8);
+    wheel(.6);
+    wheel(.6, ms: 300);
+    expect(binding.order, ['8,8', 'wheel 0,-1']);
+    wheel(.5, ms: 310);
+    expect(binding.order.last, 'ctrl wheel 0,-1');
+    wheel(-.7, ms: 320);
+    input.endPointerInput();
+    wheel(-.6, ms: 321);
+    input.keyboardPerm = false;
+    wheel(120, ms: 330);
+    expect(binding.order, hasLength(3));
   });
 
   test('a display reset never moves a desktop pointer into a corner', () async {

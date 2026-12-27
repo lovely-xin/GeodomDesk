@@ -385,43 +385,27 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     }
   }
 
-  Widget _buildRawTouchAndPointerRegion(
-    Widget child,
-    PointerEnterEventListener? onEnter,
-    PointerExitEventListener? onExit,
-  ) {
+  Widget _buildRawTouchAndPointerRegion(Widget child) {
     return RawTouchGestureDetectorRegion(
-      child: _buildRawPointerMouseRegion(child, onEnter, onExit),
       ffi: _ffi,
       isCamera: true,
-    );
-  }
-
-  Widget _buildRawPointerMouseRegion(
-    Widget child,
-    PointerEnterEventListener? onEnter,
-    PointerExitEventListener? onExit,
-  ) {
-    return CameraRawPointerMouseRegion(
-      onEnter: onEnter,
-      onExit: onExit,
-      onPointerDown: (event) {
-        // A double check for blur status.
-        // Note: If there's an `onPointerDown` event is triggered, `_isWindowBlur` is expected being false.
-        // Sometimes the system does not send the necessary focus event to flutter. We should manually
-        // handle this inconsistent status by setting `_isWindowBlur` to false. So we can
-        // ensure the grab-key thread is running when our users are clicking the remote canvas.
-        if (_isWindowBlur) {
-          debugPrint(
-              "Unexpected status: onPointerDown is triggered while the remote window is in blur status");
-          _isWindowBlur = false;
-        }
-        if (!_rawKeyFocusNode.hasFocus) {
-          _rawKeyFocusNode.requestFocus();
-        }
-      },
-      inputModel: _ffi.inputModel,
-      child: child,
+      child: CameraRawPointerMouseRegion(
+        onEnter: enterView,
+        onExit: leaveView,
+        onPointerDown: (event) {
+          // A canvas click can precede the native window's focus event.
+          if (_isWindowBlur) {
+            debugPrint(
+                "Unexpected status: onPointerDown is triggered while the remote window is in blur status");
+            _isWindowBlur = false;
+          }
+          if (!_rawKeyFocusNode.hasFocus) {
+            _rawKeyFocusNode.requestFocus();
+          }
+        },
+        inputModel: _ffi.inputModel,
+        child: child,
+      ),
     );
   }
 
@@ -431,35 +415,30 @@ class _ViewCameraPageState extends State<ViewCameraPage>
         if (!isWeb) bind.hostStopSystemKeyPropagate(stopped: false);
       }, onExit: (evt) {
         if (!isWeb) bind.hostStopSystemKeyPropagate(stopped: true);
-      }, child: LayoutBuilder(builder: (context, constraints) {
-        final c = Provider.of<CanvasModel>(context, listen: false);
-        Future.delayed(Duration.zero, () => c.updateViewStyle());
-        final peerDisplay = CurrentDisplayState.find(widget.id);
-        return Obx(
-          () => _ffi.ffiModel.pi.isSet.isFalse
-              ? Container(color: Colors.transparent)
-              : Obx(() {
-                  _ffi.textureModel.updateCurrentDisplay(peerDisplay.value);
-                  return ImagePaint(
-                    id: widget.id,
-                    cursorOverImage: _cursorOverImage,
-                    listenerBuilder: (child) => _buildRawTouchAndPointerRegion(
-                        child, enterView, leaveView),
-                    ffi: _ffi,
-                  );
-                }),
-        );
-      }))
+      }, child: DesktopViewport(
+        canvas: _ffi.canvasModel,
+        input: _ffi.inputModel,
+        child: Builder(builder: (context) {
+          final peerDisplay = CurrentDisplayState.find(widget.id);
+          return Obx(() {
+            if (!_ffi.ffiModel.pi.isSet.value) {
+              return Container(color: Colors.transparent);
+            }
+            _ffi.textureModel.updateCurrentDisplay(peerDisplay.value);
+            return RepaintBoundary(
+              child: ImagePaint(
+                id: widget.id,
+                cursorOverImage: _cursorOverImage,
+                listenerBuilder: _buildRawTouchAndPointerRegion,
+                ffi: _ffi,
+              ),
+            );
+          });
+        }),
+      ))
     ];
 
-    paints.add(
-      Positioned(
-        top: 10,
-        right: 10,
-        child: _buildRawTouchAndPointerRegion(
-            QualityMonitor(_ffi.qualityMonitorModel), null, null),
-      ),
-    );
+    paints.add(QualityMonitor(_ffi.qualityMonitorModel));
     return Stack(
       children: paints,
     );

@@ -241,7 +241,7 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
         .unwrap();
         assert!(!result.sent);
         assert!(result.vpx_no_output);
-        refresh.on_frame_encoded(&result);
+        refresh.on_frame_encoded(&result, false);
         assert_eq!(rx.len(), 0);
         for (elapsed_ms, expected_calls, expected_outputs) in [(99, 2, 0), (100, 3, 0), (100, 4, 1)]
         {
@@ -300,7 +300,7 @@ fn captured_frame_errors_do_not_enable_repeat() {
         .unwrap();
         assert!(!result.sent);
         assert_eq!(result.vpx_no_output, vpx_no_output);
-        refresh.on_frame_encoded(&result);
+        refresh.on_frame_encoded(&result, false);
         attempt(&mut refresh, &mut encoder);
         assert_eq!(state.borrow().calls, 1, "{codec:?}");
         assert_eq!(state.borrow().disabled, 0);

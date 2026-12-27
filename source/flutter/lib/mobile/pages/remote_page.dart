@@ -732,11 +732,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 child: RepaintBoundary(child: ImagePaint(ffiModel: gFFI.ffiModel)),
               ),
             ),
-            Positioned(
-              top: 10,
-              right: 10,
-              child: QualityMonitor(gFFI.qualityMonitorModel),
-            ),
+            QualityMonitor(gFFI.qualityMonitorModel),
             SizedBox(
               width: 0,
               height: 0,

@@ -2669,6 +2669,7 @@ connect(BuildContext context, String id,
       });
     }
   } else {
+    if (!context.mounted) return;
     if (isFileTransfer) {
       if (isWeb) {
         Navigator.push(
@@ -2769,6 +2770,7 @@ connect(BuildContext context, String id,
     stateGlobal.isInMainPage = false;
   }
 
+  if (!context.mounted) return;
   FocusScopeNode currentFocus = FocusScope.of(context);
   if (!currentFocus.hasPrimaryFocus) {
     currentFocus.unfocus();

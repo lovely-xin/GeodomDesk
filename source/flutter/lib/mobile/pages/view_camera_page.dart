@@ -367,11 +367,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                 child: RepaintBoundary(child: ImagePaint()),
               ),
             ),
-            Positioned(
-              top: 10,
-              right: 10,
-              child: QualityMonitor(gFFI.qualityMonitorModel),
-            ),
+            QualityMonitor(gFFI.qualityMonitorModel),
             SizedBox(
               width: 0,
               height: 0,

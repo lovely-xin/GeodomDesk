@@ -1,13 +1,17 @@
 import 'dart:convert';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show HardwareKeyboard, LogicalKeyboardKey;
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/geodom_update_dialog.dart';
+import 'package:flutter_hbb/common/widgets/overlay.dart' show QualityMonitor;
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/common/widgets/peer_tab_page.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/mobile/pages/connection_page.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/model.dart' show QualityMonitorModel;
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,6 +20,13 @@ import 'package:visibility_detector/visibility_detector.dart';
 
 import 'fixtures/client_binding.dart';
 import 'fixtures/ui_preview.dart';
+
+class _VisibleMonitor extends QualityMonitorModel {
+  _VisibleMonitor() : super(WeakReference(gFFI));
+
+  @override
+  bool get show => true;
+}
 
 class _AndroidBinding extends ClientBinding {
   final sortWrites = <String>[];
@@ -84,14 +95,20 @@ void main() {
     await tester.pumpAndSettle();
     final update =
         find.widgetWithText(ListTile, translate('Download new version'));
-    final search = find.byTooltip(translate('Search'));
     expect(tester.getSize(update).height, greaterThanOrEqualTo(48));
-    expect(tester.getSize(search), const Size.square(48));
-    await captureFixture(tester, 'android-devices');
-    await tester.tap(search);
-    await tester.pumpAndSettle();
     final field = find.descendant(
         of: find.byType(PeerSearchBar), matching: find.byType(TextField));
+    expect(tester.getSize(field).height, 48);
+    expect(tester.getSize(field).width, greaterThanOrEqualTo(160));
+    final card = find.byType(RecentPeerCard).first;
+    final tap = find.descendant(of: card, matching: find.byType(GestureDetector));
+    final singleTap = tester.widgetList<GestureDetector>(tap).firstWhere(
+        (gesture) => gesture.onLongPress != null && gesture.onTap != null);
+    expect(singleTap.onDoubleTap, isNull,
+        reason: 'A phone tap must not wait for a second tap');
+    await captureFixture(tester, 'android-devices');
+    await tester.tap(field);
+    await tester.pumpAndSettle();
     await tester.enterText(field, 'Missing device');
     await tester.pumpAndSettle();
     expect(find.byType(RecentPeerCard), findsNothing);
@@ -115,6 +132,8 @@ void main() {
     stateGlobal.updateUrl.value = '';
     await renderFixture(tester, page, const Size(720, 360), MyTheme.darkTheme);
     await tester.pumpAndSettle();
+    expect(tester.getSize(find.byTooltip(translate('Search'))),
+        const Size.square(48));
     await tester.tap(find.byTooltip(translate('Change view')));
     await tester.pumpAndSettle();
     final list = find.widgetWithText(
@@ -122,9 +141,7 @@ void main() {
     await tester.tap(list.hitTestable());
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.view_list_rounded), findsOneWidget);
-    final more = find.ancestor(
-        of: find.byIcon(Icons.more_vert).first,
-        matching: find.byType(InkWell));
+    final more = find.widgetWithIcon(IconButton, Icons.more_vert);
     expect(tester.getSize(more.first), const Size.square(48));
     await captureFixture(tester, 'android-devices-landscape-dark');
 
@@ -155,6 +172,59 @@ void main() {
     expect(sort, findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
+    expect(tester.takeException(), isNull);
+  }, variant: android);
+
+  testWidgets('session stats keep the same canvas during a modified drag',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final monitor = _VisibleMonitor();
+    monitor.setConnectionDiagnostics({
+      'round': '1',
+      'direct': 'true',
+      'transport': 'UDP',
+      'egress': 'Ethernet',
+    });
+    monitor.updateQualityStatus({'delay': '35', 'codec_format': 'AV1'});
+    var exits = 0;
+    final events = <String>[];
+    final page = Stack(children: [
+      Positioned.fill(
+        child: MouseRegion(
+          onExit: (_) => exits++,
+          child: Listener(
+            behavior: HitTestBehavior.opaque,
+            onPointerDown: (_) => events.add('down'),
+            onPointerUp: (_) => events.add('up'),
+            onPointerMove: (_) {
+              if (HardwareKeyboard.instance.isShiftPressed) events.add('move');
+            },
+          ),
+        ),
+      ),
+      QualityMonitor(monitor),
+    ]);
+    await renderFixture(tester, page, const Size(800, 480), MyTheme.darkTheme);
+    expect(find.text('AV1'), findsOneWidget);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    const start = Offset(20, 40);
+    final panel = tester.getCenter(find.text('35 ms'));
+    await mouse.addPointer(location: start);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await mouse.down(start);
+    await mouse.moveTo(panel);
+    await mouse.up();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(events, ['down', 'move', 'up']);
+    expect(exits, 0);
+    await mouse.removePointer();
+    events.clear();
+    await renderFixture(tester, page, const Size(390, 172), MyTheme.darkTheme,
+        scale: 1.3);
+    expect(find.text('AV1'), findsNothing);
+    await tester.tapAt(tester.getCenter(find.text('35 ms')));
+    expect(events, ['down', 'up']);
     expect(tester.takeException(), isNull);
   }, variant: android);
 

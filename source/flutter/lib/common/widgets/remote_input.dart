@@ -13,6 +13,61 @@ import 'package:flutter_hbb/models/input_model.dart';
 
 import './gestures.dart';
 
+/// Apply the last valid layout once per frame, including monitor DPI changes.
+class DesktopViewport extends StatefulWidget {
+  final CanvasModel canvas;
+  final InputModel input;
+  final Widget child;
+
+  const DesktopViewport({
+    super.key,
+    required this.canvas,
+    required this.input,
+    required this.child,
+  });
+
+  @override
+  State<DesktopViewport> createState() => _DesktopViewportState();
+}
+
+class _DesktopViewportState extends State<DesktopViewport> {
+  (Size, double)? _layout;
+  bool _scheduled = false;
+
+  @override
+  void didUpdateWidget(covariant DesktopViewport oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.canvas != widget.canvas || oldWidget.input != widget.input) {
+      _layout = null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ratio = MediaQuery.devicePixelRatioOf(context);
+    return LayoutBuilder(builder: (context, constraints) {
+      final size = constraints.biggest;
+      if (!size.isFinite || size.isEmpty) {
+        _layout = null;
+      } else if (_layout != (size, ratio)) {
+        _layout = (size, ratio);
+        if (!_scheduled) {
+          _scheduled = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _scheduled = false;
+            if (!mounted || _layout == null) return;
+            final (size, ratio) = _layout!;
+            widget.canvas.setDesktopViewport(size, ratio);
+            widget.input.updateImageWidgetSize(size);
+            widget.canvas.updateViewStyle();
+          });
+        }
+      }
+      return widget.child;
+    });
+  }
+}
+
 class RawKeyFocusScope extends StatelessWidget {
   final FocusNode? focusNode;
   final ValueChanged<bool>? onFocusChange;
@@ -139,6 +194,7 @@ class _RawTouchGestureDetectorRegionState
       onPointerDown: (event) {
         if (kTouchBasedDeviceKinds.contains(event.kind)) {
           _gestureEpoch = inputModel.gestureEpoch;
+          _mouseScrollIntegral = 0;
         }
       },
       onPointerCancel: (event) {
@@ -306,10 +362,13 @@ class _RawTouchGestureDetectorRegionState
 
   void _scroll(DragUpdateDetails d) {
     if (!_canPress || ffiModel.isPeerAndroid) return;
-    _mouseScrollIntegral += d.delta.dy / 4;
-    if (_mouseScrollIntegral.abs() > 1) {
+    final delta = d.delta.dy / 4;
+    if (delta == 0 || !delta.isFinite) return;
+    if (delta.sign != _mouseScrollIntegral.sign) _mouseScrollIntegral = 0;
+    _mouseScrollIntegral += delta;
+    if (_mouseScrollIntegral.abs() >= 1) {
       inputModel.scroll(_mouseScrollIntegral.sign.toInt());
-      _mouseScrollIntegral = 0;
+      _mouseScrollIntegral = _mouseScrollIntegral.remainder(1);
     }
   }
 

@@ -5,7 +5,7 @@ use crate::{audio_service, clipboard::CLIPBOARD_INTERVAL, ConnInner, CLIENT_SERV
 use crate::{
     client::{
         self,
-        adaptive_video::{AdaptiveVideo, Observation},
+        adaptive_video::{AdaptiveVideo, Observation, BASE as BASE_FPS},
         connection_diagnostics::{ConnectionDiagnostics, FirstFrameTimer},
         new_voice_call_request,
         video_queue::{QueueSample, VideoData, VideoQueue},
@@ -1729,7 +1729,7 @@ impl<T: InvokeUiSession> Remote<T> {
         if !adaptive {
             self.adaptive.reset();
         }
-        let mut feedback = DecodeFeedback::new(manual.unwrap_or(30));
+        let mut feedback = DecodeFeedback::new(manual.unwrap_or(BASE_FPS));
         for (&display, thread) in &mut self.video_threads {
             let ctl = &mut thread.fps_control;
             let sample = thread.video_queue.sample();
@@ -1762,6 +1762,17 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             feedback.current_cap = self.last_auto_fps;
             feedback.observe(ctl, direct, rendered, &sample, decode_fps);
+            // A paired single screen already needed two clean, active ticks to
+            // lift the base cap. Don't wait a third tick after a reading pause.
+            // Recovering a reduced decoder limit still needs all three.
+            if adaptive
+                && self.last_auto_fps == Some(BASE_FPS)
+                && feedback.requested > BASE_FPS
+                && feedback.limit == feedback.requested
+                && ctl.idle_counter >= 2
+            {
+                feedback.ready = true;
+            }
             let tolerable = decode_fps.min(client::VIDEO_QUEUE_SIZE / 2).max(1);
             if len > tolerable
                 && ctl.refresh_times < 20
@@ -3631,6 +3642,17 @@ mod tests {
         remote.adaptive.probe(5);
         remote.fps_control(true, &frames, &mut peer).await;
         assert_eq!(read(packet(&mut far).await), (30, true));
+        remote.fps_control(true, &frames, &mut peer).await;
+        assert_eq!(read(packet(&mut far).await), (60, true));
+
+        let still = HashMap::from([(1, 0)]);
+        for _ in 0..3 {
+            remote.fps_control(true, &still, &mut peer).await;
+        }
+        assert_eq!(read(packet(&mut far).await), (30, true));
+        remote.adaptive.probe(5);
+        remote.fps_control(true, &frames, &mut peer).await;
+        assert_eq!(remote.last_auto_fps, Some(30));
         remote.fps_control(true, &frames, &mut peer).await;
         assert_eq!(read(packet(&mut far).await), (60, true));
 
