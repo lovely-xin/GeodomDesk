@@ -340,16 +340,17 @@ class _RawTouchGestureDetectorRegionState
         CustomTouchGestureRecognizer:
             GestureRecognizerFactoryWithHandlers<CustomTouchGestureRecognizer>(
                 () => CustomTouchGestureRecognizer(),
-                (instance) => instance
-                  ..onOneFingerPanStart =
-                      (d) => onOneFingerPanStart(context, d)
-                  ..onOneFingerPanUpdate = onOneFingerPanUpdate
-                  ..onOneFingerPanEnd = (_) => _endPan()
-                  ..onOneFingerPanCancel = _endPan
-                  ..onTwoFingerScaleStart = onTwoFingerScaleStart
-                  ..onTwoFingerScaleUpdate = onTwoFingerScaleUpdate
-                  ..onTwoFingerScaleEnd = onTwoFingerScaleEnd
-                  ..onThreeFingerVerticalDragUpdate = _scroll),
+                (instance) {
+                  instance.onOneFingerPanStart =
+                      (d) => onOneFingerPanStart(context, d);
+                  instance.onOneFingerPanUpdate = onOneFingerPanUpdate;
+                  instance.onOneFingerPanEnd = (_) => _endPan();
+                  instance.onOneFingerPanCancel = _endPan;
+                  instance.onTwoFingerScaleStart = onTwoFingerScaleStart;
+                  instance.onTwoFingerScaleUpdate = onTwoFingerScaleUpdate;
+                  instance.onTwoFingerScaleEnd = onTwoFingerScaleEnd;
+                  instance.onThreeFingerVerticalDragUpdate = _scroll;
+                }),
       };
 }
 

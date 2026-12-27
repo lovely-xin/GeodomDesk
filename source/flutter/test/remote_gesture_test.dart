@@ -20,22 +20,24 @@ void main() {
           RemoteTapPairRecognizer:
               GestureRecognizerFactoryWithHandlers<RemoteTapPairRecognizer>(
                   () => RemoteTapPairRecognizer(),
-                  (r) => r
-                    ..onDoubleTap = hold ? (_) => events.add('double') : null
-                    ..onTwoFingerTap = (_) => events.add('right')
-                    ..onHoldDragStart = hold ? (_) => events.add('down') : null
-                    ..onHoldDragUpdate = (_) => events.add('move')
-                    ..onHoldDragCancel = () => events.add('cancel')
-                    ..onHoldDragEnd = (_) => events.add('up')),
+                  (r) {
+                    r.onDoubleTap = hold ? (_) => events.add('double') : null;
+                    r.onTwoFingerTap = (_) => events.add('right');
+                    r.onHoldDragStart = hold ? (_) => events.add('down') : null;
+                    r.onHoldDragUpdate = (_) => events.add('move');
+                    r.onHoldDragCancel = () => events.add('cancel');
+                    r.onHoldDragEnd = (_) => events.add('up');
+                  }),
           CustomTouchGestureRecognizer:
               GestureRecognizerFactoryWithHandlers<CustomTouchGestureRecognizer>(
                   () => CustomTouchGestureRecognizer(),
-                  (r) => r
-                    ..onOneFingerPanStart = (_) => events.add('start')
-                    ..onOneFingerPanEnd = (_) => events.add('end')
-                    ..onOneFingerPanCancel = () => events.add('abort')
-                    ..onTwoFingerScaleStart = (_) => events.add('pinch')
-                    ..onTwoFingerScaleEnd = (_) => events.add('release')),
+                  (r) {
+                    r.onOneFingerPanStart = (_) => events.add('start');
+                    r.onOneFingerPanEnd = (_) => events.add('end');
+                    r.onOneFingerPanCancel = () => events.add('abort');
+                    r.onTwoFingerScaleStart = (_) => events.add('pinch');
+                    r.onTwoFingerScaleEnd = (_) => events.add('release');
+                  }),
         },
         child: const SizedBox.expand(),
       );
