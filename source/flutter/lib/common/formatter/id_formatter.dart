@@ -1,60 +1,42 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 class IDTextEditingController extends TextEditingController {
   IDTextEditingController({String? text}) : super(text: text);
 
   String get id => trimID(value.text);
 
-  set id(String newID) => text = formatID(newID);
-}
+  set id(String newID) => text = idForEditing(newID);
 
-class IDTextInputFormatter extends TextInputFormatter {
+  // Updating the platform's editing state after every digit can overwrite
+  // keystrokes already queued by the IME. Group the painted digits only.
   @override
-  TextEditingValue formatEditUpdate(
-      TextEditingValue oldValue, TextEditingValue newValue) {
-    if (!newValue.composing.isCollapsed ||
-        (newValue.text == oldValue.text && oldValue.composing.isCollapsed)) {
-      return newValue;
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) {
+    final input = text;
+    // Keep composition, hostnames and arbitrary pasted text on the normal
+    // path. Bound the number of spans without limiting the editable value.
+    final end = input.length <= 32 ? _digitCount(input) : 0;
+    if (end <= 3 || !value.composing.isCollapsed) {
+      return super.buildTextSpan(
+          context: context, style: style, withComposing: withComposing);
     }
-    final formatted = formatID(newValue.text);
-    if (formatted == newValue.text) return newValue;
-    // Backspace can delete just a grouping space. Keep the digits intact
-    // and move past the separator, otherwise every press repeats that edit.
-    final caret = newValue.selection.extentOffset;
-    if (formatted == oldValue.text &&
-        oldValue.selection.isCollapsed &&
-        newValue.selection.isCollapsed &&
-        caret >= 0 &&
-        oldValue.selection.extentOffset == caret + 1 &&
-        oldValue.text.length == newValue.text.length + 1 &&
-        caret < formatted.length &&
-        formatted[caret] == ' ') {
-      return newValue.copyWith(text: formatted);
-    }
-
-    // Grouping inserts spaces and pastes can remove many more. Anchor each
-    // selection end to the remaining digits, including the relay suffix.
-    int offset(int position) {
-      if (position < 0) return -1;
-      if (position >= newValue.text.length) return formatted.length;
-      final remaining = trimID(newValue.text.substring(position)).length;
-      if (remaining == 0) return formatted.length;
-      var i = formatted.length;
-      var count = 0;
-      while (i > 0 && count < remaining) {
-        if (formatted[--i] != ' ') count++;
+    final separator = TextStyle(
+        letterSpacing:
+            (style?.letterSpacing ?? 0.0) + (style?.fontSize ?? 14.0) * .26);
+    final spans = <TextSpan>[];
+    var start = 0;
+    for (var i = _firstGroup(end); i < end; i += 3) {
+      if (i - 1 > start) {
+        spans.add(TextSpan(text: input.substring(start, i - 1)));
       }
-      return i;
+      spans.add(TextSpan(text: input[i - 1], style: separator));
+      start = i;
     }
-
-    return TextEditingValue(
-      text: formatted,
-      selection: newValue.selection.copyWith(
-        baseOffset: offset(newValue.selection.baseOffset),
-        extentOffset: offset(newValue.selection.extentOffset),
-      ),
-    );
+    spans.add(TextSpan(text: input.substring(start)));
+    return TextSpan(style: style, children: spans);
   }
 }
 
@@ -70,25 +52,32 @@ String peerSearchQuery(String text) {
   return _digits.hasMatch(digits) ? digits : trimmed.toLowerCase();
 }
 
-String formatID(String id) {
-  String id2 = id.replaceAll(_whitespace, '');
-  String suffix = '';
-  if (id2.endsWith(r'\r') || id2.endsWith(r'/r')) {
-    suffix = id2.substring(id2.length - 2, id2.length);
-    id2 = id2.substring(0, id2.length - 2);
-  }
-  if (!_digits.hasMatch(id2)) return id;
-  if (id2.length <= 3) return id2 + suffix;
-  final first = (id2.length - 1) % 3 + 1;
-  final grouped = StringBuffer(id2.substring(0, first));
-  for (var i = first; i < id2.length; i += 3) {
-    grouped
-      ..write(' ')
-      ..write(id2.substring(i, i + 3));
-  }
-  return (grouped..write(suffix)).toString();
+int _digitCount(String id) {
+  final end =
+      id.endsWith(r'\r') || id.endsWith('/r') ? id.length - 2 : id.length;
+  return _digits.hasMatch(id.substring(0, end)) ? end : 0;
 }
 
-String trimID(String id) {
-  return id.replaceAll(_whitespace, '');
+int _firstGroup(int count) => (count - 1) % 3 + 1;
+
+String idForEditing(String id) {
+  final compact = trimID(id);
+  return _digitCount(compact) == 0 ? id : compact;
 }
+
+String formatID(String id) {
+  final compact = trimID(id);
+  final end = _digitCount(compact);
+  if (end == 0) return id;
+  if (end <= 3) return compact;
+  final first = _firstGroup(end);
+  final grouped = StringBuffer(compact.substring(0, first));
+  for (var i = first; i < end; i += 3) {
+    grouped
+      ..write(' ')
+      ..write(compact.substring(i, i + 3));
+  }
+  return (grouped..write(compact.substring(end))).toString();
+}
+
+String trimID(String id) => id.replaceAll(_whitespace, '');

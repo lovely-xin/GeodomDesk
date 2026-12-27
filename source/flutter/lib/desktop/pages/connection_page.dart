@@ -298,7 +298,6 @@ class _ConnectionPageState extends State<ConnectionPage> with WindowListener {
                       const BorderSide(color: MyTheme.accent, width: 1.5),
                 ),
               ),
-              inputFormatters: [IDTextInputFormatter()],
               onSubmitted: (_) => onConnect(),
             ).workaroundFreezeLinuxMint();
           },

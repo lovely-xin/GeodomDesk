@@ -292,7 +292,7 @@ class RemoteIdAutocomplete extends StatelessWidget {
         textEditingController: controller,
         optionsBuilder: controller.loader.optionsFor,
         displayStringForOption: (peer) =>
-            peer.id.isEmpty ? controller.text : formatID(peer.id),
+            peer.id.isEmpty ? controller.text : idForEditing(peer.id),
         fieldViewBuilder: fieldViewBuilder,
         onSelected: (peer) {
           if (peer.id.isNotEmpty) controller.focusNode.unfocus();

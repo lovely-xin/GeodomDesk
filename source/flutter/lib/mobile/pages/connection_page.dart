@@ -141,7 +141,6 @@ class _ConnectionPageState extends State<ConnectionPage> {
                                 : MyTheme.darkGray,
                           ),
                         ),
-                        inputFormatters: [IDTextInputFormatter()],
                         onSubmitted: (_) => onConnect(),
                       );
                     },
