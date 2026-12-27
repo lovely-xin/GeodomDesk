@@ -82,7 +82,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         unselectedIcon: unselectedIcon,
         onTabCloseButton: () => tabController.closeBy(peerId!),
         page: RemotePage(
-          key: ValueKey(peerId),
+          key: UniqueKey(),
           id: peerId!,
           sessionId: sessionId == null ? null : SessionID(sessionId),
           tabWindowId: tabWindowId,
@@ -431,7 +431,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         unselectedIcon: unselectedIcon,
         onTabCloseButton: () => tabController.closeBy(id),
         page: RemotePage(
-          key: ValueKey(id),
+          key: UniqueKey(),
           id: id,
           sessionId: sessionId == null ? null : SessionID(sessionId),
           tabWindowId: tabWindowId,
@@ -487,7 +487,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         remotePage = tabController.state.value.tabs
             .firstWhere((tab) => tab.key == id)
             .page as RemotePage;
-        returnValue = remotePage.ffi.ffiModel.cachedPeerData.toString();
+        returnValue = remotePage.ffi.ffiModel.getWindowData(close: close);
       } catch (e) {
         debugPrint('Failed to get cached session data: $e');
       }

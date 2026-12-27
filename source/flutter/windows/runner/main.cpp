@@ -6,10 +6,10 @@
 
 #include <algorithm>
 #include <iostream>
+#include <string_view>
 
-#include "win32_desktop.h"
 #include "flutter_window.h"
-#include "utils.h"
+#include "flutter_runner.h"
 #include "service_control.h"
 
 typedef char** (*FUNC_RUSTDESK_CORE_MAIN)(int*);
@@ -47,26 +47,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     std::cout << "Failed to get free_c_args." << std::endl;
     return EXIT_FAILURE;
   }
-  std::vector<std::string> command_line_arguments =
-      GetCommandLineArguments();
-  // Remove possible trailing whitespace from command line arguments
-  for (auto& argument : command_line_arguments) {
-    argument.erase(argument.find_last_not_of(" \n\r\t"));
-  }
-
+  auto command_line_arguments = flutter_runner::CommandLineArguments();
   if (!command_line_arguments.empty() && command_line_arguments.front() == "--terminal-cli") {
     // No console is expected when an agent supplies redirected standard handles.
     AttachConsole(ATTACH_PARENT_PROCESS);
   }
   int args_len = 0;
   char** c_args = rustdesk_core_main(&args_len);
-  if (!c_args)
-  {
-    std::string args_str = "";
-    for (const auto& argument : command_line_arguments) {
-      args_str += (argument + " ");
-    }
-    // std::cout << "RustDesk [" << args_str << "], core returns false, exiting without launching Flutter app." << std::endl;
+  if (!c_args) {
     return EXIT_SUCCESS;
   }
   std::vector<std::string> rust_args(c_args, c_args + args_len);
@@ -120,61 +108,33 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
         if (pid != 0) {
           ::AllowSetForegroundWindow(pid);
         }
-        // Dispatch command line arguments
         DispatchToUniLinksDesktop(hwnd);
       } else {
         // Not called with arguments, or just open the app shortcut on desktop.
         // So we just show the main window instead.
-        ::ShowWindow(hwnd, SW_NORMAL);
+        ::ShowWindow(hwnd, ::IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
         ::SetForegroundWindow(hwnd);
         ::PostMessage(hwnd, FlutterWindow::kRefreshOnReopen, 0, 0);
       }
-      return EXIT_FAILURE;
+      return EXIT_SUCCESS;
     }
   }
 
-  // Attach to console when present (e.g., 'flutter run') or create a
-  // new console when running with a debugger.
-  if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent())
-  {
-    CreateAndAttachConsole();
-  }
-
-  // Initialize COM, so that it is available for use in the library and/or
-  // plugins.
-  ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-
+  flutter_runner::AttachDebugConsole();
+  flutter_runner::ComApartment com;
   flutter::DartProject project(L"data");
-  // connection manager hide icon from taskbar
-  bool is_cm_page = false;
-  auto cmParam = std::string("--cm");
-  if (!command_line_arguments.empty() && command_line_arguments.front().compare(0, cmParam.size(), cmParam.c_str()) == 0) {
-    is_cm_page = true;
-  }
-  bool is_install_page = false;
-  if (!command_line_arguments.empty() && command_line_arguments.front().compare(0, installParam.size(), installParam.c_str()) == 0) {
-    is_install_page = true;
-  }
-
+  const auto first = command_line_arguments.empty()
+                         ? std::string_view()
+                         : std::string_view(command_line_arguments.front());
+  const bool is_cm_page = first.rfind("--cm", 0) == 0;
+  const bool is_install_page = first.rfind(installParam, 0) == 0;
   command_line_arguments.insert(command_line_arguments.end(), rust_args.begin(), rust_args.end());
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);
 
-  // Get primary monitor's work area.
-  Win32Window::Point workarea_origin(0, 0);
-  Win32Window::Size workarea_size(0, 0);
-
-  Win32Desktop::GetWorkArea(workarea_origin, workarea_size);
-
-  // Compute window bounds for default main window position: (10, 10) x(800, 600)
-  Win32Window::Point relative_origin(10, 10);
-
-  Win32Window::Point origin(workarea_origin.x + relative_origin.x, workarea_origin.y + relative_origin.y);
+  Win32Window::Point origin(10, 10);
   Win32Window::Size size(800u, 600u);
-
-  // Fit the window to the monitor's work area.
-  Win32Desktop::FitToWorkArea(origin, size);
 
   std::wstring window_title;
   if (is_cm_page) {
@@ -185,17 +145,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     window_title = app_name;
   }
   if (!window.CreateAndShow(window_title, origin, size, !is_cm_page)) {
-      return EXIT_FAILURE;
+    return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);
 
-  ::MSG msg;
-  while (::GetMessage(&msg, nullptr, 0, 0))
-  {
-    ::TranslateMessage(&msg);
-    ::DispatchMessage(&msg);
-  }
-
-  ::CoUninitialize();
-  return EXIT_SUCCESS;
+  return flutter_runner::RunMessageLoop();
 }

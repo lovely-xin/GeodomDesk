@@ -105,7 +105,8 @@ class _ViewCameraPageState extends State<ViewCameraPage>
       if (!mounted || !_ownsSession) return;
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       gFFI.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+          .showLoading(translate('Connecting...'),
+              onCancel: gFFI.dialogManager.sessionCancel());
     });
     WakelockManager.enable(_uniqueKey);
     _physicalFocusNode.requestFocus();

@@ -313,29 +313,6 @@ fn update_new_version(update_msi: bool, version: &str, file_path: &PathBuf, expe
                 else {
                     return;
                 };
-                let custom_client_staging_dir = if crate::is_custom_client() {
-                    let custom_client_staging_dir =
-                        crate::platform::get_custom_client_staging_dir();
-                    if let Err(e) = crate::platform::handle_custom_client_staging_dir_before_update(
-                        &custom_client_staging_dir,
-                    ) {
-                        log::error!(
-                            "Failed to handle custom client staging dir before update: {}",
-                            e
-                        );
-                        update_file.cleanup();
-                        remove_update_file(file_path);
-                        return;
-                    }
-                    Some(custom_client_staging_dir)
-                } else {
-                    // Clean up any residual staging directory from previous custom client
-                    let staging_dir = crate::platform::get_custom_client_staging_dir();
-                    hbb_common::allow_err!(crate::platform::remove_custom_client_staging_dir(
-                        &staging_dir
-                    ));
-                    None
-                };
                 let update_launched = match crate::platform::launch_privileged_process(
                     session_id,
                     &format!("\"{}\" --update", update_path),
@@ -358,11 +335,6 @@ fn update_new_version(update_msi: bool, version: &str, file_path: &PathBuf, expe
                     }
                 };
                 if !update_launched {
-                    if let Some(dir) = custom_client_staging_dir {
-                        hbb_common::allow_err!(crate::platform::remove_custom_client_staging_dir(
-                            &dir
-                        ));
-                    }
                     update_file.cleanup();
                     remove_update_file(file_path);
                 }

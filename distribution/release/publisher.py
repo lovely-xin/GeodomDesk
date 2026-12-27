@@ -9,6 +9,7 @@ import errno
 import fcntl
 import hashlib
 import html
+from html.parser import HTMLParser
 import http.client
 import json
 import logging
@@ -86,7 +87,12 @@ def request_json(url, headers=None):
         **(headers or {}),
     }
     for attempt in range(len(API_RETRY_DELAYS) + 1):
-        request = urllib.request.Request(url, headers=req_headers)
+        request = urllib.request.Request(url)
+        for name, value in req_headers.items():
+            if name.lower() == "authorization":
+                request.add_unredirected_header(name, value)
+            else:
+                request.add_header(name, value)
         try:
             with urllib.request.urlopen(request, timeout=40) as response:
                 data = response.read(2 * 1024 * 1024 + 1)
@@ -129,11 +135,33 @@ def release_info(config, state):
     try:
         release, etag = request_json(api + "/releases/latest", headers)
     except urllib.error.HTTPError as error:
-        if error.code != 304 or not cached:
+        if error.code == 304 and cached:
+            release, etag = cached["release"], cached.get("etag")
+        elif error.code == 404:
+            release, etag = {}, None
+        else:
             raise
-        release = cached["release"]
-    else:
-        save_json(cached_path, {"repository": repo, "etag": etag, "release": release}, 0o600)
+        error.close()
+    headers.pop("If-None-Match", None)
+    if not channel.latest_desk_release([release]):
+        # A standalone release must not stall Desk, even if it was marked Latest.
+        # Its ETag says nothing about future changes to the selected Desk assets.
+        etag = None
+        candidates = []
+        page_number = 1
+        while True:
+            page, _ = request_json(api + f"/releases?per_page=20&page={page_number}", headers)
+            if not isinstance(page, list):
+                raise ValueError("Expected a GitHub release list")
+            candidate = channel.latest_desk_release(page)
+            if candidate:
+                candidates.append(candidate)
+            if len(page) < 20:
+                break
+            page_number += 1
+        release = channel.latest_desk_release(candidates)
+        if not release:
+            raise ValueError("No stable GeodomDesk release found")
     version = release.get("tag_name")
     channel.version_tuple(version)
     if (
@@ -142,8 +170,9 @@ def release_info(config, state):
         or release.get("html_url") != f"https://github.com/{repo}/releases/tag/{version}"
     ):
         raise ValueError("Expected a stable release from the configured build repository")
-    # Authorization is only sent to api.github.com; DownloadRedirect removes it.
-    return release, api, {k: v for k, v in headers.items() if k != "If-None-Match"}
+    if not cached or cached.get("etag") != etag or cached.get("release") != release:
+        save_json(cached_path, {"repository": repo, "etag": etag, "release": release}, 0o600)
+    return release, api, headers
 
 
 def accelerator_prefixes(config):
@@ -446,7 +475,8 @@ def validate_build(build, release, config):
     channel.require_password_free_config(build)
     version = release["tag_name"]
     release_id = build.get("release_id", version)
-    if channel.release_parts(release_id) != (version, build.get("build_number", 0)):
+    number = build.get("build_number", 0)
+    if type(number) is not int or channel.release_parts(release_id) != (version, number):
         raise ValueError("Build revision does not match the official version")
     expected = {
         "schema_version": 1,
@@ -458,13 +488,17 @@ def validate_build(build, release, config):
         "key_id": channel.KEY_ID,
         "public_key": config["public_key"],
     }
-    if any(build.get(k) != v for k, v in expected.items()):
+    if build.get("native_config") is True:
+        expected.update(channel.NATIVE_IDENTITY)
+    if any(type(build.get(k)) is not type(v) or build[k] != v for k, v in expected.items()):
         raise ValueError("Build identity/version/update key does not match this GeodomDesk channel")
     legacy_commit = build.get("upstream_commit")
     commit = build.get("source_commit", legacy_commit)
     if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Source commit is required")
-    if legacy_commit not in (None, commit):
+    if legacy_commit not in (None, commit) or (
+        "source_commit" in build and build.get("customization_commit", commit) != commit
+    ):
         raise ValueError("Source commit fields disagree")
     items = build.get("artifacts", [])
     channel.release_targets(items)
@@ -474,6 +508,10 @@ def validate_build(build, release, config):
     source = build.get("source", {})
     if source.get("file_name") != f"geodomdesk-{release_id}-source.tar.gz":
         raise ValueError("Provide the corresponding GeodomDesk source archive")
+    for item in items + [source]:
+        if (type(item.get("size")) is not int or not 0 < item["size"] <= LIMIT
+                or not re.fullmatch("[0-9a-f]{64}", item.get("sha256", ""))):
+            raise ValueError("Invalid artifact size or SHA-256")
     return items + [source]
 
 
@@ -510,11 +548,28 @@ def check_deb(payload, version, build_number=0):
                 raise ValueError("DEB maintainer script references stock RustDesk")
 
 
-def check_apk(payload):
+def check_exe(payload):
+    with payload.open("rb") as stream:
+        header = stream.read(64)
+        offset = int.from_bytes(header[60:64], "little")
+        if header[:2] != b"MZ" or offset < 64 or offset > payload.stat().st_size - 24:
+            raise ValueError("Invalid native Windows executable")
+        stream.seek(offset)
+        if stream.read(6) != b"PE\0\0\x64\x86":
+            raise ValueError("Expected a Windows x64 executable")
+
+
+def check_apk(payload, build, tools=None):
     with zipfile.ZipFile(payload) as archive:
-        for name in ["AndroidManifest.xml", "classes.dex", "lib/arm64-v8a/librustdesk.so"]:
-            if not archive.getinfo(name).file_size:
+        names = archive.namelist()
+        for name in ["AndroidManifest.xml", "classes.dex", "lib/arm64-v8a/librustdesk.so",
+                     "lib/arm64-v8a/libflutter.so", "lib/arm64-v8a/libapp.so"]:
+            if names.count(name) != 1 or not archive.getinfo(name).file_size:
                 raise ValueError("Android release is missing its native application payload")
+    if tools:
+        from packaging.android_release import verify_identity
+
+        verify_identity(build, payload, Path(tools))
 
 
 def validate_legacy_windows(config):
@@ -523,18 +578,44 @@ def validate_legacy_windows(config):
         return None
     if not isinstance(raw, dict):
         raise ValueError("legacy_windows configuration must be an object")
-    url = raw.get("url")
-    if not isinstance(url, str) or not url.startswith(channel.BASE_URL + "/"):
-        raise ValueError("legacy_windows.url must be under the GeodomDesk channel BASE_URL")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ('"', "'", "<", ">") for ch in url):
-        raise ValueError("Invalid characters in legacy_windows.url")
-    version = raw.get("version") or ""
+    version = raw.get("version")
     if not isinstance(version, str):
         raise ValueError("legacy_windows.version must be a string")
-    version = version.strip()
-    if version:
-        channel.release_parts(version)
-    return {"url": url, "version": version}
+    try:
+        base = channel.release_url(version)
+    except ValueError as exc:
+        raise ValueError("Invalid legacy_windows.version") from exc
+    # The frozen installer predates the windows-legacy update target.
+    url = base + f"geodomdesk-{version}-windows-server-2008-r2-x64.exe"
+    if raw.get("url") != url:
+        raise ValueError("legacy_windows.url does not match the archived release path")
+    size, digest = raw.get("size"), raw.get("sha256")
+    if type(size) is not int or not 0 < size <= LIMIT:
+        raise ValueError("Invalid legacy_windows.size")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Invalid legacy_windows.sha256")
+    return {"url": url, "version": version, "size": size, "sha256": digest}
+
+
+def verify_legacy_archive(public, legacy):
+    path = public / legacy["url"][len(channel.BASE_URL) + 1:]
+    if (path.parent.parent.is_symlink() or path.parent.is_symlink() or path.is_symlink()
+            or not path.is_file() or path.stat().st_size != legacy["size"]
+            or channel.sha256(path) != legacy["sha256"]):
+        raise ValueError("Missing, linked or damaged legacy_windows archive")
+
+
+class _ReleaseLinks(HTMLParser):
+    """Resolve links in existing pages without depending on a particular template."""
+
+    def __init__(self, release_id):
+        super().__init__()
+        self.base = channel.release_url(release_id)
+        self.urls = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a" and (href := dict(attrs).get("href")):
+            self.urls.add(urllib.parse.urljoin(self.base, href))
 
 
 def download_names(version, native_config):
@@ -559,11 +640,22 @@ def page(version, native_config=True, legacy_windows=None, changelog="", *, down
     logo_path = "geodomdesk.png" if download_home else "../../geodomdesk.png"
     names = download_names(version, native_config)
     compatibility_link = ""
+    compatibility_info = ""
     if legacy_windows is not None:
         legacy_url = html.escape(legacy_windows["url"], quote=True)
+        archived = html.escape(legacy_windows.get("version", ""))
+        archive_note = f" · {archived}" if archived else ""
+        compatibility_info = f"<span>兼容版适用于 Windows 7 / 8 · Server 2008 R2–2012 R2{archive_note}</span>"
         compatibility_link = (
             f'<a href="{legacy_url}" download aria-label="下载 Windows 旧系统兼容版" '
             'title="Windows 7 / 8 · Server 2008 R2–2012 R2">兼容版</a>'
+        )
+    verification = ""
+    if native_config:
+        metadata = asset_prefix + channel.METADATA_NAME
+        verification = (
+            f'<a href="{metadata}" download>安装包 SHA-256 清单</a>'
+            f'<a href="{metadata}.sig" download>清单签名</a>'
         )
     changelog_section = ""
     if normalized_changelog := channel.normalize_changelog(changelog):
@@ -612,7 +704,10 @@ a:focus-visible, summary:focus-visible {{ outline: 2px solid #146469; outline-of
   </header>
   <section class="downloads" aria-label="安装包下载">
     <div class="download-row">
-      <div class="platform"><strong>Windows</strong><span>x64</span></div>
+      <div class="platform"><strong>Windows</strong>
+        <span>标准版适用于 Windows 10 / 11 · Server 2016+ · x64</span>
+        {compatibility_info}
+      </div>
       <div class="actions">
         <a href="{asset_prefix}{names["windows"]}" download aria-label="下载 Windows 标准版"
            title="Windows 10 / 11 · Server 2016+">标准版</a>
@@ -630,6 +725,7 @@ a:focus-visible, summary:focus-visible {{ outline: 2px solid #146469; outline-of
   </section>
   {changelog_section}
   <footer>
+    {verification}
     <a href="{asset_prefix}geodomdesk-{version}-source.tar.gz">源代码</a>
     <a href="https://geodom.cn">geodom.cn</a>
   </footer>
@@ -640,15 +736,69 @@ a:focus-visible, summary:focus-visible {{ outline: 2px solid #146469; outline-of
 
 
 def public_complete(directory, manifest):
+    seen = set()
     for item in manifest["files"]:
+        name = item["name"]
+        if not re.fullmatch("[A-Za-z0-9._-]+", name) or name in seen:
+            return False
+        seen.add(name)
         path = directory / item["name"]
         if (
-            not path.is_file()
+            path.is_symlink() or not path.is_file()
+            or type(item["size"]) is not int
             or path.stat().st_size != item["size"]
             or channel.sha256(path) != item["sha256"]
         ):
             return False
-    return True
+    return bool(seen)
+
+
+def verify_public_files(directory, manifest, items, public_key):
+    files = {row["name"]: row for row in manifest["files"]}
+    required = {channel.METADATA_NAME, channel.METADATA_NAME + ".sig", "index.html"}
+    if manifest.get("native_config") is not True or not required.issubset(files):
+        raise ValueError("Incomplete native publication")
+    for item in items:
+        actual = files.get(item["file_name"])
+        if not actual or any(actual[k] != item[k] for k in ("size", "sha256")):
+            raise ValueError("Published file differs from the upstream descriptor")
+    # publication.json itself is not signed. Recheck the signed values before
+    # rebuilding a damaged pointer or switching any existing public entry.
+    payload = (directory / channel.METADATA_NAME).read_bytes()
+    signature = json.loads((directory / (channel.METADATA_NAME + ".sig")).read_bytes())
+    channel.verify_signature(payload, signature, public_key)
+    metadata = json.loads(payload)
+    revision = manifest.get("release_id", manifest["version"])
+    if (metadata.get("release_id") != revision or metadata.get("version") != manifest["version"]
+            or metadata.get("published_at") != manifest.get("published_at")
+            or metadata.get("changelog", "") != manifest.get("changelog", "")):
+        raise ValueError("Publication record differs from the signed metadata")
+    channel.release_targets(metadata["artifacts"])
+    for row in metadata["artifacts"]:
+        name = channel.file_name(revision, row["platform"], row["format"])
+        if (row["file_name"] != name or row["url"] != channel.release_url(revision) + name
+                or any(row[k] != files[name][k] for k in ("sha256", "size"))):
+            raise ValueError("Published file differs from the signed metadata")
+
+
+def reject_rollback(current, version, build_number):
+    if not current:
+        return
+    # Either the explicit revision or a valid canonical URL can prevent a rollback
+    # while repairing a partially damaged pointer.
+    previous = []
+    number = current.get("build_number", 0)
+    with contextlib.suppress(ValueError):
+        previous.append((channel.version_tuple(current.get("version")),
+                         number if type(number) is int else 0))
+    url = current.get("url")
+    prefix = channel.BASE_URL + "/releases/"
+    if isinstance(url, str) and url.startswith(prefix):
+        with contextlib.suppress(ValueError):
+            old_version, old_number = channel.release_parts(url[len(prefix):].rstrip("/"))
+            previous.append((channel.version_tuple(old_version), old_number))
+    if not previous or (channel.version_tuple(version), build_number) < max(previous):
+        raise ValueError("Refusing to roll back an existing GeodomDesk revision")
 
 
 def publish_directory(stage, destination, manifest):
@@ -667,7 +817,7 @@ def publish_directory(stage, destination, manifest):
             os.replace(copied, destination)
 
 
-def publish_pointer(public, manifest):
+def pointer_data(manifest):
     version = manifest["version"]
     release_id = manifest.get("release_id", version)
     names = download_names(release_id, manifest.get("native_config", False))
@@ -687,8 +837,7 @@ def publish_pointer(public, manifest):
     changelog = channel.normalize_changelog(manifest.get("changelog", ""))
     if changelog:
         latest["changelog"] = changelog
-    # All targets are in immutable, verified directories before exposing the pointer.
-    save_json(public / "latest.json", latest)
+    return latest
 
 
 def portal_fragment(version, native_config=True, legacy_windows=None):
@@ -713,37 +862,127 @@ def portal_fragment(version, native_config=True, legacy_windows=None):
     )
 
 
-def portal_update(portal, version, native_config=True, legacy_windows=None):
+def _read_entry(path):
+    if path.is_symlink():
+        raise ValueError(f"Publication entry must be a regular file: {path.name}")
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def portal_bytes(before, version, native_config=True, legacy_windows=None):
     fragment = portal_fragment(version, native_config, legacy_windows)
-    before = portal.read_bytes()
     text = before.decode("utf-8")
-    if text.count(START) != 1 or text.count(END) != 1:
-        raise ValueError("Download section markers are missing or ambiguous")
-    changed = text.split(START)[0] + START + "\n" + fragment + "\n" + END + text.split(END)[1]
-    if portal.read_bytes() != before:
-        raise RuntimeError("Portal changed during publication")
-    atomic_bytes(portal, changed.encode())
+    if text.count(START) != 1 or text.count(END) != 1 or text.index(START) >= text.index(END):
+        raise ValueError("Download section markers are missing, out of order or ambiguous")
+    return (text.split(START)[0] + START + "\n" + fragment + "\n" + END + text.split(END)[1]).encode()
+
+
+def check_former_builder(activate=False):
+    if activate:
+        subprocess.run(["systemctl", "disable", "--now", "geodom-rustdesk-builder.timer"],
+                       check=True, timeout=60)
+        subprocess.run(["systemctl", "stop", "geodom-rustdesk-builder.service"],
+                       check=True, timeout=60)
+    for unit in ["geodom-rustdesk-builder.timer", "geodom-rustdesk-builder.service"]:
+        result = subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=30)
+        if result.returncode not in (3, 4):  # inactive or not found, never a D-Bus failure
+            raise RuntimeError(f"Cannot confirm the former builder is stopped: {unit}")
+
+
+def switch_entries(entries, *, check_builder=False, activate=False):
+    """Stage same-mount replacements and rollback copies before the first public write."""
+    with contextlib.ExitStack() as stack:
+        staged = []
+        for path, before, after, mode in entries:
+            if before == after:
+                continue
+            folder = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                prefix=".switch-", dir=path.parent)))
+            atomic_bytes(folder / "next", after, mode)
+            if before is not None:
+                atomic_bytes(folder / "previous", before, mode)
+            staged.append((path, before, after, folder))
+        if check_builder and (staged or activate):
+            check_former_builder(activate)
+        applied = []
+        try:
+            for path, before, after, folder in staged:
+                if _read_entry(path) != before:
+                    raise RuntimeError(f"Publication entry changed concurrently: {path.name}")
+                os.replace(folder / "next", path)
+                applied.append((path, before, after, folder))
+        except Exception as error:
+            failed = []
+            for path, before, after, folder in reversed(applied):
+                try:
+                    if _read_entry(path) != after:
+                        failed.append(path.name)
+                    elif before is None:
+                        path.unlink()
+                    else:
+                        os.replace(folder / "previous", path)
+                except (OSError, ValueError):
+                    failed.append(path.name)
+            if failed:
+                raise RuntimeError("Check publication entries after partial rollback: "
+                                   + ", ".join(failed)) from error
+            raise
+
+
+def update_entries(config, public, manifest, current_bytes, before_index, legacy_windows, activation_path):
+    revision = manifest.get("release_id", manifest["version"])
+    native = manifest.get("native_config", False)
+    logo = public / "geodomdesk.png"
+    index = public / "index.html"
+    entries = [
+        (logo, _read_entry(logo), (ROOT / "assets/geodomdesk.png").read_bytes(), 0o644),
+        (index, before_index, page(revision, native, legacy_windows,
+                                   changelog=manifest.get("changelog", ""), download_home=True), 0o644),
+    ]
+    if config.get("activate_portal"):
+        portal = Path(config["portal_file"])
+        before = _read_entry(portal)
+        if before is None:
+            raise ValueError("Portal is missing")
+        entries.append((portal, before, portal_bytes(before, revision, native, legacy_windows), 0o644))
+    if activation_path:
+        entries.append((activation_path, activation_path.read_bytes(), channel.stable_json(config), 0o600))
+    # Stage the status write with the pages so a full state volume cannot
+    # leave a failed run pointing users at a different revision.
+    status = Path(config["state_dir"]) / "status.json"
+    published = {"status": "published", "version": manifest["version"],
+                 "release_id": revision, "checked_at": now()}
+    entries.append((status, _read_entry(status), channel.stable_json(published), 0o600))
+    # Clients see the new revision only after both download pages are ready.
+    entries.append((public / "latest.json", current_bytes, channel.stable_json(pointer_data(manifest)), 0o644))
+    switch_entries(entries, check_builder=config.get("activate_portal"), activate=bool(activation_path))
 
 
 @contextlib.contextmanager
 def _failed_status_on_error(state):
+    progress = {"stage": "preflight"}
     try:
-        yield
+        yield progress
     except Exception:
-        save_json(state / "status.json", {"status": "failed", "checked_at": now()})
+        try:
+            save_json(state / "status.json", dict(progress, status="failed", checked_at=now()))
+        except OSError:
+            logging.exception("Could not record publisher failure at %s", progress["stage"])
         raise
 
 
-def run(config):
+def run(config, *, activation_path=None):
     state = Path(config["state_dir"])
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (state / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with _failed_status_on_error(state):
-            _run_locked(config, state)
+        _run_locked(config, state, activation_path)
 
 
-def _run_locked(config, state):
+def _run_locked(config, state, activation_path):
+    with _failed_status_on_error(state) as progress:
         if not config.get("enabled") or not config.get("repository"):
             status = "staged" if config.get("repository") else "waiting-for-build-repository"
             save_json(
@@ -764,68 +1003,69 @@ def _run_locked(config, state):
         ):
             raise ValueError("Unexpected GeodomDesk publication path")
         public.mkdir(parents=True, exist_ok=True)
+        # Reject accidental configuration loss before creating immutable pages.
+        before_index = _read_entry(public / "index.html")
+        legacy_label = 'aria-label="下载 Windows 旧系统兼容版"'.encode()
+        if legacy_windows is not None:
+            verify_legacy_archive(public, legacy_windows)
+        elif legacy_label in (before_index or b"") or (
+            config.get("activate_portal") and legacy_label in (_read_entry(portal) or b"")
+        ):
+            raise ValueError("Refusing to remove the existing legacy_windows download")
         release, api, headers = release_info(config, state)
         version = release["tag_name"]
-        current = (
-            json.loads((public / "latest.json").read_text())
-            if (public / "latest.json").exists()
-            else None
-        )
-        if (
-            current
-            and current.get("version")
-            and channel.version_tuple(version) < channel.version_tuple(current["version"])
-        ):
-            raise ValueError("Refusing to downgrade the GeodomDesk update channel")
+        current_bytes = _read_entry(public / "latest.json")
+        current = json.loads(current_bytes) if current_bytes else {}
+        progress["stage"] = "descriptor"
         cache = state / "cache"
         cache.mkdir(exist_ok=True)
         accelerators = accelerator_prefixes(config)
         prefer_accel = prefer_accelerators(config)
         route_state = {}
-        asset = select_asset(release, "geodomdesk-build.json", api)
-        if asset["size"] > 64 * 1024:
+        descriptor_asset = select_asset(release, channel.DESCRIPTOR, api)
+        if descriptor_asset["size"] > 64 * 1024:
             raise ValueError("Build descriptor exceeds size limit")
-        descriptor = download(asset, cache, headers, accelerators, prefer_accel, route_state)
+        descriptor = download(descriptor_asset, cache, headers, accelerators, prefer_accel, route_state)
         keep_cache = [descriptor]
         build = json.loads(descriptor.read_text())
         items = validate_build(build, release, config)
         release_id = build.get("release_id", version)
         build_number = build.get("build_number") or 0
-        if (
-            current
-            and current.get("version")
-            and (channel.version_tuple(version), build_number)
-            < (channel.version_tuple(current["version"]), current.get("build_number") or 0)
-        ):
-            raise ValueError("Refusing to roll back the GeodomDesk build revision")
+        progress.update(stage="artifacts", release_id=release_id)
+        reject_rollback(current, version, build_number)
         changelog_body = channel.normalize_changelog(release.get("body") or "")
-        if changelog_body == (
+        if changelog_body in (
             "Follows the official RustDesk version with GeodomDesk customization. "
-            "Immutable custom build assets are listed in geodomdesk-build.json."
+            "Immutable custom build assets are listed in geodomdesk-build.json.",
+            "GeodomDesk build artifacts and checksums are listed in geodomdesk-build.json.",
         ):
             changelog_body = ""
         changelog = channel.normalize_changelog(build.get("changelog") or "") or changelog_body
         destination = public / "releases" / release_id
-        already_live = False
+        if destination.is_symlink() or destination.parent.is_symlink():
+            raise ValueError("Unexpected publication directory link")
         if destination.exists():
-            manifest = json.loads((destination / "publication.json").read_text())
+            record = _read_entry(destination / "publication.json")
+            if not record:
+                raise ValueError("Missing immutable publication record")
+            manifest = json.loads(record)
             if manifest["build_sha256"] != channel.sha256(descriptor) or not public_complete(
                 destination, manifest
             ):
                 raise ValueError("Immutable release changed or damaged; publish a new version")
-            already_live = (
-                bool(current)
-                and current.get("url") == channel.release_url(release_id)
-                and (current.get("build_number") or 0) == build_number
-                and bool(current.get("native_config", False)) == bool(manifest.get("native_config", False))
-                and not current.get("windows_server_2008_r2_url")
-                and not current.get("windows_legacy_url")
-                and (current.get("published_at") or "") == (manifest.get("published_at") or "")
-                and channel.normalize_changelog(current.get("changelog", ""))
-                == channel.normalize_changelog(manifest.get("changelog", ""))
-                and (public / "latest.json").is_file()
-                and (public / "geodomdesk.png").is_file()
-            )
+            if (manifest.get("release_id", manifest["version"]) != release_id
+                    or manifest["version"] != version
+                    or type(manifest.get("build_number", 0)) is not int
+                    or manifest.get("build_number", 0) != build_number):
+                raise ValueError("Published manifest has a different revision")
+            if build.get("native_config") is True:
+                verify_public_files(destination, manifest, items, config["public_key"])
+                if legacy_windows is not None:
+                    links = _ReleaseLinks(release_id)
+                    links.feed((destination / "index.html").read_text(encoding="utf-8"))
+                    links.close()
+                    if legacy_windows["url"] not in links.urls:
+                        raise ValueError("Immutable page lacks the legacy_windows link, publish a new revision")
         else:
             if build.get("native_config") is not True:
                 raise ValueError("New releases must contain compiled fixed connection settings")
@@ -873,14 +1113,15 @@ def _run_locked(config, state):
                         )
                     )
                     if fmt == "exe":
-                        with payload.open("rb") as stream:
-                            if stream.read(2) != b"MZ":
-                                raise ValueError("Invalid native Windows executable")
+                        check_exe(payload)
                     elif platform == "linux":
                         check_deb(payload, version, build_number)
                     else:
-                        check_apk(payload)
-                published_at = (release.get("published_at") or "").strip() or now()
+                        check_apk(payload, build, config.get("android_build_tools"))
+                # A single GitHub tag may contain many different Desk revisions.
+                published_at = (descriptor_asset.get("created_at")
+                                or release.get("published_at") or "").strip() or now()
+                progress["stage"] = "signing"
                 metadata, signature = channel.signed_metadata(
                     release_id, published_at, updates, seed, changelog=changelog
                 )
@@ -912,43 +1153,15 @@ def _run_locked(config, state):
                 (stage / "publication.json").write_bytes(channel.stable_json(manifest))
                 if not public_complete(stage, manifest):
                     raise ValueError("Final publication verification failed")
+                # Downloads may take long enough for the archive to have changed.
+                if legacy_windows is not None:
+                    verify_legacy_archive(public, legacy_windows)
                 publish_directory(stage, destination, manifest)
-        if not already_live:
-            atomic_bytes(public / "geodomdesk.png", (ROOT / "assets/geodomdesk.png").read_bytes())
-            publish_pointer(public, manifest)
-        native_config = manifest.get("native_config", False)
-        download_home = page(
-            release_id, native_config, legacy_windows,
-            changelog=manifest.get("changelog", ""), download_home=True,
-        )
-        index_path = public / "index.html"
-        if not index_path.is_file() or index_path.read_bytes() != download_home:
-            atomic_bytes(index_path, download_home)
-        if config.get("activate_portal"):
-            portal_text = portal.read_text(encoding="utf-8")
-            expected_fragment = portal_fragment(release_id, native_config, legacy_windows)
-            if (
-                not already_live
-                or channel.release_url(release_id) not in portal_text
-                or expected_fragment not in portal_text
-            ):
-                # The activation command disables the former producer before setting this flag.
-                for unit in ["geodom-rustdesk-builder.timer", "geodom-rustdesk-builder.service"]:
-                    if (
-                        subprocess.run(
-                            ["systemctl", "is-active", "--quiet", unit], timeout=30
-                        ).returncode
-                        == 0
-                    ):
-                        raise RuntimeError(
-                            "Stop the former builder before activating this portal producer"
-                        )
-                portal_update(portal, release_id, native_config, legacy_windows)
-        save_json(
-            state / "status.json", {"status": "published", "version": version, "checked_at": now()}
-        )
-        prune_cache(cache, keep_cache)
-        logging.info("GeodomDesk %s published with signed update metadata", version)
+        progress["stage"] = "switch"
+        update_entries(config, public, manifest, current_bytes, before_index, legacy_windows, activation_path)
+        with contextlib.suppress(OSError):
+            prune_cache(cache, keep_cache)
+        logging.info("GeodomDesk %s published with signed update metadata", release_id)
 
 
 def main():
@@ -962,7 +1175,7 @@ def main():
     except BlockingIOError:
         logging.info("Another publisher run holds the lock")
     except Exception:
-        logging.exception("Publication failed; the previous update release remains available")
+        logging.exception("Publication failed; check status.json and the public entry points")
         raise
 
 

@@ -25,7 +25,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -477,7 +477,7 @@ pub mod server {
 
     use crate::{
         display_service,
-        server::video_service::first_frame::{FirstFrame, HELPER_GRACE},
+        server::video_service::first_frame::{FirstFrame, GdiFailures, HELPER_GRACE},
     };
     use parity_tokio_ipc::ConnectionClient;
 
@@ -624,6 +624,8 @@ pub mod server {
         let mut spf = Duration::from_millis(last_timeout_ms as _);
         let slot = shmem.frame_slot();
         let mut first_frame = FirstFrame::default();
+        let mut gdi_failures = GdiFailures::default();
+        let mut awaiting_recreate = false;
         let mut dxgi_failed_times = 0;
         let mut display_width = 0;
         let mut display_height = 0;
@@ -631,6 +633,12 @@ pub mod server {
         let frame_capacity = shmem.len().saturating_sub(ADDR_CAPTURE_FRAME);
         while !EXIT.load(Ordering::Acquire) {
             let recreate = para.recreate.load(Ordering::Acquire);
+            // Keep the failure visible even if the client is waiting on the
+            // network. Only a new capture request clears it.
+            if awaiting_recreate && !recreate {
+                std::thread::sleep(Duration::from_millis(15));
+                continue;
+            }
             if recreate && !slot.discard_unread() {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
@@ -683,6 +691,7 @@ pub mod server {
                     }
                 };
                 last_current_display = current_display;
+                gdi_failures = GdiFailures::default();
                 if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
                     dxgi_failed_times = 0;
                     capture.set_gdi();
@@ -699,6 +708,7 @@ pub mod server {
                     }
                     slot.would_block.store(TRUE, Ordering::Release);
                     para.recreate.store(false, Ordering::Release);
+                    awaiting_recreate = false;
                 }
                 c.insert(capture)
             };
@@ -732,6 +742,7 @@ pub mod server {
                     slot.publish();
                     first_frame = FirstFrame::default();
                     dxgi_failed_times = 0;
+                    gdi_failures = GdiFailures::default();
                 }
                 Ok(Frame::Texture(_)) => {}
                 Err(e) => {
@@ -742,6 +753,7 @@ pub mod server {
                         continue;
                     }
                     if e.kind() == std::io::ErrorKind::WouldBlock {
+                        gdi_failures = GdiFailures::default();
                         slot.would_block.store(TRUE, Ordering::Release);
                         if first_frame.pending()
                             && first_frame.timed_out(Instant::now(), false)
@@ -761,6 +773,16 @@ pub mod server {
                             std::thread::sleep(spf);
                             continue;
                         }
+                    } else if gdi_failures.failed(Instant::now()) {
+                        hbb_common::throttled_log!(
+                            Duration::from_secs(30),
+                            warn,
+                            "Portable GDI capture failed on display {current_display}: {e}"
+                        );
+                        c = None;
+                        awaiting_recreate = true;
+                        slot.would_block.store(FALSE, Ordering::Release);
+                        continue;
                     }
                     // GDI may return immediately on a still or inaccessible desktop.
                     if capture.is_gdi() {
@@ -876,24 +898,125 @@ pub mod client {
     use hbb_common::anyhow::Context;
     use scrap::PixelBuffer;
 
-    static RUNNING: Mutex<bool> = Mutex::new(false);
-    static STARTING: Mutex<bool> = Mutex::new(false);
-    static STARTING_TOKEN: AtomicU64 = AtomicU64::new(0);
+    struct Service {
+        generation: u64,
+        starting: bool,
+        input: Option<mpsc::UnboundedSender<Data>>,
+    }
+
+    impl Service {
+        const fn new() -> Self {
+            Self {
+                generation: 0,
+                starting: false,
+                input: None,
+            }
+        }
+
+        fn begin(&mut self) -> Option<u64> {
+            // There is no process to enumerate while the mapping is being prepared.
+            if self.starting || self.sender().is_some() {
+                return None;
+            }
+            self.generation = self.generation.wrapping_add(1);
+            self.starting = true;
+            self.input = None;
+            Some(self.generation)
+        }
+
+        fn pending(&self, generation: u64) -> bool {
+            self.starting && self.generation == generation
+        }
+
+        fn ready(&mut self, generation: u64, tx: &mpsc::UnboundedSender<Data>) -> bool {
+            if self.pending(generation) {
+                self.starting = false;
+                self.input = Some(tx.clone());
+            }
+            self.generation == generation
+                && self
+                    .input
+                    .as_ref()
+                    .is_some_and(|sender| sender.same_channel(tx))
+        }
+
+        fn sender(&self) -> Option<mpsc::UnboundedSender<Data>> {
+            self.input.as_ref().filter(|tx| !tx.is_closed()).cloned()
+        }
+
+        fn stop(&mut self, generation: u64) {
+            if self.generation == generation {
+                self.starting = false;
+                self.input = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod lifecycle_tests {
+        use super::*;
+
+        #[test]
+        fn only_the_current_launch_can_publish_or_clear_its_pipe() {
+            let mut service = Service::new();
+            let first = service.begin().unwrap();
+            assert!(service.begin().is_none(), "still preparing the mapping");
+            service.stop(first);
+            let second = service.begin().unwrap();
+            let (old, _rx) = mpsc::unbounded_channel();
+            let (current, _rx) = mpsc::unbounded_channel();
+            assert!(!service.ready(first, &old));
+            assert!(service.sender().is_none());
+            assert!(service.ready(second, &current));
+            assert!(!service.ready(second, &old));
+            service.stop(first);
+            assert!(service.sender().unwrap().same_channel(&current));
+            assert!(service.begin().is_none());
+        }
+
+        #[test]
+        fn queued_and_late_input_cannot_reach_a_replacement_pipe() {
+            let mut service = Service::new();
+            let first = service.begin().unwrap();
+            let (old, rx) = mpsc::unbounded_channel();
+            assert!(service.ready(first, &old));
+            let late = service.sender().unwrap();
+            late.send(Data::DataPortableService(DataPortableService::Key(vec![1])))
+                .unwrap();
+            drop(rx);
+            let second = service.begin().unwrap();
+            let (new, mut rx) = mpsc::unbounded_channel();
+            assert!(service.sender().is_none());
+            assert!(service.ready(second, &new));
+            service.stop(first);
+            assert!(late
+                .send(Data::DataPortableService(DataPortableService::Key(vec![2])))
+                .is_err());
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            service
+                .sender()
+                .unwrap()
+                .send(Data::DataPortableService(DataPortableService::Key(vec![3])))
+                .unwrap();
+            assert!(
+                matches!(rx.try_recv(), Ok(Data::DataPortableService(DataPortableService::Key(v))) if v == [3])
+            );
+        }
+    }
+
+    static SERVICE: Mutex<Service> = Mutex::new(Service::new());
+    static LISTENER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
     static SHMEM: Mutex<Option<Arc<SharedMemory>>> = Mutex::new(None);
     static SHMEM_RUNTIME_NAME: Mutex<Option<String>> = Mutex::new(None);
     static IPC_RUNTIME_TOKEN: Mutex<Option<String>> = Mutex::new(None);
-    static SENDER: Mutex<Option<mpsc::UnboundedSender<Data>>> = Mutex::new(None);
     static QUICK_SUPPORT: Mutex<bool> = Mutex::new(false);
 
     pub enum StartPara {
         Direct,
         Logon(String, String),
-    }
-
-    fn has_running_portable_service_process() -> bool {
-        let app_exe = format!("{}.exe", crate::get_app_name().to_lowercase());
-        !crate::platform::get_pids_of_process_with_first_arg(&app_exe, "--portable-service")
-            .is_empty()
     }
 
     #[inline]
@@ -999,14 +1122,11 @@ pub mod client {
     fn schedule_starting_timeout_reset(launch_token: u64) {
         std::thread::spawn(move || {
             std::thread::sleep(PORTABLE_SERVICE_STARTUP_TIMEOUT);
-            // Check the generation under the same lock used to start a launch.
-            let is_running = running();
-            let mut starting = STARTING.lock().unwrap();
-            if *starting && !is_running && STARTING_TOKEN.load(Ordering::SeqCst) == launch_token {
-                log::warn!(
-                    "Portable service startup timeout before IPC ready, reset STARTING state"
-                );
-                *starting = false;
+            let mut service = SERVICE.lock().unwrap();
+            if service.pending(launch_token) {
+                log::warn!("Portable service startup timeout before IPC ready");
+                clear_runtime_shmem_state();
+                service.stop(launch_token);
             }
         });
     }
@@ -1014,23 +1134,14 @@ pub mod client {
     // Launch flow summary:
     // 1) Prepare/reset runtime shared memory + IPC token.
     // 2) Start helper process (direct or logon) with shmem argument.
-    // 3) Keep STARTING=true until IPC ping/pong marks RUNNING, or timeout watchdog resets it.
+    // 3) Only the matching IPC pong can make this launch available to input.
     pub(crate) fn start_portable_service(para: StartPara) -> ResultType<()> {
         log::info!("start portable service");
         let launch_token = {
-            let running = running();
-            let mut starting = STARTING.lock().unwrap();
-            if *starting && !running && !has_running_portable_service_process() {
-                log::warn!(
-                    "Detected stale portable service STARTING state without running process, reset it"
-                );
-                *starting = false;
-            }
-            if *starting || running {
-                bail!("already running");
-            }
-            *starting = true;
-            STARTING_TOKEN.fetch_add(1, Ordering::SeqCst) + 1
+            let mut service = SERVICE.lock().unwrap();
+            let generation = service.begin().context("already running")?;
+            *IPC_RUNTIME_TOKEN.lock().unwrap() = None;
+            generation
         };
         let start_result = (|| -> ResultType<()> {
             clear_runtime_shmem_state();
@@ -1099,8 +1210,11 @@ pub mod client {
             Ok(())
         })();
         if start_result.is_err() {
-            clear_runtime_shmem_state();
-            *STARTING.lock().unwrap() = false;
+            let mut service = SERVICE.lock().unwrap();
+            if service.pending(launch_token) {
+                clear_runtime_shmem_state();
+                service.stop(launch_token);
+            }
         }
         start_result
     }
@@ -1451,37 +1565,34 @@ pub mod client {
     }
 
     fn ensure_ipc_server() -> ResultType<()> {
-        let mut sender = SENDER.lock().unwrap();
-        if sender.as_ref().is_some_and(|tx| !tx.is_closed()) {
+        let mut listener = LISTENER.lock().unwrap();
+        if listener.as_ref().is_some_and(|task| !task.is_finished()) {
             return Ok(());
         }
-        *sender = Some(start_ipc_server(IPC_SUFFIX)?);
+        *listener = Some(start_ipc_server(IPC_SUFFIX)?);
         Ok(())
     }
 
-    pub(super) fn start_ipc_server(postfix: &str) -> ResultType<mpsc::UnboundedSender<Data>> {
-        let (tx, rx) = mpsc::unbounded_channel::<Data>();
+    pub(super) fn start_ipc_server(postfix: &str) -> ResultType<std::thread::JoinHandle<()>> {
         let (ready, result) = std::sync::mpsc::channel();
         let postfix = postfix.to_owned();
-        std::thread::Builder::new().spawn(move || {
-            if let Err(err) = start_ipc_server_async(rx, &postfix, ready) {
+        let listener = std::thread::Builder::new().spawn(move || {
+            if let Err(err) = start_ipc_server_async(&postfix, ready) {
                 log::error!("Portable service IPC listener stopped: {err}");
             }
         })?;
         result
             .recv()
             .context("Portable service IPC listener stopped during startup")??;
-        Ok(tx)
+        Ok(listener)
     }
 
     #[tokio::main(flavor = "current_thread")]
     async fn start_ipc_server_async(
-        rx: mpsc::UnboundedReceiver<Data>,
         postfix: &str,
         ready: std::sync::mpsc::Sender<ResultType<()>>,
     ) -> ResultType<()> {
         use DataPortableService::*;
-        let rx = Arc::new(tokio::sync::Mutex::new(rx));
         let quick_support = *QUICK_SUPPORT.lock().unwrap();
 
         match new_listener(postfix).await {
@@ -1500,12 +1611,17 @@ pub mod client {
                                     }
                                     let mut consumed_token: Option<String> = None;
                                     let mut consumed_token_shmem_name: Option<String> = None;
+                                    let generation = SERVICE.lock().unwrap().generation;
                                     let pending_launch = IPC_RUNTIME_TOKEN.lock().unwrap().is_some();
                                     let handshake_result =
                                         ipc::portable_service_ipc_handshake_as_server(
                                             &mut stream,
                                             pending_launch,
                                             |token| {
+                                                let service = SERVICE.lock().unwrap();
+                                                if !service.pending(generation) {
+                                                    return false;
+                                                }
                                                 let (matched, matched_shmem_name) =
                                                     consume_runtime_ipc_token_if_match(token);
                                                 if matched {
@@ -1519,12 +1635,12 @@ pub mod client {
                                         )
                                         .await;
                                     if let Err(err) = handshake_result {
-                                        if let Some(token) = consumed_token.as_deref() {
+                                        let service = SERVICE.lock().unwrap();
+                                        if let Some(token) = consumed_token.as_deref().filter(|_| service.pending(generation)) {
                                             restore_runtime_ipc_token_after_failed_handshake(
                                                 token,
                                                 consumed_token_shmem_name.as_deref(),
                                             );
-                                            *STARTING.lock().unwrap() = false;
                                         }
                                         log::warn!(
                                             "Rejected portable service ipc connection due to token handshake failure: postfix={}, err={}",
@@ -1534,13 +1650,14 @@ pub mod client {
                                         continue;
                                     }
                                     log::info!("Got portable service ipc connection");
-                                    let rx_clone = rx.clone();
+                                    // A queued event, including a late send from an input
+                                    // thread, belongs to this authenticated pipe alone.
+                                    let (tx, mut rx) = mpsc::unbounded_channel::<Data>();
                                     let postfix = postfix.to_owned();
                                     tokio::spawn(async move {
                                         let mut stream = stream;
                                         let mut timer = crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
                                         let mut nack = 0;
-                                        let mut rx = rx_clone.lock().await;
                                         loop {
                                             tokio::select! {
                                                 res = stream.next() => {
@@ -1555,12 +1672,15 @@ pub mod client {
                                                         }
                                                         Ok(Some(Data::DataPortableService(data))) => match data {
                                                             Ping => {
-                                                                stream.send(&Data::DataPortableService(Pong)).await.ok();
+                                                                if stream.send(&Data::DataPortableService(Pong)).await.is_err() {
+                                                                    break;
+                                                                }
                                                             }
                                                             Pong => {
                                                                 nack = 0;
-                                                                *RUNNING.lock().unwrap() = true;
-                                                                *STARTING.lock().unwrap() = false;
+                                                                if !SERVICE.lock().unwrap().ready(generation, &tx) {
+                                                                    break;
+                                                                }
                                                             },
                                                             ConnCount(None) => {
                                                                 if !quick_support {
@@ -1570,16 +1690,19 @@ pub mod client {
                                                                         .iter()
                                                                         .filter(|c| c.conn_type == crate::server::AuthConnType::Remote)
                                                                         .count();
-                                                                    stream.send(&Data::DataPortableService(ConnCount(Some(remote_count)))).await.ok();
+                                                                    if stream.send(&Data::DataPortableService(ConnCount(Some(remote_count)))).await.is_err() {
+                                                                        break;
+                                                                    }
                                                                 }
                                                             },
                                                             WillClose => {
                                                                 log::info!("portable service will close");
                                                                 break;
                                                             }
-                                                            _=>{}
+                                                            _ => {}
                                                         }
-                                                        _=>{}
+                                                        Ok(None) => break,
+                                                        _ => {}
                                                     }
                                                 }
                                                 _ = timer.tick() => {
@@ -1589,15 +1712,18 @@ pub mod client {
                                                         log::error!("max ipc nack");
                                                         break;
                                                     }
-                                                    stream.send(&Data::DataPortableService(Ping)).await.ok();
+                                                    if stream.send(&Data::DataPortableService(Ping)).await.is_err() {
+                                                        break;
+                                                    }
                                                 }
                                                 Some(data) = rx.recv() => {
-                                                    allow_err!(stream.send(&data).await);
+                                                    if stream.send(&data).await.is_err() {
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
-                                        *RUNNING.lock().unwrap() = false;
-                                        *STARTING.lock().unwrap() = false;
+                                        SERVICE.lock().unwrap().stop(generation);
                                     });
                                 }
                                 Err(err) => {
@@ -1615,47 +1741,20 @@ pub mod client {
         }
     }
 
-    fn ipc_send(data: Data) -> ResultType<()> {
-        let sender = SENDER.lock().unwrap();
-        sender
-            .as_ref()
-            .context("Portable service IPC listener is unavailable")?
-            .send(data)
-            .map_err(|e| anyhow!("ipc send error:{:?}", e))
+    fn input_sender() -> Option<mpsc::UnboundedSender<Data>> {
+        SERVICE.lock().unwrap().sender()
     }
 
-    fn handle_mouse_(
-        evt: &MouseEvent,
-        conn: i32,
-        username: String,
-        argb: u32,
-        simulate: bool,
-        show_cursor: bool,
-    ) -> ResultType<()> {
-        let mut v = vec![];
-        evt.write_to_vec(&mut v)?;
-        ipc_send(Data::DataPortableService(DataPortableService::Mouse((
-            v,
-            conn,
-            username,
-            argb,
-            simulate,
-            show_cursor,
-        ))))
-    }
-
-    fn handle_pointer_(evt: &PointerDeviceEvent, conn: i32) -> ResultType<()> {
-        let mut v = vec![];
-        evt.write_to_vec(&mut v)?;
-        ipc_send(Data::DataPortableService(DataPortableService::Pointer((
-            v, conn,
-        ))))
-    }
-
-    fn handle_key_(evt: &KeyEvent) -> ResultType<()> {
-        let mut v = vec![];
-        evt.write_to_vec(&mut v)?;
-        ipc_send(Data::DataPortableService(DataPortableService::Key(v)))
+    fn send_input(
+        sender: mpsc::UnboundedSender<Data>,
+        event: &impl Message,
+        wrap: impl FnOnce(Vec<u8>) -> DataPortableService,
+    ) {
+        if let Ok(bytes) = event.write_to_bytes() {
+            // If this pipe just closed, discard the event. Never retry it on a
+            // replacement pipe or inject it locally after a failed send.
+            let _ = sender.send(Data::DataPortableService(wrap(bytes)));
+        }
     }
 
     pub fn create_capturer(
@@ -1694,33 +1793,35 @@ pub mod client {
         simulate: bool,
         show_cursor: bool,
     ) {
-        if running() {
+        if let Some(sender) = input_sender() {
             crate::input_service::update_latest_input_cursor_time(conn);
-            handle_mouse_(evt, conn, username, argb, simulate, show_cursor).ok();
+            send_input(sender, evt, |v| {
+                DataPortableService::Mouse((v, conn, username, argb, simulate, show_cursor))
+            });
         } else {
             crate::input_service::handle_mouse_(evt, conn, username, argb, simulate, show_cursor);
         }
     }
 
     pub fn handle_pointer(evt: &PointerDeviceEvent, conn: i32) {
-        if running() {
+        if let Some(sender) = input_sender() {
             crate::input_service::update_latest_input_cursor_time(conn);
-            handle_pointer_(evt, conn).ok();
+            send_input(sender, evt, |v| DataPortableService::Pointer((v, conn)));
         } else {
             crate::input_service::handle_pointer_(evt, conn);
         }
     }
 
     pub fn handle_key(evt: &KeyEvent) {
-        if running() {
-            handle_key_(evt).ok();
+        if let Some(sender) = input_sender() {
+            send_input(sender, evt, DataPortableService::Key);
         } else {
             crate::input_service::handle_key_(evt);
         }
     }
 
     pub fn running() -> bool {
-        *RUNNING.lock().unwrap()
+        input_sender().is_some()
     }
 }
 

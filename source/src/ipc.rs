@@ -42,8 +42,6 @@ use crate::{
 use bytes::Bytes;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use clipboard::ClipboardFile;
-#[cfg(target_os = "linux")]
-use hbb_common::anyhow;
 use hbb_common::{
     allow_err, bail, bytes,
     bytes_codec::BytesCodec,
@@ -426,9 +424,12 @@ pub enum Data {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     SwitchSidesBack,
     UrlLink(String),
-    VoiceCallIncoming,
+    VoiceCallIncoming(String),
     StartVoiceCall,
-    VoiceCallResponse(bool),
+    VoiceCallResponse {
+        request_id: String,
+        accepted: bool,
+    },
     CloseVoiceCall(String),
     #[cfg(windows)]
     SyncWinCpuUsage(Option<f64>),
@@ -525,7 +526,7 @@ pub enum Data {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     PortForwardSessionCount(Option<usize>),
     SocksWs(Option<Box<(Option<config::Socks5Server>, String)>>),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     HasNoActiveConns(Option<bool>),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Whiteboard((String, crate::whiteboard::CustomEvent)),
@@ -866,10 +867,9 @@ impl Drop for CheckIfRestart {
             crate::audio_service::restart();
         }
         if self.voice_call_input != Config::get_option("voice-call-input") {
-            crate::audio_service::set_voice_call_input_device(
-                Some(Config::get_option("voice-call-input")),
-                true,
-            )
+            crate::audio_service::set_voice_call_input_device(Config::get_option(
+                "voice-call-input",
+            ));
         }
     }
 }
@@ -900,6 +900,18 @@ async fn handle(data: Data, stream: &mut Connection) {
                 #[cfg(not(target_os = "android"))]
                 crate::server::input_service::fix_key_down_timeout_at_exit();
                 if is_server() {
+                    // The Windows notifier uses a synchronous IPC entry point that
+                    // starts a local runtime. Finish it before terminating the server.
+                    #[cfg(windows)]
+                    if let Err(err) = hbb_common::tokio::task::spawn_blocking(|| {
+                        let _ =
+                            privacy_mode::turn_off_privacy(0, Some(PrivacyModeState::OffByPeer));
+                    })
+                    .await
+                    {
+                        log::error!("Privacy cleanup task failed: {err}");
+                    }
+                    #[cfg(not(windows))]
                     let _ = privacy_mode::turn_off_privacy(0, Some(PrivacyModeState::OffByPeer));
                 }
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1090,7 +1102,7 @@ async fn handle(data: Data, stream: &mut Connection) {
                         return;
                     }
                 } else if name == "voice-call-input" {
-                    crate::audio_service::set_voice_call_input_device(Some(value), true);
+                    crate::audio_service::set_voice_call_input_device(value);
                 } else if name == "unlock-pin" {
                     Config::set_unlock_pin(&value);
                 } else {
@@ -1251,15 +1263,12 @@ async fn handle(data: Data, stream: &mut Connection) {
                     .await
             );
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         Data::HasNoActiveConns(None) => {
-            allow_err!(
-                stream
-                    .send(&Data::HasNoActiveConns(Some(
-                        crate::updater::has_no_active_conns()
-                    )))
-                    .await
-            );
+            let idle = crate::updater::has_no_active_conns();
+            #[cfg(target_os = "linux")]
+            let idle = idle && crate::terminal_service::get_terminal_session_count(true) == 0;
+            allow_err!(stream.send(&Data::HasNoActiveConns(Some(idle))).await);
         }
         #[cfg(all(
             feature = "flutter",
@@ -1639,84 +1648,121 @@ pub async fn connect_for_uid(
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 pub async fn start_pa() {
-    use crate::audio_service::AUDIO_DATA_SIZE_U8;
+    // Older listeners treat an unknown source as desktop sound. Keep microphone
+    // selection on a separate user socket so a missing mic never selects a monitor.
+    tokio::join!(
+        listen_pa("_pa", "audio-input"),
+        listen_pa("_pa_voice", "voice-call-input")
+    );
+}
 
-    match new_listener("_pa").await {
-        Ok(mut incoming) => {
-            loop {
-                if let Some(result) = incoming.next().await {
-                    match result {
-                        Ok(stream) => {
-                            let mut stream = Connection::new(stream);
-                            let mut device: String = "".to_owned();
-                            if let Some(Ok(Some(Data::Config((_, Some(x)))))) =
-                                stream.next_timeout2(1000).await
-                            {
-                                device = x;
-                            }
-                            if !device.is_empty() {
-                                device = crate::platform::linux::get_pa_source_name(&device);
-                            }
-                            if device.is_empty() {
-                                device = crate::platform::linux::get_pa_monitor();
-                            }
-                            if device.is_empty() {
-                                continue;
-                            }
-                            let spec = pulse::sample::Spec {
-                                format: pulse::sample::Format::F32le,
-                                channels: 2,
-                                rate: crate::platform::PA_SAMPLE_RATE,
-                            };
-                            log::info!("pa monitor: {:?}", device);
-                            // systemctl --user status pulseaudio.service
-                            let mut buf: Vec<u8> = vec![0; AUDIO_DATA_SIZE_U8];
-                            match psimple::Simple::new(
-                                None,                             // Use the default server
-                                &crate::get_app_name(),           // Our application’s name
-                                pulse::stream::Direction::Record, // We want a record stream
-                                Some(&device),                    // Use the default device
-                                "record",                         // Description of our stream
-                                &spec,                            // Our sample format
-                                None,                             // Use default channel map
-                                None, // Use default buffering attributes
-                            ) {
-                                Ok(s) => loop {
-                                    // A dead pulse handle fails every read at once, so ignoring the
-                                    // error left nothing pacing this loop and it burned a core.
-                                    if let Err(err) = s.read(&mut buf) {
-                                        log::error!("Failed to read audio data:{}", err);
-                                        break;
-                                    }
-                                    {
-                                        let out =
-                                            if buf.iter().filter(|x| **x != 0).next().is_none() {
-                                                vec![]
-                                            } else {
-                                                buf.clone()
-                                            };
-                                        if let Err(err) = stream.send_raw(out.into()).await {
-                                            log::error!("Failed to send audio data:{}", err);
-                                            break;
-                                        }
-                                    }
-                                },
-                                Err(err) => {
-                                    log::error!("Could not create simple pulse: {}", err);
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            log::error!("Couldn't get pa client: {:?}", err);
-                        }
-                    }
-                }
-            }
-        }
+#[cfg(target_os = "linux")]
+async fn listen_pa(endpoint: &str, key: &'static str) {
+    let mut incoming = match new_listener(endpoint).await {
+        Ok(listener) => listener,
         Err(err) => {
-            log::error!("Failed to start pa ipc server: {}", err);
+            log::error!("Could not start {endpoint}: {err}");
+            return;
         }
+    };
+    // Pulse Simple blocks on each read. Keep the listener free for other
+    // processes, including when the same machine hosts and makes a call.
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    while let Some(result) = incoming.next().await {
+        let stream = match result {
+            Ok(stream) => stream,
+            Err(err) => {
+                log::warn!("Pulse connection failed: {err}");
+                continue;
+            }
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            log::warn!("Pulse capture is busy");
+            continue;
+        };
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let runtime = tokio::runtime::Handle::current();
+            if let Err(err) = runtime.block_on(stream_pa(Connection::new(stream), key)) {
+                log::debug!("Pulse stream ended: {err}");
+            }
+        });
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn stream_pa(mut stream: Connection, key: &str) -> ResultType<()> {
+    use crate::audio_service::AUDIO_DATA_SIZE_U8;
+    let Some(Data::Config((requested, selection))) = stream.next_timeout(1000).await? else {
+        return Ok(());
+    };
+    if requested != key {
+        bail!("Unexpected audio source");
+    }
+    let recorder = pulse_recorder(key == "voice-call-input", selection)?;
+    let mut buf = [0; AUDIO_DATA_SIZE_U8];
+    loop {
+        recorder
+            .read(&mut buf)
+            .map_err(|err| hbb_common::anyhow::anyhow!("Pulse read failed: {err}"))?;
+        let packet = if buf.iter().all(|&b| b == 0) {
+            Bytes::new()
+        } else {
+            Bytes::copy_from_slice(&buf)
+        };
+        timeout(1500, stream.send_raw(packet)).await??;
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pulse_recorder(
+    voice: bool,
+    selection: Option<String>,
+) -> ResultType<psimple::Simple> {
+    use crate::audio_service::AUDIO_DATA_SIZE_U8;
+    let selected = selection.filter(|s| !s.is_empty());
+    let mut device = selected
+        .as_ref()
+        .map(|s| crate::platform::linux::get_pa_source_name(s))
+        .unwrap_or_default();
+    if device.is_empty() {
+        if voice && selected.is_some() {
+            bail!("Selected microphone is no longer available");
+        }
+        device = if voice {
+            crate::platform::linux::get_default_pa_source()
+                .map(|d| d.0)
+                .unwrap_or_default()
+        } else {
+            crate::platform::linux::get_pa_monitor()
+        };
+    }
+    if device.is_empty() || (voice && selected.is_none() && device.ends_with(".monitor")) {
+        bail!("No audio source available");
+    }
+    let spec = pulse::sample::Spec {
+        format: pulse::sample::Format::F32le,
+        channels: 2,
+        rate: crate::platform::PA_SAMPLE_RATE,
+    };
+    let attr = pulse::def::BufferAttr {
+        maxlength: u32::MAX,
+        tlength: u32::MAX,
+        prebuf: u32::MAX,
+        minreq: u32::MAX,
+        fragsize: AUDIO_DATA_SIZE_U8 as u32,
+    };
+    psimple::Simple::new(
+        None,
+        &crate::get_app_name(),
+        pulse::stream::Direction::Record,
+        Some(&device),
+        "record",
+        &spec,
+        None,
+        Some(&attr),
+    )
+    .map_err(|err| hbb_common::anyhow::anyhow!("Could not start Pulse: {err}"))
 }
 
 pub struct ConnectionTmpl<T> {
@@ -1788,6 +1834,17 @@ where
 
     pub async fn next_timeout(&mut self, ms_timeout: u64) -> ResultType<Option<Data>> {
         Ok(timeout(ms_timeout, self.next()).await??)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn query_maintenance_idle(&mut self) -> ResultType<bool> {
+        self.send(&Data::HasNoActiveConns(None)).await?;
+        // Older servers can count terminals and tunnels but cannot rule out
+        // an active desktop or file transfer. Defer maintenance in that case.
+        match self.next_timeout(500).await? {
+            Some(Data::HasNoActiveConns(Some(idle))) => Ok(idle),
+            _ => bail!("Missing connection state for scheduled maintenance"),
+        }
     }
 
     pub async fn next_timeout2(&mut self, ms_timeout: u64) -> Option<ResultType<Option<Data>>> {
@@ -2449,108 +2506,44 @@ pub async fn clear_wayland_screencast_restore_token(key: String) -> ResultType<b
     feature = "flutter",
     not(any(target_os = "android", target_os = "ios"))
 ))]
-#[tokio::main(flavor = "current_thread")]
 pub async fn update_controlling_session_count(count: usize) -> ResultType<()> {
     set_data_async(&Data::ControllingSessionCount(count)).await
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::main(flavor = "current_thread")]
-pub async fn get_terminal_session_count() -> ResultType<usize> {
-    let timeout_ms = 1_000;
-    let effective_uid = unsafe { hbb_common::libc::geteuid() as u32 };
-    let candidate_uids = terminal_count_candidate_uids(effective_uid);
-    let mut last_err: Option<anyhow::Error> = None;
-    for candidate_uid in candidate_uids {
-        let socket_path = Config::ipc_path_for_uid(candidate_uid, "");
-        let connect_result = timeout(timeout_ms, Endpoint::connect(&socket_path))
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "Timeout connecting to terminal ipc at {}: {}",
-                    socket_path,
-                    err
-                )
-            });
-        let connection = match connect_result {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(err)) => {
-                last_err = Some(anyhow::anyhow!(
-                    "Failed to connect to terminal ipc at {}: {}",
-                    socket_path,
-                    err
-                ));
-                continue;
-            }
-            Err(err) => {
-                last_err = Some(err);
-                continue;
-            }
-        };
-        let mut ipc_conn = ConnectionTmpl::new(connection);
-        if let Err(err) = ipc_conn.send(&Data::TerminalSessionCount(0)).await {
-            last_err = Some(anyhow::anyhow!(
-                "Failed to request terminal session count via ipc at {}: {}",
-                socket_path,
-                err
-            ));
-            continue;
+async fn server_idle(uid: u32) -> ResultType<Option<bool>> {
+    use std::io::ErrorKind;
+    let mut conn = match connect_for_uid(500, uid, "").await {
+        Ok(conn) => conn,
+        Err(err)
+            if err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+            }) =>
+        {
+            return Ok(None);
         }
-        match ipc_conn.next_timeout(timeout_ms).await {
-            Ok(Some(Data::TerminalSessionCount(session_count))) => {
-                return Ok(session_count);
-            }
-            Ok(None) => {
-                last_err = Some(anyhow::anyhow!(
-                    "Invalid response when requesting terminal session count via ipc at {}",
-                    socket_path
-                ));
-            }
-            Ok(other) => {
-                last_err = Some(anyhow::anyhow!(
-                    "Unexpected response when requesting terminal session count via ipc at {}: {:?}",
-                    socket_path,
-                    other.map(|v| std::mem::discriminant(&v))
-                ));
-            }
-            Err(err) => {
-                last_err = Some(anyhow::anyhow!(
-                    "Failed to read terminal session count via ipc at {}: {}",
-                    socket_path,
-                    err
-                ));
-            }
-        }
-    }
-    if let Some(err) = last_err {
-        Err(err.into())
-    } else {
-        Ok(0)
-    }
+        Err(err) => return Err(err),
+    };
+    conn.query_maintenance_idle().await.map(Some)
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
-pub async fn get_port_forward_session_count_linux() -> ResultType<usize> {
-    let timeout_ms = 500;
-    let effective_uid = unsafe { hbb_common::libc::geteuid() as u32 };
-    let mut total = 0usize;
-    for candidate_uid in terminal_count_candidate_uids(effective_uid) {
-        let socket_path = Config::ipc_path_for_uid(candidate_uid, "");
-        let Ok(Ok(connection)) = timeout(timeout_ms, Endpoint::connect(&socket_path)).await else {
-            continue;
-        };
-        let mut ipc_conn = ConnectionTmpl::new(connection);
-        if ipc_conn.send(&Data::PortForwardSessionCount(None)).await.is_err() {
-            continue;
-        }
-        if let Ok(Some(Data::PortForwardSessionCount(Some(count)))) =
-            ipc_conn.next_timeout(timeout_ms).await
-        {
-            total = total.saturating_add(count);
+pub(crate) async fn idle_for_maintenance() -> bool {
+    let uid = unsafe { hbb_common::libc::geteuid() as u32 };
+    let mut found = false;
+    for uid in terminal_count_candidate_uids(uid) {
+        match timeout(1000, server_idle(uid)).await {
+            Ok(Ok(None)) => continue,
+            Ok(Ok(Some(true))) => found = true,
+            Ok(Ok(Some(false))) => return false,
+            _ => {
+                log::debug!("Session state unavailable, deferring scheduled restart");
+                return false;
+            }
         }
     }
-    Ok(total)
+    found
 }
 
 async fn handle_wayland_screencast_restore_token(
@@ -2582,6 +2575,32 @@ pub async fn set_install_option(k: String, v: String) -> ResultType<()> {
 mod test {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn maintenance_requires_explicit_idle_confirmation() {
+        for (reply, expected) in [
+            (Some(Data::HasNoActiveConns(Some(true))), Some(true)),
+            (Some(Data::HasNoActiveConns(Some(false))), Some(false)),
+            (Some(Data::TerminalSessionCount(0)), None),
+            (Some(Data::PortForwardSessionCount(Some(0))), None),
+            (None, None),
+        ] {
+            let (service, server) = tokio::net::UnixStream::pair().unwrap();
+            let mut service = ConnectionTmpl::new(service);
+            let mut server = ConnectionTmpl::new(server);
+            let request = tokio::spawn(async move { service.query_maintenance_idle().await });
+            assert!(matches!(
+                server.next_timeout(1_000).await.unwrap(),
+                Some(Data::HasNoActiveConns(None))
+            ));
+            if let Some(data) = reply {
+                server.send(&data).await.unwrap();
+            }
+            drop(server);
+            assert_eq!(request.await.unwrap().ok(), expected);
+        }
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]

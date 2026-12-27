@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(windows)]
 use crate::common::SimpleCallOnReturn;
 #[cfg(target_os = "linux")]
 use crate::platform::linux::is_x11;
@@ -8,6 +9,7 @@ use crate::virtual_display_manager;
 use hbb_common::get_version_number;
 use hbb_common::protobuf::MessageField;
 use scrap::Display;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // https://github.com/rustdesk/rustdesk/discussions/6042, avoiding dbus call
@@ -494,49 +496,75 @@ fn refresh_wayland_uinput_rect_if_changed() {
     }
 }
 
-// https://github.com/rustdesk/rustdesk/pull/8537
-static TEMP_IGNORE_DISPLAYS_CHANGED: AtomicBool = AtomicBool::new(false);
-
 #[derive(Default)]
 struct SyncDisplaysInfo {
     displays: Vec<DisplayInfo>,
     is_synced: bool,
+    #[cfg(any(windows, test))]
+    restoring: usize,
+    #[cfg(any(windows, test))]
+    sync_after: Option<std::time::Instant>,
 }
 
 impl SyncDisplaysInfo {
     fn check_changed(&mut self, displays: &[DisplayInfo]) {
-        if self.displays.as_slice() == displays {
-            return;
-        }
-
-        self.displays = displays.to_vec();
-        if !TEMP_IGNORE_DISPLAYS_CHANGED.load(Ordering::Relaxed) {
+        if self.displays.as_slice() != displays {
+            self.displays = displays.to_vec();
             self.is_synced = false;
         }
+    }
+
+    #[cfg(any(windows, test))]
+    fn end_restore(&mut self, now: std::time::Instant) {
+        self.restoring -= 1;
+        // Keep the ordering margin for SwitchDisplay on older peers, without
+        // blocking the connection loop or holding the privacy mode lock.
+        self.sync_after = Some(now + Duration::from_secs(1));
+        self.is_synced = false;
     }
 
     fn get_update_sync_displays(&mut self) -> Option<Vec<DisplayInfo>> {
         if self.is_synced {
             return None;
         }
+        #[cfg(any(windows, test))]
+        {
+            if self.restoring != 0 || self.sync_after.is_some_and(|at| std::time::Instant::now() < at) {
+                return None;
+            }
+            self.sync_after = None;
+        }
         self.is_synced = true;
         Some(self.displays.clone())
     }
 }
 
+#[cfg(windows)]
 pub fn temp_ignore_displays_changed() -> SimpleCallOnReturn {
-    TEMP_IGNORE_DISPLAYS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+    SYNC_DISPLAYS.lock().unwrap().restoring += 1;
     SimpleCallOnReturn {
         b: true,
-        f: Box::new(move || {
-            // Wait for a while to make sure check_display_changed() is called
-            // after video service has sending its `SwitchDisplay` message(`try_broadcast_display_changed()`).
-            std::thread::sleep(Duration::from_millis(1000));
-            TEMP_IGNORE_DISPLAYS_CHANGED.store(false, Ordering::Relaxed);
-            // Trigger the display changed message.
-            SYNC_DISPLAYS.lock().unwrap().is_synced = false;
+        f: Box::new(|| {
+            SYNC_DISPLAYS.lock().unwrap().end_restore(std::time::Instant::now());
         }),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_restore_publishes_only_the_latest_display_list() {
+    let mut state = SyncDisplaysInfo { restoring: 2, ..Default::default() };
+    let elapsed = std::time::Instant::now() - Duration::from_secs(2);
+    state.check_changed(&[DisplayInfo::new()]);
+    state.end_restore(elapsed);
+    assert!(state.get_update_sync_displays().is_none());
+    let final_layout = [DisplayInfo { width: 1920, ..Default::default() }];
+    state.check_changed(&final_layout);
+    state.end_restore(std::time::Instant::now() + Duration::from_secs(2));
+    assert!(state.get_update_sync_displays().is_none());
+    state.sync_after = Some(elapsed);
+    assert_eq!(state.get_update_sync_displays().as_deref(), Some(final_layout.as_slice()));
+    assert!(state.get_update_sync_displays().is_none());
 }
 
 // This function is really useful, though a duplicate check if display changed.
@@ -707,7 +735,7 @@ fn get_displays_msg() -> Option<Message> {
 fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
     while sp.ok() {
         sp.snapshot(|sps| {
-            if sps.has_subscribes() && !TEMP_IGNORE_DISPLAYS_CHANGED.load(Ordering::Relaxed) {
+            if sps.has_subscribes() {
                 // The poll below sends the layout after the new viewers are
                 // admitted. Restarting this service would only delay it.
                 SYNC_DISPLAYS.lock().unwrap().is_synced = false;

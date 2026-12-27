@@ -87,6 +87,98 @@ enum Completed {
     Executed(cli::Connection, TerminalExecResult, Duration, bool),
 }
 
+type ActiveStage = std::sync::Arc<std::sync::Mutex<(&'static str, Option<String>)>>;
+
+struct Worker {
+    task: tokio::task::JoinHandle<ResultType<Completed>>,
+    cancel: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Worker {
+    fn spawn<F>(run: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> F) -> Self
+    where
+        F: std::future::Future<Output = ResultType<Completed>> + Send + 'static,
+    {
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        Self { task: tokio::spawn(run(cancelled)), cancel }
+    }
+
+    fn execute(
+        saved: Option<cli::Connection>,
+        options: cli::ConnectOptions,
+        account: [u8; 32],
+        request: TerminalExecRequest,
+        terminal_id: i32,
+        worker_stage: ActiveStage,
+    ) -> Self {
+        Self::spawn(move |cancelled| async move {
+            let start = Instant::now();
+            let reused = saved.is_some();
+            let mut pending = saved;
+            let work = async {
+                let deadline = tokio::time::Instant::now()
+                    + Duration::from_secs(options.timeout.into());
+                let token = super::auth::session_account(options.current_token(), account)?;
+                #[cfg(feature = "embedded-ssh")]
+                tokio::time::timeout_at(deadline, super::auth::verify_active_session(&token))
+                    .await
+                    .map_err(|error| super::auth::account_error(error.into()))??;
+                super::auth::session_account(options.current_token(), account)?;
+                let pinned = cli::ConnectOptions { token_override: Some(token), ..options.clone() };
+                if pending.is_none() {
+                    *worker_stage.lock().unwrap_or_else(|p| p.into_inner()) = ("connect", None);
+                    pending = Some(tokio::time::timeout_at(deadline, pinned.open())
+                        .await
+                        .map_err(|error| stage::wrap(error.into(), "connect", "not_started"))??);
+                    super::auth::session_account(options.current_token(), account)?;
+                }
+                let current = pending.as_mut().context("Missing command connection")?;
+                let original = current.id.clone();
+                *worker_stage.lock().unwrap_or_else(|p| p.into_inner()) =
+                    ("execution", Some(original.clone()));
+                let result = execute_with_setup_recovery_stage(
+                    current, &pinned, request, terminal_id, Some(&worker_stage),
+                ).await.map_err(|error| current.command_error(stage::during_execution(error)))?;
+                Ok((result, reused && current.id == original))
+            };
+            let outcome = tokio::select! {
+                biased;
+                _ = cancelled => Err(hbb_common::anyhow::anyhow!("Command cancelled")),
+                result = work => result,
+            };
+            match outcome {
+                Ok((result, reused)) => Ok(Completed::Executed(
+                    pending.context("Missing completed connection")?, result, start.elapsed(), reused,
+                )),
+                Err(error) => {
+                    close_idle(&mut pending).await;
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    // Allow the owner to send a framed close while its KCP pump is still live.
+    // A local stop is not evidence that a remote command has stopped.
+    async fn stop(mut self) -> bool {
+        let _ = self.cancel.send(());
+        match tokio::time::timeout(Duration::from_secs(2), &mut self.task).await {
+            Ok(Ok(Ok(Completed::Connected(mut current, _)
+                | Completed::Executed(mut current, _, _, _)))) => {
+                current.finish_terminal().await;
+                true
+            }
+            Ok(Ok(Err(_))) => true,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                self.task.abort();
+                let _ = tokio::time::timeout(Duration::from_secs(1), self.task).await;
+                false
+            }
+        }
+    }
+}
+
 fn rejected(id: Option<Value>, code: &str, message: &str) -> Value {
     let mut value = json!({"event":"result","ok":false,"fatal":false,"code":code,
         "phase":"request","execution_state":"not_started","retry_safe":true,"error":message});
@@ -143,7 +235,7 @@ pub(super) async fn execute_with_setup_recovery_stage(
     options: &cli::ConnectOptions,
     request: TerminalExecRequest,
     terminal_id: i32,
-    active_stage: Option<&std::sync::Arc<std::sync::Mutex<(&'static str, Option<String>)>>>,
+    active_stage: Option<&ActiveStage>,
 ) -> ResultType<TerminalExecResult> {
     let started = Instant::now();
     #[cfg(feature = "embedded-ssh")]
@@ -229,9 +321,12 @@ pub(super) async fn run(
                 }
             }
         })?;
-    output::write(info)?;
     let mut connection = Some(connection);
-    let mut worker: Option<tokio::task::JoinHandle<ResultType<Completed>>> = None;
+    if let Err(error) = output::write(info) {
+        close_idle(&mut connection).await;
+        return Err(error);
+    }
+    let mut worker: Option<Worker> = None;
     let mut active_id: Option<Value> = None;
     let mut active_op = "";
     let mut active_connection: Option<String> = None;
@@ -258,33 +353,11 @@ pub(super) async fn run(
                 active_id=id;active_op="exec";started=Instant::now();
                 terminal_id=terminal_id.checked_add(1).context("Session command limit reached")?;
                 let terminal_id=terminal_id;
-                let mut options = options.clone();
+                let options = options.clone();
                 let worker_stage = active_stage.clone();
-                worker=Some(tokio::spawn(async move {
-                    let start=Instant::now();let reused=saved.is_some();
-                    let token = super::auth::session_account(options.current_token(), account)?;
-                    #[cfg(feature = "embedded-ssh")]
-                    super::auth::verify_active_session(&token).await?;
-                    options.token_override = Some(token);
-                    let mut connection=match saved {
-                        Some(connection)=>connection,
-                        None => {
-                            {
-                                let mut stage_guard = worker_stage.lock().unwrap_or_else(|p| p.into_inner());
-                                *stage_guard = ("connect", None);
-                            }
-                            options.open().await?
-                        }
-                    };
-                    let original_connection_id=connection.id.clone();
-                    {
-                        let mut stage_guard = worker_stage.lock().unwrap_or_else(|p| p.into_inner());
-                        *stage_guard = ("execution", Some(original_connection_id.clone()));
-                    }
-                    let result=execute_with_setup_recovery_stage(&mut connection,&options,request,terminal_id,Some(&worker_stage)).await.map_err(|error|connection.command_error(stage::during_execution(error)))?;
-                    let reused=reused && connection.id==original_connection_id;
-                    Ok(Completed::Executed(connection,result,start.elapsed(),reused))
-                }));
+                worker = Some(Worker::execute(
+                    saved, options, account, request, terminal_id, worker_stage,
+                ));
                 }
             }
             if eof && worker.is_none() { return Ok(if had_failure{1}else{0}); }
@@ -324,8 +397,7 @@ pub(super) async fn run(
                         }
                         if let Some(task)=worker.take() {
                             had_failure=true;
-                            task.abort();
-                            let stopped=tokio::time::timeout(Duration::from_secs(1),task).await.is_ok();
+                            let stopped = task.stop().await;
                             let (interrupted_phase, interrupted_conn) = active_stage
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
@@ -356,11 +428,15 @@ pub(super) async fn run(
                                 let mut stage_guard = active_stage.lock().unwrap_or_else(|p| p.into_inner());
                                 *stage_guard = ("connect", None);
                             }
-                            worker=Some(tokio::spawn(async move {
-                                let start=Instant::now();
+                            worker = Some(Worker::spawn(move |cancelled| async move {
+                                let start = Instant::now();
                                 let token = super::auth::session_account(options.current_token(), account)?;
                                 options.token_override = Some(token);
-                                Ok(Completed::Connected(options.open().await?,start.elapsed()))
+                                tokio::select! {
+                                    biased;
+                                    _ = cancelled => bail!("Reconnect cancelled"),
+                                    opened = options.open() => Ok(Completed::Connected(opened?, start.elapsed())),
+                                }
                             }));
                         } else {
                             let mut value=json!({"event":if op=="cancel"{"cancelled"}else{"closed"},"ok":true,"state":"disconnected"});
@@ -393,24 +469,37 @@ pub(super) async fn run(
                     }
                     queue.push_back((id,request,fresh));
                 },
-                completed=async { match worker.as_mut(){Some(worker)=>worker.await,None=>pending().await} } => {
-                    worker=None;active_op="";active_connection=None;
+                completed=async { match worker.as_mut(){Some(worker)=>(&mut worker.task).await,None=>pending().await} } => {
+                    worker = None;
                     let outcome=completed.context("Session worker failed").map_err(|error|stage::wrap(error,"worker","unknown")).and_then(|result|result);
                     match outcome {
                         Ok(Completed::Connected(mut next,elapsed))=> {
                             let mut value=cli::connection_info(&next,timeout,elapsed,elapsed);
+                            if let Some(id) = active_id.clone() { value["id"] = id; }
+                            if let Err(error) = output::write(value) {
+                                next.finish_terminal().await;
+                                return Err(error);
+                            }
                             next.setup_errors.clear();
-                            if let Some(id)=active_id.take(){value["id"]=id;}
-                            output::write(value)?;connection=Some(next);
+                            connection = Some(next);
                         },
                         Ok(Completed::Executed(mut next,result,elapsed,reused))=> {
                             let failed=!result.error.is_empty() || result.exit_code!=0;
                             had_failure|=failed;
-                            let mut value=output::result(active_id.take(),&result,elapsed);
+                            let mut value=output::result(active_id.clone(),&result,elapsed);
                             value["connection_id"]=json!(next.id);value["reused_connection"]=json!(reused);
                             if !next.setup_errors.is_empty(){value["setup_errors"]=json!(next.setup_errors);}
+                            if !reused {
+                                value["connection"] = cli::connection_info(
+                                    &next, timeout, next.connect_elapsed, next.connect_elapsed,
+                                );
+                            }
+                            if let Err(error) = output::write(value) {
+                                next.finish_terminal().await;
+                                return Err(error);
+                            }
                             next.setup_errors.clear();
-                            output::write(value)?;connection=Some(next);
+                            connection = Some(next);
                             if failed && !continue_on_error {
                                 for (id,_,_) in queue.drain(..) {
                                     let mut cancelled=rejected(id,"cancelled","Queued request was not started because the preceding command failed; use --continue-on-error only for independent commands");
@@ -420,15 +509,20 @@ pub(super) async fn run(
                         },
                         Err(error)=> {
                             had_failure=true;
-                            let mut value=output::failure(active_id.take(),&error,false,started.elapsed());
+                            let fatal = error.is::<stage::PeerClosed>();
+                            let mut value=output::failure(active_id.clone(),&error,fatal,started.elapsed());
                             value["connection_lost"]=json!(true);
                             output::write(value)?;connection=None;
                             for (id,_,_) in queue.drain(..) {
                                 let mut cancelled=rejected(id,"cancelled","Queued request was not started because the preceding connection failed");
                                 cancelled["phase"]=json!("queue");output::write(cancelled)?;
                             }
+                            if fatal { return Ok(1); }
                         }
                     }
+                    active_id = None;
+                    active_op = "";
+                    active_connection = None;
                 },
                 message=async { match connection.as_mut(){Some(connection)=>connection.receive_idle().await,None=>pending().await} } => {
                     match message {
@@ -437,13 +531,15 @@ pub(super) async fn run(
                         },
                         Err(error)=> {
                             had_failure=true;
-                            output::write(json!({"event":"connection_lost","error":format!("{error:#}"),"fatal":false,
+                            let fatal = error.is::<stage::PeerClosed>();
+                            output::write(json!({"event":"connection_lost","error":format!("{error:#}"),"fatal":fatal,
                                 "connection_id":connection.as_ref().map(|c|c.id.clone()),"state":"disconnected"}))?;
                             connection=None;
                             for (id,_,_) in queue.drain(..) {
                                 let mut cancelled=rejected(id,"cancelled","Queued request was not started because the connection was lost");
                                 cancelled["phase"]=json!("queue");output::write(cancelled)?;
                             }
+                            if fatal { return Ok(1); }
                         }
                     }
                 }
@@ -467,8 +563,7 @@ pub(super) async fn run(
     // command between a "not_started" snapshot and the abort.
     let mut stopped = true;
     if let Some(worker) = worker {
-        worker.abort();
-        stopped = tokio::time::timeout(Duration::from_secs(1), worker).await.is_ok();
+        stopped = worker.stop().await;
     }
     let interrupted_stage = if active_op == "exec" && !stopped {
         Some(("execution", active_connection))
@@ -484,6 +579,7 @@ pub(super) async fn run(
     };
     match result {
         Ok(code) => Ok(code),
+        Err(error) if stage::describe(&error).1 == "output" => Err(error),
         Err(error) => {
             for (id, _, _) in queue.drain(..) {
                 let mut value = rejected(
@@ -514,6 +610,39 @@ pub(super) async fn run(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(not(feature = "embedded-ssh"))]
+    #[tokio::test]
+    async fn active_cancel_sends_a_kcp_close_after_exactly_one_dispatch() {
+        use base::message_proto::Features;
+        let ((pump, stream), (_remote, mut peer)) = crate::kcp_stream::tests::establish().await;
+        let mut connection = cli::Connection::test_kcp(pump, stream);
+        connection.peer.features = Some(Features {
+            terminal_exec: true, ..Default::default()
+        }).into();
+        let options = cli::ConnectOptions {
+            connect_id: "test".into(), id: "test".into(), relay: false,
+            token_override: Some("test".into()), device_password: String::new(),
+            admin: None, timeout: 1, expected_platform: None, expected_hostname: None, ssh: None,
+        };
+        let request = TerminalExecRequest {
+            shell: ExecShell::BASH.into(), script: b"true".to_vec().into(),
+            timeout_seconds: 30, ..Default::default()
+        };
+        let stage = std::sync::Arc::new(std::sync::Mutex::new(("connect", None)));
+        let worker = Worker::execute(
+            Some(connection), options, super::super::auth::account_digest("test"),
+            request, 1, stage.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(matches!(cli::receive(&mut peer).await.unwrap().union,
+                Some(message::Union::TerminalAction(action)) if action.has_exec()));
+            assert!(worker.stop().await);
+            assert_eq!(stage.lock().unwrap().0, "execution");
+            let close = cli::receive(&mut peer).await.unwrap_err();
+            assert!(close.is::<stage::PeerClosed>());
+        }).await.unwrap();
+    }
 
     #[test]
     fn session_commands_preserve_limits_and_admin_scope() {

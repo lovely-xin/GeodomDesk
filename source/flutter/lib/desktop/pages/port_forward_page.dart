@@ -68,6 +68,8 @@ class _PortForwardPageState extends State<PortForwardPage>
   final RxList<Map<String, dynamic>> cliTunnels = <Map<String, dynamic>>[].obs;
   Timer? _cliTimer;
   bool _refreshingCli = false;
+  bool _adding = false;
+  final _configError = false.obs;
   bool _refreshPending = false;
   String _lastCliJson = '[]';
   final RxnString _cliError = RxnString();
@@ -152,19 +154,26 @@ class _PortForwardPageState extends State<PortForwardPage>
   }
 
   buildPrompt(BuildContext context) {
-    return Obx(() => Offstage(
-          offstage: pfs.isEmpty && !_hasLiveCliTunnels && !widget.isRDP,
+    return Obx(() {
+      final stale = _cliError.value != null || _configError.value;
+      final listening = !stale && pfs.isEmpty && _hasLiveCliTunnels;
+      return Offstage(
+          offstage: !stale && pfs.isEmpty && !_hasLiveCliTunnels && !widget.isRDP,
           child: Container(
               width: double.infinity,
               constraints: const BoxConstraints(minHeight: 48),
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              color: const Color(0xFF1B7F4B),
+              color: stale ? const Color(0xff8a5200)
+                  : listening ? const Color(0xFF1B7F4B) : const Color(0xff39556c),
               child: Column(
                   mainAxisSize: MainAxisSize.min,
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Text(
-                      translate('Listening ...'),
+                      translate(_cliError.value != null
+                          ? 'CLI tunnel status unavailable'
+                          : _configError.value ? 'Not available'
+                          : listening ? 'Listening ...' : 'TCP tunneling'),
                       style: const TextStyle(
                         fontSize: 14.5,
                         fontWeight: FontWeight.w600,
@@ -173,7 +182,7 @@ class _PortForwardPageState extends State<PortForwardPage>
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      translate(pfs.isEmpty && _hasLiveCliTunnels
+                      translate(!widget.isRDP && pfs.isEmpty && (_hasLiveCliTunnels || _cliError.value != null)
                           ? 'CLI tunnel lifetime'
                           : 'not_close_tcp_tip'),
                       textAlign: TextAlign.center,
@@ -181,7 +190,8 @@ class _PortForwardPageState extends State<PortForwardPage>
                           fontSize: 12, color: Color(0xFFE2F5EA), height: 1.3),
                     )
                   ])).marginOnly(bottom: 8),
-        ));
+        );
+    });
   }
 
   buildTunnel(BuildContext context) {
@@ -275,22 +285,50 @@ class _PortForwardPageState extends State<PortForwardPage>
     final localPort = int.tryParse(localPortController.text.trim());
     final remotePort = int.tryParse(remotePortController.text.trim());
     final remoteHost = remoteHostController.text.trim();
-    if (localPort != null &&
-        localPort > 0 &&
-        localPort <= 65535 &&
-        remotePort != null &&
-        remotePort > 0 &&
-        remotePort <= 65535) {
+    if (_adding) return;
+    if (localPort == null || localPort < 1 || localPort > 65535 ||
+        remotePort == null || remotePort < 1 || remotePort > 65535) {
+      showToast(translate('Invalid port'));
+      return;
+    }
+    refreshTunnelConfig();
+    if (_configError.value) {
+      showToast(translate('Not available'));
+      return;
+    }
+    if (pfs.any((rule) => rule.localPort == localPort) ||
+        (_cliError.value == null && cliTunnels.any((t) =>
+            (t['state'] == 'listening' || t['state'] == 'active') &&
+            t['local_port'].toString() == localPort.toString()))) {
+      showToast("${translate('Local Port')} $localPort · ${translate('Already exists')}");
+      return;
+    }
+    _adding = true;
+    final host = remoteHost.isEmpty ? 'localhost' : remoteHost;
+    try {
       await bind.sessionAddPortForward(
           sessionId: _ffi.sessionId,
           localPort: localPort,
-          remoteHost: remoteHost.isEmpty ? 'localhost' : remoteHost,
+          remoteHost: host,
           remotePort: remotePort);
       if (!mounted) return;
+      refreshTunnelConfig();
+      if (_configError.value || !pfs.any((rule) =>
+          rule.localPort == localPort && rule.remoteHost == host &&
+          rule.remotePort == remotePort)) {
+        showToast(translate('Failed'));
+        return;
+      }
+      if (localPortController.text.trim() != localPort.toString() ||
+          remotePortController.text.trim() != remotePort.toString() ||
+          remoteHostController.text.trim() != remoteHost) return;
       localPortController.clear();
       remoteHostController.clear();
       remotePortController.clear();
-      refreshTunnelConfig();
+    } catch (_) {
+      if (mounted) showToast(translate('Failed'));
+    } finally {
+      _adding = false;
     }
   }
 
@@ -460,7 +498,9 @@ class _PortForwardPageState extends State<PortForwardPage>
         ? tunnel['local_port'] as int
         : int.tryParse('${tunnel['local_port']}') ?? 0;
     final endpointLabel = localPort > 0 ? '$localPort' : 'SSH';
-    final rawState = tunnel['state'];
+    // The last snapshot stays readable during a transient query failure,
+    // but it is no longer evidence of an active listener.
+    final rawState = _cliError.value == null ? tunnel['state'] : null;
     final isActive = rawState == 'active';
     final isListening = rawState == 'listening';
     final state = isActive
@@ -473,7 +513,7 @@ class _PortForwardPageState extends State<PortForwardPage>
         ? transportRaw
         : translate(tunnel['direct'] == true ? 'Direct' : 'Relay');
     final routeTag = tunnel['multiplexed'] == true ? '$transport · mux' : transport;
-    final activeCount = tunnel['active_connections'];
+    final activeCount = _cliError.value == null ? tunnel['active_connections'] : null;
     final connSuffix = activeCount is int && activeCount > 0 ? ' · $activeCount' : '';
     final purpose = (tunnel['purpose'] ?? '').toString().trim();
     final lastError = (tunnel['last_error'] ?? '').toString().trim();
@@ -613,23 +653,23 @@ class _PortForwardPageState extends State<PortForwardPage>
     if (!mounted) return;
     try {
       final peer = bind.mainGetPeerSync(id: widget.id);
+      _configError.value = false;
       if (peer.isEmpty) {
         pfs.clear();
         return;
       }
       final config = jsonDecode(peer);
-      final infos = config is Map<String, dynamic>
-          ? (config['port_forwards'] as List? ?? const [])
-          : const [];
+      if (config is! Map<String, dynamic>) throw const FormatException();
+      final infos = config['port_forwards'] as List? ?? const [];
       final result = <_PortForward>[];
       for (final e in infos) {
-        if (e is List && e.length >= 3) {
-          result.add(_PortForward.fromJson(e));
-        }
+        if (e is! List || e.length < 3) throw const FormatException();
+        result.add(_PortForward.fromJson(e));
       }
       pfs.value = result;
     } catch (error) {
-      debugPrint('Port forward config refresh: $error');
+      _configError.value = true;
+      debugPrint('Port forward config refresh failed');
     }
   }
 

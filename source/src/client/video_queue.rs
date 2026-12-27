@@ -18,6 +18,7 @@ const MAX_DECODE_BATCH: usize = 3;
 
 pub(super) struct FrameStamp {
     bytes: usize,
+    key: bool,
     pub(super) arrived: Instant,
     generation: usize,
 }
@@ -42,6 +43,9 @@ struct State {
     bytes: usize,
     sample: QueueSample,
     refresh: Option<Instant>,
+    // Earlier generations may drain to a recorder across a display reset,
+    // but never across a privacy change or a non-recording switch.
+    record_from: usize,
     closed: bool,
 }
 
@@ -195,6 +199,7 @@ impl VideoQueue {
             frame,
             FrameStamp {
                 bytes,
+                key,
                 arrived: Instant::now(),
                 generation: self.generation.load(Ordering::Acquire),
             },
@@ -208,10 +213,19 @@ impl VideoQueue {
         stamp.generation == self.generation.load(Ordering::Acquire)
     }
 
+    pub(super) fn can_record(&self, stamp: &FrameStamp) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.closed && stamp.generation >= state.record_from
+    }
+
     // A privacy transition can reuse the codec. Decode queued references
     // in order, but never publish or merge them with the next visible frame.
     pub(super) fn invalidate_output(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut state = self.state.lock().unwrap();
+        state.record_from = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
     }
 
     // A rotation may not change the byte count. Do not present old pixels
@@ -222,8 +236,9 @@ impl VideoQueue {
         if state.closed {
             return;
         }
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let previous = self.generation.fetch_add(1, Ordering::AcqRel);
         if !recording {
+            state.record_from = previous.wrapping_add(1);
             state.discard_frames();
         }
         state.sample = QueueSample::default();
@@ -261,6 +276,34 @@ impl VideoQueue {
         }
         state.discard_frames();
         state.request_key()
+    }
+
+    // A decode can finish after the next display has already queued its key.
+    // Check ownership under the same lock as switch_display and push_frame.
+    pub(super) fn recover_after_error(&self, failed: &FrameStamp) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || !self.is_current(failed) {
+            return false;
+        }
+        let mut found = false;
+        let mut discarded = 0;
+        state.pending.retain(|item| {
+            if let VideoData::Frame(_, stamp) = item {
+                found |= stamp.key;
+                if !found {
+                    discarded += stamp.bytes;
+                    return false;
+                }
+            }
+            true
+        });
+        state.bytes -= discarded;
+        !found && state.request_key()
+    }
+
+    pub(super) fn waiting_for_key(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.closed && state.refresh.is_some()
     }
 
     // The UI paints one picture per result, while feedback measures the
@@ -358,11 +401,18 @@ mod tests {
             panic!()
         };
         assert!(!q.is_current(&before));
+        assert!(!q.can_record(&before));
         let Some((VideoData::Frame(_, after), 1)) = q.recv(Some(CodecFormat::VP9)) else {
             panic!()
         };
         assert!(q.is_current(&after));
+        assert!(q.can_record(&after));
         assert!(q.is_idle());
+        q.switch_display(true);
+        assert!(!q.can_record(&before));
+        assert!(q.can_record(&after));
+        q.invalidate_output();
+        assert!(!q.can_record(&after));
     }
 
     #[test]
@@ -377,6 +427,7 @@ mod tests {
             queue.push_frame(frame(false, 0));
             queue.switch_display(recording);
             assert!(!queue.is_current(&stamp));
+            assert_eq!(queue.can_record(&stamp), recording);
             assert_eq!(queue.frame_count(), usize::from(recording));
             if recording {
                 assert!(matches!(queue.recv(None), Some((VideoData::Frame(..), 1))));
@@ -389,7 +440,60 @@ mod tests {
             assert!(queue.is_current(&stamp));
             queue.close();
             assert!(!queue.is_current(&stamp));
+            assert!(!queue.can_record(&stamp));
         }
+    }
+
+    #[test]
+    fn stale_decode_errors_cannot_erase_a_new_stream_or_its_recording() {
+        for recording in [false, true] {
+            let q = VideoQueue::default();
+            q.push_frame(frame(true, 0));
+            let Some((VideoData::Frame(_, old), _)) = q.recv(None) else {
+                panic!()
+            };
+            q.push_frame(frame(false, 0));
+            q.switch_display(recording);
+            q.push_frame(frame(true, 1));
+            assert!(!q.recover_after_error(&old));
+            assert!(!q.waiting_for_key());
+            if recording {
+                assert!(matches!(q.recv(None), Some((VideoData::Frame(..), 1))));
+            }
+            assert!(matches!(q.recv(None), Some((VideoData::Reset, 1))));
+            let Some((VideoData::Frame(f, current), _)) = q.recv(None) else {
+                panic!()
+            };
+            assert_eq!(f.display, 1);
+            assert!(q.recover_after_error(&current));
+            assert!(q.waiting_for_key());
+            q.push_frame(frame(true, 1));
+            assert!(!q.waiting_for_key());
+            assert_eq!(q.frame_count(), 1);
+        }
+    }
+
+    #[test]
+    fn queued_key_repairs_failed_reference_without_another_refresh() {
+        let q = VideoQueue::default();
+        q.push_frame(frame(true, 0));
+        let Some((VideoData::Frame(_, failed), _)) = q.recv(None) else {
+            panic!()
+        };
+        let mut delta = frame(false, 0);
+        delta.mut_vp9s().frames[0].data = vec![1, 2, 3].into();
+        q.push_frame(delta.clone());
+        q.control(VideoData::RecordScreen(true));
+        q.push_frame(frame(true, 0));
+        q.push_frame(delta);
+        assert!(!q.recover_after_error(&failed));
+        assert_eq!(q.state.lock().unwrap().bytes, 3);
+        assert!(matches!(
+            q.recv(None),
+            Some((VideoData::RecordScreen(true), _))
+        ));
+        assert!(matches!(q.recv(None), Some((VideoData::Frame(_, stamp), _)) if stamp.key));
+        assert_eq!(q.frame_count(), 1);
     }
 
     #[test]

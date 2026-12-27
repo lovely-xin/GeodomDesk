@@ -3,6 +3,8 @@
 //! There is no task, channel, extra frame copy or detached connection here.
 use super::{Message, Stream, SEND_TIMEOUT_VIDEO};
 use crate::common::media_timing::Durations;
+use crate::server::video_service::{FrameReceipt, FrameWrite};
+use base::message_proto::video_frame;
 use hbb_common::{bytes::BytesMut, tokio::time, ResultType};
 use std::{
     collections::HashMap,
@@ -16,6 +18,7 @@ type Sample = Option<(i32, Duration)>;
 pub(super) struct VideoOutput {
     pending: Option<(Instant, Sample)>,
     timings: HashMap<i32, (Durations, Durations)>,
+    av1: Option<FrameWrite>,
 }
 
 pub(super) enum Read {
@@ -26,6 +29,21 @@ pub(super) enum Read {
 impl VideoOutput {
     pub fn idle(&self) -> bool {
         self.pending.is_none()
+    }
+
+    // A partial write suppresses new probes. Use its age only in that gap so
+    // a single stall cannot count twice or turn into a synthetic RTT reply.
+    pub fn feedback_age(&self, probe: Option<Duration>) -> Option<Duration> {
+        probe.or_else(|| self.pending.map(|(started, _)| started.elapsed()))
+    }
+
+    pub fn track_av1(&mut self, msg: &Message, receipt: Option<&FrameReceipt>) {
+        self.av1 = receipt.and_then(|r| {
+            let Some(video_frame::Union::Av1s(frames)) = &msg.video_frame().union else {
+                return None;
+            };
+            Some(r.track_write(frames.frames.iter().map(|f| f.data.len()).sum()))
+        });
     }
 
     pub async fn start(
@@ -52,8 +70,13 @@ impl VideoOutput {
         Ok(())
     }
 
-    pub async fn next(&mut self, stream: &mut Stream) -> Read {
+    pub async fn next(
+        &mut self,
+        stream: &mut Stream,
+        read_permit: impl std::future::Future<Output = ()>,
+    ) -> Read {
         let Some((started, sample)) = self.pending else {
+            read_permit.await;
             return Read::Packet(stream.next().await);
         };
         let Stream::Tcp(tcp) = stream else {
@@ -64,7 +87,7 @@ impl VideoOutput {
         if Instant::now() >= deadline {
             return Read::Packet(Some(Err(io::ErrorKind::TimedOut.into())));
         }
-        match time::timeout_at(deadline.into(), tcp.next_during_flush()).await {
+        match time::timeout_at(deadline.into(), tcp.next_during_flush(read_permit)).await {
             Ok(Ok(Some(bytes))) => Read::Packet(Some(Ok(bytes))),
             Ok(Ok(None)) => {
                 self.pending = None;
@@ -77,6 +100,9 @@ impl VideoOutput {
     }
 
     fn sample(&mut self, started: Instant, sample: Sample) {
+        if let Some(write) = self.av1.take() {
+            write.complete();
+        }
         if let Some((display, queued)) = sample {
             let (queue, write) = self.timings.entry(display).or_default();
             queue.push(queued);
@@ -134,16 +160,20 @@ mod tests {
             .await
             .unwrap();
             assert!(!out.idle());
+            assert!(out.feedback_age(None).is_some());
+            let probe = Duration::from_secs(5);
+            assert_eq!(out.feedback_age(Some(probe)), Some(probe));
             assert!(out
                 .start(&mut server, &frame, Instant::now(), None)
                 .await
                 .is_err());
             // Losing a select to a timer must leave the partial frame intact.
-            assert!(
-                time::timeout(Duration::from_millis(2), out.next(&mut server))
-                    .await
-                    .is_err()
-            );
+            assert!(time::timeout(
+                Duration::from_millis(2),
+                out.next(&mut server, std::future::ready(()))
+            )
+            .await
+            .is_err());
             for x in 1..=5 {
                 let mut key = Message::new();
                 key.set_mouse_event(MouseEvent {
@@ -151,18 +181,22 @@ mod tests {
                     ..Default::default()
                 });
                 peer.send(&key).await.unwrap();
-                let Read::Packet(Some(Ok(bytes))) = out.next(&mut server).await else {
+                let Read::Packet(Some(Ok(bytes))) =
+                    out.next(&mut server, std::future::ready(())).await
+                else {
                     panic!()
                 };
                 assert_eq!(Message::parse_from_bytes(&bytes).unwrap(), key);
             }
-            let (done, received) = tokio::join!(out.next(&mut server), peer.next());
+            let (done, received) =
+                tokio::join!(out.next(&mut server, std::future::ready(())), peer.next());
             assert!(matches!(done, Read::Flushed));
             assert_eq!(
                 Message::parse_from_bytes(&received.unwrap().unwrap()).unwrap(),
                 frame
             );
             assert!(out.idle());
+            assert_eq!(out.feedback_age(None), None);
             assert!(out.timings.get_mut(&2).unwrap().1.take_p95_us().is_some());
             let mut last = Message::new();
             last.set_mouse_event(MouseEvent::new());
@@ -180,6 +214,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_backpressure_allows_the_pending_frame_to_finish() {
+        time::timeout(Duration::from_secs(3), async {
+            let (mut server, mut peer) = pair();
+            let mut out = VideoOutput::default();
+            let frame = large();
+            out.start(&mut server, &frame, Instant::now(), None)
+                .await
+                .unwrap();
+            assert!(!out.idle());
+            let mut input = Message::new();
+            input.set_mouse_event(MouseEvent {
+                x: 123,
+                ..Default::default()
+            });
+            peer.send(&input).await.unwrap();
+
+            let (done, received) =
+                tokio::join!(out.next(&mut server, std::future::pending()), peer.next());
+            assert!(matches!(done, Read::Flushed));
+            assert_eq!(
+                Message::parse_from_bytes(&received.unwrap().unwrap()).unwrap(),
+                frame
+            );
+            let Read::Packet(Some(Ok(bytes))) = out.next(&mut server, std::future::ready(())).await
+            else {
+                panic!()
+            };
+            assert_eq!(Message::parse_from_bytes(&bytes).unwrap(), input);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn input_does_not_extend_deadline_and_peer_close_is_observable() {
         for expired in [true, false] {
             let (mut server, peer) = pair();
@@ -190,7 +258,8 @@ mod tests {
                 out.pending = Some((now - Duration::from_millis(SEND_TIMEOUT_VIDEO), None));
             }
             drop(peer);
-            let Read::Packet(Some(Err(e))) = out.next(&mut server).await else {
+            let Read::Packet(Some(Err(e))) = out.next(&mut server, std::future::ready(())).await
+            else {
                 panic!()
             };
             assert_eq!(e.kind() == io::ErrorKind::TimedOut, expired);

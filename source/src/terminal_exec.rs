@@ -28,6 +28,17 @@ const MAX_SCRIPT: usize = 64 * 1024;
 const MAX_OUTPUT: usize = 256 * 1024;
 const MAX_TIMEOUT: u32 = 300;
 
+// -EncodedCommand can duplicate Write-Host as CLIXML on stderr, including
+// on Windows PowerShell 5.1 with -OutputFormat Text. Encode only the fixed
+// bootstrap here. Script bytes still travel by stdin or environment chunks.
+#[cfg(any(windows, feature = "embedded-ssh"))]
+fn powershell_bootstrap(bootstrap: &str) -> String {
+    let encoded = crate::encode64(
+        bootstrap.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>(),
+    );
+    format!("& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{encoded}'))))")
+}
+
 pub(crate) fn run_cli_process() -> ResultType<i32> {
     run_cli_with_args(2)
 }
@@ -85,7 +96,7 @@ pub(crate) async fn execute(
             struct Cancel(Arc<AtomicBool>);
             impl Drop for Cancel {
                 fn drop(&mut self) {
-                    self.0.store(true, Ordering::Relaxed);
+                    self.0.store(true, Ordering::Release);
                 }
             }
             let cancel = Cancel(Arc::new(AtomicBool::new(false)));

@@ -468,9 +468,17 @@ class _PeerTabPageState extends State<PeerTabPage> {
     );
   }
 
+  bool get _canEditBook {
+    final books = gFFI.abModel;
+    return gFFI.userModel.isLogin &&
+        books.current.canWrite() &&
+        (books.legacyMode.value || books.current.sharedProfile()?.guid.isNotEmpty == true);
+  }
+
   Widget deleteSelection() {
     final model = Provider.of<PeerTabModel>(context);
-    if (model.currentTab == PeerTabIndex.group.index) {
+    if (model.currentTab == PeerTabIndex.group.index ||
+        model.currentTab == PeerTabIndex.ab.index && !_canEditBook) {
       return Offstage();
     }
     return _hoverAction(
@@ -479,13 +487,13 @@ class _PeerTabPageState extends State<PeerTabPage> {
         onTap: () {
           final tab = model.currentTab;
           final peers = model.selectedPeers;
-          final book = tab == PeerTabIndex.ab.index
-              ? gFFI.abModel.currentName.value
-              : null;
+          final token = bind.mainGetLocalOption(key: 'access_token');
+          final book = tab == PeerTabIndex.ab.index ? gFFI.abModel.current : null;
           onSubmit() async {
             if (!mounted ||
                 model.currentTab != tab ||
-                (book != null && gFFI.abModel.currentName.value != book) ||
+                token != bind.mainGetLocalOption(key: 'access_token') ||
+                (book != null && (!identical(book, gFFI.abModel.current) || !_canEditBook)) ||
                 !model.stillSelected(peers)) return;
             switch (tab) {
               case 0:
@@ -496,11 +504,11 @@ class _PeerTabPageState extends State<PeerTabPage> {
                 }
                 break;
               case 1:
-                final selected = peers.map((p) => p.id).toSet();
-                final favs = (await bind.mainGetFav())
-                    .where((id) => !selected.contains(id))
-                    .toList();
-                await bind.mainStoreFav(favs: favs);
+                if (!await gFFI.abModel.recentDevices
+                    .editFavorites(peers.map((p) => p.id), add: false)) {
+                  showToast(translate('Failed'));
+                  return;
+                }
                 bind.mainLoadFavPeers();
                 break;
               case 2:
@@ -510,12 +518,19 @@ class _PeerTabPageState extends State<PeerTabPage> {
                 bind.mainLoadLanPeers();
                 break;
               case 3:
-                await gFFI.abModel.deletePeers(peers.map((p) => p.id).toList());
+                final ok = await gFFI.abModel.deletePeers(peers.map((p) => p.id).toList());
+                if (!mounted || token != bind.mainGetLocalOption(key: 'access_token') ||
+                    !identical(book, gFFI.abModel.current)) return;
+                if (!ok) {
+                  showToast(translate('Failed'));
+                  return;
+                }
                 break;
               default:
                 break;
             }
-            if (mounted && model.currentTab == tab) {
+            if (mounted && model.currentTab == tab &&
+                (model.selectedCount == 0 || model.stillSelected(peers))) {
               model.setMultiSelectionMode(false);
             }
             if (tab != PeerTabIndex.ab.index) {
@@ -538,12 +553,14 @@ class _PeerTabPageState extends State<PeerTabPage> {
         toolTip: translate('Add to Favorites'),
         onTap: () async {
           final peers = model.selectedPeers;
-          final favs = (await bind.mainGetFav()).toSet();
           if (!mounted ||
               model.currentTab != PeerTabIndex.recent.index ||
               !model.stillSelected(peers)) return;
-          favs.addAll(peers.map((p) => p.id));
-          await bind.mainStoreFav(favs: favs.toList());
+          if (!await gFFI.abModel.recentDevices
+              .editFavorites(peers.map((p) => p.id), add: true)) {
+            showToast(translate('Failed'));
+            return;
+          }
           if (mounted &&
               model.currentTab == PeerTabIndex.recent.index &&
               model.stillSelected(peers)) {
@@ -580,28 +597,32 @@ class _PeerTabPageState extends State<PeerTabPage> {
   Widget editSelectionTags() {
     final model = Provider.of<PeerTabModel>(context);
     return Offstage(
-      offstage: !gFFI.userModel.isLogin ||
-          model.currentTab != PeerTabIndex.ab.index ||
+      offstage: model.currentTab != PeerTabIndex.ab.index ||
+          !_canEditBook ||
           gFFI.abModel.currentAbTags.isEmpty,
       child: _hoverAction(
               context: context,
               toolTip: translate('Edit Tag'),
               onTap: () {
                 final peers = model.selectedPeers;
-                final book = gFFI.abModel.currentName.value;
+                final book = gFFI.abModel.current;
+                final token = bind.mainGetLocalOption(key: 'access_token');
+                bool current() => mounted &&
+                    model.currentTab == PeerTabIndex.ab.index &&
+                    token == bind.mainGetLocalOption(key: 'access_token') &&
+                    identical(gFFI.abModel.current, book) &&
+                    _canEditBook &&
+                    model.stillSelected(peers);
                 editAbTagDialog(List.empty(), (selectedTags) async {
-                  if (!mounted ||
-                      model.currentTab != PeerTabIndex.ab.index ||
-                      gFFI.abModel.currentName.value != book ||
-                      !model.stillSelected(peers)) return;
-                  await gFFI.abModel.changeTagForPeers(
+                  if (!current()) return;
+                  final ok = await gFFI.abModel.changeTagForPeers(
                       peers.map((p) => p.id).toList(), selectedTags);
-                  if (mounted &&
-                      model.currentTab == PeerTabIndex.ab.index &&
-                      gFFI.abModel.currentName.value == book &&
-                      model.stillSelected(peers)) {
-                    model.setMultiSelectionMode(false);
+                  if (!current()) return;
+                  if (!ok) {
+                    showToast(translate('Failed'));
+                    return;
                   }
+                  model.setMultiSelectionMode(false);
                   showToast(translate('Successful'));
                 });
               },

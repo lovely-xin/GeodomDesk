@@ -16,7 +16,7 @@ use crate::{
 };
 use flutter_rust_bridge::{StreamSink, SyncReturn};
 use hbb_common::{
-    config::{self, LocalConfig, PeerConfig, PeerInfoSerde},
+    config::{self, LocalConfig, PeerConfig},
     lazy_static, log,
     rendezvous_proto::ConnType,
     ResultType,
@@ -31,7 +31,6 @@ use std::{
         atomic::{AtomicI32, Ordering},
         Arc,
     },
-    time::SystemTime,
 };
 
 pub type SessionID = uuid::Uuid;
@@ -206,7 +205,7 @@ pub fn session_start(
     session_id: SessionID,
     id: String,
 ) -> ResultType<()> {
-    session_start_(&session_id, &id, events2ui)
+    session_start_(&session_id, &id, events2ui).map(drop)
 }
 
 pub fn session_start_with_displays(
@@ -215,13 +214,10 @@ pub fn session_start_with_displays(
     id: String,
     displays: Vec<i32>,
 ) -> ResultType<()> {
-    session_start_(&session_id, &id, events2ui)?;
-
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.capture_displays(displays.clone(), vec![], vec![]);
-        for display in displays {
-            session.refresh_video(display as _);
-        }
+    let session = session_start_(&session_id, &id, events2ui)?;
+    session.capture_displays(displays.clone(), vec![], vec![]);
+    for display in displays {
+        session.refresh_video(display as _);
     }
     Ok(())
 }
@@ -315,13 +311,17 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 }
 
 pub fn session_close(session_id: SessionID) {
-    if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
-        crate::keyboard::shortcuts::clear_session_state(&session_id);
-        // `release_remote_keys` is not required for mobile platforms in common cases.
-        // But we still call it to make the code more stable.
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let _ = session_enter_or_leave(session_id, false, true);
+    // Key-up resolves the active view through the registry. Leave unrelated
+    // windows alone and send before detaching this one.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if flutter::get_cur_session_id() == session_id
+        && sessions::get_session_by_session_id(&session_id).is_some()
+    {
         crate::keyboard::release_remote_keys("map");
-        session.close_event_stream(session_id);
+    }
+    if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
         session.close();
     }
 }
@@ -334,15 +334,17 @@ pub fn session_refresh(session_id: SessionID, display: usize) {
 
 pub fn session_take_screenshot(session_id: SessionID, display: usize) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
-        s.take_screenshot(display as _, session_id.to_string());
+        if s.begin_screenshot(session_id) {
+            s.take_screenshot(display as _, session_id.to_string());
+        }
     }
 }
 
-pub fn session_handle_screenshot(
-    #[allow(unused_variables)] session_id: SessionID,
-    action: String,
-) -> String {
-    crate::client::screenshot::handle_screenshot(action)
+pub fn session_handle_screenshot(session_id: SessionID, action: String) -> String {
+    match sessions::get_session_by_session_id(&session_id) {
+        Some(s) => s.handle_screenshot(session_id, action),
+        None => "No cached screenshot".to_owned(),
+    }
 }
 
 pub fn session_is_multi_ui_session(session_id: SessionID) -> SyncReturn<bool> {
@@ -691,7 +693,6 @@ pub fn session_enter_or_leave(
             Some(session) => session.get_keyboard_mode(),
             // A tab can be torn down before its final blur reaches the engine.
             // Retire that grab even when the session has already been removed.
-            #[cfg(target_os = "linux")]
             None if !_enter => "map".to_owned(),
             None => return SyncReturn(()),
         };
@@ -699,7 +700,6 @@ pub fn session_enter_or_leave(
         // so that two windows viewing the same peer get distinct grab owners.
         let window_id = _session_id.as_u128();
         if _enter {
-            set_cur_session_id_(_session_id, &keyboard_mode);
             crate::keyboard::client::change_grab_status(
                 crate::common::GrabState::Run,
                 &keyboard_mode,
@@ -1065,25 +1065,9 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
         return set_auth_option(key, value);
     }
     #[cfg(target_os = "android")]
-    {
-        let is_permission_option = key.eq(keys::OPTION_ENABLE_CLIPBOARD)
-            || key.eq(keys::OPTION_ENABLE_FILE_TRANSFER)
-            || key.eq(keys::OPTION_ENABLE_AUDIO);
-        let allow_perm_change_in_accept_window = config::option2bool(
-            keys::OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW,
-            &crate::get_builtin_option(keys::OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW),
-        );
-        if is_permission_option
-            && !allow_perm_change_in_accept_window
-            && crate::ui_cm_interface::has_active_clients()
-        {
-            log::info!(
-                "blocked main_set_option by policy, key={}, value={}",
-                key,
-                value
-            );
-            return Ok(());
-        }
+    if crate::ui_cm_interface::locked_permission_options().contains(&key.as_str()) {
+        log::info!("permission cannot change during the session: {key}");
+        return Ok(());
     }
     #[cfg(target_os = "android")]
     if key.eq(keys::OPTION_ENABLE_KEYBOARD) {
@@ -1100,26 +1084,22 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
         );
     }
 
-    // If `is_allow_tls_fallback` and https proxy is used, we need to restart rendezvous mediator.
-    // No need to check if https proxy is used, because this option does not change frequently
-    // and restarting mediator is safe even https proxy is not used.
-    let is_allow_tls_fallback = key.eq(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
-    if is_allow_tls_fallback
-        || key.eq("custom-rendezvous-server")
-        || key.eq(keys::OPTION_ALLOW_WEBSOCKET)
-        || key.eq(keys::OPTION_DISABLE_UDP)
-        || key.eq("api-server")
-    {
-        if is_allow_tls_fallback {
-            hbb_common::tls::reset_tls_cache();
-        }
-        set_option(key, value.clone());
+    let reset_tls = key == keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK;
+    if reset_tls {
+        hbb_common::tls::reset_tls_cache();
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let restart = reset_tls
+        || key == "custom-rendezvous-server"
+        || key == keys::OPTION_ALLOW_WEBSOCKET
+        || key == keys::OPTION_DISABLE_UDP
+        || key == "api-server";
+    set_option(key, value);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if restart {
         #[cfg(target_os = "android")]
         crate::rendezvous_mediator::RendezvousMediator::restart();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
         crate::common::test_rendezvous_server();
-    } else {
-        set_option(key, value.clone());
     }
     Ok(())
 }
@@ -1133,29 +1113,7 @@ pub fn main_get_options_sync() -> SyncReturn<String> {
 }
 
 pub fn main_set_options(json: String) -> hbb_common::anyhow::Result<()> {
-    let mut map: HashMap<String, String> = serde_json::from_str(&json).unwrap_or(HashMap::new());
-    #[cfg(target_os = "android")]
-    {
-        let allow_perm_change_in_accept_window = config::option2bool(
-            keys::OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW,
-            &crate::get_builtin_option(keys::OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW),
-        );
-        if !allow_perm_change_in_accept_window && crate::ui_cm_interface::has_active_clients() {
-            for key in [
-                keys::OPTION_ENABLE_CLIPBOARD,
-                keys::OPTION_ENABLE_FILE_TRANSFER,
-                keys::OPTION_ENABLE_AUDIO,
-            ] {
-                if let Some(value) = map.remove(key) {
-                    log::info!(
-                        "blocked main_set_options item by policy, key={}, value={}",
-                        key,
-                        value
-                    );
-                }
-            }
-        }
-    }
+    let map: HashMap<String, String> = serde_json::from_str(&json)?;
     if !map.is_empty() {
         try_set_options(map)?;
     }
@@ -1606,6 +1564,7 @@ pub fn main_load_recent_peers() {
         let mut data = HashMap::from([("name", "load_recent_peers".to_owned()), ("peers", peers)]);
         data.insert("recentRequest", request.to_string());
         data.insert("recentLocalId", local_id.clone());
+        data.insert("recentAccount", started.1.clone().unwrap_or_default());
         if let Some(ids) = ids {
             data.insert("ids", ids);
             data.insert("preview", "1".to_owned());
@@ -1621,13 +1580,20 @@ pub fn main_load_recent_peers() {
         return;
     }
     let mut paths = PeerConfig::get_vec_id_modified_time_path(&None);
-    let mut cloud = crate::geodomdesk_recent::account_peers();
+    let (mut cloud, floor) = crate::geodomdesk_recent::account_peers();
     let pending = crate::geodomdesk_recent::pending_removals();
     crate::geodomdesk_recent::filter_visible(&local_id, &mut paths, &mut cloud, &pending);
-    crate::geodomdesk_recent::read_pages(paths, cloud, &pending, current, push_to_flutter);
+    crate::geodomdesk_recent::read_pages(paths, cloud, floor, &pending, current, push_to_flutter);
 }
 
 pub fn main_load_recent_peers_for_ab(filter: String) -> String {
+    if filter.starts_with('{') {
+        return if peer_config_path_ready() {
+            crate::geodomdesk_recent::sync_records(&filter).unwrap_or_default()
+        } else {
+            String::new()
+        };
+    }
     let id_filters = serde_json::from_str::<Vec<String>>(&filter).unwrap_or_default();
     let id_filters = if id_filters.is_empty() {
         None
@@ -1652,44 +1618,31 @@ pub fn main_load_recent_peers_for_ab(filter: String) -> String {
 }
 
 pub fn main_load_fav_peers() {
-    let push_to_flutter = |peers| {
-        let data = HashMap::from([("name", "load_fav_peers".to_owned()), ("peers", peers)]);
-        let _res = flutter::push_global_event(
-            flutter::APP_TYPE_MAIN,
-            serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
-        );
-    };
-    if peer_config_path_ready() {
-        let favs = get_fav();
-        let mut recent = PeerConfig::peers(Some(favs.clone()));
-        let mut lan = config::LanPeers::load()
-            .peers
-            .iter()
-            .filter(|d| favs.contains(&d.id) && recent.iter().all(|r| r.0 != d.id))
-            .map(|d| {
-                (
-                    d.id.clone(),
-                    SystemTime::UNIX_EPOCH,
-                    PeerConfig {
-                        info: PeerInfoSerde {
-                            username: d.username.clone(),
-                            hostname: d.hostname.clone(),
-                            platform: d.platform.clone(),
-                        },
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect();
-        recent.append(&mut lan);
-        let peers: Vec<HashMap<&str, String>> = recent
-            .into_iter()
-            .map(|(id, _, p)| peer_to_map(id, p))
-            .collect();
-
-        push_to_flutter(serde_json::ser::to_string(&peers).unwrap_or("".to_owned()));
+    use std::sync::atomic::AtomicUsize;
+    static LATEST: AtomicUsize = AtomicUsize::new(0);
+    let request = LATEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let started = crate::geodomdesk_recent::recent_session();
+    let (local_id, peers) = if peer_config_path_ready() {
+        let local_id = config::Config::get_id_or(String::new());
+        let rows = crate::geodomdesk_recent::favorite_peers(&get_fav(), &local_id);
+        (local_id, serde_json::to_string(&rows).unwrap_or_default())
     } else {
-        push_to_flutter("".to_owned());
+        (String::new(), String::new())
+    };
+    if LATEST.load(Ordering::Relaxed) == request
+        && crate::geodomdesk_recent::recent_session() == started
+    {
+        let data = HashMap::from([
+            ("name", "load_fav_peers".to_owned()),
+            ("peers", peers),
+            ("recentRequest", request.to_string()),
+            ("recentAccount", started.1.unwrap_or_default()),
+            ("recentLocalId", local_id),
+        ]);
+        let _ = flutter::push_global_event(
+            flutter::APP_TYPE_MAIN,
+            serde_json::to_string(&data).unwrap_or_default(),
+        );
     }
 }
 
@@ -1864,8 +1817,8 @@ pub fn session_get_conn_token(session_id: SessionID) -> SyncReturn<Option<String
     }
 }
 
-pub fn cm_handle_incoming_voice_call(id: i32, accept: bool) {
-    crate::ui_cm_interface::handle_incoming_voice_call(id, accept);
+pub fn cm_handle_incoming_voice_call(id: i32, request_id: String, accept: bool) {
+    crate::ui_cm_interface::handle_incoming_voice_call(id, request_id, accept);
 }
 
 pub fn cm_close_voice_call(id: i32) {
@@ -1877,7 +1830,7 @@ pub fn set_voice_call_input_device(_is_cm: bool, _device: String) {
     if _is_cm {
         let _ = crate::ipc::set_config("voice-call-input", _device);
     } else {
-        crate::audio_service::set_voice_call_input_device(Some(_device), true);
+        crate::audio_service::set_voice_call_input_device(_device);
     }
 }
 
@@ -1997,13 +1950,9 @@ pub fn main_start_dbus_server() {
 }
 
 pub fn main_save_ab(json: String) {
-    if json.len() > 1024 {
-        std::thread::spawn(|| {
-            config::Ab::store(json);
-        });
-    } else {
-        config::Ab::store(json);
-    }
+    // Already on an asynchronous bridge worker. Complete the write before
+    // returning so a subsequent logout or a newer snapshot can order it.
+    config::Ab::store(json);
 }
 
 pub fn main_clear_ab() {
@@ -2015,13 +1964,9 @@ pub fn main_load_ab() -> String {
 }
 
 pub fn main_save_group(json: String) {
-    if json.len() > 1024 {
-        std::thread::spawn(|| {
-            config::Group::store(json);
-        });
-    } else {
-        config::Group::store(json);
-    }
+    // Already on an asynchronous bridge worker. Complete the write before
+    // returning so a subsequent logout or a newer snapshot can order it.
+    config::Group::store(json);
 }
 
 pub fn main_clear_group() {
@@ -2975,6 +2920,73 @@ fn verified_update_artifact_for_release_page_url(
 }
 
 pub fn main_set_common(_key: String, _value: String) -> hbb_common::anyhow::Result<()> {
+    if _key == "geodom-account-session" {
+        #[derive(serde_derive::Deserialize)]
+        struct Session {
+            expected: String,
+            token: String,
+            user_info: String,
+            refresh: bool,
+        }
+        let session: Session = serde_json::from_str(&_value)?;
+        return config::LocalConfig::set_account_session(
+            &session.expected,
+            &session.token,
+            &session.user_info,
+            session.refresh,
+        );
+    }
+    if _key == "geodom-account-devices" {
+        #[derive(serde_derive::Deserialize)]
+        struct Devices {
+            expected: String,
+            account: String,
+            action: String,
+            ids: Vec<String>,
+            #[serde(default)]
+            sync: bool,
+        }
+        let devices: Devices = serde_json::from_str(&_value)?;
+        return LocalConfig::edit_devices(
+            &devices.expected,
+            &devices.account,
+            &devices.action,
+            devices.ids,
+            devices.sync,
+        );
+    }
+    if _key == "geodom-recent-confirm" {
+        #[derive(serde_derive::Deserialize)]
+        struct Confirmed {
+            expected: String,
+            account: String,
+            removed: std::collections::HashMap<String, u64>,
+            forgotten: std::collections::HashMap<String, u64>,
+        }
+        let reply: Confirmed = serde_json::from_str(&_value)?;
+        return LocalConfig::confirm_recent(
+            &reply.expected,
+            &reply.account,
+            reply.removed,
+            reply.forgotten,
+        );
+    }
+    if _key == "geodom-recent-option" {
+        #[derive(serde_derive::Deserialize)]
+        struct Setting {
+            expected: String,
+            account: String,
+            key: String,
+            value: String,
+        }
+        let setting: Setting = serde_json::from_str(&_value)?;
+        return config::LocalConfig::set_recent_option(
+            &setting.expected,
+            &setting.account,
+            &setting.key,
+            &setting.value,
+        );
+    }
     if _key == "geodom-recent-cache" {
         return crate::geodomdesk_recent::save_cache(&_value);
     }

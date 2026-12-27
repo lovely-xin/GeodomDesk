@@ -80,6 +80,8 @@ struct DxgiRecoveryState {
     window_started: Option<Instant>,
     restart_pending: bool,
     fallback_pending: bool,
+    #[cfg(feature = "vram")]
+    readback_pending: bool,
 }
 
 #[cfg(windows)]
@@ -90,6 +92,8 @@ impl DxgiRecoveryState {
             window_started: None,
             restart_pending: false,
             fallback_pending: false,
+            #[cfg(feature = "vram")]
+            readback_pending: false,
         }
     }
 
@@ -124,10 +128,11 @@ lazy_static::lazy_static! {
     pub(super) static ref VIDEO_QOS: Mutex<super::video_qos::Subscriptions> = Default::default();
     pub static ref IS_UAC_RUNNING: Arc<Mutex<bool>> = Default::default();
     pub static ref IS_FOREGROUND_WINDOW_ELEVATED: Arc<Mutex<bool>> = Default::default();
-    static ref SCREENSHOTS: Mutex<HashMap<(VideoSource, usize), Screenshot>> = Default::default();
 }
 
 struct Screenshot {
+    owner: i32,
+    requested: Instant,
     sid: String,
     tx: Sender,
     restore_vram: bool,
@@ -201,11 +206,23 @@ impl CapturePacer {
     }
 }
 
+const FRAME_WAIT_LIMIT: Duration = Duration::from_secs(3);
+
+struct PausedViewer {
+    ticket: Option<u64>,
+    retry_at: Instant,
+    released: bool,
+}
+
 #[derive(Default)]
 struct PendingFrame {
     generation: u64,
     remaining: HashSet<i32>,
     input: InputWake,
+    last_write: Option<(usize, Duration)>,
+    progressed: bool,
+    paused: HashMap<i32, PausedViewer>,
+    next_repair: Option<Instant>,
 }
 
 // Collapse a burst into one early capture. Keep the edge if dispatch races
@@ -236,6 +253,7 @@ impl InputWake {
 #[derive(Default)]
 pub(super) struct VideoFrameController {
     pub(super) qos: Mutex<VideoQoS>,
+    screenshot: Mutex<Option<Screenshot>>,
     stream: std::sync::atomic::AtomicU32,
     pending: Mutex<PendingFrame>,
     ready: std::sync::Condvar,
@@ -257,13 +275,159 @@ impl Drop for FrameReceipt {
     }
 }
 
+// A native viewer releases the receipt on dequeue. Track the actual flush
+// separately without changing the protocol or the number of in-flight frames.
+pub(super) struct FrameWrite {
+    owner: Arc<VideoFrameController>,
+    generation: u64,
+    enqueued: Instant,
+    bytes: usize,
+}
+
+impl FrameReceipt {
+    fn retry_paused(&self) -> bool {
+        let mut pending = self.owner.pending.lock().unwrap();
+        if let Some(viewer) = pending.paused.get_mut(&self.conn_id) {
+            if viewer.ticket == Some(self.generation) {
+                // Expiry drops the held receipt without an actual reply.
+                viewer.ticket = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn track_write(&self, bytes: usize) -> FrameWrite {
+        FrameWrite {
+            owner: self.owner.clone(),
+            generation: self.generation,
+            enqueued: self.enqueued,
+            bytes,
+        }
+    }
+}
+
+impl FrameWrite {
+    pub(super) fn complete(self) {
+        let mut pending = self.owner.pending.lock().unwrap();
+        if pending.generation == self.generation {
+            pending.last_write = Some((self.bytes, self.enqueued.elapsed()));
+        }
+    }
+}
+
 impl VideoFrameController {
-    pub(super) fn begin(&self, subscribers: impl Iterator<Item = i32>) -> u64 {
+    pub(super) fn request_screenshot(&self, owner: i32, sid: &str, tx: &Sender) -> bool {
+        let mut slot = self.screenshot.lock().unwrap();
+        if slot.as_ref().is_some_and(|pending| {
+            !pending.tx.is_closed() && pending.requested.elapsed() < Duration::from_secs(30)
+        }) {
+            return false;
+        }
+        *slot = Some(Screenshot {
+            owner,
+            requested: Instant::now(),
+            sid: sid.to_owned(),
+            tx: tx.clone(),
+            restore_vram: false,
+        });
+        true
+    }
+
+    pub(super) fn cancel_screenshot(&self, id: i32) {
+        let request = self.screenshot.lock().unwrap().take_if(|r| r.owner == id);
+        if let Some(request) = request {
+            handle_screenshot(request, "Display no longer active.".into(), 0, 0, vec![]);
+        }
+    }
+
+    #[cfg(test)]
+    fn begin(&self, subscribers: impl Iterator<Item = i32>) -> u64 {
+        self.begin_frame(subscribers, &Message::new()).0
+    }
+
+    pub(super) fn begin_frame(
+        &self,
+        subscribers: impl Iterator<Item = i32>,
+        msg: &Message,
+    ) -> (u64, Vec<i32>) {
         let mut pending = self.pending.lock().unwrap();
         pending.generation = pending.generation.wrapping_add(1);
+        pending.last_write = None;
+        pending.progressed = false;
         pending.remaining.clear();
         pending.remaining.extend(subscribers);
-        pending.generation
+        let mut paused = Vec::new();
+        if !pending.paused.is_empty() {
+            use base::message_proto::video_frame::Union::*;
+            let key = match &msg.video_frame().union {
+                Some(Vp8s(v) | Vp9s(v) | Av1s(v)) => v.frames.first().is_some_and(|f| f.key),
+                _ => false,
+            };
+            let now = Instant::now();
+            let generation = pending.generation;
+            let PendingFrame {
+                paused: viewers,
+                remaining,
+                ..
+            } = &mut *pending;
+            viewers.retain(|id, viewer| {
+                if key && viewer.released {
+                    return false;
+                }
+                remaining.remove(id);
+                if key && now >= viewer.retry_at {
+                    // Probe an unresponsive viewer with this keyframe, but do
+                    // not make the responsive viewers wait for it again.
+                    viewer.ticket = Some(generation);
+                    viewer.retry_at = now + Duration::from_millis(connection::SEND_TIMEOUT_VIDEO);
+                } else {
+                    paused.push(*id);
+                }
+                true
+            });
+        }
+        (pending.generation, paused)
+    }
+
+    // Never isolate the only viewer or a whole group with no progress.
+    // If a viewer does not release its ticket at all, probe at the normal
+    // socket timeout. Bound keyframe requests across the entire display.
+    fn pause_late(&self, started: Instant, now: Instant) -> bool {
+        if now.saturating_duration_since(started) < receipts::ACK_TIMEOUT {
+            return false;
+        }
+        let mut pending = self.pending.lock().unwrap();
+        if !pending.progressed || pending.remaining.is_empty() {
+            return false;
+        }
+        let generation = pending.generation;
+        let retry_at = started + Duration::from_millis(connection::SEND_TIMEOUT_VIDEO);
+        for id in std::mem::take(&mut pending.remaining) {
+            pending.paused.insert(
+                id,
+                PausedViewer {
+                    ticket: Some(generation),
+                    retry_at,
+                    released: false,
+                },
+            );
+        }
+        true
+    }
+
+    fn reserve_repair(&self, now: Instant) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.next_repair.is_some_and(|next| now < next)
+            || !pending
+                .paused
+                .values()
+                .any(|v| v.released || now >= v.retry_at)
+        {
+            return false;
+        }
+        pending.next_repair = Some(now + FRAME_WAIT_LIMIT);
+        true
     }
 
     pub(super) fn receipt(self: &Arc<Self>, generation: u64, conn_id: i32) -> FrameReceipt {
@@ -278,11 +442,30 @@ impl VideoFrameController {
 
     pub(super) fn acknowledge(&self, id: i32, generation: Option<u64>) {
         let mut pending = self.pending.lock().unwrap();
+        let current = pending.generation;
+        if let Some(viewer) = pending.paused.get_mut(&id) {
+            match generation {
+                None => {
+                    pending.paused.remove(&id);
+                }
+                Some(n) if Some(n) == viewer.ticket && n == current => {
+                    // No intervening packet was withheld, so the reference
+                    // chain is still intact.
+                    pending.paused.remove(&id);
+                }
+                Some(n) if Some(n) == viewer.ticket => viewer.released = true,
+                _ => {}
+            }
+            return;
+        }
         if generation.is_some_and(|n| n != pending.generation) {
             return;
         }
-        if pending.remaining.remove(&id) && pending.remaining.is_empty() {
-            self.ready.notify_one();
+        if pending.remaining.remove(&id) {
+            pending.progressed |= generation.is_some();
+            if pending.remaining.is_empty() {
+                self.ready.notify_one();
+            }
         }
     }
 
@@ -308,6 +491,23 @@ impl VideoFrameController {
             }
             pending = self.ready.wait_timeout(pending, wait).unwrap().0;
         }
+    }
+
+    fn idle_for(&self, period: Duration, bytes: usize, budget: Duration) -> bool {
+        let pending = self.pending.lock().unwrap();
+        let Some((sent, elapsed)) = pending.last_write else {
+            return false;
+        };
+        if !pending.remaining.is_empty()
+            || pending.input.last.is_some_and(|t| t.elapsed() < period)
+            || sent == 0
+            || elapsed > budget
+            || elapsed.as_nanos() * bytes as u128 > budget.as_nanos() * sent as u128
+        {
+            return false;
+        }
+        drop(pending);
+        self.qos.lock().unwrap().allow_idle_quality()
     }
 
     fn wait(&self, timeout: Duration) -> bool {
@@ -652,7 +852,7 @@ fn get_capturer(
 }
 
 fn run(vs: VideoService) -> ResultType<()> {
-    let mut _raii = Raii::new(vs.sp.name(), vs.sp.frame_controller());
+    let _raii = Raii::new(vs.sp.name(), vs.sp.frame_controller());
     let frame_controller = &_raii.source;
     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
     //
@@ -726,45 +926,38 @@ fn run(vs: VideoService) -> ResultType<()> {
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
     );
-    let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
+    #[cfg(all(windows, feature = "vram"))]
+    let mut retry_readback = {
+        // A failed texture path needs one CPU attempt on this source. Never
+        // leave a process-wide veto behind when a monitor disappears.
+        let retry = std::mem::take(&mut dxgi_recovery_state.lock().unwrap().readback_pending);
+        let screenshot = frame_controller
+            .screenshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|r| r.restore_vram);
+        if retry || screenshot {
+            VRamEncoder::set_not_use(sp.name(), true);
+        }
+        retry && !screenshot && !last_portable_service_running && vs.source.is_monitor()
+    };
+    let (mut encoder, encoder_cfg, codec_format, preference, use_i444) = setup_encoder(
         &c,
         sp.name(),
         quality,
-        client_record,
-        record_incoming,
+        client_record || record_incoming,
         last_portable_service_running,
         vs.source,
-        display_idx,
-    ) {
-        Ok(result) => result,
-        Err(err) => {
-            log::error!("Failed to create encoder: {err:?}, fallback to VP9");
-            Encoder::set_fallback(&EncoderCfg::VPX(VpxEncoderConfig {
-                width: c.width as _,
-                height: c.height as _,
-                quality,
-                codec: VpxVideoCodecId::VP9,
-                keyframe_interval: None,
-            }));
-            setup_encoder(
-                &c,
-                sp.name(),
-                quality,
-                client_record,
-                record_incoming,
-                last_portable_service_running,
-                vs.source,
-                display_idx,
-            )?
-        }
-    };
+    )?;
+    let recorder = get_recorder(record_incoming, display_idx, vs.source.is_camera());
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
-        if let Err(e) = check_change_scale(encoder.is_hardware()) {
+        if check_change_scale(encoder.is_hardware()) {
             try_broadcast_display_changed(&sp, display_idx, &c, true).ok();
-            bail!(e);
+            return Ok(());
         }
     }
     {
@@ -824,6 +1017,15 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(all(target_os = "linux", feature = "x11-damage"))]
     let mut changes = x11_wake::Watch::default();
     let mut budget = encode_budget::EncodeBudget::default();
+    let mut last_av1_work = Duration::MAX;
+    let isolate_slow = vs.source.is_monitor()
+        && !client_record
+        && !record_incoming
+        && matches!(
+            codec_format,
+            CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1
+        );
+    let mut had_slow_viewer = false;
     let mut timing = trace_enabled().then(CaptureTiming::default);
     let mut last_report = Instant::now();
 
@@ -834,7 +1036,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
         let previous_quality = quality;
-        let (requested_period, allow_wake) = check_qos(
+        let Some((requested_period, allow_wake)) = check_qos(
             &mut encoder,
             &mut quality,
             &mut quality_retry_at,
@@ -843,7 +1045,9 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut second_instant,
             frame_controller,
             &_raii.name,
-        )?;
+        ) else {
+            return Ok(());
+        };
         let adaptive = allow_wake && vs.source.is_monitor() && !record_incoming;
         let spf = budget.period(requested_period, adaptive);
         let allow_detail = adaptive
@@ -864,7 +1068,9 @@ fn run(vs: VideoService) -> ResultType<()> {
         #[cfg(windows)]
         if first_packet.pending() && sp.is_option_true(OPTION_REFRESH) {
             sp.set_option_bool(OPTION_REFRESH, false);
-            try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+            if try_broadcast_display_changed(&sp, display_idx, &c, true)? {
+                return Ok(());
+            }
         }
         if sp.is_option_true(OPTION_REFRESH)
             && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
@@ -873,30 +1079,30 @@ fn run(vs: VideoService) -> ResultType<()> {
                 let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
             }
             log::info!("switch to refresh");
-            bail!("SWITCH");
+            return Ok(());
         }
         let (next_codec, next_i444) = Encoder::negotiated_encoding(&encoder_cfg);
-        if codec_format != next_codec {
-            log::info!("switch due to codec changed, {codec_format:?} -> {next_codec:?}");
-            bail!("SWITCH");
+        if preference != next_codec {
+            log::info!("switch due to codec changed, {preference:?} -> {next_codec:?}");
+            return Ok(());
         }
         #[cfg(windows)]
         if last_portable_service_running != crate::portable_service::client::running() {
             log::info!("switch due to portable service running changed");
-            bail!("SWITCH");
+            return Ok(());
         }
         if next_i444 != use_i444 {
             log::info!("switch due to i444 changed");
-            bail!("SWITCH");
+            return Ok(());
         }
         #[cfg(all(windows, feature = "vram"))]
         if c.is_gdi() && encoder.input_texture() {
             log::info!("changed to gdi when using vram");
-            VRamEncoder::set_fallback_gdi(sp.name(), true);
+            dxgi_recovery_state.lock().unwrap().readback_pending = true;
             bail!("SWITCH");
         }
-        if vs.source.is_monitor() {
-            check_privacy_mode_changed(&sp, display_idx, &c)?;
+        if vs.source.is_monitor() && check_privacy_mode_changed(&sp, display_idx, &c) {
+            return Ok(());
         }
         #[cfg(windows)]
         {
@@ -913,11 +1119,17 @@ fn run(vs: VideoService) -> ResultType<()> {
             last_check_displays = now;
             // This check may be redundant, but it is better to be safe.
             // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
-            try_broadcast_display_changed(&sp, display_idx, &c, false)?;
+            if try_broadcast_display_changed(&sp, display_idx, &c, false)? {
+                return Ok(());
+            }
         }
 
         let mut sent = false;
         let mut changed = false;
+        let repair = had_slow_viewer && frame_controller.reserve_repair(now);
+        if repair {
+            encoder.request_keyframe();
+        }
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
@@ -930,9 +1142,18 @@ fn run(vs: VideoService) -> ResultType<()> {
                 repeat_encode_counter = 0;
                 if frame.valid() {
                     changed = true;
-                    let screenshot_key = (vs.source, display_idx);
-                    let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
-                    if let Some(mut screenshot) = screenshot {
+                    let screenshot = {
+                        let mut slot = frame_controller.screenshot.lock().unwrap();
+                        if let Some(request) = slot.as_mut() {
+                            if matches!(&frame, scrap::Frame::Texture(_)) && !request.restore_vram {
+                                // Keep ownership across the switch to CPU readback.
+                                request.restore_vram = true;
+                                return Ok(());
+                            }
+                        }
+                        slot.take()
+                    };
+                    if let Some(screenshot) = screenshot {
                         let restore_vram = screenshot.restore_vram;
                         let (msg, w, h, data) = match &frame {
                             scrap::Frame::PixelBuffer(f) => match get_rgba_from_pixelbuf(f) {
@@ -946,38 +1167,25 @@ fn run(vs: VideoService) -> ResultType<()> {
                                     (format!("Convert pixfmt: {}", serr), 0, 0, vec![])
                                 }
                             },
-                            scrap::Frame::Texture(_) => {
-                                if restore_vram {
-                                    // Already set one time, just ignore to break infinite loop.
-                                    // Though it's unreachable, this branch is kept to avoid infinite loop.
-                                    (
-                                        "Please change codec and try again.".to_owned(),
-                                        0,
-                                        0,
-                                        vec![],
-                                    )
-                                } else {
-                                    #[cfg(all(windows, feature = "vram"))]
-                                    VRamEncoder::set_not_use(sp.name(), true);
-                                    screenshot.restore_vram = true;
-                                    SCREENSHOTS
-                                        .lock()
-                                        .unwrap()
-                                        .insert(screenshot_key, screenshot);
-                                    _raii.try_vram = false;
-                                    bail!("SWITCH");
-                                }
-                            }
+                            scrap::Frame::Texture(_) => (
+                                "Please change codec and try again.".to_owned(),
+                                0,
+                                0,
+                                vec![],
+                            ),
                         };
                         std::thread::spawn(move || {
                             handle_screenshot(screenshot, msg, w, h, data);
                         });
                         if restore_vram {
-                            bail!("SWITCH");
+                            return Ok(());
                         }
                     }
 
-                    let before_conversion = (adaptive || timing.is_some()).then(Instant::now);
+                    let measure_recovery =
+                        codec_format == CodecFormat::AV1 && quality < scrap::codec::BR_SPEED;
+                    let before_conversion =
+                        (adaptive || measure_recovery || timing.is_some()).then(Instant::now);
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     if let (Some(sample), Some(start)) = (timing.as_mut(), before_conversion) {
                         sample.conversion.push(start.elapsed());
@@ -999,15 +1207,20 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_height,
                     )?;
                     let mut spare = false;
-                    if adaptive && result.sent {
+                    if (adaptive || measure_recovery) && result.sent {
                         if let Some(started) = before_conversion {
                             let end = Instant::now();
                             let work = end.duration_since(started);
-                            budget.observe(end, requested_period, work);
-                            spare = allow_detail && work < spf * 4 / 5;
+                            if measure_recovery {
+                                last_av1_work = work;
+                            }
+                            if adaptive {
+                                budget.observe(end, requested_period, work);
+                                spare = allow_detail && work < spf * 4 / 5;
+                            }
                         }
                     }
-                    static_refresh.on_frame_encoded(&result, spare);
+                    static_refresh.on_frame_encoded(&result, spare, quality);
                     if starting {
                         static_refresh.on_stream_start(client_record || record_incoming);
                     }
@@ -1017,8 +1230,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                 #[cfg(windows)]
                 {
                     #[cfg(feature = "vram")]
-                    if try_gdi == 1 && !c.is_gdi() {
-                        VRamEncoder::set_fallback_gdi(sp.name(), false);
+                    if retry_readback && changed && !c.is_gdi() {
+                        VRamEncoder::set_not_use(sp.name(), false);
+                        retry_readback = false;
                     }
                     try_gdi = 0;
                 }
@@ -1050,9 +1264,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                         try_gdi += 1;
                     }
                 }
-                if !encoder.latency_free() && yuv.len() > 0 {
-                    // yun.len() > 0 means the frame is not texture.
-                    if repeat_encode_counter < repeat_encode_max {
+                if (repair || !encoder.latency_free()) && !yuv.is_empty() {
+                    // The desktop can remain static after the last withheld delta.
+                    if repair || repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
                         sent = handle_one_frame(
                             display_idx,
@@ -1074,6 +1288,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
                 }
                 if !sent {
+                    if allow_detail && last_av1_work < spf * 4 / 5 {
+                        static_refresh.recover_idle_quality(quality, |quiet, bytes, interval| {
+                            frame_controller.idle_for(quiet, bytes, interval)
+                        });
+                    }
                     sent = static_refresh.try_encode(&yuv, spf, quality, now, ms, &mut encoder);
                 }
             }
@@ -1087,8 +1306,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                         None
                     };
                 // A display change can require a different capture device.
-                if vs.source.is_monitor() {
-                    try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+                if vs.source.is_monitor()
+                    && try_broadcast_display_changed(&sp, display_idx, &c, true)?
+                {
+                    return Ok(());
                 }
 
                 #[cfg(windows)]
@@ -1106,7 +1327,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                         );
                         dxgi_recovery_state.lock().unwrap().take_fallback_pending();
                     }
-                    c.set_gdi();
+                    if !c.set_gdi() {
+                        return Err(err.into());
+                    }
                     log::info!("dxgi error, fall back to gdi: {:?}", err);
                     continue;
                 }
@@ -1117,7 +1340,9 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         #[cfg(windows)]
         if first_packet.timed_out(now, sent) && sp.can_capture_video(first_frame) {
-            check_privacy_mode_changed(&sp, display_idx, &c)?;
+            if check_privacy_mode_changed(&sp, display_idx, &c) {
+                return Ok(());
+            }
             if c.is_gdi() {
                 // Restart just this display's encoder and capture if even the local
                 // source produced no packet. Subscribers and the helper stay alive.
@@ -1146,16 +1371,29 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         if sent {
             let wait_started = Instant::now();
-            let deadline = wait_started + Duration::from_secs(3);
+            let deadline = wait_started + FRAME_WAIT_LIMIT;
             loop {
-                if vs.source.is_monitor() {
-                    check_privacy_mode_changed(&sp, display_idx, &c)?;
+                if vs.source.is_monitor() && check_privacy_mode_changed(&sp, display_idx, &c) {
+                    return Ok(());
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let now = Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                let mut interval = remaining.min(Duration::from_millis(300));
+                if isolate_slow {
+                    let grace =
+                        (wait_started + receipts::ACK_TIMEOUT).saturating_duration_since(now);
+                    if !grace.is_zero() {
+                        interval = interval.min(grace);
+                    }
+                }
                 if remaining.is_zero()
-                    || frame_controller.wait(remaining.min(Duration::from_millis(300)))
+                    || frame_controller.wait(interval)
                     || !sp.can_capture_video(false)
                 {
+                    break;
+                }
+                if isolate_slow && frame_controller.pause_late(wait_started, Instant::now()) {
+                    had_slow_viewer = true;
                     break;
                 }
             }
@@ -1224,7 +1462,6 @@ impl CaptureTiming {
 struct Raii {
     name: String,
     source: Arc<VideoFrameController>,
-    try_vram: bool,
 }
 
 impl Raii {
@@ -1235,12 +1472,9 @@ impl Raii {
         source
             .stream
             .store(token, std::sync::atomic::Ordering::Relaxed);
+        source.pending.lock().unwrap().paused.clear();
         source.qos.lock().unwrap().new_display(name.clone());
-        Raii {
-            name,
-            source,
-            try_vram: true,
-        }
+        Raii { name, source }
     }
 }
 
@@ -1248,9 +1482,7 @@ impl Drop for Raii {
     fn drop(&mut self) {
         log::info!("stop video service: {}", self.name);
         #[cfg(feature = "vram")]
-        if self.try_vram {
-            VRamEncoder::set_not_use(self.name.clone(), false);
-        }
+        VRamEncoder::set_not_use(self.name.clone(), false);
         #[cfg(feature = "vram")]
         Encoder::update(scrap::codec::EncodingUpdate::Check);
         self.source.qos.lock().unwrap().remove_display(&self.name);
@@ -1261,43 +1493,55 @@ fn setup_encoder(
     c: &CapturerInfo,
     name: String,
     quality: f32,
-    client_record: bool,
-    record_incoming: bool,
+    record: bool,
     last_portable_service_running: bool,
     source: VideoSource,
-    display_idx: usize,
-) -> ResultType<(
-    Encoder,
-    EncoderCfg,
-    CodecFormat,
-    bool,
-    Arc<Mutex<Option<Recorder>>>,
-)> {
-    let encoder_cfg = get_encoder_config(
-        &c,
-        name.to_string(),
+) -> ResultType<(Encoder, EncoderCfg, CodecFormat, CodecFormat, bool)> {
+    let keyframe_interval = record.then_some(240);
+    let mut encoder_cfg = get_encoder_config(
+        c,
+        name,
         quality,
-        client_record || record_incoming,
+        keyframe_interval,
         last_portable_service_running,
         source,
     );
     Encoder::set_fallback(&encoder_cfg);
-    let (codec_format, use_i444) = Encoder::negotiated_encoding(&encoder_cfg);
-    let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
-    let mut encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
+    let (mut preference, mut use_i444) = Encoder::negotiated_encoding(&encoder_cfg);
+    let mut codec_format = preference;
+    let mut encoder = match Encoder::new(encoder_cfg.clone(), use_i444) {
+        Ok(encoder) => encoder,
+        Err(err) if codec_format != CodecFormat::VP9 => {
+            log::warn!("Failed to create {codec_format:?} encoder: {err:?}, fallback to VP9");
+            // Keep a software fallback local to this source. Re-running the
+            // election here could immediately select the failed encoder again.
+            encoder_cfg = EncoderCfg::VPX(VpxEncoderConfig {
+                width: c.width as _,
+                height: c.height as _,
+                quality,
+                codec: VpxVideoCodecId::VP9,
+                keyframe_interval,
+            });
+            codec_format = CodecFormat::VP9;
+            // Hardware failure may also have reset the global choice to VP9.
+            (preference, use_i444) = Encoder::negotiated_encoding(&encoder_cfg);
+            Encoder::new(encoder_cfg.clone(), use_i444)?
+        }
+        Err(err) => return Err(err),
+    };
     if source.is_monitor() {
         if let Err(err) = encoder.tune_for_screen() {
             log::warn!("Screen tuning unavailable, continuing with current settings: {err}");
         }
     }
-    Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
+    Ok((encoder, encoder_cfg, codec_format, preference, use_i444))
 }
 
 fn get_encoder_config(
     c: &CapturerInfo,
     _name: String,
     quality: f32,
-    record: bool,
+    keyframe_interval: Option<usize>,
     _portable_service: bool,
     _source: VideoSource,
 ) -> EncoderCfg {
@@ -1308,8 +1552,6 @@ fn get_encoder_config(
     }
     #[cfg(feature = "vram")]
     Encoder::update(scrap::codec::EncodingUpdate::Check);
-    // https://www.wowza.com/community/t/the-correct-keyframe-interval-in-obs-studio/95162
-    let keyframe_interval = if record { Some(240) } else { None };
     let negotiated_codec = Encoder::negotiated_codec();
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
@@ -1406,7 +1648,7 @@ fn get_recorder(
 }
 
 #[cfg(target_os = "android")]
-fn check_change_scale(hardware: bool) -> ResultType<()> {
+fn check_change_scale(hardware: bool) -> bool {
     use base::config::keys::OPTION_ENABLE_ANDROID_SOFTWARE_ENCODING_HALF_SCALE as SCALE_SOFT;
 
     // isStart flag is set at the end of startCapture() in Android, wait it to be set.
@@ -1437,17 +1679,11 @@ fn check_change_scale(hardware: bool) -> ResultType<()> {
     log::info!("old_scale: {old_scale}, new_scale: {new_scale}");
     if old_scale != new_scale {
         log::info!("switch due to scale changed, {old_scale} -> {new_scale}");
-        // switch is not a must, but it is better to do so.
-        bail!("SWITCH");
     }
-    Ok(())
+    old_scale != new_scale
 }
 
-fn check_privacy_mode_changed(
-    sp: &GenericService,
-    display_idx: usize,
-    ci: &CapturerInfo,
-) -> ResultType<()> {
+fn check_privacy_mode_changed(sp: &GenericService, display_idx: usize, ci: &CapturerInfo) -> bool {
     let privacy_mode_id_2 = get_privacy_mode_conn_id().unwrap_or(INVALID_PRIVACY_MODE_CONN_ID);
     if ci.privacy_mode_id != privacy_mode_id_2 {
         if privacy_mode_id_2 != INVALID_PRIVACY_MODE_CONN_ID {
@@ -1459,15 +1695,38 @@ fn check_privacy_mode_changed(
         }
         log::info!("switch due to privacy mode changed");
         try_broadcast_display_changed(&sp, display_idx, ci, true).ok();
-        bail!("SWITCH");
+        return true;
     }
-    Ok(())
+    false
 }
 
 #[inline]
 fn refresh_allowed(unfed: bool, warmed_up: bool, latency_free: bool) -> bool {
     // Only VideoToolbox has been seen to need this; other platforms keep refreshing as before.
     !cfg!(target_os = "macos") || unfed || warmed_up || latency_free
+}
+
+#[inline]
+fn send_and_record(
+    sp: &GenericService,
+    msg: Message,
+    recorder: &Mutex<Option<Recorder>>,
+    width: usize,
+    height: usize,
+) -> bool {
+    let active = recorder.lock().unwrap().take();
+    let Some(mut active) = active else {
+        return sp.send_video_frame(msg);
+    };
+    // Both normal and static frames are serialized on this capture thread.
+    // Allow the socket to drain while recording without copying the payload.
+    let msg = Arc::new(msg);
+    let sent = sp.send_video_frame(msg.clone());
+    match active.write_message(&msg, width, height) {
+        Ok(()) => *recorder.lock().unwrap() = Some(active),
+        Err(error) => log::error!("Incoming recording stopped: {error}"),
+    }
+    sent
 }
 
 #[inline]
@@ -1503,12 +1762,7 @@ fn handle_one_frame(
             vf.display = display as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
-            recorder
-                .lock()
-                .unwrap()
-                .as_mut()
-                .map(|r| r.write_message(&msg, width, height));
-            sent = sp.send_video_frame(msg);
+            sent = send_and_record(sp, msg, recorder, width, height);
         }
         // CBR can skip a frame when its buffer is low. Keep the latest
         // desktop eligible for a bounded refresh without logging a codec failure.
@@ -1582,7 +1836,7 @@ fn try_broadcast_display_changed(
     display_idx: usize,
     cap: &CapturerInfo,
     refresh: bool,
-) -> ResultType<()> {
+) -> ResultType<bool> {
     if refresh {
         // Get display information immediately.
         crate::display_service::check_displays_changed().ok();
@@ -1603,10 +1857,10 @@ fn try_broadcast_display_changed(
                 sps.send_shared(msg_out.clone());
                 Ok(())
             })?;
-            bail!("SWITCH");
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub fn make_display_changed_msg(
@@ -1669,13 +1923,13 @@ fn check_qos(
     second_instant: &mut Instant,
     frame_controller: &VideoFrameController,
     name: &str,
-) -> ResultType<(Duration, bool)> {
+) -> Option<(Duration, bool)> {
     // Release the source lock before calling the encoder driver.
     let (spf, target, allow_wake) = {
         let mut qos = frame_controller.qos.lock().unwrap();
         if client_record != qos.record() {
             log::info!("switch due to record changed");
-            bail!("SWITCH");
+            return None;
         }
         if second_instant.elapsed() >= Duration::from_secs(1) {
             *second_instant = Instant::now();
@@ -1686,7 +1940,7 @@ fn check_qos(
     if *ratio != target && Instant::now() >= *retry_at {
         if !encoder.support_changing_quality() {
             // Fixed-rate encoders (VAAPI) need the new preset at creation, including custom.
-            bail!("SWITCH");
+            return None;
         }
         match encoder.set_quality(target) {
             Ok(()) => {
@@ -1708,44 +1962,13 @@ fn check_qos(
             }
         }
     }
-    Ok((spf, allow_wake))
+    Some((spf, allow_wake))
 }
 
-pub fn set_take_screenshot(source: VideoSource, display_idx: usize, sid: String, tx: Sender) {
-    SCREENSHOTS.lock().unwrap().insert(
-        (source, display_idx),
-        Screenshot {
-            sid,
-            tx,
-            restore_vram: false,
-        },
-    );
-}
-
-// We need to this function, because the `stride` may be larger than `width * 4`.
-fn get_rgba_from_pixelbuf<'a>(pixbuf: &scrap::PixelBuffer<'a>) -> ResultType<Vec<u8>> {
-    let w = pixbuf.width();
-    let h = pixbuf.height();
-    let stride = pixbuf.stride();
-    let Some(s) = stride.get(0) else {
-        bail!("Invalid pixel buf stride.")
-    };
-
-    if *s == w * 4 {
-        let mut rgba = vec![];
-        scrap::convert(pixbuf, scrap::Pixfmt::RGBA, &mut rgba)?;
-        Ok(rgba)
-    } else {
-        let bgra = pixbuf.data();
-        let mut bit_flipped = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
-            for x in 0..w {
-                let i = s * y + 4 * x;
-                bit_flipped.extend_from_slice(&[bgra[i + 2], bgra[i + 1], bgra[i], bgra[i + 3]]);
-            }
-        }
-        Ok(bit_flipped)
-    }
+fn get_rgba_from_pixelbuf(pixbuf: &impl TraitPixelBuffer) -> ResultType<Vec<u8>> {
+    let mut rgba = vec![];
+    scrap::convert(pixbuf, scrap::Pixfmt::RGBA, &mut rgba)?;
+    Ok(rgba)
 }
 
 fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, data: Vec<u8>) {
@@ -1788,6 +2011,81 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_uses_packed_rgba_rows_even_for_padded_rgb565() {
+        use scrap::Pixfmt::{self, BGRA, RGB565LE, RGBA};
+        struct Rows(Pixfmt, usize, usize, Vec<u8>);
+        impl TraitPixelBuffer for Rows {
+            fn data(&self) -> &[u8] {
+                &self.3
+            }
+            fn width(&self) -> usize {
+                self.1
+            }
+            fn height(&self) -> usize {
+                2
+            }
+            fn stride(&self) -> Vec<usize> {
+                vec![self.2]
+            }
+            fn pixfmt(&self) -> Pixfmt {
+                self.0
+            }
+        }
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let pad = [1, 2, 3, 4];
+        for (fmt, first, last) in [(BGRA, blue, red), (RGBA, red, blue)] {
+            let frame = Rows(fmt, 1, 8, [first, pad, last, pad].concat());
+            assert_eq!(
+                get_rgba_from_pixelbuf(&frame).unwrap(),
+                [red, blue].concat()
+            );
+        }
+        for w in [1, 2, 3, 640, 641] {
+            let stride = (w * 2 + 3) & !3;
+            let mut frame = Rows(RGB565LE, w, stride, vec![0; 2 * stride]);
+            frame.3[1] = 0xf8;
+            frame.3[stride + (w - 1) * 2] = 0x1f;
+            let out = get_rgba_from_pixelbuf(&frame).unwrap();
+            assert_eq!(out.len(), 8 * w);
+            assert_eq!(&out[..4], &red);
+            assert_eq!(&out[out.len() - 4..], &blue);
+            frame.3.pop();
+            assert!(get_rgba_from_pixelbuf(&frame).is_err());
+        }
+        assert!(get_rgba_from_pixelbuf(&Rows(RGBA, 2, 0, vec![])).is_err());
+        assert!(get_rgba_from_pixelbuf(&Rows(Pixfmt::NV12, 1, 4, vec![0; 8])).is_err());
+    }
+
+    #[test]
+    fn screenshot_reservation_tracks_the_subscribed_connection() {
+        use crate::server::service::Service;
+        let service = GenericService::new("capture".to_owned(), true);
+        let source = service.frame_controller();
+        let (a, mut rx) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+        let (b, _other) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+        assert!(!service.request_screenshot(5, "a", &a));
+        service.on_subscribe(ConnInner::new(5, Some(a.clone()), None));
+        service.on_subscribe(ConnInner::new(6, Some(b.clone()), None));
+        assert!(service.request_screenshot(5, "a", &a));
+        source
+            .screenshot
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .restore_vram = true;
+        assert!(!service.request_screenshot(6, "b", &b));
+        service.on_unsubscribe(5);
+        let (_, reply) = rx.try_recv().unwrap();
+        assert_eq!(reply.screenshot_response().sid, "a");
+        assert!(!reply.screenshot_response().msg.is_empty());
+        assert!(service.request_screenshot(6, "b", &b));
+        service.on_unsubscribe(6);
+        assert!(source.screenshot.lock().unwrap().is_none());
+    }
 
     #[test]
     fn polling_capture_preserves_the_regular_tick_on_an_early_empty_grab() {
@@ -1964,6 +2262,85 @@ mod tests {
             assert!(controller.wait_for_input(period, Duration::from_secs(1)));
             assert!(controller.pending.lock().unwrap().input.pending.is_none());
         }
+    }
+
+    #[test]
+    fn paused_viewers_rejoin_only_on_an_actual_keyframe() {
+        use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
+        let source = Arc::new(VideoFrameController::default());
+        let frame = |key| {
+            let mut vf = VideoFrame::new();
+            vf.set_vp9s(EncodedVideoFrames {
+                frames: vec![EncodedVideoFrame {
+                    key,
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            });
+            let mut msg = Message::new();
+            msg.set_video_frame(vf);
+            msg
+        };
+        let now = Instant::now();
+        let late = now + receipts::ACK_TIMEOUT;
+        for lost in [false, true] {
+            let start = source.begin([1, 2].into_iter());
+            let mut receipt = Some(source.receipt(start, 2));
+            assert!(!source.pause_late(now, late));
+            drop(source.receipt(start, 1));
+            assert!(!source.pause_late(now, late - Duration::from_millis(1)));
+            assert!(source.pause_late(now, late));
+            let (next, paused) = source.begin_frame([1, 2].into_iter(), &frame(false));
+            assert_eq!(paused, [2]);
+            drop(source.receipt(next, 1));
+            assert!(source.wait(Duration::ZERO));
+            if !lost {
+                drop(receipt.take());
+            }
+            let retry = if lost {
+                assert!(!source.reserve_repair(late));
+                source
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .paused
+                    .get_mut(&2)
+                    .unwrap()
+                    .retry_at = now;
+                now + Duration::from_millis(connection::SEND_TIMEOUT_VIDEO)
+            } else {
+                late
+            };
+            assert!(source.reserve_repair(retry));
+            assert!(!source.reserve_repair(retry + Duration::from_millis(100)));
+            let (_, paused) = source.begin_frame([1, 2].into_iter(), &frame(false));
+            assert_eq!(paused, [2]);
+            let (key, paused) = source.begin_frame([1, 2].into_iter(), &frame(true));
+            assert!(paused.is_empty());
+            drop(receipt);
+            drop(source.receipt(key, 1));
+            assert_eq!(source.wait(Duration::ZERO), lost);
+            drop(source.receipt(key, 2));
+            assert!(source.wait(Duration::ZERO));
+            assert!(source.pending.lock().unwrap().paused.is_empty());
+        }
+    }
+
+    #[test]
+    fn late_receipt_without_a_skipped_delta_needs_no_repair() {
+        let source = Arc::new(VideoFrameController::default());
+        let now = Instant::now();
+        for cancelled in [true, false] {
+            let n = source.begin([1, 2].into_iter());
+            drop(source.receipt(n, 1));
+            assert!(source.pause_late(now, now + receipts::ACK_TIMEOUT));
+            source.acknowledge(2, (!cancelled).then_some(n));
+            assert!(!source.reserve_repair(now + Duration::from_secs(30)));
+            assert!(source.pending.lock().unwrap().paused.is_empty());
+        }
+        source.begin([1].into_iter());
+        assert!(!source.pause_late(now, now + FRAME_WAIT_LIMIT));
     }
 
     #[test]

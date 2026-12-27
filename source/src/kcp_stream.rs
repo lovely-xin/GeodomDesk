@@ -452,9 +452,17 @@ pub(crate) mod tests {
         assert_eq!(&got[..], b"pong");
 
         drop(stream_a);
-        match stream_b.next_timeout(10_000).await {
-            None | Some(Err(_)) => {}
-            Some(Ok(data)) => panic!("unexpected data after close: {:?}", data),
+        expect_peer_closed(&mut stream_b).await;
+    }
+
+    async fn expect_peer_closed(peer: &mut Stream) {
+        match tokio::time::timeout(Duration::from_secs(10), peer.next())
+            .await
+            .expect("the peer did not observe KCP close")
+        {
+            None => {}
+            Some(Err(error)) => assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe),
+            Some(Ok(data)) => panic!("unexpected {} bytes after close", data.len()),
         }
     }
 
@@ -467,24 +475,23 @@ pub(crate) mod tests {
         let ((_guard_a, mut tx), (_guard_b, mut rx)) = establish().await;
 
         const N: usize = 50;
-        let payload = vec![7u8; 32 * 1024];
-        for _ in 0..N {
+        let mut payload = vec![7u8; 32 * 1024];
+        for index in 0..N {
+            payload[0] = index as u8;
             tx.send_bytes(Bytes::from(payload.clone())).await.unwrap();
         }
         drop(tx);
 
-        let mut got = 0usize;
-        loop {
-            match rx.next_timeout(10_000).await {
-                Some(Ok(data)) => {
-                    assert_eq!(data.len(), payload.len(), "frame boundary broken");
-                    assert!(data.iter().all(|&b| b == 7), "frame content corrupted");
-                    got += 1;
-                }
-                // BrokenPipe (kcp reader end) or timeout-None both end the stream.
-                None | Some(Err(_)) => break,
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for index in 0..N {
+                let data = rx.next().await.expect("lost tail frame").unwrap();
+                assert_eq!(data.len(), payload.len(), "frame boundary broken");
+                assert_eq!(data[0], index as u8, "frame reordered");
+                assert!(data[1..].iter().all(|&b| b == 7), "frame content corrupted");
             }
-        }
-        assert_eq!(got, N, "graceful close lost frames");
+        })
+        .await
+        .expect("the peer did not drain its KCP tail");
+        expect_peer_closed(&mut rx).await;
     }
 }

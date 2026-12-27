@@ -1,0 +1,14 @@
+/target/
+/dist/
+*.log
+**/.dart_tool/
+**/.flutter-plugins*
+**/build/
+**/ephemeral/
+**/.idea/
+**/*.iml
+*.pfx
+*.key
+*.pem
+*.pdb
+.DS_Store

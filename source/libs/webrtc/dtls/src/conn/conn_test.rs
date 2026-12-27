@@ -127,6 +127,24 @@ async fn create_test_server(
 }
 
 #[tokio::test]
+async fn close_releases_reader_after_a_failed_or_stalled_alert() -> Result<()> {
+    for stalled in [false, true] {
+        let (mut ca, cb) = build_pipe().await?;
+        let (tx, rx) = mpsc::channel(1);
+        ca.packet_tx = Arc::new(tx);
+        let _held = stalled.then_some(rx);
+        assert!(ca.reader_close_tx.lock().await.is_some());
+        tokio::time::timeout(Duration::from_secs(3), ca.close())
+            .await
+            .expect("DTLS close stalled")?;
+        assert!(ca.reader_close_tx.lock().await.is_none());
+        ca.close().await?;
+        cb.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_routine_leak_on_close() -> Result<()> {
     /*env_logger::Builder::new()
     .format(|buf, record| {

@@ -913,11 +913,12 @@ class _PasswordWidgetState extends State<PasswordWidget> {
 
 void wrongPasswordDialog(SessionID sessionId,
     OverlayDialogManager dialogManager, type, title, text) {
+  final cancelSession = dialogManager.sessionCancel();
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
     cancel() {
       close();
-      closeConnection();
+      cancelSession();
     }
 
     submit() {
@@ -986,11 +987,15 @@ _connectDialog(
   String? osAccountDescTip,
   bool waitForAccept = false,
 }) async {
+  final cancelSession = dialogManager.sessionCancel();
+  final active = dialogManager.sessionGuard();
   final errUsername = ''.obs;
+  String? passwordError;
   var rememberPassword = false;
   if (passwordController != null) {
     rememberPassword =
         await bind.sessionGetRemember(sessionId: sessionId) ?? false;
+    if (!active()) return;
   }
   if (osUsernameController != null) {
     osUsernameController.addListener(() {
@@ -1004,10 +1009,11 @@ _connectDialog(
   dialogManager.show((setState, close, context) {
     cancel() {
       close();
-      closeConnection();
+      cancelSession();
     }
 
     submit() {
+      if (!active()) return;
       if (osUsernameController != null) {
         if (osUsernameController.text.trim().isEmpty) {
           errUsername.value = translate('Empty Username');
@@ -1016,9 +1022,12 @@ _connectDialog(
         }
       }
       final osUsername = osUsernameController?.text.trim() ?? '';
-      final osPassword = osPasswordController?.text.trim() ?? '';
-      final password = passwordController?.text.trim() ?? '';
-      if (passwordController != null && password.isEmpty) return;
+      final osPassword = osPasswordController?.text ?? '';
+      final password = passwordController?.text ?? '';
+      if (passwordController != null && password.isEmpty) {
+        setState(() => passwordError = translate('Empty Password'));
+        return;
+      }
       gFFI.login(
         osUsername,
         osPassword,
@@ -1036,7 +1045,7 @@ _connectDialog(
             dialogManager);
       } else {
         dialogManager.showLoading(translate('Logging in...'),
-            onCancel: closeConnection);
+            onCancel: cancelSession);
       }
     }
 
@@ -1118,6 +1127,7 @@ _connectDialog(
           PasswordWidget(
             controller: passwordController,
             autoFocus: osUsernameController == null,
+            errorText: passwordError,
           ),
           rememberWidget(
             translate('Remember password'),
@@ -1411,10 +1421,12 @@ void showElevationError(SessionID sessionId, String type, String title,
 
 void showWaitAcceptDialog(SessionID sessionId, String type, String title,
     String text, OverlayDialogManager dialogManager) {
+  final cancelSession = dialogManager.sessionCancel();
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
     onCancel() {
-      closeConnection();
+      close();
+      cancelSession();
     }
 
     return CustomAlertDialog(
@@ -2162,19 +2174,22 @@ void enter2FaDialog(
   final controller = TextEditingController();
   final RxBool submitReady = false.obs;
   final RxBool trustThisDevice = false.obs;
+  final cancelSession = dialogManager.sessionCancel();
+  final active = dialogManager.sessionGuard();
 
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
     cancel() {
       close();
-      closeConnection();
+      cancelSession();
     }
 
     submit() {
+      if (!active()) return;
       gFFI.send2FA(sessionId, controller.text.trim(), trustThisDevice.value);
       close();
       dialogManager.showLoading(translate('Logging in...'),
-          onCancel: closeConnection);
+          onCancel: cancelSession);
     }
 
     late Dialog2FaField codeField;

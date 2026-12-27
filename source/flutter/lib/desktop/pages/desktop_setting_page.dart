@@ -440,10 +440,18 @@ class _GeneralState extends State<_General> {
   Widget recentSessionsSync() {
     final recent = gFFI.abModel.recentDevices;
     final value = recent.enabled.obs;
+    var saving = false;
     Future<void> toggle(bool next) async {
-      value.value = next;
-      await recent.setEnabled(next);
-      value.value = recent.enabled;
+      if (saving) return;
+      saving = true;
+      try {
+        await recent.setEnabled(next);
+      } catch (_) {
+        showToast(translate('Failed'));
+      } finally {
+        saving = false;
+        value.value = recent.enabled;
+      }
     }
 
     return _Card(title: 'Recent sessions', children: [

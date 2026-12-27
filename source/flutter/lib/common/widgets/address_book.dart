@@ -195,7 +195,8 @@ class _AddressBookState extends State<AddressBook> {
     // https://pub.dev/packages/dropdown_button2#3-dropdownbutton2-with-items-of-different-heights-like-dividers
     final personalAddressBookName = gFFI.abModel.personalAddressBookName();
     bool contains = names.remove(personalAddressBookName);
-    names.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    final label = gFFI.abModel.translatedName;
+    names.sort((a, b) => label(a).toLowerCase().compareTo(label(b).toLowerCase()));
     if (contains) {
       names.insert(0, personalAddressBookName);
     }
@@ -289,8 +290,7 @@ class _AddressBookState extends State<AddressBook> {
           ).workaroundFreezeLinuxMint(),
         ),
         searchMatchFn: (item, searchValue) {
-          return item.value
-              .toString()
+          return label(item.value ?? '')
               .toLowerCase()
               .contains(searchValue.toLowerCase());
         },

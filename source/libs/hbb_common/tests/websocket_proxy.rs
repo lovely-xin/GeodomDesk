@@ -7,8 +7,12 @@ use hbb_common::{
     websocket::WsFramedStream,
     Stream,
 };
-use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-use std::{sync::Arc, time::Duration};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
+use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -20,19 +24,50 @@ use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 const TIMEOUT: u64 = 5_000;
 const PAYLOAD: &[u8] = b"RustDesk websocket proxy test";
 
-fn tls_acceptor() -> TlsAcceptor {
-    // This self-signed identity is only used by the local mock servers.
-    let cert = CertificateDer::from_pem_slice(include_bytes!("data/websocket-cert.pem")).unwrap();
-    let key = PrivateKeyDer::from_pem_slice(include_bytes!("data/websocket-key.pem")).unwrap();
+static TLS: OnceLock<TlsAcceptor> = OnceLock::new();
+
+fn server_identity(cert: CertificateDer<'static>, key: &KeyPair) -> TlsAcceptor {
+    let key = PrivatePkcs8KeyDer::from(key.serialize_der());
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_no_client_auth()
-    .with_single_cert(vec![cert], key)
+    .with_single_cert(vec![cert], key.into())
     .unwrap();
     TlsAcceptor::from(Arc::new(config))
+}
+
+// The integration test is a separate process. Only this process trusts the
+// ephemeral issuer. Neither private key leaves memory.
+fn setup_tls() -> tempfile::TempPath {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut issuer = CertificateParams::default();
+    issuer
+        .distinguished_name
+        .push(DnType::CommonName, "WebSocket test CA");
+    issuer.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    issuer.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca = issuer.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let params = CertificateParams::new(vec![
+        "websocket-target.invalid".into(),
+        "localhost".into(),
+        "127.0.0.1".into(),
+        "::1".into(),
+    ])
+    .unwrap();
+    let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+    assert!(TLS.set(server_identity(cert.der().clone(), &key)).is_ok());
+    let roots = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    std::fs::write(&roots, ca.pem()).unwrap();
+    std::env::set_var("SSL_CERT_FILE", &roots);
+    roots
+}
+
+fn tls_acceptor() -> &'static TlsAcceptor {
+    TLS.get().unwrap()
 }
 
 async fn read_headers(stream: &mut DynTcpStream) -> String {
@@ -88,13 +123,27 @@ async fn proxy_round_trip(
     configured: bool,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let endpoint = if configured || scheme == "socks5" {
+        // Exercise proxy DNS while the target name remains proxy-only.
+        format!("localhost:{}", local.port())
+    } else {
+        local.to_string()
+    };
     let proxy = Socks5Server {
-        proxy: format!("{scheme}://{}", listener.local_addr().unwrap()),
+        proxy: format!("{scheme}://{endpoint}"),
         username: if auth { "user".into() } else { String::new() },
         password: if auth { "pass".into() } else { String::new() },
     };
-    upsert_tls_cache(&proxy.proxy, TlsType::Rustls, true);
-    upsert_tls_cache(url, tls_type, true);
+    // Native trust stores on Apple and Windows cannot be seeded with SSL_CERT_FILE.
+    // The verified Rustls retry opens another tunnel after a failed native handshake.
+    let mut platform_retry = cfg!(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "ios"
+    )) && matches!(tls_type, TlsType::NativeTls);
+    upsert_tls_cache(&proxy.proxy, TlsType::Rustls, false);
+    upsert_tls_cache(url, tls_type, false);
     let target = url::Url::parse(url).unwrap();
     let host = target.host_str().unwrap().to_owned();
     let domain = target.domain().map(str::to_owned);
@@ -111,53 +160,64 @@ async fn proxy_round_trip(
     let wss = target.scheme() == "wss";
     let scheme = scheme.to_owned();
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut stream = DynTcpStream(Box::new(stream));
-        if scheme == "https" {
-            stream = DynTcpStream(Box::new(tls_acceptor().accept(stream).await.unwrap()));
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = DynTcpStream(Box::new(stream));
+            if scheme == "https" {
+                stream = DynTcpStream(Box::new(tls_acceptor().accept(stream).await.unwrap()));
+            }
+            if scheme == "socks5" {
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                stream.write_all(&[5, 0]).await.unwrap();
+                let mut request = [0; 5];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request[..4], &[5, 1, 0, 3]);
+                let mut name = vec![0; request[4] as usize];
+                stream.read_exact(&mut name).await.unwrap();
+                assert_eq!(name, host.as_bytes());
+                assert_eq!(stream.read_u16().await.unwrap(), port);
+                stream
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+            } else {
+                let headers = read_headers(&mut stream).await;
+                assert!(headers.starts_with(&format!("CONNECT {host}:{port} HTTP/1.1\r\n")));
+                assert!(headers.contains(&format!("Host: {host}:{port}\r\n")));
+                assert_eq!(
+                    headers.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
+                    auth
+                );
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            stream.flush().await.unwrap();
+            if wss {
+                let tls = match tls_acceptor().accept(stream).await {
+                    Ok(tls) => tls,
+                    Err(_) if std::mem::take(&mut platform_retry) => continue,
+                    Err(err) => panic!(
+                        "WSS handshake through {} to {}:{} failed: {}",
+                        scheme, host, port, err
+                    ),
+                };
+                assert_eq!(tls.get_ref().1.server_name(), domain.as_deref());
+                stream = DynTcpStream(Box::new(tls));
+            }
+            return echo(stream, &path, &authority).await;
         }
-        if scheme == "socks5" {
-            let mut greeting = [0; 3];
-            stream.read_exact(&mut greeting).await.unwrap();
-            assert_eq!(greeting, [5, 1, 0]);
-            stream.write_all(&[5, 0]).await.unwrap();
-            let mut request = [0; 5];
-            stream.read_exact(&mut request).await.unwrap();
-            assert_eq!(&request[..4], &[5, 1, 0, 3]);
-            let mut name = vec![0; request[4] as usize];
-            stream.read_exact(&mut name).await.unwrap();
-            assert_eq!(name, host.as_bytes());
-            assert_eq!(stream.read_u16().await.unwrap(), port);
-            stream
-                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
-                .await
-                .unwrap();
-        } else {
-            let headers = read_headers(&mut stream).await;
-            assert!(headers.starts_with(&format!("CONNECT {host}:{port} HTTP/1.1\r\n")));
-            assert!(headers.contains(&format!("Host: {host}:{port}\r\n")));
-            assert_eq!(
-                headers.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
-                auth
-            );
-            stream
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await
-                .unwrap();
-        }
-        stream.flush().await.unwrap();
-        if wss {
-            let tls = tls_acceptor().accept(stream).await.unwrap();
-            assert_eq!(tls.get_ref().1.server_name(), domain.as_deref());
-            stream = DynTcpStream(Box::new(tls));
-        }
-        echo(stream, &path, &authority).await;
     });
     option(keys::OPTION_PROXY_URL, &proxy.proxy);
     option(keys::OPTION_PROXY_USERNAME, &proxy.username);
     option(keys::OPTION_PROXY_PASSWORD, &proxy.password);
     let stream = if configured {
         option(keys::OPTION_ALLOW_WEBSOCKET, "Y");
+        // These URLs model a reverse proxy on its default HTTP(S) port.
+        option(keys::OPTION_WEBSOCKET_PORT, "");
         option("custom-rendezvous-server", target.host_str().unwrap());
         option(
             "api-server",
@@ -241,7 +301,7 @@ async fn direct_round_trip(wss: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("{}://{addr}/ws/id", if wss { "wss" } else { "ws" });
-    upsert_tls_cache(&url, TlsType::Rustls, true);
+    upsert_tls_cache(&url, TlsType::Rustls, false);
     let server = tokio::spawn(async move {
         let (stream, client_addr) = listener.accept().await.unwrap();
         let mut stream = DynTcpStream(Box::new(stream));
@@ -294,11 +354,36 @@ async fn tcp_proxy_round_trip() {
         .unwrap();
 }
 
+async fn untrusted_wss_is_rejected_on_both_backends() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("wss://{}/ws/id", listener.local_addr().unwrap());
+    let key = KeyPair::generate().unwrap();
+    let cert = CertificateParams::new(vec!["127.0.0.1".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let untrusted = server_identity(cert.der().clone(), &key);
+    let server = async {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            assert!(untrusted.accept(stream).await.is_err());
+        }
+    };
+    let client = WsFramedStream::new(&url, None, TIMEOUT);
+    let (_, result) = timeout(Duration::from_millis(TIMEOUT), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .expect("both TLS backends should reject the self-signed identity");
+    assert!(result.is_err());
+}
+
 #[tokio::test]
 async fn websocket_proxy_connections() {
     // Keep configuration changes inside this integration test process.
+    let _roots = setup_tls();
     *APP_NAME.write().unwrap() = format!("RustDesk WebSocket Test {}", std::process::id());
-    option(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK, "Y");
+    option(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK, "N");
     for scheme in ["http", "https"] {
         for url in ["ws://[::1]:21119", "wss://[::1]:21119"] {
             proxy_round_trip(scheme, url, TlsType::Rustls, false, false).await;
@@ -398,6 +483,7 @@ async fn websocket_proxy_connections() {
     for wss in [false, true] {
         direct_round_trip(wss).await;
     }
+    untrusted_wss_is_rejected_on_both_backends().await;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

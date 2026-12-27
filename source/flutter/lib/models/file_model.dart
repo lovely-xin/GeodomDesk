@@ -98,9 +98,9 @@ class FileModel {
     await remoteController.onReady();
   }
 
-  Future<void> close() async {
+  Future<void> close({bool dismissDialogs = true}) async {
     await evtLoop.close();
-    parent.target?.dialogManager.dismissAll();
+    if (dismissDialogs) parent.target?.dialogManager.dismissAll();
     await localController.close();
     await remoteController.close();
   }
@@ -122,22 +122,8 @@ class FileModel {
     fileFetcher.tryCompleteEmptyDirsTask(evt['value'], evt['is_local']);
   }
 
-  // This method fixes a deadlock that occurred when the previous code directly
-  // called jobController.jobError(evt) in the job_error event handler.
-  //
-  // The problem with directly calling jobController.jobError():
-  //   1. fetchDirectoryRecursiveToRemove(jobID) registers readRecursiveTasks[jobID]
-  //      and waits for completion
-  //   2. If the remote has no permission (or some other errors), it returns a FileTransferError
-  //   3. The error triggers job_error event, which called jobController.jobError()
-  //   4. jobController.jobError() calls getJob(jobID) to find the job in jobTable
-  //   5. But addDeleteDirJob() is called AFTER fetchDirectoryRecursiveToRemove(),
-  //      so the job doesn't exist yet in jobTable
-  //   6. Result: jobController.jobError() does nothing useful, and
-  //      readRecursiveTasks[jobID] never completes, causing a 2s timeout
-  //
-  // Solution: Before calling jobController.jobError(), we first check if there's
-  // a pending readRecursiveTasks with this ID and complete it with the error.
+  // Directory listing precedes creation of its delete job. A denial must
+  // also wake the listing request when the job table has no entry yet.
   void handleJobError(Map<String, dynamic> evt) {
     final id = int.tryParse(evt['id']?.toString() ?? '');
     if (id != null) {
@@ -148,16 +134,13 @@ class FileModel {
         fileFetcher.tryCompleteRecursiveTaskWithError(id, err);
       }
     }
-    // Always call jobController.jobError(evt) to ensure all error events are processed,
-    // even if the event does not have a valid job ID. This allows for generic error handling
-    // or logging of unexpected errors.
     jobController.jobError(evt);
   }
 
   Future<void> postOverrideFileConfirm(Map<String, dynamic> evt) async {
     final id = int.tryParse(evt['id']?.toString() ?? '');
     if (id == null || !jobController.hasTransferConflictJob(id)) {
-      debugPrint("Ignore stale override confirm event: $evt");
+      debugPrint("Ignoring a stale file confirmation");
       return;
     }
     evtLoop.pushEvent(
@@ -624,7 +607,7 @@ class FileController {
         }
       } else if (options.value.home.isEmpty && isHomeResponse) {
         options.value.home = fd.path;
-        debugPrint("init remote home: ${fd.path}");
+        debugPrint("Remote home initialized");
         if (_directoryRequestGeneration == 0) {
           directory.value = fd;
         }
@@ -769,14 +752,11 @@ class FileController {
     await Future.forEach(items.items.toList(), (Entry item) async {
       final jobID = JobController.jobID.next();
       var title = "";
-      var content = "";
       late final List<Entry> entries;
       if (item.isFile) {
         title = translate("Are you sure you want to delete this file?");
-        content = item.name;
         entries = [item];
       } else if (item.isDirectory) {
-        title = translate("Not an empty directory");
         dialogManager?.showLoading(translate("Waiting"));
         final FileDirectory fd;
         try {
@@ -829,51 +809,33 @@ class FileController {
         deleteJobId = jobController.addDeleteFileJob(item, !isLocal);
       }
 
+      bool? remembered;
+      var allRemoved = true;
       for (var i = 0; i < entries.length; i++) {
-        final dirShow = item.isDirectory
-            ? "${translate("Are you sure you want to delete the file of this directory?")}\n"
-            : "";
-        final count = entries.length > 1 ? "${i + 1}/${entries.length}" : "";
-        content = "$dirShow\n\n${entries[i].path}".trim();
-        final confirm = await showRemoveDialog(
-          count.isEmpty ? title : "$title ($count)",
-          content,
-          item.isDirectory,
-        );
-        try {
-          if (confirm == true) {
-            sendRemoveFile(entries[i].path, i, deleteJobId);
-            final res = await jobController.jobResultListener.start();
-            // handle remove res;
-            if (item.isDirectory &&
-                res['file_num'] == (entries.length - 1).toString()) {
-              await sendRemoveEmptyDir(item.path, i, deleteJobId);
-            }
-          } else {
-            jobController.updateJobStatus(deleteJobId,
-                file_num: i, error: "cancel");
-          }
-          if (_removeCheckboxRemember) {
-            if (confirm == true) {
-              for (var j = i + 1; j < entries.length; j++) {
-                sendRemoveFile(entries[j].path, j, deleteJobId);
-                final res = await jobController.jobResultListener.start();
-                if (item.isDirectory &&
-                    res['file_num'] == (entries.length - 1).toString()) {
-                  await sendRemoveEmptyDir(item.path, i, deleteJobId);
-                }
-              }
-            } else {
-              jobController.updateJobStatus(deleteJobId,
-                  error: "cancel",
-                  file_num: entries.length,
-                  state: JobState.done);
-            }
-            break;
-          }
-        } catch (e) {
-          print("remove error: $e");
+        final entry = entries[i];
+        final confirmed = remembered ??
+            await showRemoveDialog(
+              item.isDirectory
+                  ? '${translate("Are you sure you want to delete the file of this directory?")}\n${i + 1} / ${entries.length}'
+                  : title,
+              entry.path,
+              item.isDirectory,
+            );
+        if (_removeCheckboxRemember) remembered = confirmed == true;
+        if (confirmed != true) {
+          allRemoved = false;
+          final last = remembered == false || i == entries.length - 1;
+          jobController.updateJobStatus(deleteJobId,
+              file_num: i, error: "cancel", state: last ? JobState.done : null);
+          if (last) break;
+          continue;
         }
+        final removed = await jobController.removeEntry(
+            deleteJobId, i, () => sendRemoveFile(entry.path, i, deleteJobId));
+        if (!removed) return;
+      }
+      if (allRemoved && item.isDirectory) {
+        await sendRemoveEmptyDir(item.path, entries.length - 1, deleteJobId);
       }
     });
     refresh();
@@ -946,8 +908,8 @@ class FileController {
     }, useAnimation: false);
   }
 
-  void sendRemoveFile(String path, int fileNum, int actId) {
-    bind.sessionRemoveFile(
+  Future<void> sendRemoveFile(String path, int fileNum, int actId) {
+    return bind.sessionRemoveFile(
         sessionId: sessionId,
         actId: actId,
         path: path,
@@ -1050,7 +1012,7 @@ const _kOneWayFileTransferError = 'one-way-file-transfer-tip';
 class JobController {
   static final JobID jobID = JobID();
   final jobTable = List<JobProgress>.empty(growable: true).obs;
-  final jobResultListener = JobResultListener<Map<String, dynamic>>();
+  final _removals = <int, ({int index, Completer<bool> result})>{};
   int _nextTransferConflictBatchId = 1;
   final Map<int, int> _transferConflictJobToBatch = {};
   int? _transferConflictRememberBatchId;
@@ -1162,10 +1124,10 @@ class JobController {
   void tryUpdateJobProgress(Map<String, dynamic> evt) {
     try {
       int id = int.parse(evt['id']);
-      // id = index + 1
       final jobIndex = getJob(id);
-      if (jobIndex >= 0 && jobTable.length > jobIndex) {
+      if (jobIndex != -1) {
         final job = jobTable[jobIndex];
+        if (job.state != JobState.inProgress) return;
         job.fileNum = int.parse(evt['file_num']);
         job.speed = double.parse(evt['speed']);
         job.finishedSize = int.parse(evt['finished_size']);
@@ -1173,40 +1135,55 @@ class JobController {
         jobTable.refresh();
       }
     } catch (e) {
-      debugPrint("Failed to tryUpdateJobProgress, evt: ${evt.toString()}");
+      debugPrint("Invalid file progress event");
+    }
+  }
+
+  // Directory deletion is sequential per job. An unrelated transfer or a
+  // delayed reply for the previous item must not authorize the next removal.
+  Future<bool> removeEntry(
+      int id, int index, Future<void> Function() send) async {
+    if (_removals.containsKey(id)) return false;
+    final result = Completer<bool>();
+    _removals[id] = (index: index, result: result);
+    try {
+      return await send()
+          .then((_) => result.future)
+          .timeout(const Duration(seconds: 5));
+    } catch (e) {
+      if (!result.isCompleted) {
+        updateJobStatus(id,
+            file_num: index,
+            error: e is TimeoutException ? "Timeout" : "Error");
+      }
+      return false;
+    } finally {
+      if (_removals[id]?.result == result) _removals.remove(id);
     }
   }
 
   Future<bool> jobDone(Map<String, dynamic> evt) async {
-    final waitingForResult = jobResultListener.isListening;
-    if (waitingForResult) {
-      jobResultListener.complete(evt);
-      // return;
+    final id = int.tryParse('${evt['id']}');
+    if (id == null) return false;
+    final fileNum = int.tryParse('${evt['file_num']}');
+    final pending = _removals[id];
+    if (pending != null) {
+      if (pending.index != fileNum || pending.result.isCompleted) return false;
+      pending.result.complete(true);
     }
-    int id = -1;
-    int? fileNum = 0;
-    double? speed = 0;
-    try {
-      id = int.parse(evt['id']);
-    } catch (_) {}
     final jobIndex = getJob(id);
     if (jobIndex == -1) {
       unregisterTransferConflictJob(id);
       return true;
     }
     final job = jobTable[jobIndex];
-    if (job.type == JobType.transfer &&
-        job.isRemoteToLocal &&
-        job.state == JobState.error) {
-      return true;
+    if (job.type == JobType.transfer && job.state != JobState.inProgress) {
+      return false;
     }
     job.recvJobRes = true;
     if (job.type == JobType.deleteFile) {
       job.state = JobState.done;
     } else if (job.type == JobType.deleteDir) {
-      try {
-        fileNum = int.tryParse(evt['file_num']);
-      } catch (_) {}
       if (fileNum != null) {
         if (fileNum < job.fileNum) return true; // file_num can be 0 at last
         job.fileNum = fileNum;
@@ -1215,12 +1192,8 @@ class JobController {
         }
       }
     } else {
-      try {
-        fileNum = int.tryParse(evt['file_num']);
-        speed = double.tryParse(evt['speed']);
-      } catch (_) {}
       if (fileNum != null) job.fileNum = fileNum;
-      if (speed != null) job.speed = speed;
+      job.speed = 0;
       job.state = JobState.done;
     }
     jobTable.refresh();
@@ -1231,7 +1204,7 @@ class JobController {
       return job.state == JobState.done;
     } else {
       // An awaiting file-deletion batch refreshes when removeAction finishes.
-      return job.type != JobType.deleteFile || !waitingForResult;
+      return job.type != JobType.deleteFile || pending == null;
     }
   }
 
@@ -1239,10 +1212,16 @@ class JobController {
     final err = evt['err'].toString();
     final id = int.tryParse(evt['id']?.toString() ?? '');
     if (id == null) {
-      debugPrint("Ignore job error with invalid id: $evt");
+      debugPrint("Ignoring a file error with an invalid ID");
       return;
     }
-    int jobIndex = getJob(id);
+    final pending = _removals[id];
+    final index = int.tryParse('${evt['file_num']}');
+    if (pending != null) {
+      if (index != null && index >= 0 && index != pending.index) return;
+      if (!pending.result.isCompleted) pending.result.complete(false);
+    }
+    final jobIndex = getJob(id);
     if (jobIndex != -1) {
       final job = jobTable[jobIndex];
       if (job.state == JobState.done && job.err == "cancel") return;
@@ -1256,16 +1235,8 @@ class JobController {
           job.state = JobState.done;
           job.finishedSize = job.totalSize;
         }
-      } else if (job.type == JobType.deleteDir) {
-        if (jobResultListener.isListening) {
-          jobResultListener.complete(evt);
-        }
-        int? fileNum = int.tryParse(evt['file_num']);
-        if (fileNum != null) job.fileNum = fileNum;
-      } else if (job.type == JobType.deleteFile) {
-        if (jobResultListener.isListening) {
-          jobResultListener.complete(evt);
-        }
+      } else if (job.type == JobType.deleteDir && index != null) {
+        job.fileNum = index;
       }
       jobTable.refresh();
       if (job.state == JobState.done || job.state == JobState.error) {
@@ -1283,7 +1254,6 @@ class JobController {
         }
       }
     }
-    debugPrint("jobError $evt");
   }
 
   void updateJobStatus(int id,
@@ -1311,6 +1281,13 @@ class JobController {
   Future<void> cancelJob(int id) async {
     unregisterTransferConflictJob(id);
     await bind.sessionCancelJob(sessionId: sessionId, actId: id);
+  }
+
+  void dismissJob(JobProgress job) {
+    if (!jobTable.remove(job)) return;
+    if (job.state == JobState.paused || job.state == JobState.inProgress) {
+      unawaited(cancelJob(job.id));
+    }
   }
 
   Future<void> cancelTransferConflictBatch(int jobId) async {
@@ -1346,78 +1323,77 @@ class JobController {
   }
 
   Future<void> loadLastJob(Map<String, dynamic> evt) async {
-    debugPrint("load last job: $evt");
-    Map<String, dynamic> jobDetail = json.decode(evt['value']);
-    String remote = jobDetail['remote'];
-    String to = jobDetail['to'];
-    bool showHidden = jobDetail['show_hidden'];
-    int fileNum = jobDetail['file_num'];
-    bool isRemote = jobDetail['is_remote'];
-    bool isAutoStart = jobDetail['auto_start'] == true;
-    int currJobId = -1;
-    if (isAutoStart) {
-      // Ensure jobDetail['id'] exists and is an int
-      if (jobDetail.containsKey('id') &&
-          jobDetail['id'] != null &&
-          jobDetail['id'] is int) {
-        currJobId = jobDetail['id'];
-      }
-    }
-    if (currJobId < 0) {
-      // If id is missing or invalid, disable auto-start and assign a new job id
-      isAutoStart = false;
-      currJobId = JobController.jobID.next();
+    final data = jsonDecode(evt['value']) as Map<String, dynamic>;
+    final String remote = data['remote'];
+    final String to = data['to'];
+    final bool isRemote = data['is_remote'];
+    final String source = isRemote ? remote : to;
+    final int fileNum = data['file_num'];
+    final bool showHidden = data['show_hidden'];
+    final id = data['id'];
+    final index = data.containsKey('auto_start') && id is int ? getJob(id) : -1;
+    final previous = index < 0 ? null : jobTable[index];
+    if (previous != null &&
+        (previous.type != JobType.transfer ||
+            previous.isRemoteToLocal != isRemote ||
+            previous.jobName != source ||
+            previous.state == JobState.done ||
+            previous.state == JobState.error)) {
+      return;
     }
 
-    if (!isAutoStart) {
-      if (!(isDesktop || isWebDesktop)) {
-        // Don't add to job table if not auto start on mobile.
-        // Because mobile does not support job list view now.
-        return;
-      }
-
-      // Add to job table if not auto start on desktop.
-      String fileName = path.basename(isRemote ? remote : to);
-      final jobProgress = JobProgress()
-        ..type = JobType.transfer
-        ..fileName = fileName
-        ..jobName = isRemote ? remote : to
-        ..id = currJobId
-        ..isRemoteToLocal = isRemote
-        ..fileNum = fileNum
-        ..remote = remote
-        ..to = to
-        ..showHidden = showHidden
-        ..state = JobState.paused;
-      jobTable.add(jobProgress);
+    final start = data['auto_start'] == true && previous != null;
+    final job = previous ?? (JobProgress()..id = jobID.next());
+    job
+      ..type = JobType.transfer
+      ..fileName = path.basename(source)
+      ..jobName = source
+      ..isRemoteToLocal = isRemote
+      ..fileNum = fileNum
+      ..remote = remote
+      ..to = to
+      ..showHidden = showHidden
+      ..speed = 0
+      ..recvJobRes = false
+      ..state = JobState.paused;
+    if (previous == null) {
+      jobTable.add(job);
+    } else {
+      jobTable.refresh();
     }
-    registerTransferConflictBatch([currJobId]);
-    await bind.sessionAddJob(
-      sessionId: sessionId,
-      isRemote: isRemote,
-      includeHidden: showHidden,
-      actId: currJobId,
-      path: isRemote ? remote : to,
-      to: isRemote ? to : remote,
-      fileNum: fileNum,
-    );
-
-    if (isAutoStart) {
-      await bind.sessionResumeJob(
-          sessionId: sessionId, actId: currJobId, isRemote: isRemote);
+    registerTransferConflictBatch([job.id]);
+    try {
+      await bind.sessionAddJob(
+        sessionId: sessionId,
+        isRemote: isRemote,
+        includeHidden: showHidden,
+        actId: job.id,
+        path: source,
+        to: isRemote ? to : remote,
+        fileNum: fileNum,
+      );
+      if (start && jobTable.contains(job)) await resumeJob(job.id);
+    } catch (_) {
+      updateJobStatus(job.id, error: "Error");
+      unregisterTransferConflictJob(job.id);
     }
   }
 
-  void resumeJob(int jobId) {
-    final jobIndex = getJob(jobId);
-    if (jobIndex != -1) {
-      final job = jobTable[jobIndex];
-      bind.sessionResumeJob(
+  Future<void> resumeJob(int jobId) async {
+    final index = getJob(jobId);
+    if (index == -1) return;
+    final job = jobTable[index];
+    if (job.state != JobState.paused) return;
+    job.state = JobState.inProgress;
+    jobTable.refresh();
+    try {
+      await bind.sessionResumeJob(
           sessionId: sessionId, actId: job.id, isRemote: job.isRemoteToLocal);
-      job.state = JobState.inProgress;
-      jobTable.refresh();
-    } else {
-      debugPrint("jobId $jobId is not exists");
+    } catch (_) {
+      if (job.state == JobState.inProgress) {
+        job.state = JobState.paused;
+        jobTable.refresh();
+      }
     }
   }
 
@@ -1434,7 +1410,6 @@ class JobController {
       job.totalSize = total_size.toInt();
       jobTable.refresh();
     }
-    debugPrint("update folder files: $info");
   }
 
   void clear() {
@@ -1442,47 +1417,10 @@ class JobController {
     _transferConflictJobToBatch.clear();
     _transferConflictRememberBatchId = null;
     _transferConflictRememberOverrideConfirm = null;
-    jobResultListener.clear();
-  }
-}
-
-class JobResultListener<T> {
-  Completer<T>? _completer;
-  Timer? _timer;
-  final int _timeoutSecond = 5;
-
-  bool get isListening => _completer != null;
-
-  clear() {
-    if (_completer != null) {
-      _timer?.cancel();
-      _timer = null;
-      _completer!.completeError("Cancel manually");
-      _completer = null;
-      return;
+    for (final pending in _removals.values) {
+      if (!pending.result.isCompleted) pending.result.complete(false);
     }
-  }
-
-  Future<T> start() {
-    if (_completer != null) return Future.error("Already start listen");
-    _completer = Completer();
-    _timer = Timer(Duration(seconds: _timeoutSecond), () {
-      if (!_completer!.isCompleted) {
-        _completer!.completeError("Time out");
-      }
-      _completer = null;
-    });
-    return _completer!.future;
-  }
-
-  complete(T res) {
-    if (_completer != null) {
-      _timer?.cancel();
-      _timer = null;
-      _completer!.complete(res);
-      _completer = null;
-      return;
-    }
+    _removals.clear();
   }
 }
 
@@ -1826,8 +1764,8 @@ extension JobStateDisplay on JobState {
         return translate("Finished");
       case JobState.error:
         return translate("Error");
-      default:
-        return "";
+      case JobState.paused:
+        return translate("Waiting");
     }
   }
 }
@@ -1857,7 +1795,7 @@ class JobProgress {
   int lastTransferredSize = 0;
 
   double get percent =>
-      totalSize > 0 ? (finishedSize.toDouble() / totalSize) : 0.0;
+      totalSize > 0 ? (finishedSize / totalSize).clamp(0.0, 1.0).toDouble() : 0;
   String get percentText => '${(percent * 100).toStringAsFixed(0)}%';
 
   clear() {

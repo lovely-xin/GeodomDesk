@@ -12,7 +12,7 @@ use std::{
 const MAX_WINDOW: u32 = 3;
 // One indivisible packet may cross this watermark. Never split a reference frame.
 const BYTE_WATERMARK: u64 = 4 * 1024 * 1024;
-const ACK_TIMEOUT: Duration = Duration::from_millis(1400);
+pub(super) const ACK_TIMEOUT: Duration = Duration::from_millis(1400);
 
 #[derive(Default)]
 pub(in crate::server) struct VideoReceipts {
@@ -200,7 +200,10 @@ impl VideoReceipts {
                 .front()
                 .is_some_and(|p| now.saturating_duration_since(p.sent) >= ACK_TIMEOUT)
             {
-                overdue.push(*display as usize);
+                // A paused viewer already has an in-stream recovery path.
+                if !window.held.as_ref().is_some_and(FrameReceipt::retry_paused) {
+                    overdue.push(*display as usize);
+                }
                 return false;
             }
             true

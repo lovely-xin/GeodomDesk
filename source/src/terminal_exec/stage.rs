@@ -61,6 +61,15 @@ pub(super) fn describe(error: &anyhow::Error) -> (String, &'static str, &'static
 }
 
 #[derive(Debug)]
+pub(super) struct PeerClosed(pub String);
+impl fmt::Display for PeerClosed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Remote device closed the connection: {}", self.0)
+    }
+}
+impl std::error::Error for PeerClosed {}
+
+#[derive(Debug)]
 pub(super) struct PeerDisconnected;
 impl fmt::Display for PeerDisconnected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -100,6 +109,9 @@ impl fmt::Display for SetupHistory {
 }
 
 pub(super) fn transient_setup_error(error: &anyhow::Error) -> bool {
+    if error.is::<PeerClosed>() {
+        return false;
+    }
     if error.downcast_ref::<Stage>().is_some_and(|stage| {
         stage.state != "not_started" || !matches!(stage.phase, "connect" | "prepare")
     }) {
@@ -202,7 +214,11 @@ where
             let result = match tokio::time::timeout(attempt_budget, pending.as_mut()).await {
                 Ok(result) => result,
                 Err(_) if login.started() => pending.await,
-                Err(elapsed) => Err(anyhow::Error::new(elapsed).context(ConnectAttemptTimeout)),
+                Err(elapsed) => Err(wrap(
+                    anyhow::Error::new(elapsed).context(ConnectAttemptTimeout),
+                    "connect",
+                    "not_started",
+                )),
             };
             match result {
                 Ok(connection) => return Ok(connection),
@@ -229,7 +245,8 @@ where
         Ok(connection) => Ok((connection, history)),
         Err(error) => {
             let error = if error.downcast_ref::<Stage>().is_none() {
-                wrap(error, setup_phase(), "not_started")
+                let phase = if total_timeout && !login.started() { "connect" } else { setup_phase() };
+                wrap(error, phase, "not_started")
             } else {
                 error
             };
@@ -368,6 +385,24 @@ mod tests {
             describe(&timeout),
             ("connect_timeout".into(), "connect", "not_started")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn credentials_do_not_turn_a_dial_timeout_into_a_login_attempt() {
+        let calls = std::cell::Cell::new(0);
+        let (_, history) = connect_with_recovery(Duration::from_secs(60), true, |_| {
+            calls.set(calls.get() + 1);
+            let attempt = calls.get();
+            async move {
+                if attempt == 1 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }).await.unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(history[0].phase, "connect");
+        assert!(!transient_setup_error(&PeerClosed("closed".into()).into()));
     }
 
     #[tokio::test(start_paused = true)]

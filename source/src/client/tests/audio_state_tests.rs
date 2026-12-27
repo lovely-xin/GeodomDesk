@@ -2,7 +2,7 @@ use super::{create_audio_resampler, AudioDecoder, AudioFormat, AudioFrame, Audio
 use cpal::traits::StreamTrait;
 use hbb_common::{anyhow::anyhow, ResultType};
 use magnum_opus::{Application::LowDelay, Encoder};
-use ringbuf::Rb;
+use ringbuf::{ring_buffer::RbBase, Rb};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -19,6 +19,23 @@ const MONO_CHANNELS: u16 = 1;
 #[cfg(target_os = "windows")]
 #[path = "audio_playback_recovery_tests.rs"]
 mod recovery_tests;
+
+#[test]
+fn simultaneous_audio_streams_trim_independently_on_channel_boundaries() {
+    for _ in 0..2 {
+        let mut queue = super::AudioBuffer::default();
+        queue.resize(11_025, 3);
+        queue.measured_since -= std::time::Duration::from_secs(13);
+        queue.append_pcm(&vec![0.0; 11_025 * 3]);
+        let left = queue.samples.lock().unwrap().occupied_len();
+        assert!(left < 11_025 * 3);
+        assert_eq!(left % 3, 0);
+        assert_eq!(queue.discontinuity.load(Ordering::Relaxed), 1);
+        // Equal aggregate rates can still describe different channel layouts.
+        queue.resize(33_075, 1);
+        assert_eq!(queue.samples.lock().unwrap().occupied_len(), 0);
+    }
+}
 
 struct TrackedAudioStream(Arc<AtomicBool>);
 
@@ -102,7 +119,7 @@ fn identical_format_failure_preserves_playback_and_resampler_history() {
     retained_decoder.handle_frame(audio_frame());
     handler.handle_frame(audio_frame());
     reference.handle_frame(audio_frame());
-    let buffer = handler.audio_buffer.0.clone();
+    let buffer = handler.audio_buffer.samples.clone();
     let status = handler.playback_status.clone();
 
     handler.handle_format_with_start(format(INPUT_RATE, CHANNELS), failed_output);
@@ -111,7 +128,7 @@ fn identical_format_failure_preserves_playback_and_resampler_history() {
     reference.handle_frame(audio_frame());
 
     assert!(!dropped.load(Ordering::SeqCst));
-    assert!(Arc::ptr_eq(&buffer, &handler.audio_buffer.0));
+    assert!(Arc::ptr_eq(&buffer, &handler.audio_buffer.samples));
     assert!(Arc::ptr_eq(&status, &handler.playback_status));
     assert_eq!(handler.sample_rate, (INPUT_RATE, OUTPUT_RATE));
     assert_eq!(handler.device_channel, CHANNELS);
@@ -124,5 +141,5 @@ fn identical_format_failure_preserves_playback_and_resampler_history() {
 }
 
 fn drain_audio(handler: &AudioHandler) -> Vec<f32> {
-    handler.audio_buffer.0.lock().unwrap().pop_iter().collect()
+    handler.audio_buffer.samples.lock().unwrap().pop_iter().collect()
 }

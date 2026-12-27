@@ -1,7 +1,9 @@
-Mode: built-in imagegen
-Master: assets/icon-master.png
-Exports: tools/export_icons.py normalizes optical bounds from the same RGBA master. The launcher PNG retains a 450px content box on a 512px canvas. Windows ICO uses a tighter 500px content box for comparable taskbar and tray sizing, exporting 16/20/24/32/40/48/64/128/256. Window, taskbar and tray share that ICO. The Windows tray loads assets/icon.ico instead of the more padded launcher PNG; its embedded fallback uses the same artwork. About uses the separate company wordmark.
-Windows window icons load matching embedded sizes on creation and DPI changes, with separate large and small handles owned and released by the window.
+# GeodomDesk 图标
 
-Prompt:
-Use case: logo-brand. Asset type: one production application icon for GeodomDesk, a remote desktop client, used at Windows title-bar 16px, system tray 16px, taskbar 32px and Ubuntu/Android launcher sizes. Redesign to suit the existing restrained blue-and-white native application theme. A single centered bold white geometric G mark with a small integrated right-facing connection notch, on a solid clear royal-blue rounded-square tile (#087CF5 family), truly transparent outside the tile. Flat vector-like crisp geometry, exceptionally clean optical centering and uniform proportions. The tile occupies about 88% of the square canvas, with equal transparent padding on all four sides. White mark occupies about 58% of the canvas. Strong recognizable silhouette at 16px. No dark navy tile, no extra tiny arrows, no gradients, no shadows, no bevels, no shine, no mockup, no multiple variants, no app name or slogans or other text beyond the single G symbol. Output one square RGBA icon master.
+母版为内置图像生成工具制作的 RGBA 图像。导出环境需安装 Pillow。在 `distribution/` 下将母版路径传给[导出脚本](../tools/export_icons.py)。
+
+```sh
+python3 tools/export_icons.py assets/icon-master.png
+```
+
+脚本按透明度计算图形边界，居中放到 512 × 512 画布上。启动图标 `assets/geodomdesk.png` 的内容框为 450 像素。窗口、任务栏和托盘使用的 `assets/geodomdesk.ico` 内容框为 500 像素，包含 16、20、24、32、40、48、64、96、128 和 256 像素各档。Windows 创建窗口或 DPI 变化时按需加载大小图标。“关于”页使用独立的公司字标。

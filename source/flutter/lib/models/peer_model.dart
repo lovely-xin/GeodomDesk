@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'platform_model.dart';
+import '../common/hbbs/hbbs.dart' show UserPayload;
 // ignore: depend_on_referenced_packages
 import 'package:collection/collection.dart';
 
@@ -46,7 +47,7 @@ class Peer {
         forceAlwaysRelay = json['forceAlwaysRelay'] == 'true',
         rdpPort = json['rdpPort'] ?? '',
         rdpUsername = json['rdpUsername'] ?? '',
-        loginName = json['loginName'] ?? '',
+        loginName = json['loginName'] ?? json['login_name'] ?? '',
         device_group_name = json['device_group_name'] ?? '',
         note = json['note'] is String ? json['note'] : '',
         sameServer = json['same_server'];
@@ -313,7 +314,28 @@ class Peers extends ChangeNotifier {
     return previous.isNotEmpty;
   }
 
+  void clearAccountData() {
+    if (peers.isEmpty && restPeerIds.isEmpty) return;
+    peers = [];
+    restPeerIds = [];
+    event = UpdateEvent.load;
+    notifyListeners();
+  }
+
+  bool _currentAccount(String expected) {
+    if (bind.mainGetLocalOption(key: 'access_token').isEmpty) return expected.isEmpty;
+    try {
+      final info = jsonDecode(bind.mainGetLocalOption(key: 'user_info'));
+      final id = UserPayload.parseAccountId(info['account_id']);
+      return expected == UserPayload.accountKey(info['name'], id);
+    } catch (_) {
+      return false;
+    }
+  }
+
   void _updatePeers(Map<String, dynamic> evt) {
+    final account = evt['recentAccount'];
+    if (account is String && !_currentAccount(account)) return;
     // Do not collapse a populated or scrolled list to the startup page.
     if (!_recentPages.accepts(evt, populated: peers.isNotEmpty)) return;
     final onlineStates = _getOnlineStates();

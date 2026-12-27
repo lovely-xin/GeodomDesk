@@ -18,6 +18,7 @@ import '../mobile/pages/server_page.dart';
 import '../mobile/widgets/android_file_transfer_setup.dart';
 import '../utils/android_documents.dart';
 import 'cm_attention.dart';
+import 'cm_file_model.dart';
 import 'model.dart';
 import 'state_model.dart';
 
@@ -46,7 +47,21 @@ class ServerModel with ChangeNotifier {
   bool _refreshing = false;
   bool _disposed = false;
   bool _approvalModeReady = false;
-  bool get canAccept => _approvalModeReady && _approveMode != 'password';
+  int _approvalRevision = 0;
+  bool _savingApproval = false;
+  bool get canAccept =>
+      _approvalModeReady &&
+      !_savingApproval &&
+      (_approveMode.isEmpty ||
+          _approveMode == 'click' ||
+          _approveMode == 'password-click');
+
+  void _invalidateApproval() {
+    if (_disposed || !_approvalModeReady) return;
+    _approvalModeReady = false;
+    notifyListeners();
+  }
+
   bool _passwordReady = false;
   bool get canCopyPassword => _passwordReady;
   bool get canCopyId =>
@@ -121,14 +136,20 @@ class ServerModel with ChangeNotifier {
     await bind.mainSetOption(key: "temporary-password-length", value: length);
   }
 
-  setApproveMode(String mode) async {
-    await bind.mainSetOption(key: kOptionApproveMode, value: mode);
-    /*
-    if (mode != 'password') {
-      await bind.mainSetOption(
-          key: 'allow-hide-cm', value: bool2option('allow-hide-cm', false));
+  Future<void> setApproveMode(String mode) async {
+    if (_savingApproval || _disposed) return;
+    _savingApproval = true;
+    _approvalRevision++;
+    _invalidateApproval();
+    try {
+      await bind.mainSetOption(key: kOptionApproveMode, value: mode);
+    } catch (_) {
+      if (!_disposed) showToast(translate('Failed'));
+    } finally {
+      _savingApproval = false;
+      _approvalRevision++;
     }
-    */
+    if (!_disposed) await updatePasswordModel();
   }
 
   bool get allowNumericOneTimePassword => _allowNumericOneTimePassword;
@@ -194,6 +215,7 @@ class ServerModel with ChangeNotifier {
       }
       if (!isDesktop || !bind.isOutgoingOnly()) await updatePasswordModel();
     } catch (error) {
+      _invalidateApproval();
       debugPrint('Service status refresh failed: ${error.runtimeType}');
     } finally {
       _refreshing = false;
@@ -258,6 +280,17 @@ class ServerModel with ChangeNotifier {
   }
 
   Future<void> updatePasswordModel() async {
+    if (_savingApproval || _disposed) return;
+    final revision = ++_approvalRevision;
+    try {
+      await _readPasswordModel(revision);
+    } catch (error) {
+      if (revision == _approvalRevision) _invalidateApproval();
+      debugPrint('Cannot refresh approval mode: ${error.runtimeType}');
+    }
+  }
+
+  Future<void> _readPasswordModel(int revision) async {
     var update = false;
     final temporaryPassword = await bind.mainGetTemporaryPassword();
     final verificationMethod =
@@ -268,9 +301,10 @@ class ServerModel with ChangeNotifier {
     final numericOneTimePassword =
         await mainGetBoolOption(kOptionAllowNumericOneTimePassword);
     final stopped = await mainGetBoolOption(kOptionStopService);
-    if (_disposed) return;
-    if (_approveMode != approveMode) {
+    if (_disposed || revision != _approvalRevision) return;
+    if (!_approvalModeReady || _approveMode != approveMode) {
       _approveMode = approveMode;
+      _approvalModeReady = true;
       update = true;
     }
     final showPassword = !stopped &&
@@ -481,9 +515,12 @@ class ServerModel with ChangeNotifier {
     if (!_disposed && display != _serverId.text) {
       final reloadRecent =
           parent.target?.recentPeersModel.updateLocalDevice(id) ?? false;
+      final reloadFavorites =
+          parent.target?.favoritePeersModel.updateLocalDevice(id) ?? false;
       _serverId.text = display;
       notifyListeners();
       if (reloadRecent) await bind.mainLoadRecentPeers();
+      if (reloadFavorites) await bind.mainLoadFavPeers();
     }
   }
 
@@ -529,6 +566,7 @@ class ServerModel with ChangeNotifier {
 
     _clientRevision++;
     final oldClientLength = _clients.length;
+    final wasApproving = selectedApproval != null;
     final selected = tabController.state.value.selected;
     final selectedKey = selected >= 0 && selected < tabController.length
         ? tabController.state.value.tabs[selected].key
@@ -539,6 +577,18 @@ class ServerModel with ChangeNotifier {
     final ordered = <Client>[];
     for (final previous in _clients) {
       final client = pending.remove(previous.id);
+      if (client == null ||
+          client.disconnected ||
+          !client._continues(previous)) {
+        parent.target?.chatModel.forgetRecipient(previous.id);
+        parent.target?.dialogManager
+            .dismissByTag(getLoginDialogTag(previous.id));
+      } else if (!previous.authorized && client.authorized ||
+          previous.incomingVoiceCall &&
+              previous.voiceRequestId != client.voiceRequestId) {
+        parent.target?.dialogManager
+            .dismissByTag(getLoginDialogTag(previous.id));
+      }
       if (client == null) continue;
       if (client._continues(previous)) {
         client._resumeSession(previous);
@@ -557,6 +607,7 @@ class ServerModel with ChangeNotifier {
     }
     if (selectedKey != null) {
       tabController.jumpToByKey(selectedKey);
+      if (wasApproving && selectedApproval == null) focusNextApproval();
     }
     _updateCmAttention();
     notifyListeners();
@@ -584,7 +635,9 @@ class ServerModel with ChangeNotifier {
           // tab, its elapsed time and the operator's other permission changes.
           previous.privacyMode = client.privacyMode;
           if (previous.authorized != client.authorized) {
+            final wasApproving = identical(selectedApproval, previous);
             previous.authorized = client.authorized;
+            if (wasApproving) focusNextApproval();
             _updateCmAttention();
           }
           notifyListeners();
@@ -593,6 +646,7 @@ class ServerModel with ChangeNotifier {
         // An ID may be reused after a disconnect. Replace the complete card,
         // so callbacks from the earlier approval cannot target the new peer.
         _cmAttention.forget(client.id);
+        parent.target?.chatModel.forgetRecipient(client.id);
         _clients[index] = client;
         if (isDesktop) {
           tabController.state.update((state) {
@@ -679,6 +733,14 @@ class ServerModel with ChangeNotifier {
 
   bool isSelectedClient(Client client) => identical(selectedClient, client);
 
+  Client? get selectedApproval {
+    if (desktopType != DesktopType.cm) return null;
+    final client = selectedClient;
+    if (client == null) return null;
+    final level = _cmAttention.presentation(_cmConnection(client));
+    return level == CmAttentionLevel.approval ? client : null;
+  }
+
   Size get closedManagerSize =>
       _clients.isNotEmpty && _clients.every((client) => client.isTerminal)
           ? Size(kConnectionManagerWindowSizeClosedChat.width, 284)
@@ -738,79 +800,103 @@ class ServerModel with ChangeNotifier {
   }
 
   void showLoginDialog(Client client) {
-    showClientDialog(
+    _showClientDialog(
       client,
-      client.isFileTransfer
-          ? "Transfer file"
-          : client.isViewCamera
-              ? "View camera"
-              : client.isTerminal
-                  ? "Terminal"
-                  : "Share screen",
+      client.connectionLabel,
       'Do you accept?',
       'android_new_connection_tip',
-      () => sendLoginResponse(client, false),
-      () => sendLoginResponse(client, true),
     );
   }
 
-  handleVoiceCall(Client client, bool accept) {
-    parent.target?.invokeMethod("cancel_notification", client.id);
-    bind.cmHandleIncomingVoiceCall(id: client.id, accept: accept);
+  bool _hasVoiceRequest(Client client) =>
+      !_disposed &&
+      _clients.contains(client) &&
+      client.authorized &&
+      !client.disconnected &&
+      !client.declined &&
+      client.incomingVoiceCall &&
+      !client.inVoiceCall;
+
+  bool canAnswerVoiceCall(Client client) =>
+      _hasVoiceRequest(client) && client.audio && (!isAndroid || audioOk);
+
+  bool handleVoiceCall(Client client, String requestId, bool accept) {
+    if (requestId != client.voiceRequestId ||
+        !_hasVoiceRequest(client) ||
+        accept && !canAnswerVoiceCall(client)) {
+      return false;
+    }
+    _clientRevision++;
+    client.voiceRequestId = null;
+    bind.cmHandleIncomingVoiceCall(
+        id: client.id, requestId: requestId, accept: accept);
+    notifyListeners();
+    return true;
   }
 
-  showVoiceCallDialog(Client client) {
-    showClientDialog(
+  void showVoiceCallDialog(Client client) {
+    final requestId = client.voiceRequestId;
+    if (requestId == null) return;
+    _showClientDialog(
       client,
       'Voice call',
       'Do you accept?',
       'android_new_voice_call_tip',
-      () => handleVoiceCall(client, false),
-      () => handleVoiceCall(client, true),
+      voiceRequestId: requestId,
     );
   }
 
-  showClientDialog(Client client, String title, String contentTitle,
-      String content, VoidCallback onCancel, VoidCallback onSubmit) {
-    parent.target?.dialogManager.show((setState, close, context) {
-      cancel() {
-        onCancel();
-        close();
-      }
-
-      submit() {
-        onSubmit();
-        close();
+  void _showClientDialog(
+      Client client, String title, String contentTitle, String content,
+      {String? voiceRequestId}) {
+    final dialogs = parent.target?.dialogManager;
+    final tag = getLoginDialogTag(client.id);
+    dialogs?.dismissByTag(tag);
+    dialogs?.show((setState, close, context) {
+      // A session can survive a snapshot and receive multiple invitations.
+      // Keep the original request across dialog rebuilds and delayed actions.
+      final current = _clients.firstWhereOrNull((item) =>
+          identical(item._clock, client._clock) &&
+          (voiceRequestId == null || item.voiceRequestId == voiceRequestId));
+      final allow = current != null &&
+          (voiceRequestId != null
+              ? canAnswerVoiceCall(current)
+              : canAccept &&
+                  !current.disconnected &&
+                  !current.authorized &&
+                  !current.declined);
+      void respond(bool accept) {
+        if (current == null || accept && !allow) return;
+        final sent = voiceRequestId != null
+            ? handleVoiceCall(current, voiceRequestId, accept)
+            : sendLoginResponse(current, accept);
+        if (sent) close();
       }
 
       return CustomAlertDialog(
-        title:
-            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          Text(translate(title)),
+        title: Row(children: [
+          Expanded(child: Text(translate(title))),
           IconButton(onPressed: close, icon: const Icon(Icons.close))
         ]),
         content: Column(
           mainAxisSize: MainAxisSize.min,
-          mainAxisAlignment: MainAxisAlignment.center,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(translate(contentTitle)),
-            ClientInfo(client),
-            Text(
-              translate(content),
-              style: Theme.of(globalKey.currentContext!).textTheme.bodyMedium,
-            ),
+            ClientInfo(current ?? client),
+            Text(translate(content),
+                style: Theme.of(context).textTheme.bodyMedium),
           ],
         ),
         actions: [
-          dialogButton("Dismiss", onPressed: cancel, isOutline: true),
-          if (approveMode != 'password')
-            dialogButton("Accept", onPressed: submit),
+          dialogButton("Dismiss",
+              onPressed: () => respond(false), isOutline: true),
+          if (allow) dialogButton("Accept", onPressed: () => respond(true)),
         ],
-        onSubmit: approveMode == 'password' ? null : submit,
-        onCancel: cancel,
+        onSubmit: allow ? () => respond(true) : null,
+        onCancel: () => respond(false),
       );
-    }, tag: getLoginDialogTag(client.id));
+    }, tag: tag, refresh: this);
   }
 
   scrollToBottom() {
@@ -843,13 +929,15 @@ class ServerModel with ChangeNotifier {
         client.declined ||
         client.authorized ||
         (manager ? !isSelectedClient(client) : !_clients.contains(client)) ||
-        (res && (manager ? !canAccept : approveMode == 'password'))) {
+        (res && !canAccept)) {
       return false;
     }
     _clientRevision++;
     if (res) {
       bind.cmLoginRes(connId: client.id, res: res);
-      if (!client.isFileTransfer && !client.isTerminal) {
+      if (!client.isFileTransfer &&
+          !client.isTerminal &&
+          client.portForward.isEmpty) {
         parent.target?.invokeMethod("start_capture");
       }
       parent.target?.invokeMethod("cancel_notification", client.id);
@@ -860,6 +948,7 @@ class ServerModel with ChangeNotifier {
       bind.cmLoginRes(connId: client.id, res: res);
       parent.target?.invokeMethod("cancel_notification", client.id);
       final index = _clients.indexOf(client);
+      parent.target?.chatModel.forgetRecipient(client.id);
       _clients.remove(client);
       tabController.remove(index);
       if (desktopType == DesktopType.cm) focusNextApproval();
@@ -881,6 +970,8 @@ class ServerModel with ChangeNotifier {
           final wasApproving = desktopType == DesktopType.cm &&
               !_clients[index].authorized &&
               index == tabController.state.value.selected;
+          parent.target?.chatModel.forgetRecipient(id);
+          _clients[index].chatDraft = null;
           if (close) {
             _clients.removeAt(index);
             tabController.remove(index);
@@ -908,6 +999,9 @@ class ServerModel with ChangeNotifier {
         ? bind.cmCloseConnection(connId: client.id)
         : bind.cmCloseConnectionWindow(connId: client.id)));
     _clientRevision++;
+    for (final client in _clients) {
+      parent.target?.chatModel.forgetRecipient(client.id);
+    }
     _clients.clear();
     tabController.clear();
     _cancelCmMinimize();
@@ -932,15 +1026,27 @@ class ServerModel with ChangeNotifier {
       final client = Client.fromJson(jsonDecode(evt["client"]));
       final index = _clients.indexWhere((element) => element.id == client.id);
       if (index != -1) {
-        _clients[index].inVoiceCall = client.inVoiceCall;
-        _clients[index].incomingVoiceCall = client.incomingVoiceCall;
-        if (client.incomingVoiceCall) {
+        final current = _clients[index];
+        if (current.peerId != client.peerId ||
+            current.disconnected ||
+            !current.authorized) return;
+        _clientRevision++;
+        final requestId = client.voiceRequestId;
+        current.inVoiceCall = client.inVoiceCall;
+        current.voiceRequestId = requestId;
+        if (requestId == null && isAndroid) {
+          parent.target?.dialogManager
+              .dismissByTag(getLoginDialogTag(client.id));
+        }
+        if (requestId != null) {
           if (isAndroid) {
-            showVoiceCallDialog(client);
+            showVoiceCallDialog(current);
           } else {
-            // Has incoming phone call, let's set the window on top.
             Future.delayed(Duration.zero, () {
-              windowOnTop(null);
+              if (_hasVoiceRequest(current) &&
+                  current.voiceRequestId == requestId) {
+                windowOnTop(null);
+              }
             });
           }
         }
@@ -1028,9 +1134,13 @@ class Client {
 
   bool fromSwitch = false;
   bool inVoiceCall = false;
-  bool incomingVoiceCall = false;
+  String? voiceRequestId;
+  bool get incomingVoiceCall => voiceRequestId != null;
 
   RxInt unreadChatMessageCount = 0.obs;
+  // Ephemeral only, never persisted or included in toJson.
+  TextEditingValue? chatDraft;
+  RxList<CmFileLog> fileTransfers = <CmFileLog>[].obs;
 
   // Elapsed time belongs to the connection, not the lifetime of its tab.
   Stopwatch _clock = Stopwatch();
@@ -1056,6 +1166,8 @@ class Client {
     _declined = previous.declined && !authorized;
     _clock = previous._clock;
     unreadChatMessageCount = previous.unreadChatMessageCount;
+    fileTransfers = previous.fileTransfers;
+    if (!disconnected) chatDraft = previous.chatDraft;
     _syncClock();
   }
 
@@ -1086,7 +1198,13 @@ class Client {
     disconnected = json['disconnected'];
     fromSwitch = json['from_switch'];
     inVoiceCall = json['in_voice_call'];
-    incomingVoiceCall = json['incoming_voice_call'];
+    final requestId = json['voice_request_id'];
+    if (json['incoming_voice_call'] == true &&
+        !inVoiceCall &&
+        requestId is String &&
+        requestId.trim().isNotEmpty) {
+      voiceRequestId = requestId;
+    }
   }
 
   Map<String, dynamic> toJson() {
@@ -1112,8 +1230,17 @@ class Client {
     data['from_switch'] = fromSwitch;
     data['in_voice_call'] = inVoiceCall;
     data['incoming_voice_call'] = incomingVoiceCall;
+    if (voiceRequestId != null) data['voice_request_id'] = voiceRequestId;
     return data;
   }
+
+  String get connectionLabel => switch (type_()) {
+        ClientType.file => 'Transfer file',
+        ClientType.camera => 'View camera',
+        ClientType.terminal => 'Terminal',
+        ClientType.portForward => 'TCP tunneling',
+        ClientType.remote => 'Share screen',
+      };
 
   ClientType type_() {
     if (isFileTransfer) {

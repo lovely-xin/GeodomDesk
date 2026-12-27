@@ -427,9 +427,10 @@ List<Peer> matchPeers(List<Peer> source, PeerTabIndex tab, String search,
   final matches = source.where((p) =>
       (filter == null || filter(p)) &&
       (query.isEmpty || matchPeer(query, p, tab)));
-  const limit = 1000;
+  // Keep every match selectable. Cards are built lazily and the native
+  // presence client already splits large status queries into wire batches.
   if (tab == PeerTabIndex.recent) {
-    return matches.take(limit).toList(growable: false);
+    return matches.toList(growable: false);
   }
 
   // Sort a filtered copy, never the address book or its observable list.
@@ -439,7 +440,6 @@ List<Peer> matchPeers(List<Peer> source, PeerTabIndex tab, String search,
       return peers
           .where((p) => p.online)
           .followedBy(peers.where((p) => !p.online))
-          .take(limit)
           .toList(growable: false);
     case PeerSortType.remoteHost:
       peers.sort((a, b) =>
@@ -452,7 +452,7 @@ List<Peer> matchPeers(List<Peer> source, PeerTabIndex tab, String search,
     default:
       peers.sort((a, b) => a.getId().compareTo(b.getId()));
   }
-  return peers.length > limit ? peers.sublist(0, limit) : peers;
+  return peers;
 }
 
 abstract class BasePeersView extends StatelessWidget {

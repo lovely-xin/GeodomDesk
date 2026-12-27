@@ -216,7 +216,7 @@ impl std::fmt::Debug for KcpPacket {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KcpPacket")
             .field("header", &self.header())
-            .field("payload", &self.payload())
+            .field("payload_len", &self.payload().len())
             .finish()
     }
 }
@@ -329,6 +329,9 @@ mod tests {
         let mut bytes = BytesMut::from(&[0u8; HEADER_LEN][..]);
         bytes.extend_from_slice(payload);
         let p = KcpPacket::from(bytes);
+        let debug = format!("{p:?}");
+        assert!(debug.contains("payload_len: 7"));
+        assert!(!debug.contains(&format!("{payload:?}")));
         assert_eq!(
             p.payload(),
             payload,

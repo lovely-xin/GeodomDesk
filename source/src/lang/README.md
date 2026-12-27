@@ -1,4 +1,3 @@
-the template is in template.rs<BR>
-transfer to **.rs<BR>
-in format:<BR>
-("ENG-KEY", "translation"),
+# 本地化
+
+翻译维护规则见 [源码约定](../../AGENTS.md#本地化)。新增键从 `template.rs` 开始，补译以 `en.rs` 的非空译文或原键为准。保留占位符、转义序列和技术标识。

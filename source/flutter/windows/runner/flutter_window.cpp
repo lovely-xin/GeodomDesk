@@ -21,7 +21,6 @@
 #include <optional>
 #include <memory>
 
-#include "win32_desktop.h"
 
 namespace {
 
@@ -167,7 +166,7 @@ LRESULT CALLBACK WatchSessionView(HWND window, UINT message, WPARAM wparam,
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
-FlutterWindow::~FlutterWindow() {}
+FlutterWindow::~FlutterWindow() { Destroy(); }
 
 void FlutterWindow::ScheduleRedraw(HWND hwnd) {
   force_redraw_tries_ = 0;
@@ -206,35 +205,29 @@ bool FlutterWindow::OnCreate() {
       if (call.method_name() == "presentTerminalInTaskbar") {
         result->Success(PresentTerminalInTaskbar(window, call.arguments()));
       } else if (call.method_name() == "bumpMouse") {
-        auto arguments = call.arguments();
-
+        const auto* arguments = call.arguments();
         int dx = 0, dy = 0;
-
-        if (std::holds_alternative<flutter::EncodableMap>(*arguments)) {
-          auto argsMap = std::get<flutter::EncodableMap>(*arguments);
-
-          auto dxIt = argsMap.find(flutter::EncodableValue("dx"));
-          auto dyIt = argsMap.find(flutter::EncodableValue("dy"));
-
-          if ((dxIt != argsMap.end()) && std::holds_alternative<int>(dxIt->second)) {
-            dx = std::get<int>(dxIt->second);
+        if (const auto* map = std::get_if<flutter::EncodableMap>(arguments)) {
+          const auto read = [map](const char* key) {
+            const auto found = map->find(flutter::EncodableValue(key));
+            if (found != map->end()) {
+              if (const auto* n = std::get_if<int>(&found->second)) return *n;
+            }
+            return 0;
+          };
+          dx = read("dx");
+          dy = read("dy");
+        } else if (const auto* list = std::get_if<flutter::EncodableList>(arguments)) {
+          if (!list->empty() && std::holds_alternative<int>((*list)[0])) {
+            dx = std::get<int>((*list)[0]);
           }
-          if ((dyIt != argsMap.end()) && std::holds_alternative<int>(dyIt->second)) {
-            dy = std::get<int>(dyIt->second);
-          }
-        } else if (std::holds_alternative<flutter::EncodableList>(*arguments)) {
-          auto argsList = std::get<flutter::EncodableList>(*arguments);
-
-          if ((argsList.size() >= 1) && std::holds_alternative<int>(argsList[0])) {
-            dx = std::get<int>(argsList[0]);
-          }
-          if ((argsList.size() >= 2) && std::holds_alternative<int>(argsList[1])) {
-            dy = std::get<int>(argsList[1]);
+          if (list->size() > 1 && std::holds_alternative<int>((*list)[1])) {
+            dy = std::get<int>((*list)[1]);
           }
         }
-
-        bool succeeded = Win32Desktop::BumpMouse(dx, dy);
-
+        POINT cursor;
+        const bool succeeded = (dx || dy) && GetCursorPos(&cursor) &&
+                               SetCursorPos(cursor.x + dx, cursor.y + dy);
         result->Success(succeeded);
       } else {
         result->NotImplemented();

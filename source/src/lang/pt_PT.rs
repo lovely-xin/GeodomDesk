@@ -896,5 +896,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Hide password", "Ocultar palavra-passe"),
         ("Decode queue", "Fila de descodificação"),
         ("Decode / submit", "Descodificar / enviar"),
+        ("Changing the device ID requires encrypted signaling", ""),
+        ("Delay", ""),
+        ("Target Bitrate", ""),
+        ("Chroma", ""),
+        ("Invalid address book name", ""),
+        ("Closing this window hides it to the background; active tunnels keep running.", ""),
+        ("Could not start this session. Close the previous window and try again.", ""),
     ].iter().cloned().collect();
 }

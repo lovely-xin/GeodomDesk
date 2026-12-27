@@ -2,7 +2,7 @@
 
 1. 解压发布包，按随包校验清单核对文件。
 2. 将 `skills/geodomdesk-cli` 整个目录复制到运行器识别的技能目录。已有同名技能时更新原目录，避免重复加载。
-3. 在新会话调用 `$geodomdesk-cli`。发起端可用随客户端安装的 CLI，或选用对应系统的独立 CLI。按 `--help` 核对所需能力。
+3. 在新会话调用 `$geodomdesk-cli`。远程命令和 TCP 隧道使用随包或独立的 `geodomdesk-cli`。GeodomLink 协作使用与其窗口同包的 `geodomlink-cli`。按各自的 `--help` 核对能力。
 
 调用示例
 

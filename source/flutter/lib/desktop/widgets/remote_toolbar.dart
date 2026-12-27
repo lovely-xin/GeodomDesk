@@ -2640,6 +2640,7 @@ class _KeyboardMenu extends StatelessWidget {
         if (value == null) return;
         await bind.sessionSetKeyboardMode(
             sessionId: ffi.sessionId, value: value);
+        await markRecentChoice(ffi.sessionId, 'keyboard_mode', value);
         await ffi.inputModel.updateKeyboardMode();
       }
 

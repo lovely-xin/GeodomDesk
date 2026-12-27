@@ -1,4 +1,4 @@
-import 'dart:collection';
+import 'dart:math' as math;
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -10,206 +10,117 @@ import 'file_model.dart';
 
 class CmFileModel {
   final WeakReference<FFI> parent;
-  final currentJobTable = RxList<CmFileLog>();
-  final _jobTables = HashMap<int, RxList<CmFileLog>>.fromEntries([]);
-  Stopwatch stopwatch = Stopwatch();
-  int _lastElapsed = 0;
+  final _elapsed = Stopwatch()..start();
 
   CmFileModel(this.parent);
 
-  void updateCurrentClientId(int id) {
-    if (_jobTables[id] == null) {
-      _jobTables[id] = RxList<CmFileLog>();
-    }
-    Future.delayed(Duration.zero, () {
-      currentJobTable.value = _jobTables[id]!;
-    });
-  }
+  Client? _client(int id) => parent.target?.serverModel.clients
+      .firstWhereOrNull((client) => client.id == id);
 
-  onFileTransferLog(Map<String, dynamic> evt) {
-    if (evt['transfer'] != null) {
-      _onFileTransfer(evt['transfer']);
-    } else if (evt['remove'] != null) {
-      _onFileRemove(evt['remove']);
-    } else if (evt['create_dir'] != null) {
-      _onDirCreate(evt['create_dir']);
-    } else if (evt['rename'] != null) {
-      _onRename(evt['rename']);
-    }
-  }
-
-  _onFileTransfer(dynamic log) {
+  void onFileTransferLog(Map<String, dynamic> evt) {
     try {
-      dynamic d = jsonDecode(log);
-      if (!stopwatch.isRunning) stopwatch.start();
-      bool calcSpeed = stopwatch.elapsedMilliseconds - _lastElapsed >= 1000;
-      if (calcSpeed) {
-        _lastElapsed = stopwatch.elapsedMilliseconds;
-      }
-      if (d is List<dynamic>) {
-        for (var l in d) {
-          _dealOneJob(l, calcSpeed);
+      if (evt['transfer'] != null) {
+        final data = jsonDecode(evt['transfer']);
+        for (final item in data is List ? data : [data]) {
+          _transfer(TransferJobSerdeData.fromJson(item));
         }
-      } else {
-        _dealOneJob(d, calcSpeed);
+      } else if (evt['rename'] != null) {
+        final data = FileRenameLog.fromJson(jsonDecode(evt['rename']));
+        _action(data.connId, 0, '${data.path} → ${data.newName}',
+            CmFileAction.rename);
+      } else if (evt['remove'] != null || evt['create_dir'] != null) {
+        final data = FileActionLog.fromJson(
+            jsonDecode(evt['remove'] ?? evt['create_dir']));
+        _action(
+            data.connId,
+            data.id,
+            data.path,
+            evt['remove'] != null
+                ? CmFileAction.remove
+                : CmFileAction.createDir,
+            directory: data.dir);
       }
-      currentJobTable.refresh();
     } catch (e) {
-      debugPrint("onFileTransferLog:$e");
+      debugPrint('Invalid file transfer event: ${e.runtimeType}');
     }
   }
 
-  _dealOneJob(dynamic l, bool calcSpeed) {
-    final data = TransferJobSerdeData.fromJson(l);
-    var jobTable = _jobTables[data.connId];
-    if (jobTable == null) {
-      debugPrint("jobTable should not be null");
-      return;
-    }
-    CmFileLog? job = jobTable.firstWhereOrNull((e) => e.id == data.id);
-    if (job == null) {
-      job = CmFileLog();
-      jobTable.add(job);
-      _addUnread(data.connId);
-    }
-    job.id = data.id;
-    job.action =
-        data.isRemote ? CmFileAction.remoteToLocal : CmFileAction.localToRemote;
-    job.fileName = data.path;
-    job.totalSize = data.totalSize;
-    job.finishedSize = data.finishedSize;
-    if (job.finishedSize > data.totalSize) {
-      job.finishedSize = data.totalSize;
-    }
+  void _transfer(TransferJobSerdeData data) {
+    final client = _client(data.connId);
+    if (client == null) return;
+    final jobs = client.fileTransfers;
+    final index =
+        jobs.lastIndexWhere((job) => job.isTransfer() && job.id == data.id);
+    final job = index < 0 ? CmFileLog() : jobs[index];
+    job
+      ..id = data.id
+      ..action = data.isRemote
+          ? CmFileAction.remoteToLocal
+          : CmFileAction.localToRemote
+      ..fileName = data.path
+      ..totalSize = data.totalSize
+      ..finishedSize = math.min(data.finishedSize, data.totalSize);
 
-    if (job.finishedSize > 0) {
-      if (job.finishedSize < job.totalSize) {
-        job.state = JobState.inProgress;
-      } else {
-        job.state = JobState.done;
-      }
-    }
-    if (data.done) {
+    if (data.cancel || data.error == 'skipped') {
       job.state = JobState.done;
-    } else if (data.cancel || data.error == 'skipped') {
-      job.state = JobState.done;
-      job.err = 'skipped';
+      job.err = data.cancel ? 'cancel' : 'skipped';
     } else if (data.error.isNotEmpty) {
       job.state = JobState.error;
       job.err = data.error;
-    }
-    if (calcSpeed) {
-      job.speed = (data.transferred - job.lastTransferredSize) * 1.0;
-      job.lastTransferredSize = data.transferred;
-    }
-    jobTable.refresh();
-  }
-
-  _onFileRemove(dynamic log) {
-    try {
-      dynamic d = jsonDecode(log);
-      FileActionLog data = FileActionLog.fromJson(d);
-      Client? client =
-          gFFI.serverModel.clients.firstWhereOrNull((e) => e.id == data.connId);
-      var jobTable = _jobTables[data.connId];
-      if (jobTable == null) {
-        debugPrint("jobTable should not be null");
-        return;
-      }
-      int removeUnreadCount = 0;
-      if (data.dir) {
-        bool isChild(String parent, String child) {
-          if (child.startsWith(parent) && child.length > parent.length) {
-            final suffix = child.substring(parent.length);
-            return suffix.startsWith('/') || suffix.startsWith('\\');
-          }
-          return false;
+    } else if (data.done) {
+      job.state = JobState.done;
+    } else {
+      // Bytes can reach 100% before the receiver commits the file.
+      job.state = JobState.inProgress;
+      final now = _elapsed.elapsedMilliseconds;
+      final elapsed = now - job.lastSample;
+      if (index < 0 || elapsed >= 1000) {
+        if (index >= 0) {
+          job.speed = math.max(0, data.transferred - job.lastTransferredSize) *
+              1000 /
+              elapsed;
         }
-
-        removeUnreadCount = jobTable
-            .where((e) =>
-                e.action == CmFileAction.remove &&
-                isChild(data.path, e.fileName))
-            .length;
-        jobTable.removeWhere((e) =>
-            e.action == CmFileAction.remove && isChild(data.path, e.fileName));
+        job.lastTransferredSize = data.transferred;
+        job.lastSample = now;
       }
-      jobTable.add(CmFileLog()
-        ..id = data.id
-        ..fileName = data.path
-        ..action = CmFileAction.remove
-        ..state = JobState.done);
-      final currentSelectedTab =
-          gFFI.serverModel.tabController.state.value.selectedTabInfo;
-      if (!(gFFI.chatModel.isShowCMSidePage &&
-          currentSelectedTab.key == data.connId.toString())) {
-        // Wrong number if unreadCount changes during deletion, which rarely happens
-        RxInt? rx = client?.unreadChatMessageCount;
-        if (rx != null) {
-          if (rx.value >= removeUnreadCount) {
-            rx.value -= removeUnreadCount;
-          }
-          rx.value += 1;
-        }
-      }
-      jobTable.refresh();
-    } catch (e) {
-      debugPrint('$e');
+    }
+    if (index < 0) {
+      jobs.add(job);
+      _unread(client);
+    } else {
+      jobs.refresh();
     }
   }
 
-  _onDirCreate(dynamic log) {
-    try {
-      dynamic d = jsonDecode(log);
-      FileActionLog data = FileActionLog.fromJson(d);
-      var jobTable = _jobTables[data.connId];
-      if (jobTable == null) {
-        debugPrint("jobTable should not be null");
-        return;
-      }
-      jobTable.add(CmFileLog()
-        ..id = data.id
-        ..fileName = data.path
-        ..action = CmFileAction.createDir
-        ..state = JobState.done);
-      _addUnread(data.connId);
-      jobTable.refresh();
-    } catch (e) {
-      debugPrint('$e');
+  void _action(int connId, int id, String path, CmFileAction action,
+      {bool directory = false}) {
+    final client = _client(connId);
+    if (client == null) return;
+    final jobs = client.fileTransfers;
+    final before = jobs.length;
+    if (action == CmFileAction.remove && directory) {
+      jobs.removeWhere((job) =>
+          job.action == CmFileAction.remove &&
+          (job.fileName.startsWith('$path/') ||
+              job.fileName.startsWith('$path\\')));
     }
+    final removed = before - jobs.length;
+    jobs.add(CmFileLog()
+      ..id = id
+      ..fileName = path
+      ..action = action
+      ..state = JobState.done);
+    _unread(client, removed);
   }
 
-  _onRename(dynamic log) {
-    try {
-      dynamic d = jsonDecode(log);
-      FileRenamenLog data = FileRenamenLog.fromJson(d);
-      var jobTable = _jobTables[data.connId];
-      if (jobTable == null) {
-        debugPrint("jobTable should not be null");
-        return;
-      }
-      final fileName = '${data.path} -> ${data.newName}';
-      jobTable.add(CmFileLog()
-        ..id = 0
-        ..fileName = fileName
-        ..action = CmFileAction.rename
-        ..state = JobState.done);
-      _addUnread(data.connId);
-      jobTable.refresh();
-    } catch (e) {
-      debugPrint('$e');
-    }
-  }
-
-  _addUnread(int connId) {
-    Client? client =
-        gFFI.serverModel.clients.firstWhereOrNull((e) => e.id == connId);
-    final currentSelectedTab =
-        gFFI.serverModel.tabController.state.value.selectedTabInfo;
-    if (!(gFFI.chatModel.isShowCMSidePage &&
-        currentSelectedTab.key == connId.toString())) {
-      client?.unreadChatMessageCount.value += 1;
-    }
+  void _unread(Client client, [int removed = 0]) {
+    final owner = parent.target;
+    if (owner == null ||
+        (owner.chatModel.isShowCMSidePage &&
+            owner.serverModel.isSelectedClient(client))) return;
+    final count = client.unreadChatMessageCount;
+    count.value =
+        (count.value >= removed ? count.value - removed : count.value) + 1;
   }
 }
 
@@ -232,8 +143,10 @@ class CmFileLog {
   var fileName = "";
   var err = "";
   int lastTransferredSize = 0;
+  int lastSample = 0;
 
   String display() {
+    if (state == JobState.done && err == "cancel") return translate("Cancel");
     if (state == JobState.done && err == "skipped") {
       return translate("Skipped");
     }
@@ -308,18 +221,18 @@ class FileActionLog {
         );
 }
 
-class FileRenamenLog {
+class FileRenameLog {
   int connId = 0;
   String path = '';
   String newName = '';
 
-  FileRenamenLog({
+  FileRenameLog({
     required this.connId,
     required this.path,
     required this.newName,
   });
 
-  FileRenamenLog.fromJson(dynamic d)
+  FileRenameLog.fromJson(dynamic d)
       : this(
           connId: d['connId'] ?? 0,
           path: d['path'] ?? '',

@@ -11,6 +11,11 @@ _CHANNEL_CONFIG = json.loads(
 )
 BASE_URL = _CHANNEL_CONFIG["base_url"].rstrip("/")
 KEY_ID = _CHANNEL_CONFIG["key_id"]
+NATIVE_IDENTITY = {
+    field: _CHANNEL_CONFIG[field]
+    for field in ("server", "android_package_id", "android_certificate_sha256")
+}
+DESCRIPTOR = "geodomdesk-build.json"
 SIGNATURE_CONTEXT = b"GeodomDesk update metadata v1\n"
 METADATA_NAME = "geodomdesk-update.json"
 APP = "geodomdesk"
@@ -119,6 +124,22 @@ def version_tuple(version):
     return parts
 
 
+def latest_desk_release(releases):
+    """Choose a stable client tag independently of CLI, Link and legacy releases."""
+    candidates = []
+    for release in releases:
+        if release.get("draft") or release.get("prerelease"):
+            continue
+        try:
+            version = version_tuple(release.get("tag_name"))
+        except ValueError:
+            continue
+        candidates.append((version, release))
+    # Never fall back to an older release if the newest descriptor is incomplete.
+    # Its assets and origin are checked by the caller before it can be used.
+    return max(candidates, key=lambda pair: pair[0])[1] if candidates else None
+
+
 def release_parts(release_id):
     match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:-r([1-9][0-9]*))?", release_id or "")
     if not match:
@@ -178,6 +199,21 @@ def public_key(seed):
     )
 
 
+def verify_signature(metadata, signature, public_key_b64):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    if (type(signature.get("schema_version")) is not int
+            or (signature["schema_version"], signature["algorithm"], signature["key_id"])
+            != (1, "ed25519", KEY_ID)):
+        raise RuntimeError("Unexpected metadata signature key or algorithm")
+    key = Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key_b64, validate=True))
+    encoded = signature["signature"]
+    decoded = base64.b64decode(encoded, validate=True)
+    if len(decoded) != 64 or base64.b64encode(decoded).decode("ascii") != encoded:
+        raise RuntimeError("Invalid release signature encoding")
+    key.verify(decoded, SIGNATURE_CONTEXT + metadata)
+
+
 def signed_metadata(version, published_at, artifacts, seed, changelog=""):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -189,6 +225,7 @@ def signed_metadata(version, published_at, artifacts, seed, changelog=""):
             item["file_name"] != name
             or item["url"] != release_url(version) + name
             or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+            or type(item["size"]) is not int
             or not 0 < item["size"] <= 512 * 1024 * 1024
         ):
             raise ValueError("Invalid update artifact")

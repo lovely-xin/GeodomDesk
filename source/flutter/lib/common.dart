@@ -705,19 +705,13 @@ String formatDurationToTime(Duration duration) {
 
 closeConnection({String? id}) {
   if (isAndroid || isIOS) {
-    () async {
-      final ffi = gFFI;
-      final epoch = ffi.sessionEpoch;
-      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-          overlays: SystemUiOverlay.values);
-      final context = globalKey.currentContext;
-      if (context == null || !identical(ffi, gFFI) || epoch != ffi.sessionEpoch) {
-        return;
-      }
-      ffi.chatModel.hideChatOverlay();
-      Navigator.popUntil(context, ModalRoute.withName("/"));
-      stateGlobal.isInMainPage = true;
-    }();
+    final context = globalKey.currentContext;
+    if (context == null || id != null && id != gFFI.id) return;
+    // The remote page restores system bars on disposal. A stalled platform
+    // channel must not keep the user connected or pop a replacement route.
+    gFFI.chatModel.hideChatOverlay();
+    Navigator.popUntil(context, ModalRoute.withName("/"));
+    stateGlobal.isInMainPage = true;
   } else {
     if (isWeb) {
       Navigator.popUntil(globalKey.currentContext!, ModalRoute.withName("/"));
@@ -794,6 +788,28 @@ class OverlayKeyState {
 }
 
 class OverlayDialogManager {
+  OverlayDialogManager([this._owner]);
+
+  final FFI? _owner;
+
+  // Mobile reuses one FFI and desktop may switch tabs while a dialog is open.
+  // Capture the connection now, before any awaits or later widget rebuilds.
+  bool Function() sessionGuard() {
+    final owner = _owner;
+    final epoch = owner?.sessionEpoch;
+    final id = owner?.id;
+    return () => owner == null ||
+        !owner.closed && owner.sessionEpoch == epoch && owner.id == id;
+  }
+
+  VoidCallback sessionCancel() {
+    final active = sessionGuard();
+    final id = _owner?.id;
+    return () {
+      if (active() && id != null && id.isNotEmpty) closeConnection(id: id);
+    };
+  }
+
   final Map<String, Dialog> _dialogs = {};
   var _overlayKeyState = OverlayKeyState();
   int _tagCount = 0;
@@ -840,6 +856,7 @@ class OverlayDialogManager {
       bool backDismiss = false,
       String? tag,
       bool useAnimation = true,
+      Listenable? refresh,
       bool forceGlobal = false}) {
     final overlayState =
         forceGlobal ? globalKey.currentState?.overlay : _overlayKeyState.state;
@@ -861,6 +878,7 @@ class OverlayDialogManager {
     _dialogs[dialogTag] = dialog;
 
     close([res]) {
+      if (!identical(_dialogs[dialogTag], dialog)) return;
       _dialogs.remove(dialogTag);
       try {
         dialog.complete(res);
@@ -886,7 +904,13 @@ class OverlayDialogManager {
               child: StatefulBuilder(builder: (context, setState) {
                 return Listener(
                   onPointerUp: (_) => innerClicked = true,
-                  child: builder(setState, close, overlayState.context),
+                  child: refresh == null
+                      ? builder(setState, close, overlayState.context)
+                      : ListenableBuilder(
+                          listenable: refresh,
+                          builder: (_, __) =>
+                              builder(setState, close, overlayState.context),
+                        ),
                 );
               })));
     });
@@ -1094,34 +1118,26 @@ class CustomAlertDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // request focus
-    FocusScopeNode scopeNode = FocusScopeNode();
-    Future.delayed(Duration.zero, () {
-      if (!scopeNode.hasFocus) scopeNode.requestFocus();
-    });
-    bool tabTapped = false;
     if (isAndroid) gFFI.invokeMethod("enable_soft_keyboard", true);
 
     return FocusScope(
-      node: scopeNode,
       autofocus: true,
-      onKey: (node, key) {
+      onKeyEvent: (node, key) {
+        final focus = FocusManager.instance.primaryFocus;
+        final editor = focus?.context?.findAncestorStateOfType<EditableTextState>();
+        if (editor != null && !editor.widget.controller.value.composing.isCollapsed) {
+          return KeyEventResult.ignored;
+        }
         if (key.logicalKey == LogicalKeyboardKey.escape) {
-          if (key is RawKeyDownEvent) {
-            onCancel?.call();
-          }
-          return KeyEventResult.handled; // avoid TextField exception on escape
-        } else if (!tabTapped &&
-            onSubmit != null &&
+          if (key is KeyDownEvent) onCancel?.call();
+          return KeyEventResult.handled;
+        }
+        // Let Flutter handle Tab, Shift+Tab and activation of focused buttons.
+        if (onSubmit != null &&
+            (focus == node || editor != null && editor.widget.maxLines == 1) &&
             (key.logicalKey == LogicalKeyboardKey.enter ||
                 key.logicalKey == LogicalKeyboardKey.numpadEnter)) {
-          if (key is RawKeyDownEvent) onSubmit?.call();
-          return KeyEventResult.handled;
-        } else if (key.logicalKey == LogicalKeyboardKey.tab) {
-          if (key is RawKeyDownEvent) {
-            scopeNode.nextFocus();
-            tabTapped = true;
-          }
+          if (key is KeyDownEvent) onSubmit?.call();
           return KeyEventResult.handled;
         }
         return KeyEventResult.ignored;
@@ -1197,13 +1213,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     VoidCallback? onSubmit,
     int? submitTimeout}) {
   dialogManager.dismissAll();
-  void closePeer() {
-    if (onCloseSession != null) {
-      onCloseSession();
-    } else {
-      closeConnection();
-    }
-  }
+  final closePeer = onCloseSession ?? dialogManager.sessionCancel();
 
   if (type.contains('insecure-connection')) {
     Future<void> closeSession() async {
@@ -1530,9 +1540,8 @@ class AccessibilityListener extends StatelessWidget {
 }
 
 class AndroidPermissionManager {
-  static Completer<bool>? _completer;
-  static Timer? _timer;
-  static var _current = "";
+  static final _prompts = AndroidPermissionPrompts(
+      (method, type) => gFFI.invokeMethod(method, type));
 
   static Future<bool> check(String type) {
     if (isDesktop || isWeb) {
@@ -1553,35 +1562,62 @@ class AndroidPermissionManager {
       return Future.value(true);
     }
 
-    gFFI.invokeMethod("request_permission", type);
-
-    // clear last task
-    if (_completer?.isCompleted == false) {
-      _completer?.complete(false);
-    }
-    _timer?.cancel();
-
-    _current = type;
-    _completer = Completer<bool>();
-
-    _timer = Timer(Duration(seconds: 120), () {
-      if (_completer == null) return;
-      if (!_completer!.isCompleted) {
-        _completer!.complete(false);
-      }
-      _completer = null;
-      _current = "";
-    });
-    return _completer!.future;
+    return _prompts.request(type);
   }
 
-  static complete(String type, bool res) {
-    if (type != _current) {
-      res = false;
+  static void complete(String type, bool res) => _prompts.complete(type, res);
+}
+
+/// Android presents one permission dialog at a time.
+class AndroidPermissionPrompts {
+  AndroidPermissionPrompts(this._invoke);
+
+  final Future<bool> Function(String method, String type) _invoke;
+  Completer<bool>? _pending;
+  String? _type;
+
+  Future<bool> request(String type) {
+    final active = _pending;
+    if (active != null) {
+      if (_type == type) return active.future;
+      return active.future.then((_) => request(type));
     }
-    _timer?.cancel();
-    _completer?.complete(res);
-    _current = "";
+
+    final pending = Completer<bool>();
+    _pending = pending;
+    _type = type;
+
+    Future<void> dispatch({required bool check}) async {
+      if (_pending != pending) return;
+      bool result;
+      try {
+        result = await _invoke(
+            check ? 'check_permission' : 'request_permission', type);
+      } catch (_) {
+        result = false;
+      }
+      // A successful launch only acknowledges that the request was submitted.
+      if (_pending == pending && (check || !result)) complete(type, result);
+    }
+
+    // XXPermissions 18.5 ignores empty results when Android cancels a prompt.
+    final lifecycle =
+        AppLifecycleListener(onResume: () => dispatch(check: true));
+    final timeout =
+        Timer(const Duration(minutes: 2), () => complete(type, false));
+    unawaited(pending.future.whenComplete(() {
+      lifecycle.dispose();
+      timeout.cancel();
+    }));
+    unawaited(dispatch(check: false));
+    return pending.future;
+  }
+
+  void complete(String type, bool granted) {
+    if (_type != type) return;
+    _type = null;
+    _pending?.complete(granted);
+    _pending = null;
   }
 }
 

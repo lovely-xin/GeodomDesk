@@ -1,6 +1,6 @@
 # TCP 隧道、原生工具和中转
 
-显式映射适合 SFTP、SCP、数据库、HTTPS、WinRM、大输出和长任务。转发原始 TCP 数据，应用工具自行控制超时、认证和加密。多路复用取决于双方能力，以运行时 `multiplexed` 为准。
+显式映射适合 SFTP、SCP、数据库、HTTPS、WinRM、大输出和长任务。认证连接的加密状态不保证原始转发数据加密。`application_verified=false` 时由应用工具自行核验服务身份及 TLS 或 SSH。多路复用取决于双方能力，以运行时 `multiplexed` 为准。
 
 ```text
 geodomdesk-cli tunnel open --id DEVICE_ID --remote-host SERVICE_HOST --remote-port SERVICE_PORT --expect-platform PLATFORM --expect-hostname DEVICE_HOST
@@ -10,7 +10,7 @@ geodomdesk-cli tunnel close --id DEVICE_ID --tunnel-id TUNNEL_UUID
 
 1. 保持 `tunnel open` 的进程和 stdin 打开。等待 `tunnel_ready`，记录本次 UUID、`local_host` 和 `local_port`。省略 `--local-port` 让 CLI 选择空闲端口。
 2. 在能访问该回环地址的发起端使用原生工具完成实际应用握手。`tunnel_ready` 表示映射已建成，仍需验证监听后的目标服务。SSH 校验目标主机密钥，HTTPS 保留实际 Host 和 SNI。文件传输按需要核对目标路径、大小或哈希。
-3. 收尾时给隧道进程发送一行 `{"op":"close"}`，或在同一用户和配置环境另起 `tunnel close`。只关闭本次任务持有的 UUID。核对 `tunnel_closed`、列表已无该记录且本地监听已释放。仅对精确识别的本次子进程处理退出异常。
+3. 收尾时给隧道进程发送一行 `{"op":"close"}`，或在同一用户和配置环境另起 `tunnel close`。只关闭本次任务持有的 UUID。核对 `tunnel_closed`、列表已无该记录且本地监听已释放。关闭回执丢失时按原 UUID 复核，必要时只重发关闭操作。仅对精确识别的本次子进程处理退出异常。
 
 ## 单个本地工具
 
@@ -18,7 +18,7 @@ geodomdesk-cli tunnel close --id DEVICE_ID --tunnel-id TUNNEL_UUID
 
 ```text
 geodomdesk-cli doctor --id DEVICE_ID --remote-port 22 --expect-hostname HOSTNAME --pretty
-geodomdesk-cli tunnel run --id DEVICE_ID --remote-port 22 --expect-hostname HOSTNAME -- ssh -o HostKeyAlias=TRUSTED_ALIAS -p "{port}" OS_USER@127.0.0.1
+geodomdesk-cli tunnel run --id DEVICE_ID --remote-port 22 --expect-hostname HOSTNAME -- ssh -o StrictHostKeyChecking=yes -o HostKeyAlias=TRUSTED_ALIAS -p "{port}" OS_USER@127.0.0.1
 ```
 
 `doctor` 的 TCP 成功表示转发到指定端口已建立。根据应用协议验证 SSH 指纹、HTTPS 证书或 WinRM 会话。工具参数可用独立的 `{port}` 和 `{address}`，工具进程也可读取 `GEODOMDESK_TUNNEL_HOST` 和 `GEODOMDESK_TUNNEL_PORT`。CLI 原样返回工具输出和常规退出码，工具退出后回收本次隧道。工具需在前台持有连接。Linux 长会话可经 SSH 使用 tmux。Windows 已启用 WinRM 时可用可断开的 PowerShell 会话。旧版本使用 `tunnel open/list/close`。

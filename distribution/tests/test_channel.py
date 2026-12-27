@@ -333,6 +333,37 @@ class ChannelTests(unittest.TestCase):
                     publisher.validate_build(dict(built, upstream_commit="b" * 40), release, config)
             self.assertEqual(built["changelog"], "- 新增更新日志弹窗确认\n- 优化端到端性能")
 
+    def test_release_inputs_must_match_each_other_and_the_checked_out_channel(self):
+        from release import release_bundle
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cfg = json.loads((ROOT / "config/client-channel.json").read_bytes())
+            cfg.update(version="1.5.5", build_number=11, source_commit="c" * 40, release_id="1.5.5-r11")
+            paths = [root / name for name in ("windows", "ubuntu", "android")]
+            payload = root / "fixture"
+            payload.write_bytes(b"X" * 1_100_000)
+            for path in paths:
+                path.write_bytes(channel.stable_json(cfg))
+
+            def assemble():
+                release_bundle.bundle("1.5.5", "owner/GeodomDesk", payload, payload, payload, payload,
+                                      root / "out", paths[0], compare_configs=paths[1:])
+
+            with mock.patch.dict(os.environ, GITHUB_SHA=cfg["source_commit"], BUILD_NUMBER="11"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    assemble()
+                with mock.patch.dict(os.environ, BUILD_NUMBER="12"), self.assertRaisesRegex(ValueError, "plan"):
+                    assemble()
+                changed = channel.stable_json(dict(cfg, android_package_id="wrong"))
+                paths[-1].write_bytes(changed)
+                with self.assertRaisesRegex(ValueError, "configurations differ"):
+                    assemble()
+                for path in paths[:-1]:
+                    path.write_bytes(changed)
+                with self.assertRaisesRegex(ValueError, "checked-out channel"):
+                    assemble()
+
     def metadata_for(self, release_id):
         items = []
         for platform, arch, fmt in channel.TARGETS:
@@ -405,6 +436,7 @@ class PublisherTests(unittest.TestCase):
             "schema_version": 1,
             "app": "GeodomDesk",
             "native_config": True,
+            **channel.NATIVE_IDENTITY,
             "package_id": "geodomdesk",
             "repository": self.config["repository"],
             "version": version,
@@ -422,14 +454,19 @@ class PublisherTests(unittest.TestCase):
             path = self.root / name
             if (platform, arch, fmt) == channel.WINDOWS_LEGACY:
                 path.write_bytes(b"MZ-legacy-compatibility-pack")
+            elif fmt == "exe":
+                path.write_bytes(b"MZ" + bytes(58) + (64).to_bytes(4, "little")
+                                 + b"PE\0\0\x64\x86" + bytes(32))
             else:
-                path.write_bytes((b"MZ" if fmt == "exe" else b"deb") * 1024)
+                path.write_bytes(b"deb" * 1024)
             if fmt == "apk":
                 with zipfile.ZipFile(path, "w") as archive:
                     for entry in [
                         "AndroidManifest.xml",
                         "classes.dex",
                         "lib/arm64-v8a/librustdesk.so",
+                        "lib/arm64-v8a/libflutter.so",
+                        "lib/arm64-v8a/libapp.so",
                     ]:
                         archive.writestr(entry, b"APK fixture")
             build["artifacts"].append(
@@ -561,21 +598,15 @@ class PublisherTests(unittest.TestCase):
         self.assertNotIn("windows-legacy", release_index)
         self.assertNotIn("已停止更新", release_index)
 
-    def test_frozen_legacy_windows_link_stays_decoupled_from_update_pointer(self):
-        with self.assertRaises(ValueError):
-            self.p.validate_legacy_windows(
-                {
-                    "legacy_windows": {
-                        "url": "https://evil.example/geodomdesk-1.5.1-r9-windows-legacy-x64.exe",
-                        "version": "1.5.1-r9",
-                    }
-                }
-            )
+    def legacy_archive(self, version="1.5.3-r14101"):
+        path = self.public / "releases" / version / f"geodomdesk-{version}-windows-server-2008-r2-x64.exe"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"MZ frozen Windows archive")
+        return {"url": channel.release_url(version) + path.name, "version": version,
+                "size": path.stat().st_size, "sha256": channel.sha256(path)}
 
-        legacy = {
-            "url": channel.BASE_URL + "/releases/1.5.1-r9/geodomdesk-1.5.1-r9-windows-legacy-x64.exe",
-            "version": "1.5.1-r9",
-        }
+    def test_frozen_legacy_windows_link_stays_decoupled_from_update_pointer(self):
+        legacy = self.legacy_archive("1.5.1-r9")
         config = dict(self.config, legacy_windows=legacy)
         release, _, local = self.build_fixture(version="1.5.3")
         with self.mocks(release, local):
@@ -599,9 +630,14 @@ class PublisherTests(unittest.TestCase):
             self.assertIn(f'href="{legacy["url"]}" download', page_html)
             self.assertIn(">标准版</a>", page_html)
             self.assertIn(">兼容版</a>", page_html)
+            self.assertIn("标准版适用于 Windows 10 / 11", page_html)
+            self.assertIn("兼容版适用于 Windows 7 / 8 · Server 2008 R2–2012 R2 · 1.5.1-r9", page_html)
+            prefix = "" if index_path.parent == target else "releases/1.5.3/"
+            self.assertIn(f'href="{prefix}{channel.METADATA_NAME}" download>安装包 SHA-256 清单', page_html)
+            self.assertIn(f'href="{prefix}{channel.METADATA_NAME}.sig" download>清单签名', page_html)
             self.assertNotIn("已停止更新", page_html)
 
-        self.p.portal_update(self.portal, "1.5.3", legacy_windows=legacy)
+        self.portal.write_bytes(self.p.portal_bytes(self.portal.read_bytes(), "1.5.3", legacy_windows=legacy))
         portal_text = self.portal.read_text()
         self.assertIn(legacy["url"], portal_text)
         self.assertIn('aria-label="下载 Windows 标准版">标准版', portal_text)
@@ -609,17 +645,124 @@ class PublisherTests(unittest.TestCase):
         self.assertNotIn("Server 2008 R2–2012 R2", portal_text)
         self.assertNotIn("已停止更新", portal_text)
 
-        config_updated = dict(
-            self.config,
-            activate_portal=True,
-            legacy_windows={
-                "url": channel.BASE_URL + "/releases/1.5.2-r1/geodomdesk-1.5.2-r1-windows-legacy-x64.exe",
-                "version": "1.5.2-r1",
-            },
-        )
-        with self.mocks(release, local):
+        config_updated = dict(self.config, activate_portal=True, legacy_windows=self.legacy_archive("1.5.2-r1"))
+        # Retrying an existing revision cannot repair a conflicting immutable page.
+        entries = (self.portal, self.public / "index.html", self.public / "latest.json", target / "index.html")
+        before = [p.read_bytes() for p in entries]
+        with self.mocks(release, local), self.assertRaisesRegex(ValueError, "legacy_windows"):
+            self.p.run(config_updated)
+        self.assertEqual(before, [p.read_bytes() for p in entries])
+        release, _, local = self.build_fixture("1.5.3", 1)
+        with self.mocks(release, local), mock.patch.object(self.p, "check_former_builder"):
             self.p.run(config_updated)
         self.assertIn("1.5.2-r1", self.portal.read_text())
+        self.assertIn("1.5.2-r1", (self.public / "releases/1.5.3-r1/index.html").read_text())
+
+    def test_archived_compatibility_pack_uses_its_real_name_outside_the_update_channel(self):
+        config = json.loads((self.p.ROOT / "config/publisher.example.json").read_text())
+        self.assertFalse(config["enabled"] or config["activate_portal"])
+        legacy = self.p.validate_legacy_windows(config)
+        frozen = "1.5.3-r14101"
+        name = f"geodomdesk-{frozen}-windows-server-2008-r2-x64.exe"
+        self.assertEqual(legacy["url"], channel.release_url(frozen) + name)
+        self.assertEqual(legacy["version"], frozen)
+        self.assertEqual(legacy, config["legacy_windows"])
+        page = self.p.page("1.5.5-r26901", legacy_windows=legacy, download_home=True).decode()
+        self.assertIn(f' · {frozen}</span>', page)
+        self.assertIn(name, page)
+        self.assertIn(name, self.p.portal_fragment("1.5.5-r26901", legacy_windows=legacy))
+        legacy = self.legacy_archive(frozen)
+        release, _, local = self.build_fixture("1.5.5", 26901)
+        with self.mocks(release, local):
+            self.p.run(dict(self.config, legacy_windows=legacy))
+            self.p.run(dict(self.config, legacy_windows=legacy))
+            with self.assertRaisesRegex(ValueError, "legacy_windows"):
+                self.p.run(self.config)
+        self.assertIn(name, (self.public / "index.html").read_text())
+        self.assertNotIn(name, (self.public / "latest.json").read_text())
+
+    def test_old_page_allows_relative_archive_links_but_not_commented_ones(self):
+        release_id = "1.5.5-r26901"
+        legacy = self.legacy_archive()
+        links = self.p._ReleaseLinks(release_id)
+        links.feed(f'<!-- <a href="{legacy["url"]}">old</a> -->')
+        self.assertNotIn(legacy["url"], links.urls)
+        relative = "../" + legacy["url"].split("/releases/")[1]
+        links.feed(f"<a class='download' href='{relative}'>Windows</a>")
+        links.close()
+        self.assertIn(legacy["url"], links.urls)
+
+    def test_legacy_windows_config_must_identify_the_archived_installer(self):
+        legacy = self.legacy_archive()
+        url = legacy["url"]
+        invalid = [
+            {"url": url.replace(channel.BASE_URL, "https://evil.example")},
+            {"url": url.replace("server-2008-r2", "legacy")},
+            {"url": url.replace("server-2008-r2-", "")},
+            {"version": "1.5.3-r14102"}, {"version": "../old"}, {"version": None},
+            {"size": None}, {"size": True}, {"size": 0}, {"size": self.p.LIMIT + 1},
+            {"sha256": None}, {"sha256": "a" * 63},
+        ]
+        for path in ("../bad.exe", "releases/%2e%2e/bad.exe", "releases/a.exe?b", "bad.zip"):
+            invalid.append({"url": channel.BASE_URL + "/" + path})
+        for change in invalid:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "legacy_windows"):
+                self.p.validate_legacy_windows({"legacy_windows": dict(legacy, **change)})
+
+    def test_invalid_archive_stops_before_fetch_or_switch(self):
+        legacy = self.legacy_archive()
+        path = self.public / legacy["url"][len(channel.BASE_URL) + 1:]
+        saved = path.read_bytes()
+        index = self.public / "index.html"
+        latest = self.public / "latest.json"
+        index.write_bytes(self.p.page("1.5.5-r26901", legacy_windows=legacy, download_home=True))
+        latest.write_bytes(channel.stable_json({"version": "1.5.5", "build_number": 26901}))
+        entries = (self.portal, index, latest)
+        before = [p.read_bytes() for p in entries]
+        config = dict(self.config, legacy_windows=legacy, activate_portal=True)
+        release, _, local = self.build_fixture("1.5.5", 27001)
+        with self.mocks(release, local), mock.patch.object(self.p, "check_former_builder"):
+            for payload in (None, saved[:-1], saved[:-1] + b"!"):
+                if payload is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(payload)
+                with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, "legacy_windows"):
+                    self.p.run(config)
+                self.p.release_info.assert_not_called()
+                self.assertFalse((self.public / "releases/1.5.5-r27001").exists())
+                self.assertEqual(before, [p.read_bytes() for p in entries])
+            path.write_bytes(saved)
+            with mock.patch.object(self.p, "check_deb", side_effect=lambda *_: path.unlink()):
+                with self.assertRaisesRegex(ValueError, "legacy_windows"):
+                    self.p.run(config)
+            self.assertFalse((self.public / "releases/1.5.5-r27001").exists())
+            self.assertEqual(before, [p.read_bytes() for p in entries])
+            path.write_bytes(saved)
+            self.p.run(config)
+            self.assertIn(legacy["url"], (self.public / "releases/1.5.5-r27001/index.html").read_text())
+            self.assertEqual(json.loads(latest.read_bytes())["build_number"], 27001)
+
+    def test_legacy_archive_rejects_linked_file_or_directory(self):
+        legacy = self.legacy_archive()
+        path = self.public / legacy["url"][len(channel.BASE_URL) + 1:]
+        for entry in (path, path.parent, path.parent.parent):
+            original = self.root / "original"
+            entry.rename(original)
+            entry.symlink_to(original)
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "legacy_windows"):
+                self.p.verify_legacy_archive(self.public, legacy)
+            entry.unlink()
+            original.rename(entry)
+
+    def test_missing_config_cannot_strip_a_portal_only_archive(self):
+        legacy = self.legacy_archive()
+        previous = self.p.portal_bytes(self.portal.read_bytes(), "1.5.5-r26901", legacy_windows=legacy)
+        self.portal.write_bytes(previous)
+        with mock.patch.object(self.p, "release_info") as fetch, self.assertRaisesRegex(ValueError, "legacy_windows"):
+            self.p.run(dict(self.config, activate_portal=True))
+        fetch.assert_not_called()
+        self.assertEqual(previous, self.portal.read_bytes())
 
     def test_failed_build_does_not_switch_current(self):
         release, _, local = self.build_fixture()
@@ -760,10 +903,11 @@ class PublisherTests(unittest.TestCase):
         release, _, local = self.build_fixture("1.5.2", 5)
         with self.mocks(release, local):
             self.p.run(self.config)
-        with self.mocks(release, local), mock.patch.object(
-            self.p, "publish_pointer", side_effect=AssertionError("Unexpected pointer rewrite")
-        ):
+        latest_path = self.public / "latest.json"
+        os.utime(latest_path, (1000, 1000))
+        with self.mocks(release, local):
             self.p.run(self.config)
+        self.assertEqual(latest_path.stat().st_mtime, 1000)
         status = json.loads((self.state / "status.json").read_text())
         self.assertEqual(status["status"], "published")
 
@@ -821,7 +965,7 @@ class PublisherTests(unittest.TestCase):
         index_path.write_text("Previous download redirect", encoding="utf-8")
         with self.mocks(release, local), mock.patch.object(
             self.p.subprocess, "run", return_value=subprocess.CompletedProcess([], 3)
-        ), mock.patch.object(self.p, "publish_pointer", side_effect=AssertionError("Pointer rewritten")):
+        ):
             self.p.run(self.config)
         self.config["activate_portal"] = False
         portal_html = self.portal.read_text(encoding="utf-8")
@@ -862,6 +1006,160 @@ class PublisherTests(unittest.TestCase):
         target = self.public / "releases/1.5.4-r1"
         metadata = json.loads((target / channel.METADATA_NAME).read_text(encoding="utf-8"))
         self.assertNotIn("changelog", metadata)
+
+    def test_standalone_latest_falls_back_to_highest_stable_desk_tag(self):
+        release, _, _ = self.build_fixture("1.5.5", 9)
+        release["html_url"] = "https://github.com/owner/GeodomDesk/releases/tag/1.5.5"
+        for tag in ("cli-v1.5.5-r90", "link-v0.3.1", "legacy-windows-v1.5.3-r14101"):
+            pages = [
+                ({"tag_name": tag}, '"unrelated"'),
+                ([{"tag_name": tag}] * 19 + [{"tag_name": "1.5.4"}], None),
+                ([dict(release, tag_name="1.6.0", draft=True),
+                  dict(release, tag_name="1.7.1", prerelease=True), release], None),
+            ]
+            with self.subTest(tag=tag), mock.patch.object(self.p, "request_json", side_effect=pages) as api:
+                selected, _, headers = self.p.release_info(self.config, self.state)
+                self.assertEqual(selected, release)
+                self.assertNotIn("If-None-Match", headers)
+                self.assertIn("page=2", api.call_args.args[0])
+                self.assertIsNone(json.loads((self.state / "github-release.json").read_bytes())["etag"])
+
+    def test_wrong_native_identity_numeric_types_or_package_shape_are_rejected(self):
+        release, build, local = self.build_fixture("1.5.5", 11)
+        for field, value in (
+            ("server", {"host": "wrong.invalid"}), ("android_package_id", "invalid"),
+            ("android_certificate_sha256", "0" * 64), ("build_number", 11.0),
+            ("schema_version", True),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.p.validate_build(dict(build, **{field: value}), release, self.config)
+        apk = next(path for path in local.values() if path.suffix == ".apk")
+        with mock.patch("packaging.android_release.verify_identity", side_effect=ValueError("certificate")):
+            with self.assertRaisesRegex(ValueError, "certificate"):
+                self.p.check_apk(apk, build, str(self.root))
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("classes.dex", b"fixture")
+        with self.assertRaises(ValueError):
+            self.p.check_apk(apk, build)
+        exe = next(path for path in local.values() if path.suffix == ".exe")
+        exe.write_bytes(b"MZ")
+        with self.assertRaises(ValueError):
+            self.p.check_exe(exe)
+
+    def test_pointer_repairs_drift_and_uses_the_descriptor_date(self):
+        release, _, local = self.build_fixture("1.5.5", 11)
+        release["body"] = "GeodomDesk build artifacts and checksums are listed in geodomdesk-build.json."
+        created_at = "2026-11-11T12:00:00Z"
+        next(a for a in release["assets"] if a["name"] == channel.DESCRIPTOR)["created_at"] = created_at
+        pointer = self.public / "latest.json"
+        with self.mocks(release, local):
+            self.p.run(self.config)
+            expected = json.loads(pointer.read_bytes())
+            self.assertEqual(expected["published_at"], created_at)
+            self.assertNotIn("changelog", expected)
+            for field, value in (
+                ("android_url", "missing"), ("ubuntu_url", None), ("windows_url", ""),
+                ("metadata_url", "bad"), ("version", "1.5.4"), ("build_number", 11.0),
+                ("native_config", 1), ("windows_legacy_url", "wrong"),
+            ):
+                with self.subTest(field=field):
+                    pointer.write_bytes(channel.stable_json(dict(expected, **{field: value})))
+                    self.p.run(self.config)
+                    self.assertEqual(pointer.read_bytes(), channel.stable_json(expected))
+            pointer.write_bytes(channel.stable_json(dict(expected, version="1.5.4",
+                                                         url=channel.release_url("1.5.5-r12"))))
+            with self.assertRaisesRegex(ValueError, "roll back"):
+                self.p.run(self.config)
+
+    def test_portal_preflight_fails_before_activation_or_pointer_switch(self):
+        release, _, local = self.build_fixture("1.5.5", 10)
+        with self.mocks(release, local):
+            self.p.run(self.config)
+        config = dict(self.config, activate_portal=True)
+        activation_path = self.state / "config.json"
+        activation_path.write_bytes(b"{}")
+        release, _, local = self.build_fixture("1.5.5", 11)
+        entries = [self.public / "latest.json", self.public / "index.html", activation_path]
+        before = [entry.read_bytes() for entry in entries]
+        with self.mocks(release, local), mock.patch.object(self.p.subprocess, "run") as systemctl:
+            for content in ("missing", self.p.END + self.p.START,
+                            self.p.START * 2 + self.p.END):
+                self.portal.write_text(content)
+                with self.assertRaisesRegex(ValueError, "markers"):
+                    self.p.run(config, activation_path=activation_path)
+                systemctl.assert_not_called()
+                self.assertEqual([entry.read_bytes() for entry in entries], before)
+            self.portal.write_text(self.p.START + "previous" + self.p.END)
+            for status in (0, 1):
+                systemctl.return_value = subprocess.CompletedProcess([], status)
+                with self.assertRaisesRegex(RuntimeError, "former builder"):
+                    self.p.run(config)
+                self.assertEqual([entry.read_bytes() for entry in entries], before)
+            systemctl.return_value = subprocess.CompletedProcess([], 3)
+            self.p.run(config, activation_path=activation_path)
+            self.assertEqual(json.loads(activation_path.read_bytes()), config)
+            self.assertEqual(activation_path.stat().st_mode & 0o777, 0o600)
+            self.assertIn("1.5.5-r11", self.portal.read_text())
+            self.assertEqual(json.loads(entries[0].read_bytes())["build_number"], 11)
+
+    def test_late_switch_failure_restores_all_old_pages_and_retry_commits_once(self):
+        config = dict(self.config, activate_portal=True)
+        release, _, local = self.build_fixture("1.5.5", 10)
+        with self.mocks(release, local), mock.patch.object(self.p, "check_former_builder"):
+            self.p.run(config)
+        pointer = self.public / "latest.json"
+        entries = [pointer, self.public / "index.html", self.portal]
+        before = [entry.read_bytes() for entry in entries]
+        release, _, local = self.build_fixture("1.5.5", 11)
+        real_replace = os.replace
+
+        def reject_last(source, target):
+            if target == pointer:
+                self.assertIn("1.5.5-r11", self.portal.read_text())
+                raise OSError(errno.ENOSPC, "synthetic disk-full")
+            return real_replace(source, target)
+
+        with self.mocks(release, local), mock.patch.object(self.p, "check_former_builder"):
+            with mock.patch.object(self.p.os, "replace", side_effect=reject_last), self.assertRaises(OSError):
+                self.p.run(config)
+            self.assertEqual([entry.read_bytes() for entry in entries], before)
+            status = json.loads((self.state / "status.json").read_bytes())
+            self.assertEqual((status["status"], status["stage"], status["release_id"]),
+                             ("failed", "switch", "1.5.5-r11"))
+            self.assertFalse(list(self.root.rglob(".switch-*")))
+            self.p.run(config)
+            self.assertEqual(json.loads(pointer.read_bytes())["build_number"], 11)
+
+    def test_an_unsigned_record_cannot_be_used_to_repair_the_pointer(self):
+        release, _, local = self.build_fixture("1.5.5", 11)
+        with self.mocks(release, local):
+            self.p.run(self.config)
+            pointer = self.public / "latest.json"
+            original = pointer.read_bytes()
+            manifest = self.public / "releases/1.5.5-r11/publication.json"
+            changed = dict(json.loads(manifest.read_bytes()), changelog="unsigned alteration")
+            manifest.write_bytes(channel.stable_json(changed))
+            with self.assertRaisesRegex(ValueError, "signed metadata"):
+                self.p.run(self.config)
+            self.assertEqual(pointer.read_bytes(), original)
+
+    def test_concurrent_portal_edit_survives_rollback(self):
+        pointer = self.state / "latest.json"
+        previous = self.portal.read_bytes()
+        real_replace = os.replace
+
+        def concurrent_edit(source, target):
+            if target == pointer:
+                self.portal.write_bytes(b"separate operator edit")
+                raise OSError(errno.ENOSPC, "disk full")
+            return real_replace(source, target)
+
+        with mock.patch.object(self.p.os, "replace", side_effect=concurrent_edit):
+            with self.assertRaisesRegex(RuntimeError, "partial rollback"):
+                self.p.switch_entries([(self.portal, previous, b"new page", 0o644),
+                                       (pointer, None, b"new pointer", 0o644)])
+        self.assertEqual(self.portal.read_bytes(), b"separate operator edit")
+        self.assertFalse(pointer.exists())
 
 
 if __name__ == "__main__":

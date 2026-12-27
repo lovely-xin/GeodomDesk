@@ -206,6 +206,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn update_records_version_only_after_copy_rename_and_service_success() {
+        let root = std::env::temp_dir().join(format!("rustdesk-update-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let src = root.join("payload").join("fixture.exe");
+        let dst = root.join("installed");
+        let target = dst.join(format!("{}.exe", crate::get_app_name()));
+        let marker = root.join("version");
+        let register = format!("echo current > \"{}\"", marker.display());
+        let commands = super::super::update_payload_commands(
+            src.to_str().unwrap(),
+            target.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            false,
+            Some("FixtureService"),
+            &register,
+        )
+        .unwrap()
+        .replace(
+            super::super::win_topmost_window::ORIGIN_PROCESS_EXE,
+            root.join("absent.exe").to_str().unwrap(),
+        );
+        // No service, registry, broker or UAC is involved in this fixture.
+        let (payload, check) = commands.split_once("sc start FixtureService").unwrap();
+        let run = |code: u32| {
+            let batch = format!("{payload}\"%ComSpec%\" /D /C exit /b {code}{check}");
+            let mut script = write_install_script(batch.into(), &root.join("update.bat")).unwrap();
+            super::super::installer_files::tests::release_copy_fixture(&mut script.file);
+            run_script(&mut script)
+        };
+
+        // Missing source, then a copy with no executable to rename.
+        assert!(!run(0).status.success());
+        assert!(!marker.exists());
+        fs::create_dir(root.join("payload")).unwrap();
+        fs::write(root.join("payload/data.txt"), b"data").unwrap();
+        assert!(!run(0).status.success());
+        assert!(!marker.exists());
+
+        fs::write(&src, b"payload").unwrap();
+        assert_eq!(run(5).status.code(), Some(5));
+        assert!(!marker.exists());
+        for code in [0, winapi::shared::winerror::ERROR_SERVICE_ALREADY_RUNNING] {
+            let output = run(code);
+            assert!(output.status.success(), "{output:?}");
+            assert!(marker.exists());
+            assert_eq!(fs::read(&target).unwrap(), b"payload");
+            fs::remove_file(&marker).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     // Mirrors run_cmds without UAC: the files are released before cmd starts and nothing
     // reaches cmd's stdin.
     fn run_script(script: &mut InstallCommandScript) -> std::process::Output {

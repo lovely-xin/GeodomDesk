@@ -1,0 +1,7 @@
+<resources>
+    <string name="accessibility_service_description">GeodomDesk 屏幕共享连接建立后，允许其他设备通过模拟触摸操作此手机。</string>
+    <string name="foreground_service_special_use_subtype">让 GeodomDesk 保持运行，以便接收已授权的无人值守连接并显示前台通知。用户批准前不会开始录屏。</string>
+    <string name="service_starting">正在启动 GeodomDesk</string>
+    <string name="host_channel_name">GeodomDesk 服务</string>
+    <string name="host_channel_description">远程访问服务和连接请求</string>
+</resources>

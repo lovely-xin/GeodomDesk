@@ -1,7 +1,7 @@
-use std::{
-    io,
-    sync::{Arc, Mutex},
-};
+use std::{io, sync::Mutex};
+
+#[cfg(target_os = "linux")]
+use nokhwa::utils::CameraInfo;
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use nokhwa::{
@@ -22,8 +22,46 @@ use crate::{Frame, TraitCapturer};
 use crate::{PixelBuffer, Pixfmt};
 
 pub const PRIMARY_CAMERA_IDX: usize = 0;
+
+#[derive(Default)]
+struct CameraList {
+    displays: Vec<DisplayInfo>,
+    #[cfg(target_os = "linux")]
+    primary: Option<(CameraInfo, (u64, u64))>,
+}
+
 lazy_static::lazy_static! {
-    static ref SYNC_CAMERA_DISPLAYS: Arc<Mutex<Vec<DisplayInfo>>> = Arc::new(Mutex::new(Vec::new()));
+    static ref SYNC_CAMERAS: Mutex<CameraList> = Mutex::new(CameraList::default());
+}
+
+#[cfg(target_os = "linux")]
+fn primary_camera(cameras: &[CameraInfo]) -> Option<&CameraInfo> {
+    cameras
+        .iter()
+        .find(|info| matches!(info.index(), CameraIndex::Index(0)))
+        .or_else(|| cameras.first())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_primary_camera_keeps_the_enumerated_name_and_device_together() {
+    let cameras = [
+        CameraInfo::new("external", "", "", CameraIndex::Index(2)),
+        CameraInfo::new("integrated", "", "", CameraIndex::Index(0)),
+    ];
+    assert_eq!(primary_camera(&[]), None);
+    assert_eq!(primary_camera(&cameras[..1]), Some(&cameras[0]));
+    assert_eq!(primary_camera(&cameras), Some(&cameras[1]));
+}
+
+#[cfg(target_os = "linux")]
+fn camera_node(index: &CameraIndex) -> ResultType<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let CameraIndex::Index(number) = index else {
+        bail!("Expected a Video4Linux device index");
+    };
+    let node = std::fs::metadata(format!("/dev/video{number}"))?;
+    Ok((node.dev(), node.ino()))
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
@@ -75,31 +113,26 @@ impl Cameras {
         ensure_macos_camera_permission()?;
         match query(ApiBackend::Auto) {
             Ok(cameras) => {
-                let mut camera_displays = SYNC_CAMERA_DISPLAYS.lock().unwrap();
-                camera_displays.clear();
+                let mut list = SYNC_CAMERAS.lock().unwrap();
+                *list = CameraList::default();
                 // FIXME: nokhwa returns duplicate info for one physical camera on linux for now.
                 // issue: https://github.com/l1npengtul/nokhwa/issues/171
                 // Use only one camera as a temporary hack.
                 cfg_if::cfg_if! {
                     if #[cfg(target_os = "linux")] {
-                        let Some(info) = cameras.first() else {
+                        let Some(info) = primary_camera(&cameras) else {
                             bail!("No camera found")
                         };
-                        // Use index (0) camera as main camera, fallback to the first camera if index (0) is not available.
-                        // But maybe we also need to check index (1) or the lowest index camera.
-                        //
-                        // https://askubuntu.com/questions/234362/how-to-fix-this-problem-where-sometimes-dev-video0-becomes-automatically-dev
-                        // https://github.com/rustdesk/rustdesk/pull/12010#issue-3125329069
-                        let mut camera_index = info.index().clone();
-                        if !matches!(camera_index, CameraIndex::Index(0)) {
-                            if cameras.iter().any(|cam| matches!(cam.index(), CameraIndex::Index(0))) {
-                                camera_index = CameraIndex::Index(0);
-                            }
+                        // Logical display 0 need not be /dev/video0.
+                        let node = camera_node(info.index())?;
+                        let camera = Self::create_camera(info.index())?;
+                        if camera_node(info.index())? != node {
+                            bail!("Camera changed during enumeration");
                         }
-                        let camera = Self::create_camera(&camera_index)?;
+                        list.primary = Some((camera.info().clone(), node));
                         let resolution = camera.resolution();
                         let (width, height) = (resolution.width() as i32, resolution.height() as i32);
-                        camera_displays.push(DisplayInfo {
+                        list.displays.push(DisplayInfo {
                             x: 0,
                             y: 0,
                             name: info.human_name().clone(),
@@ -121,7 +154,7 @@ impl Cameras {
                             let camera = Self::create_camera(info.index())?;
                             let resolution = camera.resolution();
                             let (width, height) = (resolution.width() as i32, resolution.height() as i32);
-                            camera_displays.push(DisplayInfo {
+                            list.displays.push(DisplayInfo {
                                 x,
                                 y: 0,
                                 name: info.human_name().clone(),
@@ -141,7 +174,7 @@ impl Cameras {
                         }
                     }
                 }
-                Ok(camera_displays.clone())
+                Ok(list.displays.clone())
             }
             Err(e) => {
                 bail!("Query cameras error: {}", e)
@@ -184,9 +217,29 @@ impl Cameras {
         }
     }
 
+    fn open_selected(index: usize) -> ResultType<Camera> {
+        #[cfg(target_os = "linux")]
+        {
+            let Some((expected, node)) = SYNC_CAMERAS.lock().unwrap().primary.clone() else {
+                bail!("No camera selected");
+            };
+            // A removed device can be replaced by a different one at the same
+            // path. Never fall back to the first available device on reopen.
+            if index != PRIMARY_CAMERA_IDX || camera_node(expected.index())? != node {
+                bail!("Selected camera is no longer available");
+            }
+            let camera = Self::create_camera(expected.index())?;
+            if camera.info() != &expected || camera_node(expected.index())? != node {
+                bail!("Selected camera changed");
+            }
+            Ok(camera)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::create_camera(&CameraIndex::Index(index as u32))
+    }
+
     pub fn get_camera_resolution(index: usize) -> ResultType<Resolution> {
-        let index = CameraIndex::Index(index as u32);
-        let camera = Self::create_camera(&index)?;
+        let camera = Self::open_selected(index)?;
         let resolution = camera.resolution();
         Ok(Resolution {
             width: resolution.width() as i32,
@@ -196,7 +249,7 @@ impl Cameras {
     }
 
     pub fn get_sync_cameras() -> Vec<DisplayInfo> {
-        SYNC_CAMERA_DISPLAYS.lock().unwrap().clone()
+        SYNC_CAMERAS.lock().unwrap().displays.clone()
     }
 
     pub fn get_capturer(current: usize) -> ResultType<Box<dyn TraitCapturer>> {
@@ -231,7 +284,6 @@ impl Cameras {
 pub struct CameraCapturer {
     camera: Camera,
     data: Vec<u8>,
-    last_data: Vec<u8>, // for faster compare and copy
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
@@ -240,12 +292,10 @@ pub struct CameraCapturer;
 impl CameraCapturer {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn new(current: usize) -> ResultType<Self> {
-        let index = CameraIndex::Index(current as u32);
-        let camera = Cameras::create_camera(&index)?;
+        let camera = Cameras::open_selected(current)?;
         Ok(CameraCapturer {
             camera,
             data: Vec::new(),
-            last_data: Vec::new(),
         })
     }
 
@@ -272,15 +322,18 @@ impl TraitCapturer for CameraCapturer {
             Ok(buffer) => {
                 match buffer.decode_image::<RgbAFormat>() {
                     Ok(decoded) => {
-                        self.data = decoded.as_raw().to_vec();
-                        crate::would_block_if_equal(&mut self.last_data, &self.data)?;
+                        if &self.data == decoded.as_raw() {
+                            return Err(io::ErrorKind::WouldBlock.into());
+                        }
+                        let (width, height) = decoded.dimensions();
+                        self.data = decoded.into_raw();
                         cfg_if::cfg_if! {
                             if #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] {
                                 Ok(Frame::PixelBuffer(PixelBuffer::new(
                                     &self.data,
                                     Pixfmt::RGBA,
-                                    decoded.width() as usize,
-                                    decoded.height() as usize,
+                                    width as usize,
+                                    height as usize,
                                 )))
                             } else {
                                 Err(io::Error::new(

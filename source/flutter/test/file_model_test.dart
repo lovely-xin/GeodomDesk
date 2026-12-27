@@ -53,6 +53,30 @@ class _SentRead {
 class _FileBinding extends Fake implements RustdeskImpl {
   int _jobId = 0;
   final emptyDirsDispatch = Completer<void>();
+  final added = <int>[];
+  final resumed = <int>[];
+
+  @override
+  Future<void> sessionAddJob({
+    required UuidValue sessionId,
+    required int actId,
+    required String path,
+    required String to,
+    required int fileNum,
+    required bool includeHidden,
+    required bool isRemote,
+    dynamic hint,
+  }) async =>
+      added.add(actId);
+
+  @override
+  Future<void> sessionResumeJob({
+    required UuidValue sessionId,
+    required int actId,
+    required bool isRemote,
+    dynamic hint,
+  }) async =>
+      resumed.add(actId);
 
   @override
   Future<void> sessionReadRemoteEmptyDirsRecursiveSync(
@@ -94,7 +118,7 @@ class _DeletingController extends FileController {
   }
 
   @override
-  void sendRemoveFile(String path, int fileNum, int actId) {
+  Future<void> sendRemoveFile(String path, int fileNum, int actId) async {
     scheduleMicrotask(() {
       selectedItems.reconcile(
           selectedItems.items.where((entry) => entry.path != path).toList());
@@ -150,6 +174,57 @@ void main() {
       await first;
     });
   }
+
+  test('removal waits for its own file even when another job completes',
+      () async {
+    platformFFI.setBindingForTesting(_FileBinding());
+    final jobs = JobController(() => _sessionId, () => null);
+    final removal = jobs.addDeleteDirJob(Entry()..path = '/dir', true, 4);
+    final send = jobs.addTransferJob(Entry()..path = '/upload', false);
+    final result = jobs.removeEntry(removal, 2, () async {});
+    await jobs.jobDone({'id': '$send', 'file_num': '2'});
+    await jobs.jobDone({'id': '$removal', 'file_num': '1'});
+    jobs.jobError({'id': '$removal', 'file_num': '2', 'err': 'Denied'});
+    expect(await result, isFalse);
+    expect(jobs.jobTable.first.state, JobState.error);
+    expect(jobs.jobTable.last.state, JobState.done);
+  });
+
+  test('an uncertain upload pauses on reconnect without duplicating a row',
+      () async {
+    final binding = _FileBinding();
+    platformFFI.setBindingForTesting(binding);
+    final jobs = JobController(() => _sessionId, () => null);
+    final id = jobs.addTransferJob(Entry()..path = '/upload', false);
+    final running = jobs.addTransferJob(Entry()..path = '/next', false);
+    Future<void> restore(int key, String path, bool start) => jobs.loadLastJob({
+          'value': jsonEncode({
+            'id': key,
+            'remote': '/dest',
+            'to': path,
+            'file_num': 0,
+            'is_remote': false,
+            'show_hidden': false,
+            'auto_start': start,
+          }),
+        });
+    await restore(id, '/upload', false);
+    await restore(running, '/next', true);
+    expect(jobs.jobTable.length, 2);
+    expect(jobs.jobTable.first.state, JobState.paused);
+    expect(binding.added, [id, running]);
+    expect(binding.resumed, [running]);
+    await jobs.jobDone({'id': '$id', 'file_num': '1'});
+    expect(jobs.jobTable.first.state, JobState.paused);
+    await jobs.resumeJob(id);
+    await jobs.resumeJob(id);
+    expect(binding.resumed, [running, id]);
+    jobs.jobError({'id': '$id', 'file_num': '0', 'err': 'Denied'});
+    await jobs.jobDone({'id': '$id', 'file_num': '1'});
+    expect(jobs.jobTable.first.state, JobState.error);
+    jobs.dismissJob(jobs.jobTable.first);
+    expect(jobs.jobTable.single.id, running);
+  });
 
   test('deletion confirms all five files despite refreshed selection',
       () async {

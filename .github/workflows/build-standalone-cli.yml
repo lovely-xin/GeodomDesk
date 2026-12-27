@@ -3,10 +3,15 @@ name: Build standalone GeodomDesk CLI
 on:
   workflow_dispatch:
     inputs:
+      scope:
+        description: 'Platforms to check and package without publishing'
+        type: choice
+        options: [all, windows, ubuntu]
+        default: all
       build_number:
         description: Build revision recorded in the CLI
         type: number
-        default: 1
+        default: 0
   pull_request:
     branches: [main]
     paths: &cli-paths
@@ -14,12 +19,19 @@ on:
       - 'source/src/**'
       - 'source/libs/**'
       - 'source/build.rs'
+      - 'source/.cargo/config.toml'
+      - 'source/flutter/windows/runner/service_control.h'
+      - 'source/flutter/test/fixtures/*.json'
+      - 'source/res/tray-icon.ico'
       - 'source/Cargo.*'
       - 'source/vcpkg.json'
       - 'source/res/vcpkg/**'
-      - 'source/AGENTS.md'
+      - '!source/**/*.md'
       - 'distribution/config/client-channel.json'
       - 'distribution/release/build_inputs.py'
+      - 'distribution/release/channel.py'
+      - 'distribution/release/github_release.py'
+      - 'LICENSE'
       - 'docs/standalone-cli.md'
       - 'docs/standalone-cli-changelog.md'
       - 'skills/INSTALL.md'
@@ -32,14 +44,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: standalone-cli-${{ github.workflow }}-${{ github.ref }}
+  group: standalone-cli-${{ github.event_name }}-${{ github.ref }}-${{ inputs.scope }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CLI_RUST_VERSION: '1.89.0'
   VCPKG_COMMIT: 9e593bb18ea69cc5095e012465dcd675a822ed0d
-  BUILD_NUMBER: ${{ inputs.build_number || github.run_number }}
-  GEODOMDESK_BUILD_NUMBER: ${{ inputs.build_number || github.run_number }}
+  BUILD_NUMBER: ${{ inputs.build_number > 0 && inputs.build_number || github.run_number }}
+  GEODOMDESK_BUILD_NUMBER: ${{ inputs.build_number > 0 && inputs.build_number || github.run_number }}
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_RELEASE_LTO: thin
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
@@ -47,33 +59,21 @@ env:
 jobs:
   build:
     name: CLI · ${{ matrix.platform }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-2022' || 'ubuntu-22.04' }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows-x64
-            native_cache: windows-x64
-            runner: windows-2022
-            triplet: x64-windows-static
-            vcpkg: C:\vcpkg
-            executable: geodomdesk-cli.exe
-          - platform: ubuntu-amd64
-            native_cache: ubuntu-x64
-            runner: ubuntu-22.04
-            triplet: x64-linux
-            vcpkg: /opt/artifacts/vcpkg
-            executable: geodomdesk-cli
+        platform: ${{ fromJSON(inputs.scope == 'windows' && '["windows-x64"]' || inputs.scope == 'ubuntu' && '["ubuntu-amd64"]' || '["windows-x64","ubuntu-amd64"]') }}
     env:
-      VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
-      VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.triplet }}
+      VCPKG_DEFAULT_TRIPLET: &triplet ${{ matrix.platform == 'windows-x64' && 'x64-windows-static' || 'x64-linux' }}
+      VCPKG_DEFAULT_HOST_TRIPLET: *triplet
     defaults:
       run:
         shell: bash
         working-directory: source
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
@@ -98,13 +98,13 @@ jobs:
         with:
           workspaces: source
           prefix-key: geodomdesk-standalone-cli-thin
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/vcpkg-binary-cache
-          key: geodomdesk-vcpkg-${{ matrix.native_cache }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('source/vcpkg.json', 'source/res/vcpkg/**') }}
+          key: geodomdesk-vcpkg-${{ matrix.platform == 'windows-x64' && 'windows-x64' || 'ubuntu-x64' }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('source/vcpkg.json', 'source/res/vcpkg/**') }}
       - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
         with:
-          vcpkgDirectory: ${{ matrix.vcpkg }}
+          vcpkgDirectory: ${{ matrix.platform == 'windows-x64' && 'C:\vcpkg' || '/opt/artifacts/vcpkg' }}
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT }}
           doNotCache: false
       - name: Build native libraries
@@ -119,11 +119,12 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             checks+=(audio_resampler::allocation_tests::)
           fi
-          cargo test --locked --release --features embedded-ssh --lib -- "${checks[@]}"
+          export GEODOMDESK_TEST_CONFIG="$(python -c 'import tempfile; print(tempfile.mkdtemp(prefix="cli-test-"))')"
+          cargo test --locked --release --features embedded-ssh,hbb_common/isolated-test-config --lib -- "${checks[@]}"
           cargo build --locked --release --features embedded-ssh --bin geodomdesk-cli
       - name: Package and run without a desktop installation
         env:
-          EXECUTABLE: ${{ matrix.executable }}
+          EXECUTABLE: ${{ matrix.platform == 'windows-x64' && 'geodomdesk-cli.exe' || 'geodomdesk-cli' }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           version=$(python -c 'import json; print(json.load(open("geodomdesk-build-config.json"))["release_id"])')
@@ -165,7 +166,7 @@ jobs:
           )
           cd "$artifact"
           sha256sum "$archive" > "$archive.sha256"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: geodomdesk-cli-${{ matrix.platform }}
           path: cli-artifact
@@ -179,66 +180,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: geodomdesk-cli-*
           path: cli-release
-      - name: Verify and publish packages
+          merge-multiple: true
+      - name: Verify and publish both CLI packages
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          shopt -s nullglob
-          windows=(cli-release/geodomdesk-cli-windows-x64/geodomdesk-cli-*-windows-x64.zip)
-          ubuntu=(cli-release/geodomdesk-cli-ubuntu-amd64/geodomdesk-cli-*-ubuntu-amd64.tar.gz)
-          [[ ${#windows[@]} == 1 && ${#ubuntu[@]} == 1 ]]
-          version=${windows[0]##*/}
-          version=${version#geodomdesk-cli-}
-          version=${version%-windows-x64.zip}
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$ ]]
-          [[ ${ubuntu[0]##*/} == "geodomdesk-cli-$version-ubuntu-amd64.tar.gz" ]]
-          assets=()
-          for package in "${windows[0]}" "${ubuntu[0]}"; do
-            (cd "$(dirname "$package")"; sha256sum --check "$(basename "$package").sha256")
-            assets+=("$package" "$package.sha256")
-          done
-          tag="cli-v$version"
-          json() { python3 -c "import json, sys; data=json.load(sys.stdin); print($1)" "${@:2}"; }
-          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --slurp)
-          existing=$(json 'next((json.dumps(r) for page in data for r in page if r["tag_name"] == sys.argv[1]), "")' "$tag" <<< "$releases")
-          if [[ -z "$existing" ]]; then
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft \
-              --target "$GITHUB_SHA" --title "GeodomDesk CLI $version" --latest=false \
-              --notes-file docs/standalone-cli-changelog.md
-            api_url=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json apiUrl --jq .apiUrl)
-            existing=$(gh api "$api_url")
-          fi
-          draft=$(json 'data["draft"]' <<< "$existing")
-          if [[ "$draft" == True ]]; then
-            [[ $(json 'data["target_commitish"]' <<< "$existing") == "$GITHUB_SHA" ]]
-            gh release upload "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            tag_object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")
-            [[ $(json 'data["object"]["type"]' <<< "$tag_object") == commit ]]
-            [[ $(json 'data["object"]["sha"]' <<< "$tag_object") == "$GITHUB_SHA" ]]
-          fi
-          gh api "$(json 'data["url"]' <<< "$existing")" | python3 -c '
-          import hashlib, json, pathlib, sys
-          uploaded = json.load(sys.stdin)["assets"]
-          expected = {}
-          for argument in sys.argv[1:]:
-              path = pathlib.Path(argument)
-              with path.open("rb") as stream:
-                  digest = hashlib.sha256()
-                  for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                      digest.update(chunk)
-              expected[path.name] = "sha256:" + digest.hexdigest()
-          if len(uploaded) != len(expected) or {asset["name"]: asset["digest"] for asset in uploaded} != expected:
-              raise SystemExit("Published assets differ from the verified packages")
-          ' "${assets[@]}"
-          if [[ "$draft" == True ]]; then
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
-          fi
+          PYTHONPATH: distribution
+        run: python3 -m release.github_release cli cli-release

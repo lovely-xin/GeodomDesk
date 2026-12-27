@@ -4,37 +4,27 @@ import android.Manifest.permission.*
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
-import android.media.AudioRecord
-import android.media.AudioRecord.READ_BLOCKING
-import android.media.MediaCodecList
-import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.provider.Settings.*
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
-import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat.getSystemService
-import com.hjq.permissions.Permission
+import com.hjq.permissions.OnPermissionCallback
 import com.hjq.permissions.XXPermissions
 import ffi.FFI
-import java.nio.ByteBuffer
 import java.util.*
 
 
 // intent action, extra
 const val ACT_REQUEST_MEDIA_PROJECTION = "REQUEST_MEDIA_PROJECTION"
 const val ACT_INIT_MEDIA_PROJECTION_AND_SERVICE = "INIT_MEDIA_PROJECTION_AND_SERVICE"
-const val ACT_LOGIN_REQ_NOTIFY = "LOGIN_REQ_NOTIFY"
 const val EXT_INIT_FROM_BOOT = "EXT_INIT_FROM_BOOT"
 const val EXT_MEDIA_PROJECTION_RES_INTENT = "MEDIA_PROJECTION_RES_INTENT"
 const val EXT_MEDIA_PROJECTION_RESULT_RECEIVER = "MEDIA_PROJECTION_RESULT_RECEIVER"
-const val EXT_LOGIN_REQ_NOTIFY = "LOGIN_REQ_NOTIFY"
 
 // Activity requestCode
 const val REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION = 101
@@ -79,19 +69,28 @@ fun isSupportVoiceCall(): Boolean {
     return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 }
 
+private var pendingPermission: OnPermissionCallback? = null
+
 fun requestPermission(context: Context, type: String) {
-    XXPermissions.with(context)
-        .permission(type)
-        .request { _, all ->
-            if (all) {
-                Handler(Looper.getMainLooper()).post {
-                    MainActivity.flutterMethodChannel?.invokeMethod(
-                        "on_android_permission_result",
-                        mapOf("type" to type, "result" to all)
-                    )
-                }
-            }
+    val callback = object : OnPermissionCallback {
+        private fun finish(granted: Boolean) {
+            // Partial grants can trigger both callbacks. Ignore a replaced prompt too.
+            if (pendingPermission !== this) return
+            pendingPermission = null
+            MainActivity.flutterMethodChannel?.invokeMethod(
+                "on_android_permission_result",
+                mapOf("type" to type, "result" to granted)
+            )
         }
+
+        override fun onGranted(permissions: List<String>, allGranted: Boolean) =
+            finish(allGranted)
+
+        override fun onDenied(permissions: List<String>, doNotAskAgain: Boolean) =
+            finish(false)
+    }
+    pendingPermission = callback
+    XXPermissions.with(context).permission(type).request(callback)
 }
 
 fun startAction(context: Context, action: String) {
@@ -107,43 +106,6 @@ fun startAction(context: Context, action: String) {
         e.printStackTrace()
     }
 }
-
-class AudioReader(val bufSize: Int, private val maxFrames: Int) {
-    private var currentPos = 0
-    private val bufferPool: Array<ByteBuffer>
-
-    init {
-        if (maxFrames < 0 || maxFrames > 32) {
-            throw Exception("Out of bounds")
-        }
-        if (bufSize <= 0) {
-            throw Exception("Wrong bufSize")
-        }
-        bufferPool = Array(maxFrames) {
-            ByteBuffer.allocateDirect(bufSize)
-        }
-    }
-
-    private fun next() {
-        currentPos++
-        if (currentPos >= maxFrames) {
-            currentPos = 0
-        }
-    }
-
-    @RequiresApi(Build.VERSION_CODES.M)
-    fun readSync(audioRecord: AudioRecord): ByteBuffer? {
-        val buffer = bufferPool[currentPos]
-        val res = audioRecord.read(buffer, bufSize, READ_BLOCKING)
-        return if (res > 0) {
-            next()
-            buffer
-        } else {
-            null
-        }
-    }
-}
-
 
 fun getScreenSize(windowManager: WindowManager) : Pair<Int, Int>{
     var w = 0
@@ -163,6 +125,5 @@ fun getScreenSize(windowManager: WindowManager) : Pair<Int, Int>{
 }
 
  fun translate(input: String): String {
-    Log.d("common", "translate:$LOCAL_NAME")
     return FFI.translateLocale(LOCAL_NAME, input)
 }

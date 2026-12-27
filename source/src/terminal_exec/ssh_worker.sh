@@ -59,22 +59,36 @@ while IFS=' ' read -r gd_op gd_marker gd_timeout gd_digest; do
     gd_hash=$(sha256sum "$gd_dir/script")
     [[ ${gd_hash%% *} == "$gd_digest" ]] || exit 70
     printf '%s:START\n' "$gd_marker"
-    {
+    # A background child may keep either pipe open after the script exits.
+    # Cover both drains with the same deadline. The wrapper reports success
+    # only after both readers finish, even if the script itself exits 124.
+    timeout -s TERM -k 2 "$gd_timeout" bash --noprofile --norc -c '
+        gd_capture() { head -c 262145 > "$1" && cat > /dev/null; }
         {
-            timeout -s TERM -k 2 "$gd_timeout" \
-                sh -c 'bash --noprofile --norc "$1"; gd_code=$?; printf "%s" "$gd_code" > "$2"; exit "$gd_code"' gdexec "$gd_dir/script" "$gd_dir/status" \
-                </dev/null 2>&1 1>&3 | { head -c 262145 > "$gd_dir/err"; cat > /dev/null; }
-            exit "${PIPESTATUS[0]}"
-        } 3>&1 | { head -c 262145 > "$gd_dir/out"; cat > /dev/null; }
-        gd_exit=${PIPESTATUS[0]}
-    }
+            bash --noprofile --norc "$1/script" 2>&1 1>&3 | gd_capture "$1/err"
+            gd_parts=("${PIPESTATUS[@]}")
+            (( gd_parts[1] == 0 )) || exit 70
+            printf "%s" "${gd_parts[0]}" > "$1/status" || exit 70
+        } 3>&1 | gd_capture "$1/out"
+        gd_parts=("${PIPESTATUS[@]}")
+        (( gd_parts[0] == 0 && gd_parts[1] == 0 )) || exit 70
+    ' gdexec "$gd_dir" </dev/null
+    gd_wait=$?
     gd_error=0
+    case $gd_wait in
+        0)
+            [[ -s $gd_dir/status ]] || exit 70
+            gd_exit=$(<"$gd_dir/status")
+            [[ $gd_exit =~ ^[0-9]{1,3}$ ]] || exit 70
+            ;;
+        124|137) gd_exit=$gd_wait; gd_error=2 ;;
+        *) exit 70 ;;
+    esac
     gd_out_sz=0
     gd_err_sz=0
     if [[ -s $gd_dir/out ]]; then gd_out_sz=$(wc -c < "$gd_dir/out"); fi
     if [[ -s $gd_dir/err ]]; then gd_err_sz=$(wc -c < "$gd_dir/err"); fi
-    if (( gd_out_sz > 262144 || gd_err_sz > 262144 )); then gd_error=1; fi
-    if [[ ! -f $gd_dir/status ]]; then gd_error=2; fi
+    if (( gd_error == 0 && (gd_out_sz > 262144 || gd_err_sz > 262144) )); then gd_error=1; fi
     for gd_channel in out err; do
         [[ -s $gd_dir/$gd_channel ]] || continue
         if [[ $gd_channel == out ]]; then gd_prefix=O; gd_sz=$gd_out_sz; else gd_prefix=E; gd_sz=$gd_err_sz; fi

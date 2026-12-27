@@ -274,7 +274,12 @@ impl WsFramedStream {
         let tls_type = get_cached_tls_type(url)
             .filter(|kind| !url.starts_with("wss://") || !matches!(kind, TlsType::Plain))
             .unwrap_or(TlsType::Rustls);
-        Self::try_connect(url, local_addr, proxy_conf, ms_timeout, tls_type, true).await
+        // One budget covers proxy negotiation, TLS and the optional backend retry.
+        timeout(
+            Duration::from_millis(ms_timeout),
+            Self::try_connect(url, local_addr, proxy_conf, ms_timeout, tls_type, true),
+        )
+        .await?
     }
 
     #[async_recursion]
@@ -307,40 +312,31 @@ impl WsFramedStream {
                     Error::new(ErrorKind::InvalidInput, "Invalid WebSocket URL scheme")
                 })?;
             let target = format!("{host}:{port}");
-            timeout(Duration::from_millis(ms_timeout), async {
-                let stream = crate::tcp::FramedStream::connect(
-                    target.as_str(),
-                    local_addr,
-                    proxy_conf,
-                    ms_timeout,
-                )
-                .await?;
-                let addr = stream.1;
-                let mut stream = stream.0.into_inner();
-                if cfg!(any(target_os = "macos", target_os = "ios"))
-                    && url.starts_with("wss://")
-                    && matches!(tls_type, TlsType::NativeTls)
-                    && url::Url::parse(&proxy_conf.proxy)
-                        .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-                {
-                    stream = DynTcpStream(Box::new(FlushBeforeRead(stream)));
-                }
-                Ok::<_, anyhow::Error>(
-                    client_async_tls_with_config(request, stream, ws_config, connector)
-                        .await
-                        .map(|(stream, _)| (stream, addr)),
-                )
-            })
-            .await??
-            .map(Either::Right)
+            let stream = crate::tcp::FramedStream::connect(
+                target.as_str(),
+                local_addr,
+                proxy_conf,
+                ms_timeout,
+            )
+            .await?;
+            let addr = stream.1;
+            let mut stream = stream.0.into_inner();
+            if cfg!(any(target_os = "macos", target_os = "ios"))
+                && url.starts_with("wss://")
+                && matches!(tls_type, TlsType::NativeTls)
+                && url::Url::parse(&proxy_conf.proxy)
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            {
+                stream = DynTcpStream(Box::new(FlushBeforeRead(stream)));
+            }
+            client_async_tls_with_config(request, stream, ws_config, connector)
+                .await
+                .map(|(stream, _)| Either::Right((stream, addr)))
         } else {
             let disable_nagle = true;
-            timeout(
-                Duration::from_millis(ms_timeout),
-                connect_async_tls_with_config(request, ws_config, disable_nagle, connector),
-            )
-            .await?
-            .map(|(stream, _)| Either::Left(stream))
+            connect_async_tls_with_config(request, ws_config, disable_nagle, connector)
+                .await
+                .map(|(stream, _)| Either::Left(stream))
         };
         match result {
             Ok(stream) => {
@@ -365,13 +361,14 @@ impl WsFramedStream {
                 };
                 Self::try_connect(url, local_addr, proxy_conf, ms_timeout, alternate, false).await
             }
-            Err(e) => {
-                log::error!(
-                    "WebSocket connection failed with tls_type {:?}: {}, {:?}",
-                    tls_type,
-                    url,
-                    e
-                );
+            Err(mut e) => {
+                // The URL can carry a token. Keep the status, but discard cookies,
+                // redirects and response data before the error reaches diagnostics.
+                if let tungstenite::Error::Http(response) = &mut e {
+                    response.headers_mut().clear();
+                    *response.body_mut() = None;
+                }
+                log::debug!("WebSocket connection failed with {tls_type:?}: {e}");
                 let message = match &e {
                     tungstenite::Error::Http(response) if response.status().is_redirection() => {
                         format!("WebSocket connection failed ({e}). The server may not support WebSocket.")
@@ -662,8 +659,104 @@ mod proxy_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
     use tungstenite::protocol::Role;
+
+    async fn stall_retry(listener: &TcpListener, first_delay: Duration) -> TcpStream {
+        let (mut first, _) = listener.accept().await.unwrap();
+        first.read_u8().await.unwrap();
+        tokio::time::sleep(first_delay).await;
+        drop(first);
+        let (mut second, _) = listener.accept().await.unwrap();
+        second.read_u8().await.unwrap();
+        second
+    }
+
+    async fn wait_for_client_drop(mut stream: TcpStream) {
+        let mut buf = [0; 2048];
+        while let Ok(n) = stream.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_handshake_keeps_status_without_cookies_or_response_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/ws/id?token=private-url",
+            listener.local_addr().unwrap()
+        );
+        let reject = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\n\
+                      Location: /private-redirect\r\n\
+                      Set-Cookie: session=private-cookie\r\n\
+                      Content-Length: 12\r\n\r\nprivate-body",
+                )
+                .await
+                .unwrap();
+        };
+        let connect = WsFramedStream::connect(&url, None, None, 3_000);
+        let (_, result) = timeout(Duration::from_secs(5), async {
+            tokio::join!(reject, connect)
+        })
+        .await
+        .unwrap();
+        let error = result.err().unwrap();
+        let Some(tungstenite::Error::Http(response)) = error.downcast_ref() else {
+            panic!("expected a refused HTTP upgrade");
+        };
+        assert_eq!(response.status(), 302);
+        assert!(response.headers().is_empty());
+        assert!(response.body().is_none());
+        assert!(error.to_string().contains("302"));
+        assert!(!format!("{error:#?}").contains("private-"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_wss_during_backend_retry_releases_the_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}/ws/id", listener.local_addr().unwrap());
+        let mut client = Box::pin(WsFramedStream::connect(&url, None, None, 10_000));
+        timeout(Duration::from_secs(3), async {
+            let socket = tokio::select! {
+                _ = &mut client => panic!("a stalled retry finished prematurely"),
+                socket = stall_retry(&listener, Duration::ZERO) => socket,
+            };
+            drop(client);
+            wait_for_client_drop(socket).await;
+        })
+        .await
+        .expect("cancelled dial held the retry socket");
+    }
+
+    #[tokio::test]
+    async fn wss_backend_retry_shares_the_first_handshake_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}/ws/id", listener.local_addr().unwrap());
+        let server = async {
+            let socket = stall_retry(&listener, Duration::from_millis(1300)).await;
+            wait_for_client_drop(socket).await;
+        };
+        let client = WsFramedStream::connect(&url, None, None, 2000);
+        let (_, result) = timeout(Duration::from_millis(2700), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("the retry restarted the full connection timeout");
+        assert!(result.err().unwrap().is::<tokio::time::error::Elapsed>());
+    }
 
     #[test]
     fn native_websocket_port_only_applies_to_the_configured_relay() {

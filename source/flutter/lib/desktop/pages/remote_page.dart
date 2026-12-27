@@ -159,6 +159,10 @@ class _RemotePageState extends State<RemotePage>
           widget.tabController?.state.listen(_onMacOSTabStateChanged);
     }
     WidgetsBinding.instance.addObserver(this);
+    // A replacement may mount in the same frame as the old page is removed.
+    if (Get.isRegistered<FFI>(tag: widget.id)) {
+      Get.delete<FFI>(tag: widget.id);
+    }
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
       _publishRefreshRate(force: true);
@@ -197,7 +201,8 @@ class _RemotePageState extends State<RemotePage>
       _publishRefreshRate();
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       _ffi.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+          .showLoading(translate('Connecting...'),
+              onCancel: _ffi.dialogManager.sessionCancel());
     });
     WakelockManager.enable(_uniqueKey);
 
@@ -239,7 +244,11 @@ class _RemotePageState extends State<RemotePage>
     }
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      widget.tabController?.onSelected?.call(widget.id);
+      final tabs = widget.tabController;
+      if (mounted && tabs != null && tabs.length > 0 &&
+          identical(tabs.state.value.selectedTabInfo.page, widget)) {
+        tabs.onSelected?.call(widget.id);
+      }
     });
 
     // Register callback to cancel debounce timer when relative mouse mode is disabled
@@ -776,16 +785,19 @@ class _RemotePageState extends State<RemotePage>
     if (closeSession) {
       clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
     }
-    await _ffi.close(closeSession: closeSession);
     _timer?.cancel();
     _ffi.dialogManager.dismissAll();
-    if (closeSession) {
+    WakelockManager.disable(_uniqueKey);
+    if (Get.isRegistered<FFI>(tag: widget.id) &&
+        identical(Get.find<FFI>(tag: widget.id), _ffi)) {
+      Get.delete<FFI>(tag: widget.id);
+      removeSharedStates(widget.id);
+    }
+    await _ffi.close(closeSession: closeSession);
+    if (closeSession && !Get.isRegistered<FFI>(tag: widget.id)) {
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
           overlays: SystemUiOverlay.values);
     }
-    WakelockManager.disable(_uniqueKey);
-    await Get.delete<FFI>(tag: widget.id);
-    removeSharedStates(widget.id);
   }
 
   Widget emptyOverlay() => BlockableOverlay(
@@ -1026,7 +1038,8 @@ class _RemotePageState extends State<RemotePage>
             stateGlobal.getInputSource(force: true);
             _syncMacOSKeyboardGrab(
                 reassert: !isInputSourceFlutter, allowInactiveLifecycle: true);
-          } else if (!_rawKeyFocusNode.hasFocus) {
+          } else if ((!isWindows || _windowsCanFocusRemoteInput) &&
+              !_rawKeyFocusNode.hasFocus) {
             _rawKeyFocusNode.requestFocus();
           }
         },
@@ -1393,7 +1406,7 @@ class _ImagePaintState extends State<ImagePaint> {
       widget = Row(
         children: [
           Container(
-            width: ((layoutSize.width - size.width) ~/ 2).toDouble(),
+            width: (layoutSize.width - size.width) / 2,
           ),
           widget,
         ],
@@ -1414,7 +1427,7 @@ class _ImagePaintState extends State<ImagePaint> {
       widget = Column(
         children: [
           Container(
-            height: ((layoutSize.height - size.height) ~/ 2).toDouble(),
+            height: (layoutSize.height - size.height) / 2,
           ),
           widget,
         ],

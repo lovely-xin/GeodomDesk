@@ -288,16 +288,14 @@ pub async fn listen_udp_in_port_range(
     let port_start = rand::random::<u16>() % (j - i + 1) + i;
     let mut port_current = port_start;
     loop {
-        let laddr = SocketAddr::new(laddr.ip(), port_current);
+        let mut laddr = laddr;
+        laddr.set_port(port_current);
         match bind_udp_tuned(vnet, laddr).await {
             Ok(c) => return Ok(c),
             Err(err) => log::debug!("failed to listen {}: {}", laddr, err),
         };
 
-        port_current += 1;
-        if port_current > j {
-            port_current = i;
-        }
+        port_current = if port_current == j { i } else { port_current + 1 };
         if port_current == port_start {
             break;
         }

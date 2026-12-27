@@ -153,6 +153,7 @@ class PackagingTests(unittest.TestCase):
         tracked = [
             "source/Cargo.toml",
             "source/src/terminal_exec/ssh_embedded.rs",
+            "shared/windows/flutter_runner.cpp",
             "source/libs/hbb_common/Cargo.toml",
             "distribution/config/client-channel.json",
         ]

@@ -108,6 +108,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   var _enableWebrtc = false;
   var _isUsingPublicServer = false;
   var _preventSleepWhileConnected = true;
+  Worker? _recentSupport;
+  bool _savingRecent = false;
 
   _SettingsState() {
     _enableAbr = option2bool(
@@ -159,6 +161,11 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (!isWeb) {
+      _recentSupport = ever(gFFI.abModel.recentDevices.supported, (_) {
+        if (mounted) setState(() {});
+      });
+    }
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       var update = false;
@@ -249,6 +256,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _recentSupport?.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -1027,8 +1035,16 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 title: Text(translate('Sync recent devices and credentials')),
                 initialValue: gFFI.abModel.recentDevices.enabled,
                 onToggle: (v) async {
-                  await gFFI.abModel.recentDevices.setEnabled(v);
-                  if (mounted) setState(() {});
+                  if (_savingRecent) return;
+                  _savingRecent = true;
+                  try {
+                    await gFFI.abModel.recentDevices.setEnabled(v);
+                  } catch (_) {
+                    if (mounted) showToast(translate('Failed'));
+                  } finally {
+                    _savingRecent = false;
+                    if (mounted) setState(() {});
+                  }
                 },
               ),
             ],

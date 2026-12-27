@@ -100,6 +100,14 @@ async fn test_remote_local_addr() -> Result<()> {
 }
 
 #[tokio::test]
+async fn no_traffic_is_reported_without_a_candidate_pair() -> Result<()> {
+    let conn = AgentConn::new();
+    assert_eq!(conn.send(&[1; 10]).await?, 0);
+    assert_eq!(conn.bytes_sent(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_conn_stats() -> Result<()> {
     let (ca, cb, _, _) = pipe(None, None).await?;
     let na = ca.send(&[0u8; 10]).await?;

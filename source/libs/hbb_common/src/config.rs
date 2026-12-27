@@ -40,6 +40,9 @@ use crate::{
     },
 };
 
+pub const RECENT_CREDENTIAL_AT: &str = "geodom-recent-credential-at";
+pub const RECENT_VISITED_AT: &str = "geodom-recent-visited-at";
+const RECENT_HASH_EDIT: &str = "geodom-recent-edit-hash";
 pub const RENDEZVOUS_TIMEOUT: u64 = 12_000;
 pub const CONNECT_TIMEOUT: u64 = 18_000;
 pub const READ_TIMEOUT: u64 = 18_000;
@@ -710,7 +713,7 @@ fn keep_encrypted_storage_if_plaintext_unchanged(plain: &str, stored: &str) -> S
 }
 
 fn try_load_path<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
-    path: PathBuf,
+    path: impl AsRef<Path>,
 ) -> crate::ResultType<T> {
     match confy::load_path(path) {
         Ok(config) => Ok(config),
@@ -750,22 +753,13 @@ fn try_load_path_for_store<T: serde::Serialize + serde::de::DeserializeOwned + D
     }
 }
 
-pub fn load_path<T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug>(
+pub fn load_path<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
     file: PathBuf,
 ) -> T {
-    let cfg = match confy::load_path(&file) {
-        Ok(config) => config,
-        Err(err) => {
-            if let confy::ConfyError::GeneralLoadError(err) = &err {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    return T::default();
-                }
-            }
-            log::error!("Failed to load config '{}': {}", file.display(), err);
-            T::default()
-        }
-    };
-    cfg
+    try_load_path(&file).unwrap_or_else(|err| {
+        log::error!("Failed to load config '{}': {err}", file.display());
+        T::default()
+    })
 }
 
 #[inline]
@@ -786,15 +780,54 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
 }
 
 impl Config {
-    fn load_<T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug>(
-        suffix: &str,
-    ) -> T {
-        let file = Self::file_(suffix);
-        let cfg = load_path(file);
-        if suffix.is_empty() {
-            log::trace!("{:?}", cfg);
+    fn load_<T: serde::Serialize + serde::de::DeserializeOwned + Default>(suffix: &str) -> T {
+        load_path(Self::file_(suffix))
+    }
+
+    pub fn import(source: &Path) -> crate::ResultType<()> {
+        Self::import_files(source, Self::file(), Config2::file(), crate::get_exe_time())
+    }
+
+    fn import_files(
+        source: &Path,
+        target: PathBuf,
+        settings: PathBuf,
+        installed: std::time::SystemTime,
+    ) -> crate::ResultType<()> {
+        use crate::get_modified_time;
+
+        let identity: Self = try_load_path(source)?;
+        if identity.is_empty() {
+            return Ok(());
         }
-        cfg
+
+        // Validate both inputs before replacing the service's identity or settings.
+        let mut updated_settings = None;
+        if let (Some(stem), Some(ext)) = (source.file_stem(), source.extension()) {
+            if ext.eq_ignore_ascii_case(std::ffi::OsStr::new("toml")) {
+                let mut name = stem.to_os_string();
+                name.push("2.");
+                name.push(ext);
+                let companion = source.with_file_name(name);
+                if get_modified_time(&companion) > get_modified_time(&settings) {
+                    let options: Config2 = try_load_path(companion)?;
+                    if options != Config2::default() {
+                        updated_settings = Some(options);
+                    }
+                }
+            }
+        }
+
+        let modified = get_modified_time(source);
+        if modified > get_modified_time(&target) && modified < installed {
+            store_path(target, identity)?;
+            log::info!("Imported device identity");
+        }
+        if let Some(options) = updated_settings {
+            store_path(settings, options)?;
+            log::info!("Imported device settings");
+        }
+        Ok(())
     }
 
     fn store_<T: serde::Serialize>(config: &T, suffix: &str) {
@@ -816,14 +849,7 @@ impl Config {
             config.id = id;
             id_valid = true;
             store |= store2;
-        } else if
-        // Comment out for forward compatible
-        // crate::get_modified_time(&Self::file_(""))
-        // .checked_sub(std::time::Duration::from_secs(30)) // allow modification during installation
-        // .unwrap_or_else(crate::get_exe_time)
-        // < crate::get_exe_time()
-        // &&
-        !config.id.is_empty()
+        } else if !config.id.is_empty()
             && config.enc_id.is_empty()
             && !decrypt_str_or_original(&config.id, PASSWORD_ENC_VERSION).1
         {
@@ -1014,13 +1040,22 @@ impl Config {
             assert!(root.is_absolute(), "test config root must be absolute");
             return root.join(p);
         }
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+        #[cfg(test)]
+        {
+            // Plain cargo test has no suite directory. Keep parallel tests away
+            // from the installed profile and clean up when each test thread ends.
+            thread_local! {
+                static ROOT: tempfile::TempDir = tempfile::tempdir().expect("test config directory");
+            }
+            ROOT.with(|dir| dir.path().join(p))
+        }
+        #[cfg(all(not(test), any(target_os = "android", target_os = "ios")))]
         {
             let mut path: PathBuf = APP_DIR.read().unwrap().clone().into();
             path.push(p);
             return path;
         }
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(any(test, target_os = "android", target_os = "ios")))]
         {
             #[cfg(not(target_os = "macos"))]
             let org = "".to_owned();
@@ -1885,6 +1920,15 @@ const PEERS: &str = "peers";
 static PEER_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 impl PeerConfig {
+    /// A settings write also changes the file mtime. Only an authenticated
+    /// connection can establish a new visit after a remote deletion.
+    pub fn recent_visit(&self) -> u64 {
+        self.options
+            .get(RECENT_VISITED_AT)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_default()
+    }
+
     pub fn last_modified(id: &str) -> SystemTime {
         std::fs::metadata(Self::path(id))
             .and_then(|meta| meta.modified())
@@ -1927,7 +1971,11 @@ impl PeerConfig {
                 if !matches!(&err, confy::ConfyError::GeneralLoadError(e)
                     if e.kind() == std::io::ErrorKind::NotFound)
                 {
-                    log::error!("Failed to load peer config '{}': {}", id, err);
+                    if matches!(err, confy::ConfyError::BadTomlData(_)) {
+                        log::error!("Invalid peer configuration file for '{}'", id);
+                    } else {
+                        log::error!("Failed to load peer config '{}': {}", id, err);
+                    }
                 }
                 PeerConfig { loaded_scope: scope, ..Default::default() }
             }
@@ -1946,6 +1994,14 @@ impl PeerConfig {
         }
         let path = Self::scoped_path(id, self.loaded_scope.as_deref());
         let mut config = self.clone();
+        // A view setting, alias or ordinary visit updates the file timestamp.
+        // Retain the pre-upgrade credential's age before the first such write.
+        if !config.password.is_empty() && !config.options.contains_key(RECENT_CREDENTIAL_AT) {
+            let previous = path.metadata().and_then(|m| m.modified()).ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis()).unwrap_or_default();
+            config.options.insert(RECENT_CREDENTIAL_AT.into(), previous.to_string());
+        }
         config.password =
             encrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
         for opt in ["rdp_password", "os-username", "os-password"] {
@@ -1954,9 +2010,34 @@ impl PeerConfig {
             }
         }
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        // A stale settings snapshot must not overwrite a newly issued credential.
+        // Ordinary settings snapshots can predate a transfer session or device enrollment.
         config.trusted_device_v2 = match try_load_path_for_store::<Self>(path.clone()) {
-            Ok(stored) => stored.trusted_device_v2,
+            Ok(stored) => {
+                let visited = stored.recent_visit();
+                if visited > config.recent_visit() {
+                    config.options.insert(RECENT_VISITED_AT.into(), visited.to_string());
+                }
+                // A delayed settings write must not restore a password that was
+                // explicitly forgotten (or replace a newer remembered one).
+                let revision = |peer: &Self| peer.options.get(RECENT_CREDENTIAL_AT)
+                    .and_then(|v| v.parse::<u64>().ok());
+                let disk = revision(&stored);
+                let next = revision(self);
+                if disk.is_some() && (disk > next
+                    || (disk == next && stored.password.is_empty() && !config.password.is_empty()))
+                {
+                    config.password = stored.password;
+                    for key in [RECENT_CREDENTIAL_AT, RECENT_HASH_EDIT] {
+                        if let Some(value) = stored.options.get(key) {
+                            config.options.insert(key.into(), value.clone());
+                        } else {
+                            config.options.remove(key);
+                        }
+                    }
+                }
+                config.transfer = stored.transfer;
+                stored.trusted_device_v2
+            },
             Err(err) => {
                 crate::throttled_log!(
                     CONFIG_STORE_LOG_INTERVAL,
@@ -1972,6 +2053,25 @@ impl PeerConfig {
             log::error!("Failed to store config: {}", err);
         }
         NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
+    }
+
+    /// Only the file-transfer session owns the resume queue. Keep the rest of
+    /// the profile in its on-disk form, including encrypted device credentials.
+    pub fn store_transfer_jobs(&self, id: &str, jobs: TransferSerde) -> Result<()> {
+        let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        if !self.is_current_scope() {
+            return Ok(());
+        }
+        let path = self.loaded_path(id);
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let mut stored: Self = try_load_path(&path)?;
+        if stored.transfer != jobs {
+            stored.transfer = jobs;
+            store_path(path, stored)?;
+        }
+        Ok(())
     }
 
     pub fn get_trusted_device_v2(id: &str) -> crate::ResultType<String> {
@@ -2004,7 +2104,8 @@ impl PeerConfig {
         self.loaded_scope == Self::scope()
     }
 
-    fn scope() -> Option<String> {
+    /// Pin a multi-file operation to its original device directory.
+    pub fn scope() -> Option<String> {
         peer_scope::scope(&LOCAL_CONFIG.read().unwrap().options)
     }
 
@@ -2018,6 +2119,10 @@ impl PeerConfig {
 
     pub fn path(id: &str) -> PathBuf {
         Self::scoped_path(id, Self::scope().as_deref())
+    }
+
+    pub fn loaded_path(&self, id: &str) -> PathBuf {
+        Self::scoped_path(id, self.loaded_scope.as_deref())
     }
 
     fn scoped_path(id: &str, scope: Option<&str>) -> PathBuf {
@@ -2795,6 +2900,10 @@ pub struct AbPeer {
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct AbEntry {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
     #[serde(
         default,
         deserialize_with = "deserialize_string",
@@ -2993,6 +3102,8 @@ pub struct GroupPeer {
         skip_serializing_if = "String::is_empty"
     )]
     pub login_name: String,
+    #[serde(default, deserialize_with = "deserialize_string", skip_serializing_if = "String::is_empty")]
+    pub device_group_name: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -3044,17 +3155,9 @@ impl Group {
     }
 
     pub fn store(json: String) {
-        if let Ok(mut file) = std::fs::File::create(Self::path()) {
-            let data = compress(json.as_bytes());
-            let max_len = 64 * 1024 * 1024;
-            if data.len() > max_len {
-                // maxlen of function decompress
-                return;
-            }
-            if let Ok(data) = symmetric_crypt(&data, true) {
-                file.write_all(&data).ok();
-            }
-        };
+        if let Err(err) = Ab::store_encrypted_atomic(Self::path(), &json, "group") {
+            log::error!("Failed to store group cache: {err}");
+        }
     }
 
     pub fn load() -> Self {
@@ -3070,7 +3173,7 @@ impl Group {
                 }
             }
         };
-        Self::remove();
+        // A transient read/decryption failure must not erase a prior snapshot.
         Self::default()
     }
 
@@ -3304,6 +3407,61 @@ mod tests {
     static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn unit_test_profiles_use_the_runner_or_disposable_storage() {
+        #[cfg(feature = "isolated-test-config")]
+        if let Some(root) = std::env::var_os("GEODOMDESK_TEST_CONFIG") {
+            assert_eq!(Config::path("peers"), PathBuf::from(root).join("peers"));
+            return;
+        }
+
+        let current = Config::file();
+        let other = std::thread::spawn(move || {
+            let file = Config::file();
+            assert_ne!(current, file);
+            assert!(PeerConfig::path("fixture").starts_with(file.parent().unwrap()));
+            fs::write(&file, b"test").unwrap();
+            assert_eq!(fs::read(&file).unwrap(), b"test");
+            file
+        })
+        .join()
+        .unwrap();
+        assert!(!other.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn import_validates_settings_before_replacing_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("backup.toml").join("Desk.toml");
+        fs::create_dir(source.parent().unwrap()).unwrap();
+        let companion = source.with_file_name("Desk2.toml");
+        let target = dir.path().join("installed.toml");
+        let settings = dir.path().join("installed2.toml");
+        let identity = Config {
+            id: "test".into(),
+            key_pair: (vec![1], vec![2]),
+            ..Default::default()
+        };
+        store_path(source.clone(), &identity).unwrap();
+        let installed = crate::get_modified_time(&source) + Duration::from_secs(1);
+        let import = || Config::import_files(&source, target.clone(), settings.clone(), installed);
+
+        fs::write(&companion, "secret_marker = [").unwrap();
+        assert!(!import().unwrap_err().to_string().contains("secret_marker"));
+        assert!(!target.exists() && !settings.exists());
+
+        fs::write(&companion, "").unwrap();
+        import().unwrap();
+        assert_eq!(try_load_path::<Config>(&target).unwrap(), identity);
+        assert!(!settings.exists());
+
+        let mut options = Config2::default();
+        options.options.insert("language".into(), "zh-cn".into());
+        store_path(companion, &options).unwrap();
+        import().unwrap();
+        assert_eq!(try_load_path::<Config2>(&settings).unwrap(), options);
+    }
+
+    #[test]
     fn recent_cache_commit_reports_replacement_failure_and_cleans_staging() {
         let dir = std::env::temp_dir().join(format!("recent-cache-{}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
@@ -3322,33 +3480,20 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
 
-    struct ConfigStateTestGuard {
-        original_config: Config,
-        original_hard_settings: HashMap<String, String>,
-    }
+    struct SavedState<'a, T>(&'a RwLock<T>, T);
 
     struct ConfigFileRestoreGuard {
         path: PathBuf,
         original_content: Option<Vec<u8>>,
     }
 
-    impl ConfigStateTestGuard {
-        fn new(config: Config, hard_settings: HashMap<String, String>) -> Self {
-            let original_config = Config::get();
-            let original_hard_settings = HARD_SETTINGS.read().unwrap().clone();
-            *CONFIG.write().unwrap() = config;
-            *HARD_SETTINGS.write().unwrap() = hard_settings;
-            Self {
-                original_config,
-                original_hard_settings,
-            }
-        }
+    fn save_state<T: Clone>(state: &RwLock<T>) -> SavedState<'_, T> {
+        SavedState(state, state.read().unwrap().clone())
     }
 
-    impl Drop for ConfigStateTestGuard {
+    impl<T> Drop for SavedState<'_, T> {
         fn drop(&mut self) {
-            *CONFIG.write().unwrap() = self.original_config.clone();
-            *HARD_SETTINGS.write().unwrap() = self.original_hard_settings.clone();
+            std::mem::swap(&mut *self.0.write().unwrap(), &mut self.1);
         }
     }
 
@@ -3381,7 +3526,10 @@ mod tests {
         test: impl FnOnce() -> R,
     ) -> R {
         let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
-        let _state_guard = ConfigStateTestGuard::new(config, hard_settings);
+        let _file = ConfigFileRestoreGuard::new(Config::file());
+        let _saved = (save_state(&CONFIG), save_state(&HARD_SETTINGS));
+        *CONFIG.write().unwrap() = config;
+        *HARD_SETTINGS.write().unwrap() = hard_settings;
         test()
     }
 
@@ -3397,7 +3545,6 @@ mod tests {
 
     #[test]
     fn release_ignores_old_embedded_credentials_and_keeps_device_passwords() {
-        let _file = ConfigFileRestoreGuard::new(Config::file_(""));
         let config = Config {
             salt: "device-salt".to_owned(),
             ..Default::default()
@@ -3759,156 +3906,85 @@ mod tests {
     #[test]
     fn test_overwrite_settings() {
         let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
-        DEFAULT_SETTINGS
-            .write()
-            .unwrap()
-            .insert("b".to_string(), "a".to_string());
-        DEFAULT_SETTINGS
-            .write()
-            .unwrap()
-            .insert("c".to_string(), "a".to_string());
-        CONFIG2
-            .write()
-            .unwrap()
-            .options
-            .insert("a".to_string(), "b".to_string());
-        CONFIG2
-            .write()
-            .unwrap()
-            .options
-            .insert("b".to_string(), "b".to_string());
-        OVERWRITE_SETTINGS
-            .write()
-            .unwrap()
-            .insert("b".to_string(), "c".to_string());
-        OVERWRITE_SETTINGS
-            .write()
-            .unwrap()
-            .insert("c".to_string(), "f".to_string());
-        OVERWRITE_SETTINGS
-            .write()
-            .unwrap()
-            .insert("d".to_string(), "c".to_string());
-        let mut res: HashMap<String, String> = Default::default();
-        res.insert("b".to_owned(), "c".to_string());
-        res.insert("d".to_owned(), "c".to_string());
-        res.insert("c".to_owned(), "a".to_string());
-        Config::purify_options(&mut res);
-        assert!(res.len() == 0);
-        res.insert("b".to_owned(), "c".to_string());
-        res.insert("d".to_owned(), "c".to_string());
-        res.insert("c".to_owned(), "a".to_string());
-        res.insert("f".to_owned(), "a".to_string());
-        Config::purify_options(&mut res);
-        assert!(res.len() == 1);
-        res.insert("b".to_owned(), "c".to_string());
-        res.insert("d".to_owned(), "c".to_string());
-        res.insert("c".to_owned(), "a".to_string());
-        res.insert("f".to_owned(), "a".to_string());
-        res.insert("e".to_owned(), "d".to_string());
-        Config::purify_options(&mut res);
-        assert!(res.len() == 2);
-        res.insert("b".to_owned(), "c".to_string());
-        res.insert("d".to_owned(), "c".to_string());
-        res.insert("c".to_owned(), "a".to_string());
-        res.insert("f".to_owned(), "a".to_string());
-        res.insert("c".to_owned(), "d".to_string());
-        res.insert("d".to_owned(), "cc".to_string());
-        Config::purify_options(&mut res);
-        DEFAULT_SETTINGS
-            .write()
-            .unwrap()
-            .insert("f".to_string(), "c".to_string());
-        Config::purify_options(&mut res);
-        assert!(res.len() == 2);
-        DEFAULT_SETTINGS
-            .write()
-            .unwrap()
-            .insert("f".to_string(), "a".to_string());
-        Config::purify_options(&mut res);
-        assert!(res.len() == 1);
-        let res = Config::get_options();
-        assert!(res["a"] == "b");
-        assert!(res["c"] == "f");
-        assert!(res["b"] == "c");
-        assert!(res["d"] == "c");
-        assert!(Config::get_option("a") == "b");
-        assert!(Config::get_option("c") == "f");
-        assert!(Config::get_option("b") == "c");
-        assert!(Config::get_option("d") == "c");
-        DEFAULT_SETTINGS.write().unwrap().clear();
-        OVERWRITE_SETTINGS.write().unwrap().clear();
-        CONFIG2.write().unwrap().options.clear();
+        // These maps also contain product defaults used by other unit tests.
+        let _saved = (
+            save_state(&DEFAULT_SETTINGS),
+            save_state(&OVERWRITE_SETTINGS),
+            save_state(&CONFIG2),
+            save_state(&DEFAULT_LOCAL_SETTINGS),
+            save_state(&OVERWRITE_LOCAL_SETTINGS),
+            save_state(&LOCAL_CONFIG),
+            save_state(&DEFAULT_DISPLAY_SETTINGS),
+            save_state(&OVERWRITE_DISPLAY_SETTINGS),
+            save_state(&USER_DEFAULT_CONFIG),
+        );
 
-        DEFAULT_LOCAL_SETTINGS
-            .write()
-            .unwrap()
-            .insert("b".to_string(), "a".to_string());
-        DEFAULT_LOCAL_SETTINGS
-            .write()
-            .unwrap()
-            .insert("c".to_string(), "a".to_string());
-        LOCAL_CONFIG
-            .write()
-            .unwrap()
-            .options
-            .insert("a".to_string(), "b".to_string());
-        LOCAL_CONFIG
-            .write()
-            .unwrap()
-            .options
-            .insert("b".to_string(), "b".to_string());
-        OVERWRITE_LOCAL_SETTINGS
-            .write()
-            .unwrap()
-            .insert("b".to_string(), "c".to_string());
-        OVERWRITE_LOCAL_SETTINGS
-            .write()
-            .unwrap()
-            .insert("d".to_string(), "c".to_string());
-        assert!(LocalConfig::get_option("a") == "b");
-        assert!(LocalConfig::get_option("c") == "a");
-        assert!(LocalConfig::get_option("b") == "c");
-        assert!(LocalConfig::get_option("d") == "c");
-        DEFAULT_LOCAL_SETTINGS.write().unwrap().clear();
-        OVERWRITE_LOCAL_SETTINGS.write().unwrap().clear();
-        LOCAL_CONFIG.write().unwrap().options.clear();
+        fn options(entries: &[(&str, &str)]) -> HashMap<String, String> {
+            entries
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        }
 
-        DEFAULT_DISPLAY_SETTINGS
+        for defaults in [
+            &*DEFAULT_SETTINGS,
+            &*DEFAULT_LOCAL_SETTINGS,
+            &*DEFAULT_DISPLAY_SETTINGS,
+        ] {
+            defaults
+                .write()
+                .unwrap()
+                .extend(options(&[("b", "a"), ("c", "a")]));
+        }
+        for overrides in [
+            &*OVERWRITE_SETTINGS,
+            &*OVERWRITE_LOCAL_SETTINGS,
+            &*OVERWRITE_DISPLAY_SETTINGS,
+        ] {
+            overrides
+                .write()
+                .unwrap()
+                .extend(options(&[("b", "c"), ("d", "c")]));
+        }
+        OVERWRITE_SETTINGS
             .write()
             .unwrap()
-            .insert("b".to_string(), "a".to_string());
-        DEFAULT_DISPLAY_SETTINGS
+            .insert("c".into(), "f".into());
+        let stored = options(&[("a", "b"), ("b", "b")]);
+        CONFIG2.write().unwrap().options.extend(stored.clone());
+        LOCAL_CONFIG.write().unwrap().options.extend(stored.clone());
+        *USER_DEFAULT_CONFIG.write().unwrap() =
+            (UserDefaultConfig { options: stored }, Instant::now());
+
+        let mut values = options(&[("b", "c"), ("d", "c"), ("c", "a")]);
+        Config::purify_options(&mut values);
+        assert!(values.is_empty());
+        values.extend(options(&[("f", "a"), ("d", "cc")]));
+        Config::purify_options(&mut values);
+        assert_eq!(values, options(&[("f", "a")]));
+        values.extend(options(&[("e", "d"), ("c", "d")]));
+        DEFAULT_SETTINGS
             .write()
             .unwrap()
-            .insert("c".to_string(), "a".to_string());
-        USER_DEFAULT_CONFIG
+            .insert("f".into(), "c".into());
+        Config::purify_options(&mut values);
+        assert_eq!(values, options(&[("e", "d"), ("f", "a")]));
+        DEFAULT_SETTINGS
             .write()
             .unwrap()
-            .0
-            .options
-            .insert("a".to_string(), "b".to_string());
-        USER_DEFAULT_CONFIG
-            .write()
-            .unwrap()
-            .0
-            .options
-            .insert("b".to_string(), "b".to_string());
-        OVERWRITE_DISPLAY_SETTINGS
-            .write()
-            .unwrap()
-            .insert("b".to_string(), "c".to_string());
-        OVERWRITE_DISPLAY_SETTINGS
-            .write()
-            .unwrap()
-            .insert("d".to_string(), "c".to_string());
-        assert!(UserDefaultConfig::read("a") == "b");
-        assert!(UserDefaultConfig::read("c") == "a");
-        assert!(UserDefaultConfig::read("b") == "c");
-        assert!(UserDefaultConfig::read("d") == "c");
-        DEFAULT_DISPLAY_SETTINGS.write().unwrap().clear();
-        OVERWRITE_DISPLAY_SETTINGS.write().unwrap().clear();
-        LOCAL_CONFIG.write().unwrap().options.clear();
+            .insert("f".into(), "a".into());
+        Config::purify_options(&mut values);
+        assert_eq!(values, options(&[("e", "d")]));
+
+        let all = Config::get_options();
+        for (key, expected) in [("a", "b"), ("b", "c"), ("c", "f"), ("d", "c")] {
+            assert_eq!(all[key], expected);
+            assert_eq!(Config::get_option(key), expected);
+        }
+        for (key, expected) in [("a", "b"), ("b", "c"), ("c", "a"), ("d", "c")] {
+            assert_eq!(LocalConfig::get_option(key), expected);
+            assert_eq!(UserDefaultConfig::read(key), expected);
+        }
     }
 
     #[test]
@@ -3991,9 +4067,50 @@ mod tests {
     }
 
     #[test]
+    fn transfer_jobs_survive_stale_settings_but_not_a_completed_transfer() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = "transfer-jobs-fixture";
+        let _file = ConfigFileRestoreGuard::new(PeerConfig::path(id));
+        let mut settings = PeerConfig::load(id);
+        settings.store(id);
+        let transfer = settings.clone();
+        let jobs = TransferSerde {
+            read_jobs: vec!["upload".into()],
+            write_jobs: vec!["download".into()],
+        };
+        transfer.store_transfer_jobs(id, jobs.clone()).unwrap();
+        settings
+            .options
+            .insert("alias".into(), "workstation".into());
+        settings.store(id);
+        let pending = PeerConfig::load(id);
+        assert_eq!(pending.transfer, jobs);
+
+        let mut previous = transfer.clone();
+        previous.loaded_scope = Some("previous-account".into());
+        previous
+            .store_transfer_jobs(id, Default::default())
+            .unwrap();
+        assert_eq!(PeerConfig::load(id).transfer, jobs);
+
+        transfer
+            .store_transfer_jobs(id, Default::default())
+            .unwrap();
+        let done = PeerConfig::load(id);
+        assert_eq!(done.options["alias"], "workstation");
+        pending.store(id);
+        assert_eq!(PeerConfig::load(id).transfer, TransferSerde::default());
+
+        PeerConfig::try_remove(id).unwrap();
+        transfer.store_transfer_jobs(id, jobs).unwrap();
+        assert!(!PeerConfig::path(id).exists());
+    }
+
+    #[test]
     fn test_store_load() {
         let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let peerconfig_id = "123456789";
+        let _file = ConfigFileRestoreGuard::new(PeerConfig::path(peerconfig_id));
         let cfg: PeerConfig = Default::default();
         cfg.store(&peerconfig_id);
         assert_eq!(PeerConfig::load(&peerconfig_id), cfg);

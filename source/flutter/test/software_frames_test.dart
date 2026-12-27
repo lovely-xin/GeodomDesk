@@ -61,6 +61,31 @@ class _View extends Fake implements FFI {
   late final imageModel = ImageModel(WeakReference<FFI>(this));
 }
 
+class _WindowTextures extends TextureModel {
+  _WindowTextures(FFI view, this.id, this.outputs)
+      : super(WeakReference<FFI>(view));
+
+  final int id;
+  final Map<int, int> outputs;
+  final created = <int>[];
+  final released = <int>[];
+  Completer<int>? pendingHandle;
+
+  @override
+  List<DisplayTexture> createTextures(FFI ffi, int display) {
+    created.add(display);
+    return [
+      DisplayTexture(
+        create: () async => id + display,
+        handle: (id) => pendingHandle?.future ?? Future.value(id),
+        register: (ptr) => outputs[display] = ptr,
+        publish: (_) {},
+        release: (id) async { released.add(id); },
+      ),
+    ];
+  }
+}
+
 class _VideoPainter extends ImagePainter {
   final List<ui.Image?> painted;
   _VideoPainter(ImageModel model, this.painted)
@@ -75,6 +100,40 @@ class _VideoPainter extends ImagePainter {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets('tab handoff detaches before reply and rejects late old handles',
+      (tester) async {
+    final view = _View();
+    final outputs = <int, int>{};
+    final source = _WindowTextures(view, 11, outputs);
+    final next = _WindowTextures(view, 22, outputs);
+    source.updateCurrentDisplay(1);
+    await tester.pump();
+    expect(outputs, {1: 12});
+    source.pendingHandle = Completer<int>();
+    source.updateCurrentDisplay(kAllDisplayValue);
+    await tester.pump();
+
+    next.beginWindowTransfer();
+    next.updateCurrentDisplay(0);
+    expect(next.created, isEmpty);
+    source.beginWindowTransfer();
+    expect(outputs, {1: 0});
+    next.finishWindowTransfer(1);
+    source.updateCurrentDisplay(0);
+    await tester.pump();
+    expect(outputs, {1: 23});
+    source.pendingHandle!.complete(33);
+    await source.onRemotePageDispose(false);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(outputs, {1: 23});
+    expect(source.released, unorderedEquals([11, 12]));
+    expect(next.created, [1]);
+    final closing = next.onRemotePageDispose(true);
+    await tester.pump(const Duration(milliseconds: 100));
+    await closing;
+    expect(outputs, {1: 0});
+  });
+
   test('closing during texture setup cannot attach to the next display', () async {
     for (final waitForHandle in [false, true]) {
       final created = Completer<int>();
@@ -102,6 +161,80 @@ void main() {
       await texture.close(true);
       expect(events, ['release 42']);
     }
+  });
+
+  testWidgets('a missing handle is released before the one retry',
+      (tester) async {
+    var creates = 0;
+    final events = <int>[];
+    final texture = DisplayTexture(
+      create: () async => ++creates,
+      handle: (id) async => id == 1 ? null : 77,
+      register: events.add,
+      publish: events.add,
+      release: (id) async { events.add(-id); },
+    );
+    await tester.pump();
+    expect(events, [-1]);
+    await tester.pump(const Duration(milliseconds: 100));
+    await texture.ready;
+    expect(events, [-1, 77, 2]);
+    final closing = texture.close(true);
+    expect(events.last, 0);
+    await tester.pump(const Duration(milliseconds: 100));
+    await closing;
+    await texture.close(true);
+    expect(events, [-1, 77, 2, 0, -2]);
+  });
+
+  testWidgets('failed texture setup is bounded and close cancels a retry',
+      (tester) async {
+    for (final cancel in [false, true]) {
+      var creates = 0;
+      final released = <int>[];
+      final texture = DisplayTexture(
+        create: () async => ++creates,
+        handle: (_) async => 0,
+        register: (_) => fail('invalid registration'),
+        publish: (_) => fail('invalid publication'),
+        release: (id) async { released.add(id); },
+      );
+      await tester.pump();
+      final closing = cancel ? texture.close(true) : null;
+      await tester.pump(const Duration(milliseconds: 100));
+      await texture.ready;
+      await closing;
+      await texture.close(true);
+      expect(released, cancel ? [1] : [1, 2]);
+      expect(creates, released.length);
+    }
+  });
+
+  test('close during failed handle cleanup never registers a stale pointer',
+      () async {
+    final releasing = Completer<void>();
+    final released = Completer<void>();
+    final events = <String>[];
+    final texture = DisplayTexture(
+      create: () async {
+        events.add('create');
+        return 17;
+      },
+      handle: (_) async => throw StateError('no output'),
+      register: (ptr) => events.add('register $ptr'),
+      publish: (id) => events.add('publish $id'),
+      release: (id) async {
+        events.add('release $id');
+        releasing.complete();
+        await released.future;
+      },
+    );
+    await releasing.future;
+    final closing = texture.close(false);
+    released.complete();
+    await closing;
+    await texture.close(true);
+    expect(events, ['create', 'release 17']);
   });
 
   testWidgets('display teardown detaches immediately and releases once',

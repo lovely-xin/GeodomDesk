@@ -50,6 +50,7 @@ pub struct VpxEncoder {
     id: VpxVideoCodecId,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    force_keyframe: bool,
 }
 
 pub struct VpxDecoder {
@@ -181,6 +182,7 @@ impl EncoderApi for VpxEncoder {
                     id: config.codec,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    force_keyframe: false,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -206,6 +208,10 @@ impl EncoderApi for VpxEncoder {
         } else {
             Err(VpxNoOutput.into())
         }
+    }
+
+    fn request_keyframe(&mut self) {
+        self.force_keyframe = true;
     }
 
     fn yuvfmt(&self) -> crate::EncodeYuvFormat {
@@ -284,12 +290,17 @@ impl VpxEncoder {
             data.as_ptr() as _,
         ));
 
+        let flags = if std::mem::take(&mut self.force_keyframe) {
+            VPX_EFLAG_FORCE_KF
+        } else {
+            0
+        };
         call_vpx!(vpx_codec_encode(
             &mut self.ctx,
             &image,
             pts as _,
             1, // Duration
-            0, // Flags
+            flags as _,
             VPX_DL_REALTIME as _,
         ));
 
@@ -562,30 +573,16 @@ pub struct DecodeFrames<'a> {
 }
 
 impl<'a> Iterator for DecodeFrames<'a> {
-    type Item = Image;
+    type Item = Image<'a>;
     fn next(&mut self) -> Option<Self::Item> {
         let img = unsafe { vpx_codec_get_frame(self.ctx, &mut self.iter) };
-        if img.is_null() {
-            return None;
-        } else {
-            return Some(Image(img));
-        }
+        // The decoder owns the frame list until the next decode (including flush).
+        unsafe { img.as_ref() }.map(Image)
     }
 }
 
-// https://chromium.googlesource.com/webm/libvpx/+/bali/vpx/src/vpx_image.c
-pub struct Image(*mut vpx_image_t);
-impl Image {
-    #[inline]
-    pub fn new() -> Self {
-        Self(std::ptr::null_mut())
-    }
-
-    #[inline]
-    pub fn is_null(&self) -> bool {
-        self.0.is_null()
-    }
-
+pub struct Image<'a>(&'a vpx_image_t);
+impl Image<'_> {
     #[inline]
     pub fn format(&self) -> vpx_img_fmt_t {
         // VPX_IMG_FMT_I420
@@ -594,11 +591,11 @@ impl Image {
 
     #[inline]
     pub fn inner(&self) -> &vpx_image_t {
-        unsafe { &*self.0 }
+        self.0
     }
 }
 
-impl GoogleImage for Image {
+impl GoogleImage for Image<'_> {
     #[inline]
     fn width(&self) -> usize {
         self.inner().d_w as _
@@ -623,14 +620,6 @@ impl GoogleImage for Image {
         match self.inner().fmt {
             vpx_img_fmt::VPX_IMG_FMT_I444 => Chroma::I444,
             _ => Chroma::I420,
-        }
-    }
-}
-
-impl Drop for Image {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { vpx_img_free(self.0) };
         }
     }
 }

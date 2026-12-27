@@ -146,18 +146,8 @@ pub fn show_run_without_install() -> bool {
 
 #[inline]
 pub fn get_license() -> String {
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        #[cfg(feature = "flutter")]
-        return format!("Key: {}\nHost: {}\nAPI: {}", lic.key, lic.host, lic.api);
-        // default license format is html formed (sciter)
-        #[cfg(not(feature = "flutter"))]
-        return format!(
-            "<br /> Key: {} <br /> Host: {} API: {}",
-            lic.key, lic.host, lic.api
-        );
-    }
-    Default::default()
+    // The shared UI expects this entry point. GeodomDesk bundles its server settings.
+    String::new()
 }
 
 #[inline]
@@ -313,13 +303,18 @@ pub fn peer_has_password(id: String) -> bool {
 pub fn forget_password(id: String) {
     let mut c = PeerConfig::load(&id);
     c.password.clear();
+    crate::geodomdesk_recent::mark_saved_credential(&mut c);
     c.store(&id);
 }
 
 #[inline]
 pub fn get_peer_option(id: String, name: String) -> String {
-    let c = PeerConfig::load(&id);
-    c.options.get(&name).unwrap_or(&"".to_owned()).to_owned()
+    let mut c = PeerConfig::load(&id);
+    // The menu must edit the same value that a cloud-only connection uses.
+    if matches!(name.as_str(), "alias" | "force-always-relay") {
+        crate::geodomdesk_recent::apply_settings(&id, &mut c);
+    }
+    c.options.get(&name).cloned().unwrap_or_default()
 }
 
 #[inline]
@@ -344,7 +339,15 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 #[inline]
 pub fn set_peer_option(id: String, name: String, value: String) {
     let mut c = PeerConfig::load(&id);
+    if name == "geodom-default-alias" {
+        if crate::geodomdesk_recent::can_seed_alias(&id, &c) && !value.is_empty() {
+            c.options.insert("alias".to_owned(), value);
+            c.store(&id);
+        }
+        return;
+    }
     crate::geodomdesk_recent::hydrate_for_edit(&id, &mut c);
+    crate::geodomdesk_recent::mark_preference(&mut c, &name);
     if value.is_empty() {
         c.options.remove(&name);
     } else {
@@ -1561,13 +1564,6 @@ pub async fn change_id_shared(id: String, old_id: String) -> String {
 
 pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
     if !hbb_common::is_valid_custom_id(&id) {
-        log::debug!(
-            "debugging invalid id: \"{id}\", len: {}, base64: \"{}\"",
-            id.len(),
-            crate::encode64(&id)
-        );
-        let bom = id.trim_start_matches('\u{FEFF}');
-        log::debug!("bom: {}", hbb_common::is_valid_custom_id(&bom));
         return INVALID_FORMAT;
     }
 

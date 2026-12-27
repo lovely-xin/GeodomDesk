@@ -15,27 +15,33 @@ def prepare(source, keystore):
     password = os.environ["GEODOMDESK_ANDROID_KEY_PASSWORD"]
     if not data or len(data) > 64 * 1024 or not re.fullmatch(r"[A-Za-z0-9_-]+", password):
         raise ValueError("Invalid Android signing input")
-    keystore.write_bytes(data)
-    keystore.chmod(0o600)
     properties = source / "flutter/android/key.properties"
-    properties.write_text(
-        f"storeFile={keystore.resolve().as_posix()}\nstorePassword={password}\n"
-        f"keyPassword={password}\nkeyAlias=geodomdesk\n"
-    )
-    properties.chmod(0o600)
+    with os.fdopen(os.open(keystore, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as store:
+        store.write(data)
+    try:
+        fd = os.open(properties, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(
+                f"storeFile={keystore.resolve().as_posix()}\nstorePassword={password}\n"
+                f"keyPassword={password}\nkeyAlias=geodomdesk\n"
+            )
+    except Exception:
+        keystore.unlink(missing_ok=True)
+        raise
     print("Private Android release signing configured")
 
 
-def verify(source, apk):
-    config = json.loads((source / "geodomdesk-build-config.json").read_text())
-    tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
+def verify_identity(config, apk, tools):
+    if not tools.is_absolute():
+        raise ValueError("Android build tools path must be absolute")
     certificate = subprocess.check_output(
-        [str(tools / "apksigner"), "verify", "--print-certs", str(apk)], text=True
+        [str(tools / "apksigner"), "verify", "--print-certs", str(apk)], text=True, timeout=90
     )
     fingerprints = re.findall(r"certificate SHA-256 digest: ([0-9a-f]+)", certificate)
     if set(fingerprints) != {config["android_certificate_sha256"]}:
         raise ValueError("The APK does not use the permanent GeodomDesk signing certificate")
-    badging = subprocess.check_output([str(tools / "aapt"), "dump", "badging", str(apk)], text=True)
+    badging = subprocess.check_output([str(tools / "aapt"), "dump", "badging", str(apk)],
+                                      text=True, timeout=60)
     package = re.search(
         r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", badging
     )
@@ -46,11 +52,18 @@ def verify(source, apk):
         )
     if "launchable-activity: name='com.carriez.flutter_hbb.MainActivity'" not in badging:
         raise ValueError("The Android entry point does not match the native JNI namespace")
+
+
+def verify(source, apk):
+    config = json.loads((source / "geodomdesk-build-config.json").read_text())
+    tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
+    verify_identity(config, apk, tools)
     with zipfile.ZipFile(apk) as archive:
         for name in ["librustdesk.so", "libflutter.so", "libapp.so"]:
             if archive.getinfo("lib/arm64-v8a/" + name).file_size < 1024 * 1024:
                 raise ValueError("Incomplete Android ARM64 native payload")
-        if any(name.startswith(("lib/armeabi-v7a/", "lib/x86_64/")) for name in archive.namelist()):
+        if any(name.startswith("lib/") and name.endswith(".so") and not name.startswith("lib/arm64-v8a/")
+               for name in archive.namelist()):
             raise ValueError("Unexpected ABI in the ARM64 APK")
     print("Verified signed GeodomDesk Android ARM64 " + config["release_id"])
 

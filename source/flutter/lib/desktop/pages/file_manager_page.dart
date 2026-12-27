@@ -106,8 +106,9 @@ class _FileManagerPageState extends State<FileManagerPage>
         connToken: widget.connToken,
         forceRelay: widget.forceRelay);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _ffi.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      if (!mounted) return;
+      _ffi.dialogManager.showLoading(translate('Connecting...'),
+          onCancel: _ffi.dialogManager.sessionCancel());
     });
     Get.put<FFI>(_ffi, tag: 'ft_${widget.id}');
     WakelockManager.enable(_uniqueKey);
@@ -235,7 +236,7 @@ class _FileManagerPageState extends State<FileManagerPage>
     }
 
     statusListView(List<JobProgress> jobs) => ListView.builder(
-          controller: ScrollController(),
+          primary: false,
           itemBuilder: (BuildContext context, int index) {
             final item = jobs[index];
             final status = item.getStatus();
@@ -269,8 +270,13 @@ class _FileManagerPageState extends State<FileManagerPage>
                               ),
                               Tooltip(
                                 waitDuration: Duration(milliseconds: 500),
-                                message: status,
+                                message: item.state == JobState.error &&
+                                        item.err.isNotEmpty
+                                    ? item.err
+                                    : status,
                                 child: Text(status,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: MyTheme.darkGray,
@@ -348,10 +354,7 @@ class _FileManagerPageState extends State<FileManagerPage>
                                 "assets/close.svg",
                                 colorFilter: svgColor(Colors.white),
                               ),
-                              onPressed: () {
-                                jobController.jobTable.removeAt(index);
-                                jobController.cancelJob(item.id);
-                              },
+                              onPressed: () => jobController.dismissJob(item),
                               color: MyTheme.accent,
                               hoverColor: MyTheme.accent80,
                             ),

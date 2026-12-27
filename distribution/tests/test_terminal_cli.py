@@ -221,6 +221,30 @@ fn main() {
             self.assertLessEqual(len(chunk), 3072)
         self.assertEqual(base64.b64decode("".join(o_lines)), b"B" * (20 * 1024))
 
+        # Old terminals may expose neither GNU -w nor BSD -b. The final
+        # folded line can lack a newline, including for small responses.
+        legacy = (SOURCE / "terminal_exec/legacy_bootstrap.sh").read_text(encoding="utf-8")
+        for count in (2, 2304, 2305):
+            script = f"head -c {count} /dev/zero; exit 7"
+            payload = base64.b64encode(script.encode()).decode("ascii")
+            bootstrap = (
+                legacy.replace("__MARKER__", "GDFOLD")
+                .replace("__LINES__", "1")
+                .replace("__BATCH__", "16")
+                .replace("__DIGEST__", hashlib.sha256(payload.encode()).hexdigest())
+            )
+            proc = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-c", bootstrap],
+                input=payload + "\n", text=True, capture_output=True, timeout=10, env=bsd_env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("GDFOLD:END:7", proc.stdout)
+            data = b"".join(
+                base64.b64decode(line.split(":DATA:", 1)[1])
+                for line in proc.stdout.splitlines() if line.startswith("GDFOLD:DATA:")
+            )
+            self.assertEqual(data, bytes(count))
+
         empty_out = run_case("true\n", 5)
         self.assertIn("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4:START\n", empty_out)
         self.assertIn("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4:END:0:0\n", empty_out)
@@ -239,7 +263,8 @@ fn main() {
         )
         self.assertIn("timeout -s TERM -k 2", worker)
         self.assertIn("trap 'rm -rf -- \"$gd_dir\"; exit 143' HUP INT TERM", worker)
-        self.assertIn("sh -c ", worker)
+        self.assertIn(":END:124:2\n", run_case("sleep 5 & printf ok\n", 1))
+        self.assertIn(":END:124:0\n", run_case("exit 124\n", 2))
         legacy_ps1 = (
             SOURCE / "terminal_exec/legacy_bootstrap.ps1"
         ).read_text(encoding="utf-8")

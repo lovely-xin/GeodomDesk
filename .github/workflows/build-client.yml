@@ -3,12 +3,17 @@ name: Build GeodomDesk
 on:
   workflow_dispatch:
     inputs:
+      scope:
+        description: 'Platforms to check and package without publishing'
+        type: choice
+        options: [desktop, windows, ubuntu, android, all]
+        default: desktop
       validation_only:
-        description: 'Run Windows and Ubuntu checks for the selected branch'
+        description: 'Compatibility input. Manual builds always validate only.'
         type: boolean
-        default: false
+        default: true
       validate_android:
-        description: 'Also compile the ARM64 APK during branch validation'
+        description: 'Include Android in a desktop validation'
         type: boolean
         default: false
       expected_sha:
@@ -17,17 +22,23 @@ on:
         default: ''
   push:
     branches: [main]
-    paths: ['source/**', 'distribution/**', '.github/workflows/build-client.yml', '.github/workflows/windows-engine.yml', 'CHANGELOG.md']
+    paths: &desk-paths
+      - 'source/**'
+      - 'shared/windows/**'
+      - 'distribution/**'
+      - '.github/workflows/build-client.yml'
+      - '.github/workflows/windows-engine.yml'
+      - '!**/*.md'
   pull_request:
     branches: [main]
-    paths: ['source/**', 'distribution/**', '.github/workflows/build-client.yml', '.github/workflows/windows-engine.yml', 'CHANGELOG.md']
+    paths: *desk-paths
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: ${{ inputs.validation_only && format('geodomdesk-validation-{0}', github.sha) || github.event_name == 'pull_request' && format('geodomdesk-native-validation-{0}', github.event.pull_request.number) || 'geodomdesk-native-build' }}
+  group: ${{ github.event_name == 'workflow_dispatch' && format('geodomdesk-validation-{0}-{1}', github.sha, inputs.scope) || github.event_name == 'pull_request' && format('geodomdesk-native-validation-{0}', github.event.pull_request.number) || 'geodomdesk-native-build' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -41,11 +52,14 @@ env:
 
 jobs:
   plan:
-    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || inputs.validation_only))
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.plan.outputs.version }}
       build_number: ${{ steps.plan.outputs.build_number }}
+      windows: ${{ steps.scope.outputs.windows }}
+      ubuntu: ${{ steps.scope.outputs.ubuntu }}
+      android: ${{ steps.scope.outputs.android }}
     steps:
       - name: Verify the requested build commit
         env:
@@ -58,6 +72,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Select validation platforms
+        id: scope
+        run: PYTHONPATH=distribution python3 -m release.build_scope desk
       - name: Read the GeodomDesk release version
         id: plan
         run: PYTHONPATH=distribution python3 -m release.build_inputs plan --source source
@@ -164,18 +182,18 @@ jobs:
           fi
           flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
       - name: Prepare fonts for UI previews
-        if: inputs.validation_only
+        if: github.event_name == 'workflow_dispatch'
         run: sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei
       - name: Validate the customized UI before native compilation
         env:
-          GEODOM_UI_PREVIEW: ${{ inputs.validation_only && '1' || '' }}
+          GEODOM_UI_PREVIEW: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
         run: |
           python3 -c 'import build; build.ffi_bindgen_function_refactor()'
           cd flutter
           flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib
           flutter test --no-pub
       - name: Save UI previews from synthetic test data
-        if: always() && inputs.validation_only
+        if: always() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: geodomdesk-ui-previews
@@ -193,6 +211,7 @@ jobs:
             source/flutter/lib/generated_bridge.freezed.dart
 
   windows_engine:
+    if: needs.plan.outputs.windows == 'true'
     needs: plan
     uses: ./.github/workflows/windows-engine.yml
 
@@ -218,27 +237,22 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt
           targets: x86_64-pc-windows-msvc
-      - name: Install and verify the Windows Flutter SDK
+      - name: Test Windows clipboard file transfers
+        timeout-minutes: 5
         shell: pwsh
         run: |
-          # SHA-256 from flutter_infra_release/releases/releases_windows.json.
-          $expected = 'b8a7485acd3c6fb23a76b7ac09f89e8d93d62fbff7147c6f5f8c5686d949eeac'
-          $url = "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_$($env:FLUTTER_VERSION)-stable.zip"
-          $archive = Join-Path $env:RUNNER_TEMP 'flutter-sdk.zip'
-          $root = Join-Path $env:RUNNER_TEMP 'flutter'
-          curl.exe --fail --silent --show-error --location --proto '=https' --retry 4 --output $archive $url
-          if ($LASTEXITCODE -ne 0) { throw 'Flutter SDK download failed' }
-          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Flutter SDK digest mismatch' }
-          # Windows ships libarchive's tar.exe. Git Bash may not have unzip.
-          & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $env:RUNNER_TEMP
-          if ($LASTEXITCODE -ne 0) { throw 'Flutter SDK extraction failed' }
-          Remove-Item -LiteralPath $archive
-          foreach ($file in 'bin/flutter.bat', 'bin/cache/dart-sdk/bin/dart.exe', 'bin/internal/engine.version') {
-            if (!(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) { throw "Missing Flutter SDK file $file" }
-          }
-          "FLUTTER_ROOT=$root" >> $env:GITHUB_ENV
-          "$root\bin" >> $env:GITHUB_PATH
-          "$root\bin\cache\dart-sdk\bin" >> $env:GITHUB_PATH
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ tools missing' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $out = Join-Path $env:RUNNER_TEMP 'clipboard-test'
+          $files = New-Item -ItemType Directory -Path "$out\files"
+          cl.exe /nologo /TC /utf-8 /DWIN32 "/Fe$out\clipboard.exe" "/Fo$out\clipboard.obj" libs\clipboard\tests\windows.c /link user32.lib shell32.lib ole32.lib uuid.lib gdi32.lib advapi32.lib
+          if ($LASTEXITCODE -ne 0) { throw 'Windows clipboard test build failed' }
+          & "$out\clipboard.exe" $files.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Windows clipboard test failed' }
+      - name: Install and verify the Windows Flutter SDK
+        shell: pwsh
+        run: ../distribution/packaging/windows_flutter.ps1
       - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
         with:
           version: '15.0.6'
@@ -370,17 +384,18 @@ jobs:
           New-Item -ItemType Directory -Force ../windows-artifact | Out-Null
           Copy-Item ./target/release/rustdesk-portable-packer.exe ../windows-artifact/GeodomDesk.exe
           Copy-Item ./geodomdesk-build-config.json ../windows-artifact/
+      - name: Verify native Windows installation and fixed connection settings
+        env:
+          ENGINE_SHA256: ${{ needs.windows_engine.outputs.sha256 }}
+        run: ../distribution/tests/windows/test-windows-native.ps1 -Package ../windows-artifact/GeodomDesk.exe -BuildConfig geodomdesk-build-config.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: geodomdesk-windows
           if-no-files-found: error
           path: windows-artifact/*
-      - name: Verify native Windows installation and fixed connection settings
-        env:
-          ENGINE_SHA256: ${{ needs.windows_engine.outputs.sha256 }}
-        run: ../distribution/tests/windows/test-windows-native.ps1 -Package ../windows-artifact/GeodomDesk.exe -BuildConfig geodomdesk-build-config.json
 
   ubuntu:
+    if: needs.plan.outputs.ubuntu == 'true'
     needs: [plan, bridge]
     runs-on: ubuntu-22.04
     timeout-minutes: 180
@@ -495,8 +510,7 @@ jobs:
 
   android:
     needs: [plan, bridge]
-    # Standalone CLI releases still run desktop integration checks.
-    if: github.event_name != 'pull_request' && (!inputs.validation_only || inputs.validate_android) && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[cli-only]'))
+    if: needs.plan.outputs.android == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     defaults:
@@ -606,14 +620,18 @@ jobs:
           cp target/aarch64-linux-android/release/liblibrustdesk.so flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
           cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" flutter/android/app/src/main/jniLibs/arm64-v8a/
           python3 -c 'import build; build.ffi_bindgen_function_refactor()'
-      - name: Validate the ARM64 APK without release credentials
-        if: inputs.validation_only
+      - name: Resolve locked Android dependencies and test text editing
         working-directory: source/flutter
         run: |
           flutter pub get --enforce-lockfile
           dart run flutter_launcher_icons -f ../../distribution/config/android-icons.yaml
+          # Flutter generates gradlew and local.properties for the Gradle test.
           flutter build apk --debug --no-pub --target-platform android-arm64 --build-name "$VERSION" --build-number "$BUILD_NUMBER"
           (cd android && bash gradlew :app:testDebugUnitTest --tests com.carriez.flutter_hbb.RemoteTextEditTest -Ptarget-platform=android-arm64)
+      - name: Verify a debug ARM64 candidate without release credentials
+        if: github.event_name != 'push'
+        working-directory: source/flutter
+        run: |
           apk=build/app/outputs/flutter-apk/app-debug.apk
           tools="$ANDROID_HOME/build-tools/36.0.0"
           "$tools/apksigner" verify "$apk"
@@ -623,41 +641,34 @@ jobs:
           "$tools/aapt" list "$apk" > "$RUNNER_TEMP/android-files.txt"
           grep -Fx 'lib/arm64-v8a/librustdesk.so' "$RUNNER_TEMP/android-files.txt"
           grep -Fx 'lib/arm64-v8a/libflutter.so' "$RUNNER_TEMP/android-files.txt"
+          mkdir -p ../../android-artifact
+          cp "$apk" ../../android-artifact/geodomdesk-debug.apk
+          cp ../geodomdesk-build-config.json ../../android-artifact/
       - name: Configure permanent Android signing identity
-        if: github.ref == 'refs/heads/main' && !inputs.validation_only
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GEODOMDESK_ANDROID_KEYSTORE: ${{ secrets.GEODOMDESK_ANDROID_KEYSTORE }}
           GEODOMDESK_ANDROID_KEY_PASSWORD: ${{ secrets.GEODOMDESK_ANDROID_KEY_PASSWORD }}
         run: python3 ../distribution/packaging/android_release.py prepare --source . --file "$RUNNER_TEMP/geodomdesk-signing.p12"
       - name: Build and verify signed Android APK
-        if: github.ref == 'refs/heads/main' && !inputs.validation_only
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           cd flutter
-          flutter pub get
-          dart run flutter_launcher_icons -f ../../distribution/config/android-icons.yaml
           # One ABI needs no split; Flutter otherwise adds an ABI offset to versionCode.
-          flutter build apk --release --target-platform android-arm64 --build-name "$VERSION" --build-number "$BUILD_NUMBER"
+          flutter build apk --release --no-pub --target-platform android-arm64 --build-name "$VERSION" --build-number "$BUILD_NUMBER"
           cd ..
           python3 ../distribution/packaging/android_release.py verify --source . --file flutter/build/app/outputs/flutter-apk/app-release.apk
           mkdir -p ../android-artifact
           cp flutter/build/app/outputs/flutter-apk/app-release.apk ../android-artifact/geodomdesk.apk
           cp geodomdesk-build-config.json ../android-artifact/
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: geodomdesk-android-diagnostic
-          if-no-files-found: ignore
-          retention-days: 3
-          path: source/flutter/build/app/outputs/flutter-apk/app-release.apk
       - name: Remove temporary signing inputs
         if: always()
         run: |
           python3 -c 'import os,pathlib; pathlib.Path(os.environ["RUNNER_TEMP"], "geodomdesk-signing.p12").unlink(missing_ok=True); pathlib.Path("flutter/android/key.properties").unlink(missing_ok=True)'
       - name: Archive corresponding source with generated Android resources
-        if: github.ref == 'refs/heads/main' && !inputs.validation_only
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 ../distribution/packaging/archive_source.py --source . --output ../android-artifact/geodomdesk-source.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.ref == 'refs/heads/main' && !inputs.validation_only
         with:
           name: geodomdesk-android
           if-no-files-found: error
@@ -665,7 +676,7 @@ jobs:
 
   release:
     needs: [plan, windows, ubuntu, android]
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.validation_only && !(github.event_name == 'push' && contains(github.event.head_commit.message, '[cli-only]'))
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.android == 'true'
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       BUILD_NUMBER: ${{ needs.plan.outputs.build_number }}
@@ -692,33 +703,15 @@ jobs:
           path: android
       - name: Validate all builds and write release descriptor
         run: |
-          python3 -c 'import json,pathlib; configs=[json.loads(pathlib.Path(p,"geodomdesk-build-config.json").read_text()) for p in ["windows","ubuntu","android"]]; assert all(config == configs[0] for config in configs)'
-          python3 -m pip install -r distribution/requirements.txt
-          python3 distribution/release/release_bundle.py --version "$VERSION" --repository "$GITHUB_REPOSITORY" --windows windows/GeodomDesk.exe --ubuntu ubuntu/geodomdesk.deb --android android/geodomdesk.apk --source-archive android/geodomdesk-source.tar.gz --build-config windows/geodomdesk-build-config.json --changelog-file CHANGELOG.md --output release
+          python3 distribution/release/release_bundle.py --version "$VERSION" --repository "$GITHUB_REPOSITORY" --windows windows/GeodomDesk.exe --ubuntu ubuntu/geodomdesk.deb --android android/geodomdesk.apk --source-archive android/geodomdesk-source.tar.gz --build-config windows/geodomdesk-build-config.json --compare-config ubuntu/geodomdesk-build-config.json android/geodomdesk-build-config.json --changelog-file CHANGELOG.md --output release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: geodomdesk-release
+          overwrite: true
           if-no-files-found: error
           path: release/*
-      - name: Publish a new stable Release
+      - name: Verify and publish the channel revision
         env:
           GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
           PYTHONPATH: distribution
-        run: |
-          python3 -c 'import os; from release.build_inputs import require_publishable_version; require_publishable_version(os.environ["GITHUB_REPOSITORY"], os.environ["VERSION"], int(os.environ["BUILD_NUMBER"]))'
-          python3 -c 'import json, pathlib; data = json.loads(pathlib.Path("release/geodomdesk-build.json").read_text(encoding="utf-8")); notes = (data.get("changelog") or "").strip() or "GeodomDesk build artifacts and checksums are listed in geodomdesk-build.json."; pathlib.Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")'
-          payloads=()
-          for file in release/*; do
-            if [ "$(basename "$file")" != geodomdesk-build.json ]; then payloads+=("$file"); fi
-          done
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" "${payloads[@]}"
-            gh release upload "$VERSION" release/geodomdesk-build.json --clobber
-            gh release edit "$VERSION" --notes-file release-notes.md --draft=false --latest
-          else
-            gh release create "$VERSION" "${payloads[@]}" --target "$GITHUB_SHA" --draft --title "GeodomDesk $VERSION" --notes-file release-notes.md
-            gh release upload "$VERSION" release/geodomdesk-build.json
-            gh release edit "$VERSION" --draft=false --latest
-          fi
-          rm -f release-notes.md
+        run: python3 -m release.github_release desk release

@@ -31,7 +31,6 @@ import android.os.*
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Surface
-import android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
 import android.view.WindowManager
 import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
@@ -39,27 +38,18 @@ import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
-import java.util.concurrent.Executors
-import kotlin.concurrent.thread
 import org.json.JSONException
 import org.json.JSONObject
-import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.min
 
 const val DEFAULT_NOTIFY_TITLE = "GeodomDesk"
 const val DEFAULT_NOTIFY_TEXT = "Service is running"
 const val DEFAULT_NOTIFY_ID = 1
-const val NOTIFY_ID_OFFSET = 100
-
-const val MIME_TYPE = MediaFormat.MIMETYPE_VIDEO_VP9
-
-// video const
+private const val NOTIFY_ID_OFFSET = 100
+private const val VOICE_CALL_TAG = "voice"
 
 const val MAX_SCREEN_SIZE = 1200
-
-const val VIDEO_KEY_BIT_RATE = 1024_000
-const val VIDEO_KEY_FRAME_RATE = 30
 
 class MainService : Service() {
 
@@ -121,23 +111,32 @@ class MainService : Service() {
                     val username = jsonObject["name"] as String
                     val peerId = jsonObject["peer_id"] as String
                     val authorized = jsonObject["authorized"] as Boolean
-                    val isFileTransfer = jsonObject["is_file_transfer"] as Boolean
-                    val type = if (isFileTransfer) {
-                        translate("Transfer file")
-                    } else {
-                        translate("Share screen")
+                    val fileTransfer = jsonObject.getBoolean("is_file_transfer")
+                    val terminal = jsonObject.optBoolean("is_terminal")
+                    val tunnel = jsonObject.optString("port_forward").isNotEmpty()
+                    val type = when {
+                        fileTransfer -> translate("Transfer file")
+                        jsonObject.optBoolean("is_view_camera") -> translate("View camera")
+                        terminal -> translate("Terminal")
+                        tunnel -> translate("TCP tunneling")
+                        else -> translate("Share screen")
                     }
                     if (authorized) {
-                        if (!isFileTransfer && !isStart) {
+                        if (!fileTransfer && !terminal && !tunnel && !isStart) {
                             startCapture()
                         }
                         onClientAuthorizedNotification(id, type, username, peerId)
                     } else {
-                        loginRequestNotification(id, type, username, peerId)
+                        requestNotification(id, type, username, peerId)
                     }
                 } catch (e: JSONException) {
                     e.printStackTrace()
                 }
+            }
+            "remove_connection" -> arg1.toIntOrNull()?.let { id ->
+                cancelNotification(id)
+                cancelVoiceNotification(id)
+                AudioRecordHandle.incoming(this, id, false)
             }
             "update_voice_call_state" -> {
                 try {
@@ -147,19 +146,14 @@ class MainService : Service() {
                     val peerId = jsonObject["peer_id"] as String
                     val inVoiceCall = jsonObject["in_voice_call"] as Boolean
                     val incomingVoiceCall = jsonObject["incoming_voice_call"] as Boolean
-                    if (!inVoiceCall) {
-                        if (incomingVoiceCall) {
-                            voiceCallRequestNotification(id, "Voice Call Request", username, peerId)
-                        } else {
-                            if (!switchOutVoiceCall()) {
-                                Log.e(logTag, "switchOutVoiceCall fail")
-                                showVoiceCallError("Failed to switch out voice call.")
-                            }
-                        }
+                    if (incomingVoiceCall && !inVoiceCall) {
+                        requestNotification(id, translate("Voice call"), username, peerId, VOICE_CALL_TAG)
                     } else {
-                        if (!switchToVoiceCall()) {
-                            Log.e(logTag, "switchToVoiceCall fail")
-                            showVoiceCallError(audioRecordHandle.getVoiceCallStartError())
+                        cancelVoiceNotification(id)
+                        if (!AudioRecordHandle.incoming(this, id, inVoiceCall)) {
+                            val error = if (inVoiceCall) AudioRecordHandle.getVoiceCallStartError(this)
+                                else "Failed to switch out voice call."
+                            showVoiceCallError(error)
                         }
                     }
                 } catch (e: JSONException) {
@@ -183,26 +177,21 @@ class MainService : Service() {
         }
     }
 
-    private var serviceLooper: Looper? = null
-    private var serviceHandler: Handler? = null
+    private lateinit var serviceHandler: Handler
 
     private val powerManager: PowerManager by lazy { applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager }
     private val wakeLock: PowerManager.WakeLock by lazy { powerManager.newWakeLock(PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "rustdesk:wakelock")}
 
     companion object {
-        private var _isReady = false // media permission ready status
-        private var _isStart = false // screen capture start status
-        private var _isAudioStart = false // audio capture start status
+        @Volatile private var _isReady = false
+        @Volatile private var _isStart = false
         val isReady: Boolean
             get() = _isReady
         val isStart: Boolean
             get() = _isStart
-        val isAudioStart: Boolean
-            get() = _isAudioStart
     }
 
     private val logTag = "LOG_SERVICE"
-    private val useVP9 = false
     private val binder = LocalBinder()
 
     private var reuseVirtualDisplay = Build.VERSION.SDK_INT > 33
@@ -211,7 +200,6 @@ class MainService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var captureRestartPending = false
-    private var captureRestartInVoiceCall = false
     private val mediaProjectionResultReceiver =
         object : ResultReceiver(Handler(Looper.getMainLooper())) {
             override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
@@ -223,30 +211,23 @@ class MainService : Service() {
     private var mediaProjectionForegroundService = false
     private var microphoneForegroundService = false
     private var surface: Surface? = null
-    private val sendVP9Thread = Executors.newSingleThreadExecutor()
-    private var videoEncoder: MediaCodec? = null
     private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
-
-    // audio
-    private val audioRecordHandle = AudioRecordHandle(this, { isStart }, { isAudioStart })
 
     // notification
     private lateinit var notificationManager: NotificationManager
     private lateinit var notificationChannel: String
-    private lateinit var notificationBuilder: NotificationCompat.Builder
 
     override fun onCreate() {
         super.onCreate()
         Log.d(logTag,"MainService onCreate, sdk int:${Build.VERSION.SDK_INT} reuseVirtualDisplay:$reuseVirtualDisplay")
         FFI.init(this)
-        HandlerThread("Service", Process.THREAD_PRIORITY_BACKGROUND).apply {
-            start()
-            serviceLooper = looper
-            serviceHandler = Handler(looper)
-        }
+        val captureThread = HandlerThread("ScreenCapture", Process.THREAD_PRIORITY_DEFAULT)
+        captureThread.start()
+        serviceHandler = Handler(captureThread.looper)
         updateScreenInfo(resources.configuration.orientation)
         initNotification()
+        AudioRecordHandle.attach(this)
 
         // keep the config dir same with flutter
         val prefs = applicationContext.getSharedPreferences(KEY_SHARED_PREFERENCES, FlutterActivity.MODE_PRIVATE)
@@ -260,7 +241,13 @@ class MainService : Service() {
     }
 
     override fun onDestroy() {
-        checkMediaPermission()
+        _isReady = false
+        AudioRecordHandle.detach(this)
+        stopCapture()
+        virtualDisplay?.release()
+        virtualDisplay = null
+        releaseMediaProjection()
+        serviceHandler.looper.quitSafely()
         stopService(Intent(this, FloatingWindowService::class.java))
         super.onDestroy()
     }
@@ -272,10 +259,13 @@ class MainService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.d(logTag, "onTaskRemoved, closing outgoing sessions")
         FFI.closeAllSessions()
+        AudioRecordHandle.endOutgoing(this)
         super.onTaskRemoved(rootIntent)
     }
 
-    private var isHalfScale: Boolean? = null;
+    private var isHalfScale = false
+
+    @Synchronized
     private fun updateScreenInfo(orientation: Int) {
         var w: Int
         var h: Int
@@ -308,25 +298,22 @@ class MainService : Service() {
         Log.d(logTag,"updateScreenInfo:w:$w,h:$h")
         var scale = 1
         if (w != 0 && h != 0) {
-            if (isHalfScale == true && (w > MAX_SCREEN_SIZE || h > MAX_SCREEN_SIZE)) {
+            if (isHalfScale && (w > MAX_SCREEN_SIZE || h > MAX_SCREEN_SIZE)) {
                 scale = 2
                 w /= scale
                 h /= scale
                 dpi /= scale
             }
-            if (SCREEN_INFO.width != w) {
-                SCREEN_INFO.width = w
-                SCREEN_INFO.height = h
-                SCREEN_INFO.scale = scale
-                SCREEN_INFO.dpi = dpi
-                if (isStart) {
-                    stopCapture()
-                    FFI.refreshScreen()
-                    startCapture()
-                } else {
-                    FFI.refreshScreen()
-                }
-            }
+            if (SCREEN_INFO.width == w && SCREEN_INFO.height == h &&
+                SCREEN_INFO.scale == scale && SCREEN_INFO.dpi == dpi) return
+            val restart = isStart
+        if (restart) stopCapture()
+            SCREEN_INFO.width = w
+            SCREEN_INFO.height = h
+            SCREEN_INFO.scale = scale
+            SCREEN_INFO.dpi = dpi
+            FFI.refreshScreen()
+        if (restart) startCapture()
 
         }
     }
@@ -348,6 +335,8 @@ class MainService : Service() {
         Log.d("whichService", "this service: ${Thread.currentThread()}")
         super.onStartCommand(intent, flags, startId)
         if (intent?.action == ACT_INIT_MEDIA_PROJECTION_AND_SERVICE) {
+            // A bound service may be started again without another onCreate().
+            AudioRecordHandle.attach(this)
             if (intent.getBooleanExtra(EXT_INIT_FROM_BOOT, false)) {
                 FFI.startService()
             }
@@ -384,39 +373,36 @@ class MainService : Service() {
     @Synchronized
     private fun cancelMediaProjectionRecovery() {
         captureRestartPending = false
-        captureRestartInVoiceCall = false
     }
 
     @SuppressLint("WrongConstant")
-    private fun createSurface(): Surface? {
-        return if (useVP9) {
-            // TODO
-            null
-        } else {
-            Log.d(logTag, "ImageReader.newInstance:INFO:$SCREEN_INFO")
-            imageReader =
-                ImageReader.newInstance(
-                    SCREEN_INFO.width,
-                    SCREEN_INFO.height,
-                    PixelFormat.RGBA_8888,
-                    4
-                ).apply {
-                    setOnImageAvailableListener({ imageReader: ImageReader ->
-                        try {
-                            // If not call acquireLatestImage, listener will not be called again
-                            imageReader.acquireLatestImage().use { image ->
-                                if (image == null || !isStart) return@setOnImageAvailableListener
-                                val planes = image.planes
-                                val buffer = planes[0].buffer
-                                buffer.rewind()
-                                FFI.onVideoFrameUpdate(buffer)
-                            }
-                        } catch (ignored: java.lang.Exception) {
-                        }
-                    }, serviceHandler)
-                }
-            Log.d(logTag, "ImageReader.setOnImageAvailableListener done")
-            imageReader?.surface
+    private fun createSurface(): Surface {
+        val reader = ImageReader.newInstance(
+            SCREEN_INFO.width, SCREEN_INFO.height, PixelFormat.RGBA_8888, 4
+        )
+        imageReader = reader
+        reader.setOnImageAvailableListener(::readLatestImage, serviceHandler)
+        return reader.surface
+    }
+
+    // Rotation must not close a plane while JNI is copying it.
+    private var imageReadFailed = false
+
+    @Synchronized
+    private fun readLatestImage(reader: ImageReader) {
+        if (reader !== imageReader || !isStart) return
+        try {
+            reader.acquireLatestImage()?.use { image ->
+                val plane = image.planes.firstOrNull() ?: return
+                val buffer = plane.buffer
+                buffer.rewind()
+                FFI.onVideoFrameUpdate(buffer, image.width, image.height, plane.rowStride)
+                imageReadFailed = false
+            }
+        } catch (error: RuntimeException) {
+            if (error !is IllegalStateException && error !is UnsupportedOperationException) throw error
+            if (!imageReadFailed) Log.w(logTag, "Could not read screen image", error)
+            imageReadFailed = true
         }
     }
 
@@ -454,11 +440,6 @@ class MainService : Service() {
     ) {
         val wasCapturing = isStart
         val restartCapture = wasCapturing || captureRestartPending
-        val restartInVoiceCall = if (wasCapturing) {
-            audioRecordHandle.isVoiceCallActive()
-        } else {
-            captureRestartInVoiceCall
-        }
         val hadProjection = mediaProjection != null
         if (!setMediaProjectionForegroundService(true)) {
             if (!hadProjection) {
@@ -498,7 +479,7 @@ class MainService : Service() {
         checkMediaPermission()
         if (restartCapture) {
             captureRestartPending = false
-            startCapture(restartInVoiceCall)
+            startCapture()
         }
     }
 
@@ -512,118 +493,35 @@ class MainService : Service() {
     }
 
     @Synchronized
-    private fun startMicrophoneCapture(startAudio: () -> Boolean): Boolean {
-        if (!setMicrophoneForegroundService(true)) {
-            return false
-        }
-        if (startAudio()) {
-            return true
-        }
-        setMicrophoneForegroundService(false)
-        return false
-    }
-
-    @Synchronized
-    private fun stopMicrophoneCapture(stopAudio: () -> Boolean): Boolean {
-        val stopped = stopAudio()
-        val foregroundServiceUpdated = setMicrophoneForegroundService(false)
-        return stopped && foregroundServiceUpdated
-    }
-
-    @Synchronized
-    private fun switchToVoiceCall(): Boolean {
-        if (captureRestartPending) {
-            captureRestartInVoiceCall = true
-        }
-        return startMicrophoneCapture {
-            audioRecordHandle.switchToVoiceCall(mediaProjection)
-        }
-    }
-
-    @Synchronized
-    private fun switchOutVoiceCall(): Boolean {
-        captureRestartInVoiceCall = false
-        val switched = audioRecordHandle.switchOutVoiceCall(mediaProjection)
-        val foregroundServiceUpdated = setMicrophoneForegroundService(false)
-        return switched && foregroundServiceUpdated
-    }
-
-    @Synchronized
-    fun onVoiceCallStarted(): Boolean {
-        if (captureRestartPending) {
-            captureRestartInVoiceCall = true
-        }
-        return startMicrophoneCapture {
-            audioRecordHandle.onVoiceCallStarted(mediaProjection)
-        }
-    }
-
-    @Synchronized
-    fun onVoiceCallClosed(): Boolean {
-        captureRestartInVoiceCall = false
-        return stopMicrophoneCapture {
-            audioRecordHandle.onVoiceCallClosed(mediaProjection)
-        }
-    }
-
     fun startCapture(): Boolean {
-        return startCapture(false)
-    }
-
-    @Synchronized
-    private fun startCapture(inVoiceCall: Boolean): Boolean {
         if (isStart) {
             return true
         }
-        if (mediaProjection == null) {
-            Log.w(logTag, "startCapture fail,mediaProjection is null")
-            return false
-        }
-        captureRestartInVoiceCall = inVoiceCall
-        
+        val projection = mediaProjection ?: return false
         updateScreenInfo(resources.configuration.orientation)
-        Log.d(logTag, "Start Capture")
-        surface = createSurface()
-
-        val videoStarted = if (useVP9) {
-            startVP9VideoRecorder(mediaProjection!!)
-        } else {
-            startRawVideoRecorder(mediaProjection!!)
-        }
-        if (!videoStarted) {
-            if (!captureRestartPending) {
-                captureRestartInVoiceCall = false
-            }
-            releaseFailedVideoCapture()
+        val captureSurface = createSurface()
+        surface = captureSurface
+        if (!createOrSetVirtualDisplay(projection, captureSurface)) {
+            releaseVideoCapture()
             return false
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val audioStarted = if (inVoiceCall) {
-                switchToVoiceCall()
-            } else {
-                audioRecordHandle.createAudioRecorder(false, mediaProjection) &&
-                        audioRecordHandle.startAudioRecorder()
-            }
-            Log.d(logTag, if (audioStarted) "audio recorder start" else "audio recorder start failed")
-        }
-        captureRestartInVoiceCall = false
-        checkMediaPermission()
+        // The first image can be the only one produced by a static desktop.
+        FFI.setFrameRawEnable("video", true)
         _isStart = true
-        FFI.setFrameRawEnable("video",true)
-        MainActivity.rdClipboardManager?.setCaptureStarted(_isStart)
+        MainActivity.rdClipboardManager?.setCaptureStarted(true)
+
+        if (!AudioRecordHandle.share(this, projection)) {
+            Log.d(logTag, "Audio capture unavailable")
+        }
+        checkMediaPermission()
         return true
     }
 
-    private fun releaseFailedVideoCapture() {
+    private fun releaseVideoCapture() {
+        // Retire the reader before its Surface (rustdesk/rustdesk#4118).
         imageReader?.close()
         imageReader = null
-        videoEncoder?.let {
-            it.signalEndOfInputStream()
-            it.stop()
-            it.release()
-        }
-        videoEncoder = null
         surface?.release()
         surface = null
     }
@@ -632,48 +530,24 @@ class MainService : Service() {
     fun stopCapture() {
         Log.d(logTag, "Stop Capture")
         captureRestartPending = false
-        captureRestartInVoiceCall = false
-        FFI.setFrameRawEnable("video",false)
         _isStart = false
-        MainActivity.rdClipboardManager?.setCaptureStarted(_isStart)
-        // release video
+        FFI.setFrameRawEnable("video", false)
+        MainActivity.rdClipboardManager?.setCaptureStarted(false)
         if (reuseVirtualDisplay) {
-            // The virtual display video projection can be paused by calling `setSurface(null)`.
-            // https://developer.android.com/reference/android/hardware/display/VirtualDisplay.Callback
-            // https://learn.microsoft.com/en-us/dotnet/api/android.hardware.display.virtualdisplay.callback.onpaused?view=net-android-34.0
             virtualDisplay?.setSurface(null)
         } else {
             virtualDisplay?.release()
-        }
-        // surface needs to be release after `imageReader.close()` to imageReader access released surface
-        // https://github.com/rustdesk/rustdesk/issues/4118#issuecomment-1515666629
-        imageReader?.close()
-        imageReader = null
-        videoEncoder?.let {
-            it.signalEndOfInputStream()
-            it.stop()
-            it.release()
-        }
-        if (!reuseVirtualDisplay) {
             virtualDisplay = null
         }
-        videoEncoder = null
-        // surface needs to be release after `imageReader.close()` to imageReader access released surface
-        // https://github.com/rustdesk/rustdesk/issues/4118#issuecomment-1515666629
-        surface?.release()
+        releaseVideoCapture()
 
-        // release audio
-        stopMicrophoneCapture {
-            _isAudioStart = false
-            audioRecordHandle.tryReleaseAudio()
-            true
-        }
+        AudioRecordHandle.share(this, null)
     }
 
     fun destroy() {
         Log.d(logTag, "destroy service")
         _isReady = false
-        _isAudioStart = false
+        AudioRecordHandle.detach(this)
 
         stopCapture()
 
@@ -705,29 +579,6 @@ class MainService : Service() {
             )
         }
         return isReady
-    }
-
-    private fun startRawVideoRecorder(mp: MediaProjection): Boolean {
-        Log.d(logTag, "startRawVideoRecorder,screen info:$SCREEN_INFO")
-        val captureSurface = surface
-        if (captureSurface == null) {
-            Log.d(logTag, "startRawVideoRecorder failed,surface is null")
-            return false
-        }
-        return createOrSetVirtualDisplay(mp, captureSurface)
-    }
-
-    private fun startVP9VideoRecorder(mp: MediaProjection): Boolean {
-        createMediaCodec()
-        val encoder = videoEncoder ?: return false
-        val inputSurface = encoder.createInputSurface()
-        surface = inputSurface
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            inputSurface.setFrameRate(1F, FRAME_RATE_COMPATIBILITY_DEFAULT)
-        }
-        encoder.setCallback(cb)
-        encoder.start()
-        return createOrSetVirtualDisplay(mp, inputSurface)
     }
 
     // https://github.com/bk138/droidVNC-NG/blob/b79af62db5a1c08ed94e6a91464859ffed6f4e97/app/src/main/java/net/christianbeier/droidvnc_ng/MediaProjectionService.java#L250
@@ -771,59 +622,16 @@ class MainService : Service() {
         return false
     }
 
-    private val cb: MediaCodec.Callback = object : MediaCodec.Callback() {
-        override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
-        override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
-
-        override fun onOutputBufferAvailable(
-            codec: MediaCodec,
-            index: Int,
-            info: MediaCodec.BufferInfo
-        ) {
-            codec.getOutputBuffer(index)?.let { buf ->
-                sendVP9Thread.execute {
-                    val byteArray = ByteArray(buf.limit())
-                    buf.get(byteArray)
-                    // sendVp9(byteArray)
-                    codec.releaseOutputBuffer(index, false)
-                }
-            }
-        }
-
-        override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-            Log.e(logTag, "MediaCodec.Callback error:$e")
-        }
-    }
-
-    private fun createMediaCodec() {
-        Log.d(logTag, "MediaFormat.MIMETYPE_VIDEO_VP9 :$MIME_TYPE")
-        videoEncoder = MediaCodec.createEncoderByType(MIME_TYPE)
-        val mFormat =
-            MediaFormat.createVideoFormat(MIME_TYPE, SCREEN_INFO.width, SCREEN_INFO.height)
-        mFormat.setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_KEY_BIT_RATE)
-        mFormat.setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_KEY_FRAME_RATE)
-        mFormat.setInteger(
-            MediaFormat.KEY_COLOR_FORMAT,
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
-        )
-        mFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
-        try {
-            videoEncoder!!.configure(mFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } catch (e: Exception) {
-            Log.e(logTag, "mEncoder.configure fail!")
-        }
-    }
-
     private fun initNotification() {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         notificationChannel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channelId = "GeodomDesk"
-            val channelName = "GeodomDesk Service"
+            val channelName = getString(R.string.host_channel_name)
             val channel = NotificationChannel(
                 channelId,
                 channelName, NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "GeodomDesk Service Channel"
+                description = getString(R.string.host_channel_description)
             }
             channel.lightColor = Color.BLUE
             channel.lockscreenVisibility = Notification.VISIBILITY_PRIVATE
@@ -832,34 +640,36 @@ class MainService : Service() {
         } else {
             ""
         }
-        notificationBuilder = NotificationCompat.Builder(this, notificationChannel)
     }
 
     @SuppressLint("UnspecifiedImmutableFlag")
-    private fun createForegroundNotification() {
+    private fun notificationBuilder(): NotificationCompat.Builder {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
             action = Intent.ACTION_MAIN
             addCategory(Intent.CATEGORY_LAUNCHER)
-            putExtra("type", type)
         }
         val pendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             PendingIntent.getActivity(this, 0, intent, FLAG_UPDATE_CURRENT or FLAG_IMMUTABLE)
         } else {
             PendingIntent.getActivity(this, 0, intent, FLAG_UPDATE_CURRENT)
         }
-        val notification = notificationBuilder
-            .setOngoing(true)
+        // Session callbacks can run on different Rust threads.
+        return NotificationCompat.Builder(this, notificationChannel)
             .setSmallIcon(R.mipmap.ic_stat_logo)
             .setDefaults(Notification.DEFAULT_ALL)
             .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setContentTitle(DEFAULT_NOTIFY_TITLE)
-            .setContentText(translate(DEFAULT_NOTIFY_TEXT))
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
             .setColor(ContextCompat.getColor(this, R.color.primary))
-            .setWhen(System.currentTimeMillis())
+    }
+
+    private fun createForegroundNotification() {
+        val notification = notificationBuilder()
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentTitle(DEFAULT_NOTIFY_TITLE)
+            .setContentText(translate(DEFAULT_NOTIFY_TEXT))
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(DEFAULT_NOTIFY_ID, notification, foregroundServiceType())
@@ -884,13 +694,17 @@ class MainService : Service() {
         return serviceType
     }
 
-    private fun setMediaProjectionForegroundService(enabled: Boolean): Boolean {
-        return updateForegroundServiceTypes(enabled, microphoneForegroundService)
-    }
+    private val foregroundTypes = Any()
 
-    private fun setMicrophoneForegroundService(enabled: Boolean): Boolean {
-        return updateForegroundServiceTypes(mediaProjectionForegroundService, enabled)
-    }
+    private fun setMediaProjectionForegroundService(enabled: Boolean): Boolean =
+        synchronized(foregroundTypes) {
+            updateForegroundServiceTypes(enabled, microphoneForegroundService)
+        }
+
+    internal fun setMicrophoneForegroundService(enabled: Boolean): Boolean =
+        synchronized(foregroundTypes) {
+            updateForegroundServiceTypes(mediaProjectionForegroundService, enabled)
+        }
 
     private fun updateForegroundServiceTypes(
         mediaProjectionEnabled: Boolean,
@@ -920,22 +734,19 @@ class MainService : Service() {
         }
     }
 
-    private fun loginRequestNotification(
+    private fun requestNotification(
         clientID: Int,
         type: String,
         username: String,
-        peerId: String
+        peerId: String,
+        tag: String? = null
     ) {
-        val notification = notificationBuilder
-            .setOngoing(false)
+        val notification = notificationBuilder()
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setContentTitle(translate("Do you accept?"))
-            .setContentText("$type:$username-$peerId")
-            // .setStyle(MediaStyle().setShowActionsInCompactView(0, 1))
-            // .addAction(R.drawable.check_blue, "check", genLoginRequestPendingIntent(true))
-            // .addAction(R.drawable.close_red, "close", genLoginRequestPendingIntent(false))
+            .setContentText("$type · $username ($peerId)")
             .build()
-        notificationManager.notify(getClientNotifyID(clientID), notification)
+        notificationManager.notify(tag, getClientNotifyID(clientID), notification)
     }
 
     private fun onClientAuthorizedNotification(
@@ -944,9 +755,7 @@ class MainService : Service() {
         username: String,
         peerId: String
     ) {
-        cancelNotification(clientID)
-        val notification = notificationBuilder
-            .setOngoing(false)
+        val notification = notificationBuilder()
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setContentTitle("$type ${translate("Established")}")
             .setContentText("$username - $peerId")
@@ -954,19 +763,8 @@ class MainService : Service() {
         notificationManager.notify(getClientNotifyID(clientID), notification)
     }
 
-    private fun voiceCallRequestNotification(
-        clientID: Int,
-        type: String,
-        username: String,
-        peerId: String
-    ) {
-        val notification = notificationBuilder
-            .setOngoing(false)
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setContentTitle(translate("Do you accept?"))
-            .setContentText("$type:$username-$peerId")
-            .build()
-        notificationManager.notify(getClientNotifyID(clientID), notification)
+    private fun cancelVoiceNotification(clientID: Int) {
+        notificationManager.cancel(VOICE_CALL_TAG, getClientNotifyID(clientID))
     }
 
     private fun getClientNotifyID(clientID: Int): Int {
@@ -975,30 +773,5 @@ class MainService : Service() {
 
     fun cancelNotification(clientID: Int) {
         notificationManager.cancel(getClientNotifyID(clientID))
-    }
-
-    @SuppressLint("UnspecifiedImmutableFlag")
-    private fun genLoginRequestPendingIntent(res: Boolean): PendingIntent {
-        val intent = Intent(this, MainService::class.java).apply {
-            action = ACT_LOGIN_REQ_NOTIFY
-            putExtra(EXT_LOGIN_REQ_NOTIFY, res)
-        }
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            PendingIntent.getService(this, 111, intent, FLAG_IMMUTABLE)
-        } else {
-            PendingIntent.getService(this, 111, intent, FLAG_UPDATE_CURRENT)
-        }
-    }
-
-    private fun setTextNotification(_title: String?, _text: String?) {
-        val title = _title ?: DEFAULT_NOTIFY_TITLE
-        val text = _text ?: translate(DEFAULT_NOTIFY_TEXT)
-        val notification = notificationBuilder
-            .clearActions()
-            .setStyle(null)
-            .setContentTitle(title)
-            .setContentText(text)
-            .build()
-        notificationManager.notify(DEFAULT_NOTIFY_ID, notification)
     }
 }

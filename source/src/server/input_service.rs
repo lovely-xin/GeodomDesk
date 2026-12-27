@@ -959,25 +959,11 @@ pub fn clear_remapped_keycode() {
     ENIGO.lock().unwrap().tfc_clear_remapped();
 }
 
-#[inline]
-fn record_key_is_control_key(record_key: u64) -> bool {
-    record_key < KEY_CHAR_START
-}
-
-#[inline]
-fn record_key_is_chr(record_key: u64) -> bool {
-    record_key >= KEY_CHAR_START
-}
-
-#[inline]
 fn record_key_to_key(record_key: u64) -> Option<Key> {
-    if record_key_is_control_key(record_key) {
+    if record_key < KEY_CHAR_START {
         control_key_value_to_key(record_key as _)
-    } else if record_key_is_chr(record_key) {
-        let chr: u32 = (record_key - KEY_CHAR_START) as _;
-        Some(char_value_to_key(chr))
     } else {
-        None
+        Some(char_value_to_key((record_key - KEY_CHAR_START) as _))
     }
 }
 
@@ -1002,13 +988,17 @@ pub fn release_device_modifiers() {
 #[inline]
 fn release_record_key(record_key: KeysDown) {
     let func = move || match record_key {
+        #[cfg(target_os = "linux")]
+        KeysDown::RdevKey(RawKey::LinuxXorgKeycode(code)) if !crate::platform::linux::is_x11() => {
+            ENIGO.lock().unwrap().key_up(Key::Raw(code as u16));
+        }
         KeysDown::RdevKey(raw_key) => {
             simulate_(&EventType::KeyRelease(RdevKey::RawKey(raw_key)));
         }
         KeysDown::EnigoKey(key) => {
             if let Some(key) = record_key_to_key(key) {
                 ENIGO.lock().unwrap().key_up(key);
-                log::debug!("Fixed {:?} timeout", key);
+                log::debug!("Released expired key");
             }
         }
     };
@@ -1020,64 +1010,82 @@ fn release_record_key(record_key: KeysDown) {
 }
 
 fn fix_key_down_timeout(force: bool) {
-    let key_down = KEYS_DOWN.lock().unwrap();
-    if key_down.is_empty() {
-        return;
-    }
-    let cloned = (*key_down).clone();
-    drop(key_down);
-
-    for (record_key, time) in cloned.into_iter() {
-        if force || time.elapsed().as_millis() >= 360_000 {
-            record_pressed_key(record_key, false);
-            release_record_key(record_key);
+    let mut expired = Vec::new();
+    KEYS_DOWN.lock().unwrap().retain(|key, time| {
+        let release = force || time.elapsed() >= Duration::from_secs(360);
+        if release {
+            expired.push(*key);
         }
+        !release
+    });
+    for key in expired {
+        release_record_key(key);
     }
 }
 
-// e.g. current state of ctrl is down, but ctrl not in modifier, we should change ctrl to up, to make modifier state sync between remote and local
-#[inline]
-fn fix_modifier(
-    modifiers: &[EnumOrUnknown<ControlKey>],
-    key0: ControlKey,
-    key1: Key,
-    en: &mut Enigo,
-) {
-    if get_modifier_state(key1, en) && !modifiers.contains(&EnumOrUnknown::new(key0)) {
-        #[cfg(windows)]
-        if key0 == ControlKey::Control && get_modifier_state(Key::Alt, en) {
-            // AltGr case
-            return;
+fn injected_modifier(record: KeysDown) -> Option<ControlKey> {
+    let scan = match record {
+        KeysDown::EnigoKey(value) if value < KEY_CHAR_START => {
+            return EnumOrUnknown::<ControlKey>::from_i32(value as i32).enum_value().ok();
         }
-        en.key_up(key1);
-        log::debug!("Fixed {:?}", key1);
+        #[cfg(target_os = "windows")]
+        KeysDown::RdevKey(RawKey::ScanCode(scan)) => scan as u32,
+        #[cfg(target_os = "linux")]
+        KeysDown::RdevKey(RawKey::LinuxXorgKeycode(scan)) => scan as u32,
+        #[cfg(target_os = "macos")]
+        KeysDown::RdevKey(RawKey::MacVirtualKeycode(scan)) => scan as u32,
+        _ => return None,
+    };
+    crate::keyboard::client::map_key_to_control_key(&crate::keyboard::keycode_to_rdev_key(scan))
+}
+
+// An event describes one peer's modifiers. A missing flag cannot release a
+// physical key held by a second peer. Take the snapshot at injection time so
+// the same rule applies in the Windows portable worker and the macOS queue.
+fn expected_modifiers(
+    modifiers: &[EnumOrUnknown<ControlKey>],
+    ck: i32,
+    tracked: impl Iterator<Item = ControlKey>,
+) -> [bool; 4] {
+    use ControlKey::*;
+    let mut expected = [false; 4];
+    let current = EnumOrUnknown::<ControlKey>::from_i32(ck).enum_value().ok();
+    for key in tracked.chain(current).chain(modifiers.iter().filter_map(|m| m.enum_value().ok())) {
+        match key {
+            Shift | RShift => expected[0] = true,
+            Alt | RAlt => expected[1] = true,
+            Control | RControl => expected[2] = true,
+            Meta | RWin => expected[3] = true,
+            _ => {}
+        }
     }
+    expected
 }
 
 fn fix_modifiers(modifiers: &[EnumOrUnknown<ControlKey>], en: &mut Enigo, ck: i32) {
-    if ck != ControlKey::Shift.value() {
-        fix_modifier(modifiers, ControlKey::Shift, Key::Shift, en);
-    }
-    if ck != ControlKey::RShift.value() {
-        fix_modifier(modifiers, ControlKey::Shift, Key::RightShift, en);
-    }
-    if ck != ControlKey::Alt.value() {
-        fix_modifier(modifiers, ControlKey::Alt, Key::Alt, en);
-    }
-    if ck != ControlKey::RAlt.value() {
-        fix_modifier(modifiers, ControlKey::Alt, Key::RightAlt, en);
-    }
-    if ck != ControlKey::Control.value() {
-        fix_modifier(modifiers, ControlKey::Control, Key::Control, en);
-    }
-    if ck != ControlKey::RControl.value() {
-        fix_modifier(modifiers, ControlKey::Control, Key::RightControl, en);
-    }
-    if ck != ControlKey::Meta.value() {
-        fix_modifier(modifiers, ControlKey::Meta, Key::Meta, en);
-    }
-    if ck != ControlKey::RWin.value() {
-        fix_modifier(modifiers, ControlKey::Meta, Key::RWin, en);
+    let expected = {
+        let keys = KEYS_DOWN.lock().unwrap();
+        expected_modifiers(modifiers, ck, keys.keys().copied().filter_map(injected_modifier))
+    };
+    let groups = [
+        [Key::Shift, Key::RightShift],
+        [Key::Alt, Key::RightAlt],
+        [Key::Control, Key::RightControl],
+        [Key::Meta, Key::RWin],
+    ];
+    for (active, [left, right]) in IntoIterator::into_iter(expected).zip(groups) {
+        if active || !get_modifier_state(left, en) {
+            continue;
+        }
+        #[cfg(windows)]
+        if left == Key::Control && get_modifier_state(Key::Alt, en) {
+            continue; // AltGr also sets Ctrl on Windows.
+        }
+        // Several backends report only the combined state of a pair.
+        en.key_up(left);
+        if get_modifier_state(right, en) {
+            en.key_up(right);
+        }
     }
 }
 
@@ -1732,6 +1740,7 @@ fn map_keyboard_mode(evt: &KeyEvent) {
 #[inline]
 fn wayland_send_raw_key(code: u16, down: bool) {
     let mut en = ENIGO.lock().unwrap();
+    record_pressed_key(KeysDown::RdevKey(RawKey::LinuxXorgKeycode(code as _)), down);
     if down {
         en.key_down(enigo::Key::Raw(code)).ok();
     } else {
@@ -2121,22 +2130,24 @@ fn record_pressed_key(record_key: KeysDown, down: bool) {
     }
 }
 
-fn is_function_key(ck: &EnumOrUnknown<ControlKey>) -> bool {
-    let mut res = false;
-    if ck.value() == ControlKey::CtrlAltDel.value() {
-        // have to spawn new thread because send_sas is tokio_main, the caller can not be tokio_main.
-        #[cfg(windows)]
-        std::thread::spawn(|| {
-            allow_err!(send_sas());
-        });
-        res = true;
-    } else if ck.value() == ControlKey::LockScreen.value() {
-        std::thread::spawn(|| {
-            lock_screen_2();
-        });
-        res = true;
+fn handle_system_key(ck: &EnumOrUnknown<ControlKey>, down: bool) -> bool {
+    match ck.enum_value() {
+        Ok(ControlKey::CtrlAltDel) => {
+            #[cfg(windows)]
+            if down {
+                std::thread::spawn(|| {
+                    allow_err!(send_sas());
+                });
+            }
+        }
+        Ok(ControlKey::LockScreen) => {
+            if down {
+                std::thread::spawn(lock_screen_2);
+            }
+        }
+        _ => return false,
     }
-    return res;
+    true
 }
 
 /// Check if any hotkey modifier (Ctrl/Alt/Meta) is currently pressed.
@@ -2200,17 +2211,18 @@ fn release_shift_for_char_input(en: &mut Enigo) {
 fn legacy_keyboard_mode(evt: &KeyEvent) {
     #[cfg(windows)]
     crate::platform::windows::try_change_desktop();
-    let mut to_release: Vec<Key> = Vec::new();
-
+    if let Some(key_event::Union::ControlKey(ck)) = &evt.union {
+        if handle_system_key(ck, evt.down) {
+            return;
+        }
+    }
+    let mut to_release = Vec::new();
     let mut en = ENIGO.lock().unwrap();
-    sync_modifiers(&mut en, &evt, &mut to_release);
+    sync_modifiers(&mut en, evt, &mut to_release);
 
     let down = evt.down;
     match evt.union {
         Some(key_event::Union::ControlKey(ck)) => {
-            if is_function_key(&ck) {
-                return;
-            }
             let record_key = ck.value() as u64;
             record_pressed_key(KeysDown::EnigoKey(record_key), down);
             process_control_key(&mut en, &ck, down)
@@ -2828,5 +2840,24 @@ mod peer_abs_sample_tests {
         assert!(s.age_ms < 1_000);
         note_pointer_moved_without_absolute_sample();
         assert_eq!(last_peer_abs_sample(), None);
+    }
+}
+
+#[cfg(test)]
+mod modifier_tests {
+    use super::*;
+
+    #[test]
+    fn a_click_does_not_implicitly_release_another_sessions_modifiers() {
+        let shift = KeysDown::EnigoKey(ControlKey::RShift.value() as u64);
+        let injected = [shift, KeysDown::EnigoKey(KEY_CHAR_START + 65)];
+        let held = injected.iter().copied().filter_map(injected_modifier);
+        assert_eq!(expected_modifiers(&[], -1, held), [true, false, false, false]);
+        let local = [ControlKey::RAlt.into(), ControlKey::RControl.into()];
+        assert_eq!(
+            expected_modifiers(&local, ControlKey::Meta.value(), std::iter::empty()),
+            [false, true, true, true]
+        );
+        assert_eq!(expected_modifiers(&[], -1, std::iter::empty()), [false; 4]);
     }
 }

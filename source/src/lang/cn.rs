@@ -47,7 +47,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Device identity is not registered yet; wait for connection status Ready and retry", "设备身份尚未完成注册，请等待状态就绪后重试。"),
         ("Install printer", "安装打印机"),
         ("About GeodomDesk", "关于 GeodomDesk"),
-        ("GeodomDesk is customized from the %upstream% open-source project.", "GeodomDesk 基于 %upstream% 开源项目定制。"),
+        ("GeodomDesk is customized from the %upstream% open-source project.", "GeodomDesk 是基于开源项目 %upstream% 的远程桌面客户端。"),
         ("Source code", "源代码"),
         ("Status", "状态"),
         ("Your Desktop", "你的桌面"),
@@ -884,7 +884,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Remote terminal is not supported by the remote side. Please upgrade to version 1.4.1 or higher.", "请将远端升级到 1.4.1 或更高版本后再使用终端"),
         ("Invalid account or password", "账号或密码错误"),
         ("Too many tags", "标签数量已达上限"),
-        ("Address book is full", "通讯录设备数量已达上限"),
+        ("Address book is full", "地址簿设备数量已达上限"),
         ("Connection route", "连接链路"),
         ("Egress interface", "出口网卡"),
         ("Fallback reason", "回退原因"),
@@ -923,5 +923,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Hide password", "隐藏密码"),
         ("Decode queue", "解码排队"),
         ("Decode / submit", "解码 / 提交"),
+        ("Could not start this session. Close the previous window and try again.", "无法启动此会话。请关闭上一个窗口后重试。"),
     ].iter().cloned().collect();
 }

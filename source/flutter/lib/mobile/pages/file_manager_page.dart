@@ -77,6 +77,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
   FileDirectory get currentDir => currentFileController.directory.value;
   DirectoryOptions get currentOptions => currentFileController.options.value;
   final _uniqueKey = UniqueKey();
+  late final int _sessionEpoch;
 
   Future<T> _runAndroidDocumentPicker<T>(Future<T> Function() action) async {
     gFFI.ffiModel.beginAndroidDocumentPicker();
@@ -282,9 +283,11 @@ class _FileManagerPageState extends State<FileManagerPage> {
         password: widget.password,
         isSharedPassword: widget.isSharedPassword,
         forceRelay: widget.forceRelay);
+    _sessionEpoch = gFFI.sessionEpoch;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      gFFI.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      if (!mounted || _sessionEpoch != gFFI.sessionEpoch) return;
+      gFFI.dialogManager.showLoading(translate('Connecting...'),
+          onCancel: gFFI.dialogManager.sessionCancel());
     });
     gFFI.ffiModel.updateEventListener(gFFI.sessionId, widget.id);
     WakelockManager.enable(_uniqueKey);
@@ -292,12 +295,11 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
   @override
   void dispose() {
-    model.close().whenComplete(() {
-      gFFI.close();
+    WakelockManager.disable(_uniqueKey);
+    if (_sessionEpoch == gFFI.sessionEpoch) {
+      unawaited(gFFI.close());
       gFFI.dialogManager.dismissAll();
-      WakelockManager.disable(_uniqueKey);
-    });
-    model.jobController.clear();
+    }
     super.dispose();
   }
 
@@ -647,42 +649,54 @@ class _FileManagerPageState extends State<FileManagerPage> {
         return Offstage();
       }
 
-      // Find the first job that is in progress (the one actually transferring data)
-      // Rust backend processes jobs sequentially, so the first inProgress job is the active one
       final activeJob = jobTable
               .firstWhereOrNull((job) => job.state == JobState.inProgress) ??
+          jobTable.firstWhereOrNull((job) => job.state == JobState.paused) ??
+          jobTable.firstWhereOrNull((job) => job.state == JobState.error) ??
           jobTable.last;
+      void dismiss() => model.jobController.dismissJob(activeJob);
 
       switch (activeJob.state) {
         case JobState.inProgress:
           return BottomSheetBody(
             leading: CircularProgressIndicator(),
-            title: translate("Waiting"),
-            text: "${readableFileSize(activeJob.speed)}/s",
-            onCanceled: () {
-              model.jobController.cancelJob(activeJob.id);
-              jobTable.clear();
-            },
+            title: activeJob.fileName.isEmpty
+                ? translate("Transfer file")
+                : activeJob.fileName,
+            text:
+                "${activeJob.percentText} · ${readableFileSize(activeJob.speed)}/s",
+            onCanceled: dismiss,
           );
         case JobState.done:
           return BottomSheetBody(
-            leading: Icon(Icons.check),
-            title: "${translate("Successful")}!",
-            text: activeJob.display(),
-            onCanceled: () => jobTable.clear(),
+            leading: const Icon(Icons.check),
+            title: activeJob.display(),
+            text: activeJob.fileName,
+            onCanceled: dismiss,
           );
         case JobState.error:
           return BottomSheetBody(
-            leading: Icon(Icons.error),
-            title: "${translate("Error")}!",
-            text: "",
-            onCanceled: () => jobTable.clear(),
+            leading: const Icon(Icons.error_outline),
+            title: translate("Error"),
+            text: activeJob.err.isEmpty ? activeJob.fileName : activeJob.err,
+            onCanceled: dismiss,
           );
         case JobState.none:
           break;
         case JobState.paused:
-          // TODO: Handle this case.
-          break;
+          return BottomSheetBody(
+            leading: const Icon(Icons.pause_circle_outline),
+            title: translate("Waiting"),
+            text: activeJob.fileName,
+            onCanceled: dismiss,
+            actions: [
+              IconButton(
+                tooltip: translate("Resume"),
+                icon: const Icon(Icons.play_arrow),
+                onPressed: () => model.jobController.resumeJob(activeJob.id),
+              ),
+            ],
+          );
       }
       return Offstage();
     });
@@ -1031,9 +1045,8 @@ class BottomSheetBody extends StatelessWidget {
               top: false,
               minimum: EdgeInsets.only(bottom: bottomInset),
               child: Container(
-                height: 65,
-                alignment: Alignment.centerLeft,
-                padding: EdgeInsets.symmetric(horizontal: 15),
+                constraints: const BoxConstraints(minHeight: 65),
+                padding: const EdgeInsets.symmetric(horizontal: 15),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
@@ -1044,7 +1057,7 @@ class BottomSheetBody extends StatelessWidget {
                           SizedBox(width: 16),
                           Expanded(
                             child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
+                              mainAxisSize: MainAxisSize.min,
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(title,
@@ -1054,7 +1067,7 @@ class BottomSheetBody extends StatelessWidget {
                                 Text(text,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: 14)) // TODO color
+                                    style: const TextStyle(fontSize: 14))
                               ],
                             ),
                           )
@@ -1066,7 +1079,9 @@ class BottomSheetBody extends StatelessWidget {
                       children: [
                         ..._actions,
                         IconButton(
-                          icon: Icon(Icons.cancel_outlined),
+                          tooltip: MaterialLocalizations.of(context)
+                              .cancelButtonLabel,
+                          icon: const Icon(Icons.cancel_outlined),
                           onPressed: onCanceled,
                         ),
                       ],

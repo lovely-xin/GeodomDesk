@@ -80,7 +80,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
         unselectedIcon: unselectedIcon,
         onTabCloseButton: () => tabController.closeBy(peerId!),
         page: ViewCameraPage(
-          key: ValueKey(peerId),
+          key: UniqueKey(),
           id: peerId!,
           sessionId: sessionId == null ? null : SessionID(sessionId),
           tabWindowId: tabWindowId,
@@ -392,7 +392,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
         unselectedIcon: unselectedIcon,
         onTabCloseButton: () => tabController.closeBy(id),
         page: ViewCameraPage(
-          key: ValueKey(id),
+          key: UniqueKey(),
           id: id,
           sessionId: sessionId == null ? null : SessionID(sessionId),
           tabWindowId: tabWindowId,
@@ -448,7 +448,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
         final viewCameraPage = tabController.state.value.tabs
             .firstWhere((tab) => tab.key == id)
             .page as ViewCameraPage;
-        returnValue = viewCameraPage.ffi.ffiModel.cachedPeerData.toString();
+        returnValue = viewCameraPage.ffi.ffiModel.getWindowData(close: close);
       } catch (e) {
         debugPrint('Failed to get cached session data: $e');
       }

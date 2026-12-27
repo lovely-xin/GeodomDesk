@@ -39,6 +39,7 @@ lazy_static::lazy_static! {
 pub struct SciterHandler {
     element: Arc<Mutex<Option<Element>>>,
     close_state: HashMap<String, String>,
+    screenshot: Arc<Mutex<(Option<String>, screenshot::Screenshot)>>,
 }
 
 impl SciterHandler {
@@ -409,7 +410,22 @@ impl InvokeUiSession for SciterHandler {
         self.call("printerRequest", &make_args!(id, path));
     }
 
-    fn handle_screenshot_resp(&self, _sid: String, msg: String) {
+    fn handle_screenshot_resp(&self, response: ScreenshotResponse) {
+        let mut msg = response.msg;
+        {
+            let mut cache = self.screenshot.lock().unwrap();
+            if cache.0.as_deref() != Some(response.sid.as_str()) {
+                return;
+            }
+            cache.0 = None;
+            if msg.is_empty() {
+                if response.data.is_empty() {
+                    msg = "Failed to take screenshot, please try again later.".to_owned();
+                } else {
+                    cache.1.set_screenshot(response.data);
+                }
+            }
+        }
         self.call("screenshot", &make_args!(msg));
     }
 
@@ -445,9 +461,7 @@ impl sciter::EventHandler for SciterSession {
 
     fn detached(&mut self, _root: HELEMENT) {
         *self.element.lock().unwrap() = None;
-        self.sender.write().unwrap().take().map(|sender| {
-            sender.send(Data::Close).ok();
-        });
+        self.close();
     }
 
     // https://github.com/sciter-sdk/rust-sciter/blob/master/examples/video.rs
@@ -917,8 +931,13 @@ impl SciterSession {
         self.printer_response(id, path, printer_name);
     }
 
+    fn take_screenshot(&self, display: i32, sid: String) {
+        self.screenshot.lock().unwrap().0 = Some(sid.clone());
+        self.0.take_screenshot(display, sid);
+    }
+
     fn handle_screenshot(&self, action: String) -> String {
-        crate::client::screenshot::handle_screenshot(action)
+        self.screenshot.lock().unwrap().1.handle_screenshot(action)
     }
 }
 

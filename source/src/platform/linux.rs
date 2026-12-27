@@ -1264,20 +1264,14 @@ fn should_start_server(
         && ((*cm0 && last_restart.elapsed().as_secs() > 60)
             || last_restart.elapsed().as_secs() > 3600)
     {
-        let terminal_session_count = crate::ipc::get_terminal_session_count().unwrap_or(0);
-        let port_forward_count = crate::ipc::get_port_forward_session_count_linux().unwrap_or(0);
-        if terminal_session_count > 0 || port_forward_count > 0 {
-            // There are terminal sessions, so we don't restart the server.
-            // We also need to keep `cm0` unchanged, so that we can reach this branch the next time.
-            return false;
+        // The periodic X11/DNS workaround may wait. A seat change or a
+        // terminated child is handled independently of this idle check.
+        *last_restart = Instant::now();
+        if server.is_some() && crate::ipc::idle_for_maintenance() {
+            should_kill = true;
+            log::info!("Restarting idle server");
         }
-        // restart server if new connections all closed, or every one hour,
-        // as a workaround to resolve "SpotUdp" (dns resolve)
-        // and x server get displays failure issue
-        should_kill = true;
-        log::info!("restart server");
     }
-
     if should_kill {
         if let Some(ps) = server.as_mut() {
             allow_err!(ps.kill());

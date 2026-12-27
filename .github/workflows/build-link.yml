@@ -1,0 +1,173 @@
+name: Build GeodomLink
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 'Platforms to check and package without publishing'
+        type: choice
+        options: [all, windows, ubuntu]
+        default: all
+  pull_request:
+    branches: [main]
+    paths: &link-paths
+      - 'link/**'
+      - '!link/**/*.md'
+      - 'shared/windows/**'
+      - 'LICENSE'
+      - 'distribution/packaging/windows_flutter.ps1'
+      - 'distribution/release/github_release.py'
+      - 'distribution/release/build_scope.py'
+      - '.github/workflows/build-link.yml'
+  push:
+    branches: [main]
+    paths: *link-paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: geodomlink-${{ github.event_name }}-${{ github.ref }}-${{ inputs.scope }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FLUTTER_VERSION: '3.24.5'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  plan:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.scope.outputs.matrix }}
+      ubuntu: ${{ steps.scope.outputs.ubuntu }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: scope
+        run: PYTHONPATH=distribution python3 -m release.build_scope link
+  build:
+    needs: plan
+    name: Link · ${{ matrix.platform }}
+    runs-on: ${{ matrix.platform == 'windows' && 'windows-2022' || 'ubuntu-22.04' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: link
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: '1.85.1'
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          workspaces: link
+          prefix-key: geodomlink
+      - name: Install Ubuntu desktop and headless test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends clang cmake ninja-build pkg-config libgtk-3-dev libgl1-mesa-dri xvfb xauth x11-utils python3-gi gir1.2-gtk-3.0 fonts-wqy-zenhei
+      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        if: runner.os == 'Linux'
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Install the verified Windows SDK and window test support
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ../distribution/packaging/windows_flutter.ps1
+          python -m pip install pywin32
+      - name: Check and build the standalone Rust library and CLI
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --lib
+          cargo build --locked --release
+      - name: Test and build the Flutter desktop
+        working-directory: link/desktop
+        run: |
+          flutter pub get --enforce-lockfile
+          dart format --output=none --set-exit-if-changed lib test
+          dart analyze lib test
+          flutter test --no-pub
+          flutter build "${{ runner.os == 'Windows' && 'windows' || 'linux' }}" --release --no-pub
+      - name: Assemble Windows x64 with the matching Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ tools missing' }
+          $crt = Resolve-Path -Path "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT" |
+            Sort-Object Path -Descending | Select-Object -First 1
+          if (!$crt) { throw 'VC143 x64 runtime missing' }
+          python tools/package.py --target x86_64-pc-windows-msvc --ui desktop/build/windows/x64/runner/Release --rust target/release --flutter "$env:FLUTTER_ROOT" --crt $crt.Path
+      - name: Assemble Ubuntu amd64
+        if: runner.os == 'Linux'
+        run: python tools/package.py --target x86_64-unknown-linux-gnu --ui desktop/build/linux/x64/release/bundle --rust target/release --flutter "$FLUTTER_ROOT"
+      - name: Check the extracted distribution with isolated identities
+        run: |
+          unpacked=$(mktemp -d)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -m zipfile -e dist/GeodomLink-*-windows-x64.zip "$unpacked"
+          else
+            tar -xzf dist/GeodomLink-*-linux-x64.tar.gz -C "$unpacked"
+          fi
+          roots=("$unpacked"/GeodomLink-*)
+          [[ ${#roots[@]} == 1 ]]
+          package=${roots[0]}
+          for f in LICENSE THIRD-PARTY-NOTICES.txt README.md CHANGELOG.md docs/usage.md docs/cli.md; do
+            test -s "$package/$f"
+          done
+          python -B verification/pair_smoke.py "$package"
+          python -B verification/agent_smoke.py "$package"
+          python -B verification/resilience.py "$package" --expiry
+          python -B verification/waiters.py "$package"
+          python -B verification/rebind.py "$package" --rounds 3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -B verification/windows_window.py "$package" --paired --repeat 3
+          else
+            python -B verification/console_smoke.py "$package"
+            xvfb-run -a -s "-screen 0 1280x820x24 -nolisten tcp" env -u WAYLAND_DISPLAY GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 /usr/bin/python3 -B verification/linux_window.py "$package" --paired --repeat 3
+          fi
+          cd dist
+          for archive in GeodomLink-*; do
+            sha256sum "$archive" > "$archive.sha256"
+            sha256sum --check "$archive.sha256"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: geodomlink-${{ matrix.platform }}
+          path: link/dist/GeodomLink-*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.ubuntu == 'true' && !contains(github.event.head_commit.message, '[cli-only]')
+    needs: [plan, build]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: geodomlink-*
+          path: link-release
+          merge-multiple: true
+      - name: Verify both packages and publish Link with corresponding source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: distribution
+        run: python3 -m release.github_release link link-release

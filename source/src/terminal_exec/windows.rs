@@ -65,6 +65,28 @@ fn write_packet(mut output: impl Write, bytes: &[u8]) -> ResultType<()> {
     Ok(())
 }
 
+async fn send_command(
+    input: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &[u8],
+    cancelled: &AtomicBool,
+) -> std::io::Result<()> {
+    // Connecting the helper can outlive the connection. Never publish a
+    // complete request if cancellation arrived while waiting for the pipe.
+    let check = || {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Remote command cancelled",
+            ));
+        }
+        Ok(())
+    };
+    check()?;
+    input.write_u32_le(bytes.len() as u32).await?;
+    check()?;
+    input.write_all(bytes).await
+}
+
 fn kill_on_close_job() -> ResultType<OwnedHandle> {
     let job = OwnedHandle::new(unsafe { CreateJobObjectW(None, PCWSTR::null())? });
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -85,6 +107,9 @@ pub(super) fn execute(
     user: Option<UserToken>,
     cancelled: &AtomicBool,
 ) -> ResultType<TerminalExecResult> {
+    if cancelled.load(Ordering::Acquire) {
+        bail!("Remote command cancelled");
+    }
     if let Some(user) = user {
         execute_with_helper(request, Some(user), cancelled, &std::env::current_exe()?)
     } else {
@@ -133,6 +158,9 @@ fn execute_with_helper(
     let job = kill_on_close_job()?;
     let process;
     let local_child;
+    if cancelled.load(Ordering::Acquire) {
+        bail!("Remote command cancelled");
+    }
     let handle = if user.is_some() {
         let helper = launch_exec_helper_with_token(token, &input_name, &output_name)?;
         let guard = HelperProcessGuard::new(helper.handle, helper.pid);
@@ -167,8 +195,7 @@ fn execute_with_helper(
             Duration::from_millis(PIPE_CONNECTION_TIMEOUT_MS.into()),
             async {
                 tokio::try_join!(input.connect(), output.connect())?;
-                input.write_u32_le(request_bytes.len() as u32).await?;
-                input.write_all(&request_bytes).await
+                send_command(&mut input, &request_bytes, cancelled).await
             },
         )
         .await
@@ -292,19 +319,16 @@ fn run_script_bounded(
     let startup = format!(
         "$geodomdeskScriptChunks = {chunk_count}\n$geodomdeskExpectedBytes = {script_bytes}\n{BOOTSTRAP}"
     );
-    let bootstrap = crate::encode64(
-        startup
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
-    );
+    let bootstrap = super::powershell_bootstrap(&startup);
     let mut command = Command::new(shell);
     command
         .args([
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
-            "-EncodedCommand",
+            "-OutputFormat",
+            "Text",
+            "-Command",
             &bootstrap,
         ])
         .stdin(Stdio::null())
@@ -316,6 +340,9 @@ fn run_script_bounded(
             format!("GEODOMDESK_EXEC_SCRIPT_{index}"),
             std::str::from_utf8(chunk)?,
         );
+    }
+    if guard.is_some_and(|(_, _, cancelled)| cancelled.load(Ordering::Acquire)) {
+        bail!("Remote command cancelled");
     }
     let mut process = command.spawn()?;
     if let Some((job, _, _)) = guard {
@@ -414,6 +441,17 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn cancelled_while_connecting_does_not_dispatch() {
+        let cancelled = AtomicBool::new(true);
+        let mut pipe = Vec::new();
+        assert!(send_command(&mut pipe, b"test", &cancelled).await.is_err());
+        assert!(pipe.is_empty());
+        cancelled.store(false, Ordering::Release);
+        send_command(&mut pipe, b"test", &cancelled).await.unwrap();
+        assert_eq!(pipe, b"\x04\0\0\0test");
+    }
+
+    #[tokio::test]
     #[ignore = "requires the built Windows desktop runner and both PowerShell versions"]
     async fn native_powershell_helper_round_trip() {
         let executable = std::env::var_os("GEODOMDESK_TEST_CLIENT")
@@ -441,6 +479,11 @@ mod tests {
                 assert_eq!(&result.stdout[..], "输出".as_bytes());
                 assert_eq!(&result.stderr[..], "错误".as_bytes());
                 assert_eq!(result.exit_code, 7);
+                let host = execute(shell, "1..500 | ForEach-Object { Write-Host ok }", 10).unwrap();
+                assert!(host.error.is_empty(), "{}", host.error);
+                assert!(host.stderr.is_empty());
+                assert_eq!(host.exit_code, 0);
+                assert_eq!(std::str::from_utf8(&host.stdout).unwrap().lines().count(), 500);
                 let script = format!(
                     "#{}\nexit 19",
                     "中文".repeat((MAX_SCRIPT - 10) / "中文".len())

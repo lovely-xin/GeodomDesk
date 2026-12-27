@@ -36,7 +36,7 @@ function getSize(type, size) {
     size = (size * 100).toInteger();
     var a = (size / 100).toInteger();
     if (size % 100 == 0) return a;
-    if (size % 10 == 0) return a + '.' + (size % 10);
+    if (size % 10 == 0) return a + '.' + ((size % 100) / 10).toInteger();
     var b = size % 100;
     if (b < 10) b = '0' + b;
     return a + '.' + b;
@@ -197,7 +197,6 @@ class JobTable: Reactor.Component {
       this.continueJob(id);
       this.update();
     }
-    stdout.println(JSON.stringify(job));
   }
 
   function continueJob(id) {
@@ -269,16 +268,11 @@ class JobTable: Reactor.Component {
   }
 
   function getStatus(job) {
-    if (job.type == "del-file"){
-      if (job.err) {
-        if (job.err == "cancel") return translate("Cancel");
-      } else {
-        if (job.finished) return translate("Finished");
-        else return translate("Waiting");
-      }
-    }
     if (job.err == "cancel") return translate("Cancel");
-    if (!job.entries) return translate("Waiting");
+    if (job.err && job.err != "skipped") return translate("Failed") + " · " + job.err;
+    if (job.type == "del-file" || !job.entries) {
+      return translate(job.finished ? "Finished" : "Waiting");
+    }
     var i = job.file_num + 1;
     var n = job.num_entries || job.entries.length;
     if (i > n) i = n;
@@ -288,10 +282,11 @@ class JobTable: Reactor.Component {
       if (s) s += " / ";
       res += ", " + s + getSize(0, job.total_size);
     }
-    // below has problem if some file skipped
-    var percent = job.total_size == 0 ? 100 : (100. * job.finished_size / job.total_size).toInteger(); // (100. * i / (n || 1)).toInteger();
-    if (job.finished) percent = '100';
-    if (percent) res += ", " + percent + "%";
+    if (job.finished) res += ", 100%";
+    else if (job.total_size > 0) {
+      var percent = (100. * job.finished_size / job.total_size).toInteger();
+      if (percent > 0) res += ", " + (percent < 100 ? percent : 99) + "%";
+    }
     if (job.finished) {
       if (job.err == "skipped") {
         res = translate("Skipped") + " " + res;
@@ -308,10 +303,9 @@ class JobTable: Reactor.Component {
     if (el) el.text = this.getStatus(job);
   }
 
-  function updateJobStatus(id, file_num = -1, err = null, speed = null, finished_size = 0) {
+  function updateJobStatus(id, file_num = -1, err = null, speed = null, finished_size = 0, done = false) {
     var job = this.job_map[id];
-    if (!job) return;
-    if (job.finished && job.err == "cancel") return;
+    if (!job || job.finished) return;
     if (job.type == "del-file"){
       job.finished = true;
       job.err = err;
@@ -319,12 +313,20 @@ class JobTable: Reactor.Component {
       this.updateJob(job);
       return;
     }
-    if (file_num < job.file_num) return;
-    job.file_num = file_num;
-    var n = job.num_entries || job.entries.length;
-    job.finished = job.file_num >= n - 1 || err == "cancel" || err == "skipped";
-    job.finished_size = finished_size;
-    job.speed = speed || 0;
+    if (job.type == "transfer") {
+      // The last progress update can arrive before the receiver commits the file.
+      if (!done && !err && file_num < job.file_num) return;
+      if (file_num >= 0) job.file_num = file_num;
+      job.finished = done || (err ? true : false);
+      if (done) job.finished_size = job.total_size;
+      else if (!err) job.finished_size = finished_size;
+    } else {
+      if (file_num < job.file_num && err != "cancel") return;
+      job.file_num = file_num;
+      var n = job.num_entries || job.entries.length;
+      job.finished = job.file_num >= n - 1 || err == "cancel" || err == "skipped";
+    }
+    job.speed = job.finished ? 0 : (speed || 0);
     job.err = err;
     this.updateJob(job);
     if (job.type == "del-dir") {
@@ -701,12 +703,11 @@ function initializeFileTransfer()
 }
 
 handler.updateFolderFiles = function(fd) {
-  // stdout.println("update folder files: " + JSON.stringify(fd));
   fd.entries = fd.entries || [];
   if (fd.id > 0) {
     var jt = file_transfer.job_table;
     var job = jt.job_map[fd.id];
-    if (job) {
+    if (job && !job.finished) {
       job.file_num = -1;
       job.total_size = fd.total_size;
       job.entries = fd.entries;
@@ -728,7 +729,7 @@ handler.jobDone = function(id, file_num = -1) {
     refreshDir(job.is_remote);
     return;
   }
-  file_transfer.job_table.updateJobStatus(id, file_num);
+  file_transfer.job_table.updateJobStatus(id, file_num, null, null, 0, true);
 }
 
 handler.jobError = function(id, err, file_num = -1) {
@@ -753,7 +754,6 @@ handler.clearAllJobs = function() {
 }
 
 handler.addJob = function (id, path, to, file_num, show_hidden, is_remote, auto_start) { // load last job
-  // stdout.println("restore job: " + is_remote);
   file_transfer.job_table.addJob(id,path,to,file_num,show_hidden,is_remote,auto_start);
 }
 

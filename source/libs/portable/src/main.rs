@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use std::{
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -11,9 +12,9 @@ pub mod bin_reader;
 #[cfg(windows)]
 mod ui;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 const APP_METADATA: &[u8] = include_bytes!("../app_metadata.toml");
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 const APP_METADATA: &[u8] = &[];
 const APP_METADATA_CONFIG: &str = "meta.toml";
 const META_LINE_PREFIX_TIMESTAMP: &str = "timestamp = ";
@@ -24,18 +25,6 @@ const VERIFIED_UPDATE_FILE_PREFIX: &str = "geodomdesk-verified-";
 const APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
 #[cfg(windows)]
 const SET_FOREGROUND_WINDOW_ENV_KEY: &str = "SET_FOREGROUND_WINDOW";
-
-// The extraction directory follows whatever executable the payload asks for, so a
-// custom client gets its own directory instead of sharing RustDesk's. Falls back to
-// APP_PREFIX when no package is injected, which keeps stock builds unchanged.
-fn app_dir_name(exe: &str) -> String {
-    Path::new(&exe.replace('\\', "/"))
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .map(|stem| stem.trim().to_lowercase())
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or_else(|| APP_PREFIX.to_owned())
-}
 
 fn is_timestamp_matches(dir: &Path, ts: &mut u64) -> bool {
     let Ok(app_metadata) = std::str::from_utf8(APP_METADATA) else {
@@ -65,14 +54,19 @@ fn is_timestamp_matches(dir: &Path, ts: &mut u64) -> bool {
     false
 }
 
-fn write_meta(dir: &Path, ts: u64, package_paths: &[String]) {
+fn write_meta(dir: &Path, ts: u64, package_paths: &[String]) -> io::Result<()> {
     let meta_file = dir.join(APP_METADATA_CONFIG);
     let mut content = format!("{}{}\n", META_LINE_PREFIX_TIMESTAMP, ts);
     for path in package_paths {
         content.push_str(&format!("{}{}\n", META_LINE_PREFIX_FILE, path));
     }
-    // Ignore is ok here
-    let _ = std::fs::write(meta_file, content);
+    use io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(meta_file)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()
 }
 
 fn previous_package_files(dir: &Path) -> Vec<String> {
@@ -86,10 +80,7 @@ fn previous_package_files(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-// meta.toml is plain text in a user-writable directory, and it now drives deletion,
-// so the path is rebuilt from plain components rather than joined as written. A
-// prefix, root or parent component would otherwise escape the extraction directory:
-// Path::join replaces the base entirely when given an absolute path.
+// Use the same relative paths when checking and extracting the package.
 fn resolve_within(dir: &Path, relative: &str) -> Option<PathBuf> {
     use std::path::Component;
     let mut path = dir.to_path_buf();
@@ -117,82 +108,105 @@ fn resolve_within(dir: &Path, relative: &str) -> Option<PathBuf> {
     }
 }
 
-// A customer who drops a branding asset gets a package without it, and the file
-// would otherwise linger in an existing extraction and keep being used. The wipe
-// cannot cover this: it is keyed on the packer's build timestamp, which is now the
-// same for every customer of a release.
-fn remove_dropped_package_files_with<F>(
-    dir: &Path,
-    current: &[String],
-    mut remove_file: F,
-) -> Vec<String>
-where
-    F: FnMut(&Path) -> std::io::Result<()>,
-{
-    let keep: std::collections::HashSet<String> =
-        current.iter().map(|p| normalize_path(p)).collect();
-    let mut failed = Vec::new();
-    for previous in previous_package_files(dir) {
-        if keep.contains(&normalize_path(&previous)) {
-            continue;
+fn install_package(reader: &BinaryReader, dir: &Path, ts: u64) -> io::Result<()> {
+    let parent = dir
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing package directory"))?;
+    fs::create_dir_all(parent)?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let work = parent.join(format!("{APP_PREFIX}-{}-{nonce}", std::process::id()));
+    fs::create_dir(&work)?;
+    let staging = work.join("install");
+    let previous = work.join("previous");
+    let install = || -> io::Result<()> {
+        fs::create_dir(&staging)?;
+        for file in &reader.files {
+            file.write_to_file(&staging)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.path)))?;
         }
-        let Some(path) = resolve_within(dir, &previous) else {
-            continue;
-        };
-        if path.is_file() {
-            println!("removing dropped {}", previous);
-            if let Err(error) = remove_file(&path) {
-                eprintln!("failed to remove dropped {}: {}", previous, error);
-                failed.push(previous);
+        let exe = resolve_within(&staging, &reader.exe)
+            .filter(|path| path.is_file())
+            .ok_or_else(|| io::Error::other("Missing executable in package"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
+        }
+        #[cfg(not(unix))]
+        let _ = exe;
+        write_meta(&staging, ts, &reader.package_paths)?;
+
+        // Keep the installed copy intact until the new payload is complete.
+        // A locked target or failed swap must never launch a mixture of builds.
+        if dir.try_exists()? {
+            if !dir.is_dir() || dir.is_symlink() {
+                return Err(io::Error::other("Invalid existing package directory"));
             }
+            fs::rename(dir, &previous)?;
+        }
+        if let Err(error) = fs::rename(&staging, dir) {
+            if previous.try_exists()? {
+                fs::rename(&previous, dir).map_err(|restore| {
+                    io::Error::other(format!(
+                        "Cannot publish package ({error}) or restore {} ({restore})",
+                        previous.display()
+                    ))
+                })?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    };
+    let result = install();
+    // Retain a failed rollback and any unrecognised pre-existing directory.
+    if !previous.try_exists()? || (result.is_ok() && previous.join(APP_METADATA_CONFIG).is_file()) {
+        if let Err(error) = fs::remove_dir_all(&work) {
+            eprintln!("Failed to remove temporary package directory: {error}");
         }
     }
-    failed
-}
-
-fn remove_dropped_package_files(dir: &Path, current: &[String]) -> Vec<String> {
-    remove_dropped_package_files_with(dir, current, |path| std::fs::remove_file(path))
+    result
 }
 
 fn setup(
     reader: BinaryReader,
-    dir: Option<PathBuf>,
+    dir: PathBuf,
     clear: bool,
-    _args: &Vec<String>,
-    _ui: &mut bool,
-) -> Option<PathBuf> {
-    let dir = if let Some(dir) = dir {
-        dir
-    } else {
-        // home dir
-        if let Some(dir) = dirs::data_local_dir() {
-            dir.join(APP_PREFIX)
-        } else {
-            eprintln!("not found data local dir");
-            return None;
-        }
-    };
-
+    args: &[String],
+    ui: &mut bool,
+) -> io::Result<PathBuf> {
+    let exe = resolve_within(&dir, &reader.exe)
+        .ok_or_else(|| io::Error::other("Invalid package executable"))?;
+    if !reader
+        .files
+        .iter()
+        .any(|f| normalize_path(&f.path) == normalize_path(&reader.exe))
+    {
+        return Err(io::Error::other("Missing executable in package"));
+    }
     let mut ts = 0;
-    if clear || !is_timestamp_matches(&dir, &mut ts) {
+    let current = is_timestamp_matches(&dir, &mut ts);
+    if clear
+        || !current
+        || dir.is_symlink()
+        || !exe.is_file()
+        || previous_package_files(&dir) != reader.package_paths
+        || !reader.files.iter().all(|f| f.installed(&dir))
+    {
         #[cfg(windows)]
-        if _args.is_empty() {
-            *_ui = true;
+        if args.is_empty() {
+            *ui = true;
             ui::setup();
         }
-        std::fs::remove_dir_all(&dir).ok();
+        #[cfg(not(windows))]
+        let _ = (args, ui);
+        install_package(&reader, &dir, ts)?;
     }
-    let mut metadata_paths = reader.package_paths.clone();
-    metadata_paths.extend(remove_dropped_package_files(&dir, &reader.package_paths));
-    for file in reader.files.iter() {
-        file.write_to_file(&dir);
-    }
-    write_meta(&dir, ts, &metadata_paths);
     #[cfg(windows)]
     win::copy_runtime_broker(&dir);
-    #[cfg(linux)]
-    reader.configure_permission(&dir);
-    Some(dir.join(&reader.exe))
+    Ok(exe)
 }
 
 fn use_null_stdio() -> bool {
@@ -229,7 +243,7 @@ fn is_windows_7() -> bool {
     false
 }
 
-fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
+fn execute(path: PathBuf, args: Vec<String>, _ui: bool) -> io::Result<()> {
     println!("executing {}", path.display());
     // setup env
     let exe = std::env::current_exe().unwrap_or_default();
@@ -256,22 +270,39 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
     }
-    let _child = cmd.spawn();
+    let _child = cmd.spawn()?;
 
     #[cfg(windows)]
     if _ui {
-        match _child {
-            Ok(child) => unsafe {
-                winapi::um::winuser::AllowSetForegroundWindow(child.id() as u32);
-            },
-            Err(e) => {
-                eprintln!("{:?}", e);
-            }
+        unsafe {
+            winapi::um::winuser::AllowSetForegroundWindow(_child.id());
         }
     }
+    Ok(())
 }
 
 fn main() -> Result<(), String> {
+    let result = launch();
+    #[cfg(windows)]
+    if let Err(message) = &result {
+        if std::env::args_os().len() == 1 {
+            use winapi::um::winuser::{MessageBoxW, MB_ICONERROR, MB_OK};
+            let text: Vec<_> = message.encode_utf16().chain(Some(0)).collect();
+            let title: Vec<_> = "GeodomDesk".encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_ICONERROR | MB_OK,
+                )
+            };
+        }
+    }
+    result
+}
+
+fn launch() -> Result<(), String> {
     let mut args = Vec::new();
     let mut arg_exe = Default::default();
     let mut i = 0;
@@ -298,26 +329,63 @@ fn main() -> Result<(), String> {
 
     let mut ui = false;
     let reader = BinaryReader::new()?;
-    if let Some(exe) = setup(
+    let root = dirs::data_local_dir().ok_or("Cannot locate local application data")?;
+    // A second launcher must not replace the selected executable between
+    // validation and spawn. The OS releases this handle even on a crash.
+    #[cfg(windows)]
+    let _package_lock = win::lock_package(&root, std::time::Duration::from_secs(10))
+        .map_err(|error| format!("Cannot prepare GeodomDesk: {error}"))?;
+    let exe = setup(
         reader,
-        None,
+        root.join(APP_PREFIX),
         click_setup || args.contains(&"--silent-install".to_owned()),
         &args,
         &mut ui,
-    ) {
-        if click_setup {
-            args = vec!["--install".to_owned()];
-        } else if quick_support {
-            args = vec!["--quick_support".to_owned()];
-        }
-        execute(exe, args, ui);
+    )
+    .map_err(|error| format!("Cannot unpack GeodomDesk: {error}"))?;
+    if click_setup {
+        args = vec!["--install".to_owned()];
+    } else if quick_support {
+        args = vec!["--quick_support".to_owned()];
     }
-    Ok(())
+    execute(exe, args, ui).map_err(|error| format!("Cannot start GeodomDesk: {error}"))
 }
 
 #[cfg(windows)]
 mod win {
     use std::{fs, os::windows::process::CommandExt, path::Path, process::Command};
+
+    pub(super) fn lock_package(
+        root: &Path,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<fs::File> {
+        use std::{io, os::windows::fs::OpenOptionsExt, time::Instant};
+
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        fs::create_dir_all(root)?;
+        let path = root.join(format!("{}.launch.lock", super::APP_PREFIX));
+        let started = Instant::now();
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&path)
+            {
+                Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                    if started.elapsed() >= timeout {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Another GeodomDesk launch is still in progress. Please try again.",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                result => return result,
+            }
+        }
+    }
 
     // Used for privacy mode(magnifier impl).
     pub const RUNTIME_BROKER_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
@@ -382,6 +450,90 @@ mod win {
 #[cfg(test)]
 mod meta_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn package_lock_is_exclusive_bounded_and_reusable() {
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(format!(
+            "geodomdesk-lock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let lock = win::lock_package(&root, Duration::ZERO).unwrap();
+        assert_eq!(
+            win::lock_package(&root, Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(lock);
+        drop(win::lock_package(&root, Duration::ZERO).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unpack_errors_leave_the_installed_build_intact() {
+        use bin_reader::BinaryData;
+        use std::io::Write;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "geodomdesk-package-test-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let dir = root.join(APP_PREFIX);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("app.exe"), b"installed").unwrap();
+        write_meta(&dir, 1, &[]).unwrap();
+        let mut payload = Vec::new();
+        brotli::CompressorWriter::new(&mut payload, 4096, 1, 22)
+            .write_all(b"replacement")
+            .unwrap();
+        let valid = BinaryData {
+            path: "app.exe".into(),
+            raw: Box::leak(payload.into_boxed_slice()),
+            md5_code: Box::leak(
+                format!("{:x}", md5::compute(b"replacement"))
+                    .into_bytes()
+                    .into_boxed_slice(),
+            ),
+        };
+        let invalid = BinaryData {
+            path: "assets/file".into(),
+            raw: b"broken",
+            md5_code: valid.md5_code,
+        };
+        let mut reader = BinaryReader {
+            files: vec![valid, invalid],
+            exe: "app.exe".into(),
+            package_paths: vec![],
+        };
+        assert!(install_package(&reader, &dir, 2).is_err());
+        assert_eq!(fs::read(dir.join("app.exe")).unwrap(), b"installed");
+        assert_eq!(
+            fs::read_to_string(dir.join(APP_METADATA_CONFIG)).unwrap(),
+            "timestamp = 1\n"
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        reader.files.pop();
+        install_package(&reader, &dir, 2).unwrap();
+        assert_eq!(fs::read(dir.join("app.exe")).unwrap(), b"replacement");
+        assert!(reader.files[0].installed(&dir));
+        fs::write(dir.join("app.exe"), b"changed").unwrap();
+        assert!(!reader.files[0].installed(&dir));
+        assert_eq!(
+            fs::read_to_string(dir.join(APP_METADATA_CONFIG)).unwrap(),
+            "timestamp = 2\n"
+        );
+        assert!(execute(root.join("absent.exe"), Vec::new(), false).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn resolve_within_rejects_paths_that_escape() {

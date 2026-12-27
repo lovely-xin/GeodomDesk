@@ -2,11 +2,6 @@
 use crate::clipboard::{update_clipboard, ClipboardSide};
 use base::message_proto::*;
 use hbb_common::ResultType;
-use std::sync::Mutex;
-
-lazy_static::lazy_static! {
-    static ref SCREENSHOT: Mutex<Screenshot> = Default::default();
-}
 
 pub enum ScreenshotAction {
     SaveAs(String),
@@ -54,11 +49,11 @@ pub struct Screenshot {
 }
 
 impl Screenshot {
-    fn set_screenshot(&mut self, data: bytes::Bytes) {
+    pub(crate) fn set_screenshot(&mut self, data: bytes::Bytes) {
         self.data.replace(data);
     }
 
-    fn handle_screenshot(&mut self, action: String) -> String {
+    pub(crate) fn handle_screenshot(&mut self, action: String) -> String {
         let Some(data) = self.data.as_ref().cloned() else {
             return "No cached screenshot".to_owned();
         };
@@ -92,14 +87,6 @@ impl Screenshot {
         }
         Ok(())
     }
-}
-
-pub fn set_screenshot(data: bytes::Bytes) {
-    SCREENSHOT.lock().unwrap().set_screenshot(data);
-}
-
-pub fn handle_screenshot(action: String) -> String {
-    SCREENSHOT.lock().unwrap().handle_screenshot(action)
 }
 
 #[cfg(test)]

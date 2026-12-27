@@ -20,7 +20,7 @@ use hbb_common::tokio::sync::mpsc::unbounded_channel;
 #[cfg(target_os = "windows")]
 use hbb_common::tokio::sync::Mutex as TokioMutex;
 use hbb_common::{
-    allow_err, bail,
+    allow_err,
     config::{option2bool, Config},
     log,
     protobuf::Message as _,
@@ -149,9 +149,62 @@ pub struct Client {
     pub from_switch: bool,
     pub in_voice_call: bool,
     pub incoming_voice_call: bool,
+    pub voice_request_id: Option<String>,
     #[serde(skip)]
     #[cfg(not(any(target_os = "ios")))]
     tx: UnboundedSender<Data>,
+}
+
+#[cfg(not(target_os = "ios"))]
+impl Client {
+    fn is_desktop(&self) -> bool {
+        !self.is_file_transfer
+            && !self.is_terminal
+            && !self.is_view_camera
+            && self.port_forward.is_empty()
+    }
+
+    fn switch_permission(&mut self, name: String, enabled: bool) {
+        if self.disconnected
+            || (matches!(name.as_str(), "keyboard" | "clipboard") && !self.is_desktop())
+        {
+            return;
+        }
+        let setting = match name.as_str() {
+            "keyboard" => &mut self.keyboard,
+            "clipboard" => &mut self.clipboard,
+            "audio" => &mut self.audio,
+            "file" => &mut self.file,
+            "restart" => &mut self.restart,
+            "recording" => &mut self.recording,
+            "block_input" => &mut self.block_input,
+            "privacy_mode" => &mut self.privacy_mode,
+            _ => return,
+        };
+        // Reopening the manager rebuilds the controls from this snapshot.
+        if self
+            .tx
+            .send(Data::SwitchPermission { name, enabled })
+            .is_ok()
+        {
+            *setting = enabled;
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+struct FileClipboardPermissions {
+    keyboard: bool,
+    file: bool,
+    requested: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl FileClipboardPermissions {
+    fn enabled(&self, authorized_desktop: bool) -> bool {
+        authorized_desktop && self.keyboard && self.file && self.requested
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -164,9 +217,7 @@ struct IpcTaskRunner<T: InvokeUiCM> {
     running: bool,
     conn_id: i32,
     #[cfg(target_os = "windows")]
-    file_transfer_enabled: bool,
-    #[cfg(target_os = "windows")]
-    file_transfer_enabled_peer: bool,
+    file_clipboard: FileClipboardPermissions,
     /// Read jobs for CM-side file reading (server to client transfers)
     read_jobs: Vec<fs::TransferJob>,
 }
@@ -204,7 +255,10 @@ pub trait InvokeUiCM: Send + Clone + 'static + Sized {
     }
 }
 
-#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+#[cfg(all(
+    feature = "flutter",
+    not(any(target_os = "android", target_os = "ios"))
+))]
 pub(crate) async fn show_connection_manager() -> bool {
     let Ok(mut stream) = ipc::connect(1_000, "_cm").await else {
         return false;
@@ -286,35 +340,31 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             tx,
             in_voice_call: false,
             incoming_voice_call: false,
+            voice_request_id: None,
         };
-        CLIENTS
-            .write()
-            .unwrap()
-            .retain(|_, c| !(c.disconnected && c.peer_id == client.peer_id));
-        CLIENTS.write().unwrap().insert(id, client.clone());
+        {
+            let mut clients = CLIENTS.write().unwrap();
+            clients.retain(|_, c| !(c.disconnected && c.peer_id == client.peer_id));
+            clients.insert(id, client.clone());
+        }
         self.ui_handler.add_connection(&client);
     }
 
     #[inline]
     #[cfg(target_os = "windows")]
-    fn is_authorized(&self, id: i32) -> bool {
+    fn is_authorized_desktop(&self, id: i32) -> bool {
         CLIENTS
             .read()
             .unwrap()
             .get(&id)
-            .map(|c| c.authorized)
-            .unwrap_or(false)
+            .is_some_and(|c| c.authorized && !c.disconnected && c.is_desktop())
     }
 
     fn remove_connection(&self, id: i32, close: bool) {
         if close {
             CLIENTS.write().unwrap().remove(&id);
-        } else {
-            CLIENTS
-                .write()
-                .unwrap()
-                .get_mut(&id)
-                .map(|c| c.disconnected = true);
+        } else if let Some(client) = CLIENTS.write().unwrap().get_mut(&id) {
+            client.disconnected = true;
         }
 
         #[cfg(target_os = "windows")]
@@ -322,15 +372,14 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             crate::clipboard::try_empty_clipboard_files(ClipboardSide::Host, id);
         }
 
-        #[cfg(any(target_os = "android"))]
-        if CLIENTS
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(_k, v)| !v.is_file_transfer && !v.is_terminal)
-            .next()
-            .is_none()
-        {
+        #[cfg(target_os = "android")]
+        if !CLIENTS.read().unwrap().values().any(|c| {
+            c.authorized
+                && !c.disconnected
+                && !c.is_file_transfer
+                && !c.is_terminal
+                && c.port_forward.is_empty()
+        }) {
             if let Err(e) =
                 scrap::android::call_main_service_set_by_name("stop_capture", None, None)
             {
@@ -347,30 +396,33 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
     }
 
     #[cfg(not(target_os = "ios"))]
+    fn set_voice_call(&self, id: i32, request_id: Option<String>, active: bool) {
+        let snapshot = {
+            let mut clients = CLIENTS.write().unwrap();
+            let Some(client) = clients.get_mut(&id) else {
+                return;
+            };
+            client.incoming_voice_call = request_id.is_some();
+            client.voice_request_id = request_id;
+            client.in_voice_call = active;
+            client.clone()
+        };
+        self.ui_handler.update_voice_call_state(&snapshot);
+    }
+
+    #[cfg(not(target_os = "ios"))]
     fn voice_call_started(&self, id: i32) {
-        if let Some(client) = CLIENTS.write().unwrap().get_mut(&id) {
-            client.incoming_voice_call = false;
-            client.in_voice_call = true;
-            self.ui_handler.update_voice_call_state(client);
-        }
+        self.set_voice_call(id, None, true);
     }
 
     #[cfg(not(target_os = "ios"))]
-    fn voice_call_incoming(&self, id: i32) {
-        if let Some(client) = CLIENTS.write().unwrap().get_mut(&id) {
-            client.incoming_voice_call = true;
-            client.in_voice_call = false;
-            self.ui_handler.update_voice_call_state(client);
-        }
+    fn voice_call_incoming(&self, id: i32, request_id: String) {
+        self.set_voice_call(id, Some(request_id), false);
     }
 
     #[cfg(not(target_os = "ios"))]
-    fn voice_call_closed(&self, id: i32, _reason: &str) {
-        if let Some(client) = CLIENTS.write().unwrap().get_mut(&id) {
-            client.incoming_voice_call = false;
-            client.in_voice_call = false;
-            self.ui_handler.update_voice_call_state(client);
-        }
+    fn voice_call_closed(&self, id: i32) {
+        self.set_voice_call(id, None, false);
     }
 }
 
@@ -391,8 +443,9 @@ pub fn get_click_time() -> i64 {
 #[cfg(not(any(target_os = "ios")))]
 pub fn authorize(id: i32) {
     if let Some(client) = CLIENTS.write().unwrap().get_mut(&id) {
-        client.authorized = true;
-        allow_err!(client.tx.send(Data::Authorize));
+        if !client.disconnected && client.tx.send(Data::Authorize).is_ok() {
+            client.authorized = true;
+        }
     };
 }
 
@@ -428,18 +481,31 @@ pub fn send_chat(id: i32, text: String) {
     }
 }
 
-#[inline]
-#[cfg(not(any(target_os = "ios")))]
-pub fn switch_permission(id: i32, name: String, enabled: bool) {
-    #[cfg(target_os = "android")]
-    let is_keyboard_permission = name == "keyboard";
-    #[cfg(not(target_os = "android"))]
-    let is_keyboard_permission = false;
-    if !option2bool(
+#[cfg(not(target_os = "ios"))]
+fn permission_changes_allowed() -> bool {
+    option2bool(
         OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW,
         &crate::get_builtin_option(OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW),
-    ) && !is_keyboard_permission
-    {
+    )
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn locked_permission_options() -> &'static [&'static str] {
+    use base::config::keys;
+    if permission_changes_allowed() || !has_active_clients() {
+        return &[];
+    }
+    &[
+        keys::OPTION_ENABLE_CLIPBOARD,
+        keys::OPTION_ENABLE_FILE_TRANSFER,
+        keys::OPTION_ENABLE_AUDIO,
+    ]
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn switch_permission(id: i32, name: String, enabled: bool) {
+    let keyboard = cfg!(target_os = "android") && name == "keyboard";
+    if !keyboard && !permission_changes_allowed() {
         log::info!(
             "blocked cm switch_permission by policy, conn_id={}, permission={}, enabled={}",
             id,
@@ -448,20 +514,15 @@ pub fn switch_permission(id: i32, name: String, enabled: bool) {
         );
         return;
     }
-    if let Some(client) = CLIENTS.read().unwrap().get(&id) {
-        allow_err!(client.tx.send(Data::SwitchPermission { name, enabled }));
-    };
+    if let Some(client) = CLIENTS.write().unwrap().get_mut(&id) {
+        client.switch_permission(name, enabled);
+    }
 }
 
 #[inline]
 #[cfg(target_os = "android")]
 pub fn switch_permission_all(name: String, enabled: bool) {
-    if name != "keyboard"
-        && !option2bool(
-            OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW,
-            &crate::get_builtin_option(OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW),
-        )
-    {
+    if name != "keyboard" && !permission_changes_allowed() {
         log::info!(
             "blocked cm switch_permission_all by policy, permission={}, enabled={}",
             name,
@@ -469,11 +530,8 @@ pub fn switch_permission_all(name: String, enabled: bool) {
         );
         return;
     }
-    for (_, client) in CLIENTS.read().unwrap().iter() {
-        allow_err!(client.tx.send(Data::SwitchPermission {
-            name: name.clone(),
-            enabled
-        }));
+    for client in CLIENTS.write().unwrap().values_mut() {
+        client.switch_permission(name.clone(), enabled);
     }
 }
 
@@ -511,19 +569,13 @@ pub fn switch_back(id: i32) {
 impl<T: InvokeUiCM> IpcTaskRunner<T> {
     async fn run(&mut self) {
         use hbb_common::config::LocalConfig;
-        use hbb_common::tokio::time::{self, Duration, Instant};
-
-        const MILLI5: Duration = Duration::from_millis(5);
-        const SEC30: Duration = Duration::from_secs(30);
-
-        // for tmp use, without real conn id
-        let mut write_jobs: Vec<fs::TransferJob> = Vec::new();
-        // File timer for processing read_jobs
-        let mut file_timer =
-            crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
+        let mut write_jobs = Vec::new();
+        let mut file_timer = fs::read_interval(std::time::Duration::from_millis(5));
+        let mut uploads = fs::TransferProgress::default();
+        let mut downloads = fs::TransferProgress::default();
 
         #[cfg(target_os = "windows")]
-        let is_authorized = self.cm.is_authorized(self.conn_id);
+        let is_authorized = self.cm.is_authorized_desktop(self.conn_id);
 
         #[cfg(target_os = "windows")]
         let rx_clip_holder;
@@ -531,7 +583,6 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         let _tx_clip;
         #[cfg(target_os = "windows")]
         if self.conn_id > 0 && is_authorized {
-            log::debug!("Clipboard is enabled from client peer: type 1");
             let conn_id = self.conn_id;
             rx_clip_holder = (
                 clipboard::get_rx_cliprdr_server(conn_id),
@@ -544,7 +595,6 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             );
             rx_clip = rx_clip_holder.0.lock().await;
         } else {
-            log::debug!("Clipboard is enabled from client peer, actually useless: type 2");
             let rx_clip2;
             (_tx_clip, rx_clip2) = unbounded_channel::<clipboard::ClipboardFile>();
             rx_clip_holder = (Arc::new(TokioMutex::new(rx_clip2)), None);
@@ -556,15 +606,12 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         }
 
         #[cfg(target_os = "windows")]
-        {
-            if ContextSend::is_enabled() {
-                log::debug!("Clipboard is enabled");
-                allow_err!(
-                    self.stream
-                        .send(&Data::ClipboardFile(clipboard::ClipboardFile::MonitorReady))
-                        .await
-                );
-            }
+        if self.file_clipboard.enabled(is_authorized) && ContextSend::is_enabled() {
+            allow_err!(
+                self.stream
+                    .send(&Data::ClipboardFile(clipboard::ClipboardFile::MonitorReady))
+                    .await
+            );
         }
         let (tx_log, mut rx_log) = mpsc::unbounded_channel::<String>();
 
@@ -585,7 +632,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     self.conn_id = id;
                                     #[cfg(target_os = "windows")]
                                     {
-                                        self.file_transfer_enabled = _file_transfer_enabled;
+                                        // The peer's opt-in can arrive before the login message.
+                                        self.file_clipboard.keyboard = keyboard;
+                                        self.file_clipboard.file = _file_transfer_enabled;
                                     }
                                     self.running = true;
                                     break;
@@ -616,10 +665,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     self.cm.new_message(self.conn_id, text);
                                 }
                                 Data::SwitchPermission { name, enabled } => {
-                                    // Keep this branch scoped to privacy mode rollback.
-                                    // Other CM permission toggles are updated optimistically by the UI itself.
-                                    // The backend currently sends SwitchPermission back to CM only when
-                                    // privacy-mode turn-off fails and the UI state must be restored.
+                                    // Restore both the snapshot and the visible row on privacy mode failure.
                                     if name == "privacy_mode" {
                                         let client = {
                                             let mut clients = CLIENTS.write().unwrap();
@@ -636,53 +682,38 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     }
                                 }
                                 Data::FS(mut fs) => {
-                                    if let ipc::FS::WriteBlock { id, file_num, data: _, compressed } = fs {
-                                        if let Ok(bytes) = self.stream.next_raw().await {
-                                            fs = ipc::FS::WriteBlock{id, file_num, data:bytes.into(), compressed};
-                                            handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id).await;
-                                        }
-                                    } else {
-                                        handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id).await;
+                                    if let ipc::FS::WriteBlock { id, file_num, compressed, .. } = fs {
+                                        fs = match self.stream.next_raw().await {
+                                            Ok(bytes) => ipc::FS::WriteBlock { id, file_num, data: bytes.into(), compressed },
+                                            Err(error) => ipc::FS::WriteError { id, file_num, err: error.to_string() },
+                                        };
                                     }
-                                    // Activate fast timer immediately when read jobs exist.
-                                    // This ensures new jobs start processing without waiting for the slow 30s timer.
-                                    // Deactivation (back to 30s) happens in tick handler when jobs are exhausted.
-                                    if !self.read_jobs.is_empty() {
-                                        file_timer = crate::rustdesk_interval(time::interval(MILLI5));
+                                    handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id).await;
+                                    if let Some(log) = uploads.snapshot(&write_jobs) {
+                                        self.cm.ui_handler.file_transfer_log("transfer", &log);
                                     }
-                                    let log = fs::serialize_transfer_jobs(&write_jobs);
-                                    self.cm.ui_handler.file_transfer_log("transfer", &log);
                                 }
                                 Data::FileTransferLog((action, log)) => {
                                     self.cm.ui_handler.file_transfer_log(&action, &log);
                                 }
                                 #[cfg(target_os = "windows")]
-                                Data::ClipboardFile(_clip) => {
-                                    let is_stopping_allowed = _clip.is_beginning_message();
-                                    let is_clipboard_enabled = ContextSend::is_enabled();
-                                    let file_transfer_enabled = self.file_transfer_enabled;
-                                    let stop = !is_stopping_allowed && !(is_clipboard_enabled && file_transfer_enabled);
-                                    log::debug!(
-                                        "Process clipboard message from client peer, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}",
-                                        stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled);
-                                    if stop {
-                                        ContextSend::set_is_stopped();
-                                    } else {
-                                        if !is_authorized {
-                                            log::debug!("Clipboard message from client peer, but not authorized");
-                                            continue;
-                                        }
+                                Data::ClipboardFile(clip) => {
+                                    if self.file_clipboard.enabled(is_authorized) {
                                         let conn_id = self.conn_id;
-                                        let _ = ContextSend::proc(|context| -> ResultType<()> {
-                                            context.server_clip_file(conn_id, _clip)
-                                                .map_err(|e| e.into())
-                                        });
+                                        if let Err(e) = ContextSend::proc(|context| -> ResultType<()> {
+                                            context.server_clip_file(conn_id, clip).map_err(Into::into)
+                                        }) {
+                                            log::debug!("File clipboard request failed: {e}");
+                                        }
                                     }
                                 }
                                 Data::ClipboardFileEnabled(_enabled) => {
                                     #[cfg(target_os = "windows")]
                                     {
-                                        self.file_transfer_enabled_peer = _enabled;
+                                        if self.file_clipboard.enabled(is_authorized) && !_enabled {
+                                            crate::clipboard::try_empty_clipboard_files(ClipboardSide::Host, self.conn_id);
+                                        }
+                                        self.file_clipboard.requested = _enabled;
                                     }
                                 }
                                 Data::Theme(dark) => {
@@ -698,11 +729,11 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 Data::StartVoiceCall => {
                                     self.cm.voice_call_started(self.conn_id);
                                 }
-                                Data::VoiceCallIncoming => {
-                                    self.cm.voice_call_incoming(self.conn_id);
+                                Data::VoiceCallIncoming(request_id) => {
+                                    self.cm.voice_call_incoming(self.conn_id, request_id);
                                 }
-                                Data::CloseVoiceCall(reason) => {
-                                    self.cm.voice_call_closed(self.conn_id, reason.as_str());
+                                Data::CloseVoiceCall(_) => {
+                                    self.cm.voice_call_closed(self.conn_id);
                                 }
                                 #[cfg(target_os = "windows")]
                                 Data::ClipboardNonFile(_) => {
@@ -784,8 +815,16 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     match &data {
                         Data::SwitchPermission{name: _name, enabled: _enabled} => {
                             #[cfg(target_os = "windows")]
-                            if _name == "file" {
-                                self.file_transfer_enabled = *_enabled;
+                            {
+                                let was_enabled = self.file_clipboard.enabled(is_authorized);
+                                match _name.as_str() {
+                                    "keyboard" => self.file_clipboard.keyboard = *_enabled,
+                                    "file" => self.file_clipboard.file = *_enabled,
+                                    _ => {}
+                                }
+                                if was_enabled && !self.file_clipboard.enabled(is_authorized) {
+                                    crate::clipboard::try_empty_clipboard_files(ClipboardSide::Host, self.conn_id);
+                                }
                             }
                         }
                         Data::Authorize => {
@@ -796,47 +835,33 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         }
                     }
                 },
-                clip_file = rx_clip.recv() => match clip_file {
-                    Some(_clip) => {
-                        #[cfg(target_os = "windows")]
-                        {
-                            let is_stopping_allowed = _clip.is_stopping_allowed();
-                            let is_clipboard_enabled = ContextSend::is_enabled();
-                            let file_transfer_enabled = self.file_transfer_enabled;
-                            let file_transfer_enabled_peer = self.file_transfer_enabled_peer;
-                            let stop = is_stopping_allowed && !(is_clipboard_enabled && file_transfer_enabled && file_transfer_enabled_peer);
-                            log::debug!(
-                                "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}, file_transfer_enabled_peer: {}",
-                                stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled, file_transfer_enabled_peer);
-                            if stop {
-                                ContextSend::set_is_stopped();
-                            } else {
-                                if _clip.is_beginning_message() && crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y" {
-                                    // If one way file transfer is enabled, don't send clipboard file to client
-                                    // Don't call `ContextSend::set_is_stopped()`, because it will stop bidirectional file copy&paste.
-                                } else {
-                                    allow_err!(self.tx.send(Data::ClipboardFile(_clip)));
-                                }
-                            }
+                Some(_clip) = rx_clip.recv() => {
+                    #[cfg(target_os = "windows")]
+                    if self.file_clipboard.enabled(is_authorized) && ContextSend::is_enabled()
+                        && crate::clipboard_file::can_send_from_host(
+                            &_clip, crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y",
+                        )
+                    {
+                        if let Err(e) = self.stream.send(&Data::ClipboardFile(_clip)).await {
+                            log::debug!("File clipboard IPC closed: {e}");
+                            break;
                         }
-                    }
-                    None => {
-                        //
                     }
                 },
                 Some(job_log) = rx_log.recv() => {
                     self.cm.ui_handler.file_transfer_log("transfer", &job_log);
                 }
-                _ = file_timer.tick() => {
-                    if !self.read_jobs.is_empty() {
-                        let conn_id = self.conn_id;
-                        if let Err(e) = handle_read_jobs_tick(&mut self.read_jobs, &self.tx, conn_id).await {
-                            log::error!("Error processing read jobs: {}", e);
-                        }
-                        let log = fs::serialize_transfer_jobs(&self.read_jobs);
+                _ = file_timer.tick(), if fs::read_ready(&self.read_jobs) => {
+                    if let Some(log) = downloads.snapshot(&self.read_jobs) {
                         self.cm.ui_handler.file_transfer_log("transfer", &log);
-                    } else {
-                        file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
+                    }
+                    match handle_read_jobs_tick(&mut self.read_jobs, &self.tx, self.conn_id).await {
+                        Ok(Some(log)) => self.cm.ui_handler.file_transfer_log("transfer", &log),
+                        Ok(None) => {}
+                        Err(e) => {
+                            log::error!("Error processing read jobs: {e}");
+                            break;
+                        }
                     }
                 }
             }
@@ -855,9 +880,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             running: true,
             conn_id: 0,
             #[cfg(target_os = "windows")]
-            file_transfer_enabled: false,
-            #[cfg(target_os = "windows")]
-            file_transfer_enabled_peer: false,
+            file_clipboard: FileClipboardPermissions::default(),
             read_jobs: Vec::new(),
         };
 
@@ -986,11 +1009,11 @@ pub async fn start_listen<T: InvokeUiCM>(
             Some(Data::StartVoiceCall) => {
                 cm.voice_call_started(current_id);
             }
-            Some(Data::VoiceCallIncoming) => {
-                cm.voice_call_incoming(current_id);
+            Some(Data::VoiceCallIncoming(request_id)) => {
+                cm.voice_call_incoming(current_id, request_id);
             }
-            Some(Data::CloseVoiceCall(reason)) => {
-                cm.voice_call_closed(current_id, reason.as_str());
+            Some(Data::CloseVoiceCall(_)) => {
+                cm.voice_call_closed(current_id);
             }
             None => {
                 break;
@@ -1011,6 +1034,52 @@ pub async fn start_listen<T: InvokeUiCM>(
                 error
             );
         }
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+async fn finish_write(
+    jobs: &mut Vec<fs::TransferJob>,
+    id: i32,
+    file_num: i32,
+    error: Option<String>,
+    tx: &UnboundedSender<Data>,
+    tx_log: Option<&UnboundedSender<String>>,
+) {
+    // Take the job before reporting an error. A queued Done or a second bad
+    // block must not commit the partial file or report a second result.
+    let Some(mut job) = fs::remove_job(id, jobs) else {
+        return;
+    };
+    let error = match error {
+        Some(error) => {
+            #[cfg(target_os = "android")]
+            if let Err(cleanup) = job.cancel_document().await {
+                const CLEANUP_ERROR_LOG_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_secs(60);
+                hbb_common::throttled_log!(
+                    CLEANUP_ERROR_LOG_INTERVAL,
+                    warn,
+                    "Failed to clean up document transfer {}: {}",
+                    id,
+                    cleanup
+                );
+            }
+            Some(error)
+        }
+        None => job.finish_receive().await.err().map(|e| e.to_string()),
+    };
+    match &error {
+        Some(err) => send_raw(fs::new_error(id, err, file_num), tx),
+        None => send_raw(fs::new_done(id, file_num), tx),
+    }
+    if let Some(tx) = tx_log {
+        allow_err!(tx.send(serialize_transfer_job(
+            &job,
+            error.is_none(),
+            false,
+            error.as_deref().unwrap_or_default()
+        )));
     }
 }
 
@@ -1159,38 +1228,10 @@ async fn handle_fs(
             }
         }
         ipc::FS::WriteDone { id, file_num } => {
-            if let Some(job) = fs::remove_job(id, write_jobs) {
-                #[cfg(target_os = "android")]
-                let mut job = job;
-                #[cfg(target_os = "android")]
-                if let Err(error) = job.finish_document().await {
-                    send_raw(fs::new_error(id, error, file_num), tx);
-                    return;
-                }
-                job.modify_time();
-                send_raw(fs::new_done(id, file_num), tx);
-                tx_log.map(|tx| tx.send(serialize_transfer_job(&job, true, false, "")));
-            }
+            finish_write(write_jobs, id, file_num, None, tx, tx_log).await;
         }
         ipc::FS::WriteError { id, file_num, err } => {
-            if let Some(job) = fs::remove_job(id, write_jobs) {
-                #[cfg(target_os = "android")]
-                let mut job = job;
-                #[cfg(target_os = "android")]
-                if let Err(error) = job.cancel_document().await {
-                    const CLEANUP_ERROR_LOG_INTERVAL: std::time::Duration =
-                        std::time::Duration::from_secs(60);
-                    hbb_common::throttled_log!(
-                        CLEANUP_ERROR_LOG_INTERVAL,
-                        warn,
-                        "Failed to clean up document transfer {}: {}",
-                        id,
-                        error
-                    );
-                }
-                tx_log.map(|tx| tx.send(serialize_transfer_job(&job, false, false, &err)));
-                send_raw(fs::new_error(job.id(), err, file_num), tx);
-            }
+            finish_write(write_jobs, id, file_num, Some(err), tx, tx_log).await;
         }
         ipc::FS::WriteBlock {
             id,
@@ -1209,7 +1250,7 @@ async fn handle_fs(
                     })
                     .await
                 {
-                    send_raw(fs::new_error(id, err, file_num), &tx);
+                    finish_write(write_jobs, id, file_num, Some(err.to_string()), tx, tx_log).await;
                 }
             }
         }
@@ -1238,6 +1279,9 @@ async fn handle_fs(
                 if let Some(file) = job.files().get(file_num as usize) {
                     if let fs::DataSource::FilePath(p) = &job.data_source {
                         let path = get_string(&fs::TransferJob::join(p, &file.name));
+                        if !job.set_digest(file_num, file_size, last_modified) {
+                            return;
+                        }
                         #[cfg(target_os = "android")]
                         let digest_result = if fs::android::is_path(path.as_ref()) {
                             spawn_blocking(move || {
@@ -1253,7 +1297,6 @@ async fn handle_fs(
                         let digest_result = is_write_need_confirmation(is_resume, &path, &digest);
                         match digest_result {
                             Ok(digest_result) => {
-                                job.set_digest(file_size, last_modified);
                                 match digest_result {
                                     DigestCheckResult::IsSame => {
                                         req.set_skip(true);
@@ -1270,13 +1313,22 @@ async fn handle_fs(
                                         send_raw(msg_out, &tx);
                                     }
                                     DigestCheckResult::NoSuchFile => {
+                                        job.expect_new_upload(file_num);
                                         let msg_out = new_send_confirm(req);
                                         send_raw(msg_out, &tx);
                                     }
                                 }
                             }
                             Err(err) => {
-                                send_raw(fs::new_error(id, err, file_num), &tx);
+                                finish_write(
+                                    write_jobs,
+                                    id,
+                                    file_num,
+                                    Some(err.to_string()),
+                                    tx,
+                                    tx_log,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1286,7 +1338,17 @@ async fn handle_fs(
         ipc::FS::SendConfirm(bytes) => {
             if let Ok(r) = FileTransferSendConfirmRequest::parse_from_bytes(&bytes) {
                 if let Some(job) = fs::get_job(r.id, write_jobs) {
-                    job.confirm(&r).await;
+                    if let Err(error) = job.resume_upload(r.file_num, r.offset_blk()).await {
+                        finish_write(
+                            write_jobs,
+                            r.id,
+                            r.file_num,
+                            Some(error.to_string()),
+                            tx,
+                            tx_log,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -1328,7 +1390,7 @@ async fn handle_fs(
         }
         ipc::FS::SendConfirmForRead {
             id,
-            file_num: _,
+            file_num,
             skip,
             offset_blk,
             conn_id: _,
@@ -1336,7 +1398,7 @@ async fn handle_fs(
             if let Some(job) = fs::get_job(id, read_jobs) {
                 let req = FileTransferSendConfirmRequest {
                     id,
-                    file_num: job.file_num(),
+                    file_num,
                     union: if skip {
                         Some(file_transfer_send_confirm_request::Union::Skip(true))
                     } else {
@@ -1481,137 +1543,59 @@ async fn start_read_job(
     }
 }
 
-/// Process read jobs periodically, reading file blocks and sending them via IPC.
-///
-/// NOTE: This is the CM-side equivalent of `handle_read_jobs()` in
-/// `libs/base/src/fs.rs`. The logic mirrors that implementation
-/// but communicates via IPC instead of direct network stream.
-/// When modifying job processing logic, ensure both implementations stay in sync.
-#[cfg(not(any(target_os = "ios")))]
+#[cfg(not(target_os = "ios"))]
 async fn handle_read_jobs_tick(
     jobs: &mut Vec<fs::TransferJob>,
     tx: &UnboundedSender<Data>,
     conn_id: i32,
-) -> ResultType<()> {
-    let mut finished = Vec::new();
-
-    for job in jobs.iter_mut() {
-        if job.is_last_job {
-            continue;
-        }
-
-        // Initialize data stream if needed (opens file, sends digest for overwrite detection)
-        if let Err(err) = init_read_job_for_cm(job, tx, conn_id).await {
-            if let Err(e) = tx.send(Data::FileReadError {
-                id: job.id,
-                file_num: job.file_num(),
-                err: format!("{}", err),
-                conn_id,
-            }) {
-                log::error!("error sending FileReadError via IPC: {}", e);
-            }
-            finished.push(job.id);
-            continue;
-        }
-
-        // Read a block from the file
-        match job.read().await {
-            Err(err) => {
-                if let Err(e) = tx.send(Data::FileReadError {
+) -> ResultType<Option<String>> {
+    let mut log = None;
+    let message = match fs::next_read_event(jobs).await {
+        None => return Ok(None),
+        Some(fs::ReadEvent::Digest(digest)) => Data::FileDigestFromCM {
+            id: digest.id,
+            file_num: digest.file_num,
+            last_modified: digest.last_modified,
+            file_size: digest.file_size,
+            is_resume: digest.is_resume,
+            conn_id,
+        },
+        Some(fs::ReadEvent::Block(block)) => Data::FileBlockFromCM {
+            id: block.id,
+            file_num: block.file_num,
+            data: block.data,
+            compressed: block.compressed,
+            conn_id,
+        },
+        Some(fs::ReadEvent::Finished {
+            job,
+            file_num,
+            error,
+        }) => {
+            log = Some(serialize_transfer_job(
+                &job,
+                error.is_none(),
+                false,
+                error.as_deref().unwrap_or_default(),
+            ));
+            match error {
+                Some(err) => Data::FileReadError {
                     id: job.id,
-                    file_num: job.file_num(),
-                    err: format!("{}", err),
+                    file_num,
+                    err,
                     conn_id,
-                }) {
-                    log::error!("error sending FileReadError via IPC: {}", e);
-                }
-                // Mark job as finished to prevent infinite retries.
-                // Connection side will have already removed cm_read_job_ids
-                // after receiving FileReadError, so continuing would be pointless.
-                finished.push(job.id);
-            }
-            Ok(Some(block)) => {
-                if let Err(e) = tx.send(Data::FileBlockFromCM {
-                    id: block.id,
-                    file_num: block.file_num,
-                    data: block.data,
-                    compressed: block.compressed,
+                },
+                None => Data::FileReadDone {
+                    id: job.id,
+                    file_num,
                     conn_id,
-                }) {
-                    log::error!("error sending FileBlockFromCM via IPC: {}", e);
-                }
-            }
-            Ok(None) => {
-                if job.job_completed() {
-                    finished.push(job.id);
-                    match job.job_error() {
-                        Some(err) => {
-                            if let Err(e) = tx.send(Data::FileReadError {
-                                id: job.id,
-                                file_num: job.file_num(),
-                                err,
-                                conn_id,
-                            }) {
-                                log::error!("error sending FileReadError via IPC: {}", e);
-                            }
-                        }
-                        None => {
-                            if let Err(e) = tx.send(Data::FileReadDone {
-                                id: job.id,
-                                file_num: job.file_num(),
-                                conn_id,
-                            }) {
-                                log::error!("error sending FileReadDone via IPC: {}", e);
-                            }
-                        }
-                    }
-                }
-                // else: waiting for confirmation from peer
+                },
             }
         }
-        // Break to handle jobs one by one.
-        break;
-    }
-
-    for id in finished {
-        let _ = fs::remove_job(id, jobs);
-    }
-
-    Ok(())
-}
-
-/// Initialize a read job's data stream and handle digest sending for overwrite detection.
-///
-/// NOTE: This is the CM-side equivalent of `TransferJob::init_data_stream()` in
-/// `libs/base/src/fs.rs`. It calls `init_data_stream_for_cm()` and sends
-/// digest via IPC instead of direct network stream.
-/// When modifying initialization or digest logic, ensure both paths stay in sync.
-#[cfg(not(any(target_os = "ios")))]
-async fn init_read_job_for_cm(
-    job: &mut fs::TransferJob,
-    tx: &UnboundedSender<Data>,
-    conn_id: i32,
-) -> ResultType<()> {
-    // Initialize data stream and get digest info if overwrite detection is needed
-    match job.init_data_stream_for_cm().await? {
-        Some((last_modified, file_size)) => {
-            // Send digest via IPC for overwrite detection
-            if let Err(e) = tx.send(Data::FileDigestFromCM {
-                id: job.id,
-                file_num: job.file_num(),
-                last_modified,
-                file_size,
-                is_resume: job.is_resume,
-                conn_id,
-            }) {
-                log::error!("error sending FileDigestFromCM via IPC: {}", e);
-            }
-        }
-        None => {
-            // Job done or already initialized, nothing to do
-        }
-    }
-    Ok(())
+    };
+    tx.send(message)
+        .map_err(|_| hbb_common::anyhow::anyhow!("File transfer connection closed"))?;
+    Ok(log)
 }
 
 #[cfg(not(any(target_os = "ios")))]
@@ -1829,12 +1813,16 @@ pub fn elevate_portable(_id: i32) {
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
-pub fn handle_incoming_voice_call(id: i32, accept: bool) {
-    if let Some(client) = CLIENTS.read().unwrap().get(&id) {
-        // Not handled in iOS yet.
-        #[cfg(not(any(target_os = "ios")))]
-        allow_err!(client.tx.send(Data::VoiceCallResponse(accept)));
-    };
+pub fn handle_incoming_voice_call(id: i32, request_id: String, accept: bool) {
+    #[cfg(not(target_os = "ios"))]
+    if let Some(client) = CLIENTS.read().unwrap().get(&id).filter(|c| {
+        c.authorized && !c.disconnected && c.voice_request_id.as_ref() == Some(&request_id)
+    }) {
+        allow_err!(client.tx.send(Data::VoiceCallResponse {
+            request_id,
+            accepted: accept
+        }));
+    }
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
@@ -1878,14 +1866,203 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn reopened_controls_reflect_only_queued_session_changes() {
+        let (tx, mut rx) = unbounded_channel();
+        let mut client = Client {
+            id: 1,
+            authorized: true,
+            disconnected: false,
+            is_file_transfer: false,
+            is_view_camera: false,
+            is_terminal: false,
+            port_forward: String::new(),
+            name: String::new(),
+            avatar: String::new(),
+            peer_id: String::new(),
+            keyboard: true,
+            clipboard: true,
+            audio: true,
+            file: true,
+            restart: true,
+            recording: true,
+            block_input: true,
+            privacy_mode: true,
+            from_switch: false,
+            in_voice_call: false,
+            incoming_voice_call: false,
+            voice_request_id: None,
+            tx,
+        };
+        let mut terminal = Client {
+            id: 2,
+            is_terminal: true,
+            ..client.clone()
+        };
+        terminal.switch_permission("keyboard".into(), false);
+        assert!(terminal.keyboard && rx.try_recv().is_err());
+        for name in [
+            "keyboard",
+            "clipboard",
+            "file",
+            "restart",
+            "audio",
+            "recording",
+            "block_input",
+            "privacy_mode",
+        ] {
+            client.switch_permission(name.into(), false);
+            assert!(
+                matches!(rx.try_recv(), Ok(Data::SwitchPermission { name: key, enabled: false }) if key == name)
+            );
+            assert_eq!(serde_json::to_value(&client).unwrap()[name], false);
+            assert_eq!(serde_json::to_value(&terminal).unwrap()[name], true);
+        }
+        client.disconnected = true;
+        client.switch_permission("audio".into(), true);
+        assert!(!client.audio && rx.try_recv().is_err());
+        drop(rx);
+        client.disconnected = false;
+        client.switch_permission("audio".into(), true);
+        assert!(!client.audio);
+    }
+
+    #[test]
+    fn file_clipboard_opt_in_survives_approval_and_respects_revocation() {
+        let mut grants = FileClipboardPermissions::default();
+        grants.requested = true;
+        grants.keyboard = true;
+        assert!(!grants.enabled(true));
+        grants.file = true;
+        assert!(!grants.enabled(false));
+        assert!(grants.enabled(true));
+        grants.keyboard = false;
+        assert!(!grants.enabled(true));
+        grants.keyboard = true;
+        grants.file = false;
+        assert!(!grants.enabled(true));
+        grants.file = true;
+        assert!(grants.enabled(true));
+        grants.requested = false;
+        assert!(!grants.enabled(true));
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[tokio::test]
+    async fn upload_error_wins_over_queued_done() {
+        let dir = std::env::temp_dir().join(format!("upload-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("existing");
+        fs::write(&target, b"original").unwrap();
+        let (tx, mut replies) = unbounded_channel();
+        let (log, mut logs) = unbounded_channel();
+        let mut jobs = Vec::new();
+        for message in [
+            ipc::FS::NewWrite {
+                path: target.to_string_lossy().into_owned(),
+                id: 1,
+                file_num: 0,
+                files: vec![(String::new(), 0)],
+                overwrite_detection: false,
+                total_size: 4,
+                conn_id: 1,
+            },
+            ipc::FS::WriteBlock {
+                id: 1,
+                file_num: 0,
+                data: b"ok".to_vec().into(),
+                compressed: false,
+            },
+            ipc::FS::WriteBlock {
+                id: 1,
+                file_num: 0,
+                data: b"bad".to_vec().into(),
+                compressed: true,
+            },
+            ipc::FS::WriteDone { id: 1, file_num: 1 },
+        ] {
+            handle_fs(message, &mut jobs, &mut Vec::new(), &tx, Some(&log), 1).await;
+        }
+        assert!(jobs.is_empty());
+        let Data::RawMessage(bytes) = replies.try_recv().unwrap() else {
+            panic!("missing error")
+        };
+        assert_eq!(
+            Message::parse_from_bytes(&bytes)
+                .unwrap()
+                .file_response()
+                .error()
+                .id,
+            1
+        );
+        assert!(replies.try_recv().is_err());
+        let entry: serde_json::Value = serde_json::from_str(&logs.try_recv().unwrap()).unwrap();
+        assert_eq!(entry["done"], false);
+        assert!(!entry["error"].as_str().unwrap().is_empty());
+        assert!(logs.try_recv().is_err());
+        assert_eq!(fs::read(target).unwrap(), b"original");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[tokio::test]
+    async fn delayed_confirmation_cannot_skip_the_next_file() {
+        use base::fs::{DataSource, JobType, TransferJob};
+
+        let dir = std::env::temp_dir().join(format!("confirmation-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            fs::write(dir.join(name), b"abc").unwrap();
+        }
+        let mut jobs = vec![TransferJob::new_read(
+            5,
+            JobType::Generic,
+            String::new(),
+            DataSource::FilePath(dir.clone()),
+            0,
+            false,
+            false,
+            true,
+        )
+        .unwrap()];
+        let (tx, mut replies) = unbounded_channel();
+        for file_num in [0, 1] {
+            assert!(base::fs::read_ready(&jobs));
+            assert!(handle_read_jobs_tick(&mut jobs, &tx, 1)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(!base::fs::read_ready(&jobs));
+            let Data::FileDigestFromCM {
+                file_num: index, ..
+            } = replies.try_recv().unwrap()
+            else {
+                panic!("missing file digest");
+            };
+            assert_eq!(index, file_num);
+            // The second reply is a duplicate of the first file's skip.
+            let reply = ipc::FS::SendConfirmForRead {
+                id: 5,
+                file_num: 0,
+                skip: true,
+                offset_blk: 0,
+                conn_id: 1,
+            };
+            handle_fs(reply, &mut Vec::new(), &mut jobs, &tx, None, 1).await;
+        }
+        assert_eq!(jobs[0].file_num(), 1);
+        assert!(jobs[0].file_is_waiting());
+        drop(jobs);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[cfg(not(any(target_os = "ios")))]
     fn read_all_files_success() {
         let rt = Runtime::new().unwrap();
         rt.block_on(async {
             let (tx, mut rx) = unbounded_channel();
-            let dir = std::env::temp_dir().join("rustdesk_read_all_test");
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
+            let dir = std::env::temp_dir().join(format!("read-all-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
             fs::write(dir.join("test.txt"), b"hello").unwrap();
 
             let path_str = dir.to_string_lossy().to_string();
@@ -1899,7 +2076,7 @@ mod tests {
                 }
                 _ => panic!("unexpected data"),
             }
-            let _ = fs::remove_dir_all(&dir);
+            fs::remove_dir_all(&dir).unwrap();
         });
     }
 
@@ -1909,9 +2086,8 @@ mod tests {
         let rt = Runtime::new().unwrap();
         rt.block_on(async {
             let (tx, mut rx) = unbounded_channel();
-            let dir = std::env::temp_dir().join("rustdesk_read_dir_test");
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
+            let dir = std::env::temp_dir().join(format!("read-dir-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
 
             super::read_dir(&dir.to_string_lossy(), false, &tx).await;
 
@@ -1919,15 +2095,11 @@ mod tests {
                 Data::RawMessage(bytes) => {
                     let mut msg = Message::new();
                     msg.merge_from_bytes(&bytes).unwrap();
-                    assert!(msg
-                        .file_response()
-                        .dir()
-                        .path
-                        .contains("rustdesk_read_dir_test"));
+                    assert_eq!(msg.file_response().dir().path, dir.to_string_lossy());
                 }
                 _ => panic!("unexpected data"),
             }
-            let _ = fs::remove_dir_all(&dir);
+            fs::remove_dir_all(&dir).unwrap();
 
             super::read_dir(&dir.to_string_lossy(), false, &tx).await;
 

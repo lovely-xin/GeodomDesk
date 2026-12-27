@@ -13,7 +13,7 @@ use nix::{
     pty::{forkpty, ForkptyResult},
     sys::{
         signal::Signal,
-        wait::{waitpid, WaitPidFlag},
+        wait::{waitpid, WaitPidFlag, WaitStatus},
     },
     unistd::{execvp, setsid, Pid},
 };
@@ -21,7 +21,7 @@ use std::{
     ffi::CString,
     fs::File,
     io::{Read, Write},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsRawFd, OwnedFd, RawFd},
     sync::{
         mpsc::{channel, Receiver, Sender},
         Arc, Mutex,
@@ -227,7 +227,7 @@ fn cmd_parent(child: Pid, master: OwnedFd) -> ResultType<()> {
         let errno = std::io::Error::last_os_error();
         bail!("fcntl error: {errno:?}");
     }
-    let mut file = unsafe { File::from_raw_fd(raw_fd) };
+    let mut file = File::from(master);
     let mut stdout = std::io::stdout();
     let stdin = std::io::stdin();
     let stdin_fd = stdin.as_raw_fd();
@@ -333,7 +333,7 @@ fn ui_parent(
         tx_to_ui.send(Message::ErrorDialog(format!("fcntl error: {errno:?}")))?;
         bail!("fcntl error: {errno:?}");
     }
-    let mut file = unsafe { File::from_raw_fd(raw_fd) };
+    let mut file = File::from(master);
 
     let mut first = initial_password.is_none();
     let mut su_password_sent = false;
@@ -360,9 +360,11 @@ fn ui_parent(
                     }
                     break;
                 } else if last_line.ends_with(":") {
-                    match get_echo_turn_off(raw_fd) {
+                    match wait_for_echo_off(|| {
+                        Ok(termios::Termios::from_fd(raw_fd)?.c_lflag & termios::ECHO != 0)
+                    }) {
                         Ok(true) => {
-                            log::debug!("get_echo_turn_off ok");
+                            log::debug!("PTY echo disabled");
                             if let Some(password) = initial_password.clone() {
                                 let v = format!("{}\n", password);
                                 if let Err(e) = file.write_all(v.as_bytes()) {
@@ -413,8 +415,8 @@ fn ui_parent(
                                 }
                             }
                         }
-                        Ok(false) => log::warn!("get_echo_turn_off timeout"),
-                        Err(e) => log::error!("get_echo_turn_off error: {:?}", e),
+                        Ok(false) => log::warn!("Timed out waiting for PTY echo to turn off"),
+                        Err(e) => log::error!("Failed to check PTY echo: {e:?}"),
                     }
                 } else {
                     saved_output = buf.clone();
@@ -538,10 +540,10 @@ fn child(su_user: Option<String>, args: Vec<String>) -> ResultType<()> {
     std::process::exit(EXIT_CODE);
 }
 
-fn get_echo_turn_off(fd: RawFd) -> Result<bool, Error> {
-    let tios = termios::Termios::from_fd(fd)?;
+fn wait_for_echo_off(mut echo_enabled: impl FnMut() -> Result<bool, Error>) -> Result<bool, Error> {
+    // The password prompt may arrive before sudo disables terminal echo.
     for _ in 0..10 {
-        if tios.c_lflag & termios::ECHO == 0 {
+        if !echo_enabled()? {
             return Ok(true);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -568,22 +570,19 @@ pub extern "C" fn turn_on_echo_shutdown_hook() {
 
 fn kill_child(child: Pid) {
     unsafe { kill(child.as_raw(), Signal::SIGINT as _) };
-    let mut res = 0;
-
-    for _ in 0..10 {
+    for attempt in 0..=10 {
         match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
-            Ok(_) => {
-                res = 1;
-                break;
+            Ok(WaitStatus::StillAlive) if attempt == 10 => {
+                log::info!("Force killing child process");
+                unsafe { kill(child.as_raw(), Signal::SIGKILL as _) };
+                return;
             }
-            Err(_) => (),
+            Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::EINTR) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            // The command loop may already have reaped this child.
+            _ => return,
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-
-    if res == 0 {
-        log::info!("Force killing child process");
-        unsafe { kill(child.as_raw(), Signal::SIGKILL as _) };
     }
 }
 
@@ -772,4 +771,32 @@ fn quote_shell_arg(arg: &str, add_splash_if_match: bool) -> String {
         }
     }
     rv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_state_is_read_again_after_the_prompt() {
+        let mut enabled = [true, false].into_iter();
+        assert!(wait_for_echo_off(|| Ok(enabled.next().unwrap())).unwrap());
+        assert!(enabled.next().is_none());
+        assert!(wait_for_echo_off(|| bail!("terminal closed")).is_err());
+    }
+
+    #[test]
+    fn still_alive_after_interrupt_requires_forced_shutdown() {
+        use std::{os::unix::process::ExitStatusExt, process::Stdio};
+
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap '' INT; printf r; exec sleep 5"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The child signals readiness only after ignoring SIGINT.
+        child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+        kill_child(Pid::from_raw(child.id() as i32));
+        assert_eq!(child.wait().unwrap().signal(), Some(Signal::SIGKILL as i32));
+    }
 }

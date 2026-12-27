@@ -182,8 +182,16 @@ impl<'a> StaticRefresh<'a> {
         }
     }
 
-    pub(super) fn on_frame_encoded(&mut self, result: &FrameEncodeResult, spare: bool) {
+    pub(super) fn on_frame_encoded(
+        &mut self,
+        result: &FrameEncodeResult,
+        spare: bool,
+        quality: f32,
+    ) {
         if self.codec_format == CodecFormat::AV1 && self.source.is_monitor() {
+            if result.sent {
+                self.refined_quality = quality;
+            }
             self.motion_frames = if !result.sent || !spare {
                 0
             } else if self.elapsed() > INITIAL_REPEAT_INTERVAL {
@@ -241,6 +249,32 @@ impl<'a> StaticRefresh<'a> {
             self.hardware_backend,
         ));
         self.repeat_output_counter = self.repeat_output_limit.saturating_sub(remaining);
+    }
+
+    // A single low-bitrate update earns no motion budget. If the link has
+    // recovered while that image is still current, try it once at the new
+    // quality. Spend the opportunity before encoding, even on failure.
+    pub(super) fn recover_idle_quality(
+        &mut self,
+        quality: f32,
+        quiet: impl FnOnce(Duration, usize, Duration) -> bool,
+    ) {
+        // Reserve up to one repeat interval for a dense text update
+        // (~325 kB for a 1080p I444 screen). Never discard an encoded delta.
+        let bytes = self.width.saturating_mul(self.height).div_ceil(6);
+        if self.codec_format == CodecFormat::AV1
+            && self.source_ready
+            && self.refined_quality > 0.0
+            && self.refined_quality < BR_SPEED
+            && quality >= BR_BALANCED
+            && quality >= self.refined_quality * REFINEMENT_RATIO
+            && self.repeat_output_limit <= self.repeat_output_counter
+            && self.elapsed() >= SWITCH_SETTLE
+            && quiet(SWITCH_SETTLE, bytes, INITIAL_REPEAT_INTERVAL)
+        {
+            self.repeat_output_limit = self.repeat_output_counter + 1;
+            self.refined_quality = quality;
+        }
     }
 
     pub(super) fn on_encoded(&mut self, success: bool) {
@@ -365,13 +399,8 @@ impl<'a> StaticRefresh<'a> {
             vf.display = self.display_idx as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
-            self.recorder
-                .lock()
-                .unwrap()
-                .as_mut()
-                .map(|r| r.write_message(&msg, self.width, self.height));
             // Static refinement must not count as motion for adaptive bitrate.
-            return self.sp.send_video_frame(msg);
+            return super::send_and_record(self.sp, msg, self.recorder, self.width, self.height);
         }
         false
     }
@@ -661,7 +690,7 @@ mod tests {
             for _ in 0..AV1_MOTION_FRAMES {
                 refresh.elapsed_since_encode = interval;
                 refresh.on_frame(&EncodeInput::YUV(&[1]));
-                refresh.on_frame_encoded(&frame, true);
+                refresh.on_frame_encoded(&frame, true, BR_BALANCED);
             }
         };
         motion(&mut refresh, Duration::from_millis(450)); // blinking caret
@@ -680,8 +709,45 @@ mod tests {
         assert_eq!(refresh.repeat_output_limit, 0);
         motion(&mut refresh, spf);
         refresh.on_frame(&EncodeInput::YUV(&[1]));
-        refresh.on_frame_encoded(&frame, false);
+        refresh.on_frame_encoded(&frame, false, BR_BALANCED);
         assert_eq!(refresh.repeat_output_limit, 0);
+    }
+
+    #[test]
+    fn av1_idle_recovery_needs_real_headroom_and_only_uses_the_latest_frame() {
+        let sp = GenericService::new("idle-recovery".into(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::AV1,
+            &sp,
+            &recorder,
+            0,
+            1,
+            1,
+        );
+        let frame = FrameEncodeResult {
+            sent: true,
+            vpx_no_output: false,
+        };
+        let calls = Rc::new(Cell::new(0));
+        let spf = Duration::from_millis(33);
+        for quality in [0.167, BR_BALANCED, BR_SPEED] {
+            refresh.on_frame(&EncodeInput::YUV(&[1]));
+            refresh.on_frame_encoded(&frame, false, quality);
+            refresh.recover_idle_quality(BR_BALANCED, |_, _, _| true);
+            assert_eq!(refresh.repeat_output_limit, 0);
+            refresh.elapsed_since_encode = SWITCH_SETTLE;
+            refresh.recover_idle_quality(BR_SPEED, |_, _, _| true);
+            refresh.recover_idle_quality(BR_BALANCED, |_, _, _| false);
+            assert_eq!(refresh.repeat_output_limit, 0);
+            for q in [BR_BALANCED, BR_BEST, BR_BALANCED] {
+                refresh.elapsed_since_encode = SWITCH_SETTLE;
+                refresh.recover_idle_quality(q, |_, _, _| true);
+                attempt(&mut refresh, &calls, &[1], spf);
+            }
+            assert_eq!(calls.get(), 1);
+        }
     }
 
     #[test]

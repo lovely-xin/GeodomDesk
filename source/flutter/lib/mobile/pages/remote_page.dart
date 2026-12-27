@@ -9,6 +9,7 @@ import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
 import 'package:flutter_hbb/mobile/remote_session.dart';
+import 'package:flutter_hbb/mobile/remote_text_input.dart';
 import 'package:flutter_hbb/mobile/widgets/remote_orientation.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_keyboard_visibility/flutter_keyboard_visibility.dart';
@@ -69,6 +70,45 @@ bool handleMobileLocalKeyEvent(KeyEvent event,
   return false;
 }
 
+/// Keep disconnect and collapse reachable at either end, even when large
+/// controls or a display cutout leave too little space for the middle row.
+class MobileSessionBar extends StatelessWidget {
+  const MobileSessionBar({
+    super.key,
+    required this.onDisconnect,
+    required this.actions,
+    required this.collapse,
+  });
+
+  final VoidCallback onDisconnect;
+  final List<Widget> actions;
+  final Widget collapse;
+
+  @override
+  Widget build(BuildContext context) {
+    return BottomAppBar(
+      elevation: 10,
+      color: MyTheme.accent,
+      padding: EdgeInsets.zero,
+      child: Row(children: [
+        IconButton(
+          color: Colors.white,
+          tooltip: translate('Disconnect'),
+          icon: const Icon(Icons.clear),
+          onPressed: onDisconnect,
+        ),
+        Expanded(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(children: actions),
+          ),
+        ),
+        collapse,
+      ]),
+    );
+  }
+}
+
 class RemotePage extends StatefulWidget {
   RemotePage(
       {Key? key,
@@ -94,6 +134,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _showBar = !isWebDesktop;
   bool _showGestureHelp = false;
   String _value = '';
+  RemoteTextInput? _remoteText;
   final _orientation = RemoteOrientation();
   late final int _sessionEpoch;
   bool get _ownsSession => _sessionEpoch == gFFI.sessionEpoch;
@@ -135,11 +176,24 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       forceRelay: widget.forceRelay,
     );
     _sessionEpoch = gFFI.sessionEpoch;
+    if (!isIOS) {
+      _remoteText = RemoteTextInput(_textController,
+          allowed: () => _showEdit && _maySendText,
+          backspace: () => inputModel.inputKey('VK_BACK'),
+          insert: (text) {
+            if (text.length == 1 && text.codeUnitAt(0) < 128) {
+              inputChar(text);
+            } else {
+              bind.sessionInputString(sessionId: sessionId, value: text);
+            }
+          });
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_ownsSession) return;
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       gFFI.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+          .showLoading(translate('Connecting...'),
+              onCancel: gFFI.dialogManager.sessionCancel());
     });
     WakelockManager.enable(_uniqueKey);
     _physicalFocusNode.requestFocus();
@@ -204,6 +258,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
       inputModel.keyboardInputAllowed = true;
     }
+    _remoteText?.dispose();
     _textController.dispose();
     _mobileFocusNode.dispose();
     _physicalFocusNode.dispose();
@@ -287,10 +342,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (isIOS) {
         _iosKeyboardWorkaroundTimer?.cancel();
         _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 100), () {
-          if (!mounted || gFFI.chatModel.inputNode.hasFocus) return;
+          if (!mounted || !_ownsSession || gFFI.chatModel.inputNode.hasFocus) return;
           _physicalFocusNode.unfocus();
           _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 50), () {
-            if (!mounted || gFFI.chatModel.inputNode.hasFocus) return;
+            if (!mounted || !_ownsSession || gFFI.chatModel.inputNode.hasFocus) return;
             _physicalFocusNode.requestFocus();
           });
         });
@@ -300,6 +355,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _iosKeyboardWorkaroundTimer = null;
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
+        if (!mounted || !_ownsSession) return;
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
             overlays: SystemUiOverlay.values);
         _mobileFocusNode.requestFocus();
@@ -359,62 +415,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
-  void _handleNonIOSSoftKeyboardInput(String newValue) {
-    var oldValue = _value;
-    _value = newValue;
-    if (oldValue.isNotEmpty &&
-        newValue.isNotEmpty &&
-        oldValue[0] == '1' &&
-        newValue[0] != '1') {
-      // clipboard
-      oldValue = '';
-    }
-    // This length-only diff assumes the IME appends at the end. If an IME
-    // leaves the caret inside paired punctuation, later insertions can replay
-    // the closing symbol: "()" -> "(a)" sends ")" instead of "a". This is a
-    // client text-diff issue, independent of the host keyboard layout.
-    if (newValue.length == oldValue.length) {
-      // ?
-    } else if (newValue.length < oldValue.length) {
-      final char = 'VK_BACK';
-      inputModel.inputKey(char);
-    } else {
-      final content = newValue.substring(oldValue.length);
-      if (content.length > 1) {
-        if (oldValue != '' &&
-            content.length == 2 &&
-            (content == '""' ||
-                content == '()' ||
-                content == '[]' ||
-                content == '<>' ||
-                content == "{}" ||
-                content == '”“' ||
-                content == '《》' ||
-                content == '（）' ||
-                content == '【】')) {
-          // can not only input content[0], because when input ], [ are also auo insert, which cause ] never be input
-          bind.sessionInputString(sessionId: sessionId, value: content);
-          _openKeyboardUnlocked();
-          return;
-        }
-        bind.sessionInputString(sessionId: sessionId, value: content);
-      } else {
-        inputChar(content);
-      }
-    }
-  }
-
-  // handle mobile virtual keyboard
-  void handleSoftKeyboardInput(String newValue) {
-    if (!inputModel.keyboardInputAllowed) {
-      return;
-    }
-    if (isIOS) {
-      _handleIOSSoftKeyboardInput(newValue);
-    } else {
-      _handleNonIOSSoftKeyboardInput(newValue);
-    }
-  }
+  bool get _maySendText => mounted && _ownsSession && gFFI.sessionReady &&
+      inputModel.keyboardPerm && inputModel.keyboardInputAllowed &&
+      !inputModel.isViewOnly;
 
   void inputChar(String char) {
     if (!inputModel.keyboardInputAllowed) {
@@ -456,15 +459,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     gFFI.invokeMethod("enable_soft_keyboard", true);
     // destroy first, so that our _value trick can work
     _value = initText;
-    _textController.text = _value;
+    if (isIOS) {
+      _textController.text = _value;
+    } else {
+      _remoteText?.reset();
+    }
     setState(() => _showEdit = false);
     _timer?.cancel();
     _timer = Timer(kMobileDelaySoftKeyboard, () {
+      if (!mounted || !_ownsSession || !inputModel.keyboardInputAllowed) return;
       // show now, and sleep a while to requestFocus to
       // make sure edit ready, so that keyboard won't show/hide/show/hide happen
       setState(() => _showEdit = true);
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
+        if (!_maySendText || !_showEdit || gFFI.chatModel.inputNode.hasFocus) return;
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
             overlays: SystemUiOverlay.values);
         _mobileFocusNode.requestFocus();
@@ -572,8 +581,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
-  bool _handleLocalKeyEvent(KeyEvent event) => handleMobileLocalKeyEvent(event,
-      remoteFocused: _physicalFocusNode.hasPrimaryFocus, inputModel: inputModel);
+  bool _handleLocalKeyEvent(KeyEvent event) =>
+      _ownsSession &&
+      gFFI.sessionReady &&
+      handleMobileLocalKeyEvent(event,
+          remoteFocused: _physicalFocusNode.hasPrimaryFocus,
+          inputModel: inputModel);
 
   Widget getRawPointerAndKeyBody(Widget child) {
     final ffiModel = Provider.of<FfiModel>(context);
@@ -593,106 +606,74 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Widget getBottomAppBar() {
     final ffiModel = Provider.of<FfiModel>(context);
-    return BottomAppBar(
-      elevation: 10,
-      color: MyTheme.accent,
-      child: Row(
-        mainAxisSize: MainAxisSize.max,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: <Widget>[
-          Row(
-              children: <Widget>[
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.clear),
-                      onPressed: () {
-                        clientClose(sessionId, gFFI);
-                      },
-                    ),
-                    if (bind.mainGetBuildinOption(
-                            key: kOptionHideToolbarDisplaySettings) !=
-                        'Y')
-                      IconButton(
-                        color: Colors.white,
-                        icon: Icon(Icons.tv),
-                        onPressed: () {
-                          setState(() => _showEdit = false);
-                          showOptions(context, widget.id, gFFI.dialogManager);
-                        },
-                      )
-                  ] +
-                  (isWebDesktop || ffiModel.viewOnly || !ffiModel.keyboard
-                      ? []
-                      : gFFI.ffiModel.isPeerAndroid
-                          ? [
-                              IconButton(
-                                  color: Colors.white,
-                                  icon: Icon(Icons.keyboard),
-                                  onPressed: openKeyboard),
-                              IconButton(
-                                color: Colors.white,
-                                icon: const Icon(Icons.build),
-                                onPressed: () => gFFI.dialogManager
-                                    .toggleMobileActionsOverlay(ffi: gFFI),
-                              )
-                            ]
-                          : [
-                              IconButton(
-                                  color: Colors.white,
-                                  icon: Icon(Icons.keyboard),
-                                  onPressed: openKeyboard),
-                              if (bind.mainGetBuildinOption(
-                                      key: kOptionHideToolbarKeyboardSettings) !=
-                                  'Y')
-                                IconButton(
-                                  color: Colors.white,
-                                  icon: Icon(gFFI.ffiModel.touchMode
-                                      ? Icons.touch_app
-                                      : Icons.mouse),
-                                  onPressed: () => setState(
-                                      () => _showGestureHelp = !_showGestureHelp),
-                                ),
-                            ]) +
-                  (isWeb
-                      ? []
-                      : <Widget>[
-                          futureBuilder(
-                              future: gFFI.invokeMethod(
-                                  "get_value", "KEY_IS_SUPPORT_VOICE_CALL"),
-                              hasData: (isSupportVoiceCall) => IconButton(
-                                    color: Colors.white,
-                                    icon: isAndroid && isSupportVoiceCall
-                                        ? SvgPicture.asset('assets/chat.svg',
-                                            colorFilter: ColorFilter.mode(
-                                                Colors.white, BlendMode.srcIn))
-                                        : Icon(Icons.message),
-                                    onPressed: () =>
-                                        isAndroid && isSupportVoiceCall
-                                            ? showChatOptions(widget.id)
-                                            : onPressedTextChat(widget.id),
-                                  ))
-                        ]) +
-                  [
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.more_vert),
-                      onPressed: () {
-                        setState(() => _showEdit = false);
-                        showActions(widget.id);
-                      },
-                    ),
-                  ]),
-          Obx(() => IconButton(
-                color: Colors.white,
-                icon: Icon(Icons.expand_more),
-                onPressed: gFFI.ffiModel.waitForFirstImage.isTrue
-                    ? null
-                    : () {
-                        setState(() => _showBar = !_showBar);
-                      },
-              )),
+    return MobileSessionBar(
+      onDisconnect: () => clientClose(sessionId, gFFI),
+      actions: [
+        if (bind.mainGetBuildinOption(key: kOptionHideToolbarDisplaySettings) != 'Y')
+          IconButton(
+            color: Colors.white,
+            tooltip: translate('Display Settings'),
+            icon: const Icon(Icons.tv),
+            onPressed: () {
+              setState(() => _showEdit = false);
+              showOptions(context, widget.id, gFFI.dialogManager);
+            },
+          ),
+        if (!isWebDesktop && !ffiModel.viewOnly && ffiModel.keyboard) ...[
+          IconButton(
+            color: Colors.white,
+            tooltip: translate('Keyboard'),
+            icon: const Icon(Icons.keyboard),
+            onPressed: openKeyboard,
+          ),
+          if (ffiModel.isPeerAndroid)
+            IconButton(
+              color: Colors.white,
+              tooltip: translate('Mobile Actions'),
+              icon: const Icon(Icons.build),
+              onPressed: () => gFFI.dialogManager.toggleMobileActionsOverlay(ffi: gFFI),
+            )
+          else if (bind.mainGetBuildinOption(key: kOptionHideToolbarKeyboardSettings) != 'Y')
+            IconButton(
+              color: Colors.white,
+              tooltip: translate('Touch mode'),
+              icon: Icon(ffiModel.touchMode ? Icons.touch_app : Icons.mouse),
+              onPressed: () => setState(() => _showGestureHelp = !_showGestureHelp),
+            ),
         ],
-      ),
+        if (!isWeb)
+          futureBuilder(
+            future: gFFI.invokeMethod("get_value", "KEY_IS_SUPPORT_VOICE_CALL"),
+            hasData: (isSupportVoiceCall) => IconButton(
+              color: Colors.white,
+              tooltip: translate('Chat'),
+              icon: isAndroid && isSupportVoiceCall
+                  ? SvgPicture.asset('assets/chat.svg',
+                      colorFilter: const ColorFilter.mode(Colors.white, BlendMode.srcIn))
+                  : const Icon(Icons.message),
+              onPressed: () => isAndroid && isSupportVoiceCall
+                  ? showChatOptions(widget.id)
+                  : onPressedTextChat(widget.id),
+            ),
+          ),
+        IconButton(
+          color: Colors.white,
+          tooltip: translate('More'),
+          icon: const Icon(Icons.more_vert),
+          onPressed: () {
+            setState(() => _showEdit = false);
+            showActions(widget.id);
+          },
+        ),
+      ],
+      collapse: Obx(() => IconButton(
+            color: Colors.white,
+            tooltip: translate('Collapse toolbar'),
+            icon: const Icon(Icons.expand_more),
+            onPressed: ffiModel.waitForFirstImage.isTrue
+                ? null
+                : () => setState(() => _showBar = !_showBar),
+          )),
     );
   }
 
@@ -760,7 +741,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       //      2. The button will trigger `onKeyEvent` if the text field is empty.
                       // ko/zh/ja input method: the button will trigger `onKeyEvent`
                       //                     and the event will not popup if `KeyEventResult.handled` is returned.
-                      onChanged: handleSoftKeyboardInput,
+                      onChanged: !isIOS ? null : (text) {
+                        if (_maySendText) _handleIOSSoftKeyboardInput(text);
+                      },
                     ).workaroundFreezeLinuxMint(),
             ),
           ];

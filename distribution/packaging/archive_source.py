@@ -20,7 +20,7 @@ def archive(source, output):
     source = source.resolve()
     root = source.parent
     tracked = subprocess.check_output(
-        ["git", "ls-files", "-z", "--", source.name, "distribution",
+        ["git", "ls-files", "-z", "--", source.name, "shared", "distribution",
          ".github/workflows", ".gitattributes", "README.md", "LICENSE",
          "CHANGELOG.md", "USER_GUIDE.md", "docs", "skills"],
         cwd=root,

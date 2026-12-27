@@ -25,11 +25,21 @@ from release.channel import (
 
 
 def bundle(version, repository, windows, ubuntu, android, source_archive, output, build_config,
-           changelog_file=None):
+           changelog_file=None, compare_configs=()):
     version_tuple(version)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("Expected the GitHub owner/repository")
     cfg = json.loads(build_config.read_text())
+    for path in compare_configs:
+        if stable_json(json.loads(path.read_bytes())) != stable_json(cfg):
+            raise ValueError("Platform build configurations differ")
+    if compare_configs:
+        channel = json.loads((ROOT / "config/client-channel.json").read_bytes())
+        if stable_json({k: cfg.get(k) for k in channel}) != stable_json(channel):
+            raise ValueError("Build identity differs from the checked-out channel")
+    expected_build = os.environ.get("BUILD_NUMBER")
+    if compare_configs and expected_build and str(cfg["build_number"]) != expected_build:
+        raise ValueError("The recorded build number differs from the plan")
     require_password_free_config(cfg)
     if cfg["app"] != "GeodomDesk" or cfg["version"] != version:
         raise ValueError("Build must use the GeodomDesk source version")
@@ -60,6 +70,8 @@ def bundle(version, repository, windows, ubuntu, android, source_archive, output
             }
         )
     source_name = f"geodomdesk-{release_id}-source.tar.gz"
+    if not 0 < source_archive.stat().st_size <= 512 * 1024 * 1024:
+        raise ValueError("Unexpected source archive size")
     destination = output / source_name
     if source_archive.resolve() != destination.resolve():
         shutil.copyfile(source_archive, destination)
@@ -94,6 +106,7 @@ if __name__ == "__main__":
     for arg in ["windows", "ubuntu", "android", "source-archive", "output", "build-config"]:
         parser.add_argument("--" + arg, required=True, type=Path)
     parser.add_argument("--changelog-file", type=Path)
+    parser.add_argument("--compare-config", nargs=2, type=Path, default=[])
     args = parser.parse_args()
     bundle(
         args.version,
@@ -105,4 +118,5 @@ if __name__ == "__main__":
         args.output,
         args.build_config,
         args.changelog_file,
+        args.compare_config,
     )

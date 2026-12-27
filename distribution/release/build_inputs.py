@@ -7,8 +7,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 
 from release.channel import make_release_id, require_password_free_config, version_tuple
 
@@ -51,37 +49,16 @@ def stamp(source, build_number):
 
 
 def check_newer_release(published, version, build_number):
-    published_version = published["tag_name"].removeprefix("v")
+    """Reject rollback, allowing the uploader to verify equal-revision retries."""
+    published_version = published["tag_name"]
     if version_tuple(version) < version_tuple(published_version):
-        raise ValueError(f"The release channel already serves {published['tag_name']}")
+        raise ValueError(f"The release channel already serves {published_version}")
     if published_version == version:
         prefix = re.escape(f"geodomdesk-{version}-r")
         for asset in published.get("assets", []):
-            match = re.fullmatch(prefix + r"([1-9][0-9]*)-windows-x64\.exe", asset["name"])
-            if match and int(match[1]) >= build_number:
+            match = re.match(prefix + r"([1-9][0-9]*)-", asset["name"])
+            if match and int(match[1]) > build_number:
                 raise ValueError(f"The release channel already serves revision {match[1]}")
-
-
-def require_publishable_version(repository, version, build_number):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
-        raise ValueError("Expected the GitHub owner/repository")
-    headers = {"User-Agent": "GeodomDesk-Release", "Accept": "application/vnd.github+json"}
-    if os.environ.get("GITHUB_TOKEN"):
-        headers["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
-    request = urllib.request.Request(
-        f"https://api.github.com/repos/{repository}/releases/latest", headers=headers
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=40) as response:
-            raw = response.read(2 * 1024 * 1024 + 1)
-            if len(raw) > 2 * 1024 * 1024:
-                raise ValueError("GitHub release response too large")
-            published = json.loads(raw)
-    except urllib.error.HTTPError as error:
-        if error.code == 404:
-            return
-        raise
-    check_newer_release(published, version, build_number)
 
 
 def main():
@@ -96,6 +73,9 @@ def main():
         print(stamp(args.source.resolve(), args.build_number))
         return
     version = source_version(args.source)
+    pubspec = (args.source / 'flutter/pubspec.yaml').read_text(encoding='utf-8')
+    if not re.search(r'(?m)^version:\s*' + re.escape(version) + r'(?:\+[0-9]+)?$', pubspec):
+        raise ValueError('Flutter and Rust client versions differ')
     revision = build_revision(
         int(os.environ["GITHUB_RUN_NUMBER"]),
         int(os.environ.get("GEODOMDESK_BUILD_RUN_OFFSET", "0")),

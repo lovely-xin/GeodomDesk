@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     future::Future,
     net::SocketAddr,
     sync::{Arc, Mutex, RwLock},
@@ -36,8 +35,8 @@ use hbb_common::{
 
 use crate::{
     hbbs_http::{
-        alternate_tls_backend, create_http_client_async, get_url_for_tls, send_verified_http,
-        tls_backend_retry,
+        alternate_tls_backend, create_download_client, get_url_for_tls, needs_api_proxy,
+        send_verified_http, tls_backend_retry,
     },
     ui_interface::{get_api_server as ui_get_api_server, get_option, set_option},
 };
@@ -707,7 +706,6 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn test_nat_type() {
-    test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
     std::thread::spawn(move || {
         static IS_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -722,6 +720,12 @@ pub fn test_nat_type() {
             Config::set_nat_type(NatType::SYMMETRIC as _);
             IS_RUNNING.store(false, Ordering::SeqCst);
             return;
+        }
+
+        // The service's proxy settings are available only after get_socks_ws.
+        // The TCP NAT test is still useful with UDP disabled.
+        if crate::client::native_udp_allowed() {
+            test_ipv6_sync();
         }
 
         let mut i = 0;
@@ -803,27 +807,20 @@ async fn test_nat_type_() -> ResultType<bool> {
 
 pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, bool) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let (mut a, mut b) = get_rendezvous_server_(ms_timeout);
+    let (mut selected, servers) = get_rendezvous_server_(ms_timeout);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let (mut a, mut b) = get_rendezvous_server_(ms_timeout).await;
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::get_license_from_exe_name() {
-        if !lic.host.is_empty() {
-            a = lic.host;
-        }
-    }
-    let mut b: Vec<String> = b
-        .drain(..)
-        .map(|x| socket_client::check_port(x, config::RENDEZVOUS_PORT))
+    let (mut selected, servers) = get_rendezvous_server_(ms_timeout).await;
+    let mut alternatives: Vec<_> = servers
+        .into_iter()
+        .map(|server| socket_client::check_port(server, config::RENDEZVOUS_PORT))
         .collect();
-    let c = if b.contains(&a) {
-        b = b.drain(..).filter(|x| x != &a).collect();
-        true
-    } else {
-        a = b.pop().unwrap_or(a);
-        false
-    };
-    (a, b, c)
+    let total = alternatives.len();
+    alternatives.retain(|server| server != &selected);
+    let known = alternatives.len() != total;
+    if !known {
+        selected = alternatives.pop().unwrap_or(selected);
+    }
+    (selected, alternatives, known)
 }
 
 #[inline]
@@ -1204,7 +1201,7 @@ async fn fetch_software_update_pointer() -> hbb_common::ResultType<Bytes> {
     let proxy_conf = Config::get_socks();
     let tls_url = get_url_for_tls(url, &proxy_conf);
     let tls_type = get_cached_tls_type(tls_url).unwrap_or(TlsType::Rustls);
-    let client = create_http_client_async(tls_type)?;
+    let client = create_download_client(tls_type)?;
     let request = tokio::time::timeout(
         std::time::Duration::from_secs(8),
         client
@@ -1220,7 +1217,7 @@ async fn fetch_software_update_pointer() -> hbb_common::ResultType<Bytes> {
         Ok(Err(error)) if error.is_timeout() => bail!("GeodomDesk update check timed out"),
         Ok(Err(error)) if tls_backend_retry(&error) => match alternate_tls_backend(tls_type) {
             Some(fallback) => {
-                let client = create_http_client_async(fallback)?;
+                let client = create_download_client(fallback)?;
                 let retry = tokio::time::timeout(
                     std::time::Duration::from_secs(8),
                     client
@@ -1342,19 +1339,10 @@ pub fn is_setup(name: &str) -> bool {
 }
 
 pub fn get_custom_rendezvous_server(custom: String) -> String {
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.host.is_empty() {
-            return lic.host.clone();
-        }
-    }
     if !custom.is_empty() {
         return custom;
     }
-    if !config::PROD_RENDEZVOUS_SERVER.read().unwrap().is_empty() {
-        return config::PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
-    }
-    "".to_owned()
+    config::PROD_RENDEZVOUS_SERVER.read().unwrap().clone()
 }
 
 #[inline]
@@ -1376,14 +1364,8 @@ pub fn get_api_server(api: String, custom: String) -> String {
 }
 
 fn get_api_server_(api: String, custom: String) -> String {
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.api.is_empty() {
-            return lic.api.clone();
-        }
-    }
     if !api.is_empty() {
-        return api.to_owned();
+        return api;
     }
     let s0 = get_custom_rendezvous_server(custom);
     if !s0.is_empty() {
@@ -1469,14 +1451,10 @@ pub fn get_audit_server(api: String, custom: String, typ: String) -> String {
     format!("{}/api/audit/{}", url, typ)
 }
 
-/// Check if we should use raw TCP proxy for API calls.
-/// Returns true if USE_RAW_TCP_FOR_API builtin option is "Y", WebSocket is off,
-/// and the target URL belongs to the configured non-public API host.
-#[inline]
 fn should_use_raw_tcp_for_api(url: &str) -> bool {
-    get_builtin_option(keys::OPTION_USE_RAW_TCP_FOR_API) == "Y"
-        && !use_ws()
-        && is_tcp_proxy_api_target(url)
+    (get_builtin_option(keys::OPTION_USE_RAW_TCP_FOR_API) == "Y"
+        || url::Url::parse(url).is_ok_and(|target| needs_api_proxy(&target)))
+        && can_fallback_to_raw_tcp(url)
 }
 
 /// Check if we can attempt raw TCP proxy fallback for this target URL.
@@ -1616,50 +1594,32 @@ async fn tcp_proxy_request(
     .await?
 }
 
-/// Build HeaderEntry list from "Key: Value" style header string (used by post_request).
-/// If the caller supplies a Content-Type header it overrides the default `application/json`.
 fn parse_simple_header(header: &str) -> Vec<HeaderEntry> {
-    let mut entries = Vec::new();
-    let mut has_content_type = false;
-    if !header.is_empty() {
-        let tmp: Vec<&str> = header.splitn(2, ": ").collect();
-        if tmp.len() == 2 {
-            if tmp[0].eq_ignore_ascii_case("Content-Type") {
-                has_content_type = true;
-            }
-            entries.push(HeaderEntry {
-                name: tmp[0].into(),
-                value: tmp[1].into(),
-                ..Default::default()
-            });
+    let mut entries = Vec::with_capacity(2);
+    if let Some((name, value)) = header.split_once(": ") {
+        entries.push(HeaderEntry {
+            name: name.into(),
+            value: value.into(),
+            ..Default::default()
+        });
+        if name.eq_ignore_ascii_case("Content-Type") {
+            return entries;
         }
     }
-    if !has_content_type {
-        entries.insert(
-            0,
-            HeaderEntry {
-                name: "Content-Type".into(),
-                value: "application/json".into(),
-                ..Default::default()
-            },
-        );
-    }
+    entries.insert(
+        0,
+        HeaderEntry {
+            name: "Content-Type".into(),
+            value: "application/json".into(),
+            ..Default::default()
+        },
+    );
     entries
-}
-
-/// POST request via TCP proxy.
-async fn post_request_via_tcp_proxy(url: &str, body: &str, header: &str) -> ResultType<String> {
-    let headers = parse_simple_header(header);
-    let resp = tcp_proxy_request("POST", url, body.as_bytes(), headers).await?;
-    if !resp.error.is_empty() {
-        bail!("TCP proxy error: {}", resp.error);
-    }
-    Ok(String::from_utf8_lossy(&resp.body).to_string())
 }
 
 fn http_proxy_response_to_json(resp: HttpProxyResponse) -> ResultType<String> {
     if !resp.error.is_empty() {
-        bail!("TCP proxy error: {}", resp.error);
+        bail!("TCP proxy could not process the request");
     }
 
     let mut response_headers = Map::new();
@@ -1704,76 +1664,67 @@ async fn post_request_http(url: &str, body: &str, header: &str) -> ResultType<(u
         request.body(body.to_owned())
     }).await?;
     let status = response.status().as_u16();
-    let text = response.text().await?;
+    let text = response.text().await.map_err(reqwest::Error::without_url)?;
     Ok((status, text))
 }
 
-/// Try `http_fn` first; on connection failure or 5xx, fall back to `tcp_fn`
-/// if the URL is eligible. 4xx responses are returned as-is.
-async fn with_tcp_proxy_fallback<HttpFut, TcpFut>(
+#[derive(Clone, Copy)]
+enum Replay {
+    BeforeSend,
+    Idempotent,
+}
+
+impl Replay {
+    fn permits(self, result: &ResultType<(u16, String)>) -> bool {
+        match result {
+            Ok((status, _)) => matches!(self, Self::Idempotent) && *status >= 500,
+            // A server can commit a change before a timeout or lost response.
+            Err(error) => error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                !e.is_redirect() && (e.is_connect() || matches!(self, Self::Idempotent))
+            }),
+        }
+    }
+}
+
+async fn with_tcp_proxy_fallback(
     url: &str,
     method: &str,
-    http_fn: HttpFut,
-    tcp_fn: TcpFut,
-) -> ResultType<String>
-where
-    HttpFut: Future<Output = ResultType<(u16, String)>>,
-    TcpFut: Future<Output = ResultType<String>>,
-{
+    replay: Replay,
+    http: impl Future<Output = ResultType<(u16, String)>>,
+    tcp: impl Future<Output = ResultType<(u16, String)>>,
+) -> ResultType<(u16, String)> {
     if should_use_raw_tcp_for_api(url) {
-        return tcp_fn.await;
+        return tcp.await;
     }
-
-    let http_result = http_fn.await;
-    let should_fallback = match &http_result {
-        Err(_) => true,
-        Ok((status, _)) => *status >= 500,
-    };
-
-    if should_fallback && can_fallback_to_raw_tcp(url) {
+    let result = http.await;
+    if replay.permits(&result) && can_fallback_to_raw_tcp(url) {
         api_log!(
             warn,
             url,
             API_LOG_INTERVAL,
-            "HTTP {} to {} failed or 5xx (result: {:?}), trying TCP proxy fallback",
+            "HTTP {} {} failed (status {:?}), trying TCP proxy",
             method,
             tcp_proxy_log_target(url),
-            http_result
-                .as_ref()
-                .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
+            result.as_ref().ok().map(|(status, _)| *status),
         );
-        match tcp_fn.await {
-            Ok(resp) => return Ok(resp),
-            Err(tcp_err) => {
-                api_log!(
-                    warn,
-                    url,
-                    API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
-                );
-            }
+        if let Ok(response) = tcp.await {
+            return Ok(response);
         }
+        api_log!(warn, url, API_LOG_INTERVAL, "TCP proxy fallback failed");
     }
-
-    http_result.map(|(_status, text)| text)
+    result
 }
 
-/// POST request with raw TCP proxy support.
-/// - If `USE_RAW_TCP_FOR_API` is "Y" and WS is off, goes directly through TCP proxy.
-/// - Otherwise tries HTTP first; on connection failure or 5xx status,
-///   falls back to TCP proxy if WS is off.
-/// - 4xx responses are returned as-is (server is reachable, business logic error).
-/// - If fallback also fails, returns the original HTTP result (text or error).
 pub async fn post_request(url: String, body: String, header: &str) -> ResultType<String> {
     with_tcp_proxy_fallback(
         &url,
         "POST",
+        Replay::BeforeSend,
         post_request_http(&url, &body, header),
-        post_request_via_tcp_proxy(&url, &body, header),
+        post_request_via_tcp_proxy_status(&url, &body, header),
     )
     .await
+    .map(|(_, text)| text)
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -1812,10 +1763,10 @@ pub(crate) async fn post_terminal_account(
             .header("Content-Type", "application/json")
             .body(body);
         let request = if let Some(token) = token { request.bearer_auth(token) } else { request };
-        let mut response = request.send().await?;
+        let mut response = request.send().await.map_err(reqwest::Error::without_url)?;
         let status = response.status().as_u16();
         let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
             if chunk.len() > max_response - data.len() {
                 bail!("Account API response exceeds {max_response} bytes");
             }
@@ -1853,7 +1804,7 @@ async fn post_request_via_tcp_proxy_status(
     let headers = parse_simple_header(header);
     let resp = tcp_proxy_request("POST", url, body.as_bytes(), headers).await?;
     if !resp.error.is_empty() {
-        bail!("TCP proxy error: {}", resp.error);
+        bail!("TCP proxy could not process the request");
     }
     Ok((
         resp.status as u16,
@@ -1861,48 +1812,20 @@ async fn post_request_via_tcp_proxy_status(
     ))
 }
 
-/// Like `post_request`, but returns the HTTP status code so callers can tell
-/// a server-side failure from success. Same fallback rules: on connection
-/// failure or 5xx, retry once through the raw TCP proxy when eligible.
+/// For repeatable probes and nonce-deduplicated audit events only.
 pub async fn post_request_with_status(
     url: String,
     body: String,
     header: &str,
 ) -> ResultType<(u16, String)> {
-    if should_use_raw_tcp_for_api(&url) {
-        return post_request_via_tcp_proxy_status(&url, &body, header).await;
-    }
-    let http_result = post_request_http(&url, &body, header).await;
-    let should_fallback = match &http_result {
-        Err(_) => true,
-        Ok((status, _)) => *status >= 500,
-    };
-    if should_fallback && can_fallback_to_raw_tcp(&url) {
-        api_log!(
-            warn,
-            &url,
-            API_LOG_INTERVAL,
-            "HTTP POST to {} failed or 5xx (result: {:?}), trying TCP proxy fallback",
-            tcp_proxy_log_target(&url),
-            http_result
-                .as_ref()
-                .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
-        );
-        match post_request_via_tcp_proxy_status(&url, &body, header).await {
-            Ok(resp) => return Ok(resp),
-            Err(tcp_err) => {
-                api_log!(
-                    warn,
-                    &url,
-                    API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
-                );
-            }
-        }
-    }
-    http_result
+    with_tcp_proxy_fallback(
+        &url,
+        "POST",
+        Replay::Idempotent,
+        post_request_http(&url, &body, header),
+        post_request_via_tcp_proxy_status(&url, &body, header),
+    )
+    .await
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1915,7 +1838,7 @@ pub async fn post_request_sync(url: String, body: String, header: &str) -> Resul
 async fn http_request_http(
     url: &str,
     method: &str,
-    body: Option<String>,
+    body: Option<&str>,
     header: &str,
 ) -> ResultType<(u16, String)> {
     let method = match method.to_ascii_lowercase().as_str() {
@@ -1932,8 +1855,8 @@ async fn http_request_http(
         for header in &headers {
             request = request.header(header.name.as_str(), header.value.as_str());
         }
-        if let Some(body) = &body {
-            request = request.body(body.clone());
+        if let Some(body) = body {
+            request = request.body(body.to_owned());
         }
         request
     }).await?;
@@ -1944,7 +1867,7 @@ async fn http_request_http(
     }
 
     let status_code = response.status().as_u16();
-    let response_body = response.text().await?;
+    let response_body = response.text().await.map_err(reqwest::Error::without_url)?;
 
     // Construct the JSON object
     let mut result = Map::new();
@@ -1969,10 +1892,16 @@ pub async fn http_request_sync(
     with_tcp_proxy_fallback(
         &url,
         &method,
-        http_request_http(&url, &method, body.clone(), &header),
+        if method.eq_ignore_ascii_case("GET") {
+            Replay::Idempotent
+        } else {
+            Replay::BeforeSend
+        },
+        http_request_http(&url, &method, body.as_deref(), &header),
         http_request_via_tcp_proxy(&url, &method, body.as_deref(), &header),
     )
     .await
+    .map(|(_, text)| text)
 }
 
 /// General HTTP request via TCP proxy. Header is a JSON string (used by http_request_sync).
@@ -1982,12 +1911,12 @@ async fn http_request_via_tcp_proxy(
     method: &str,
     body: Option<&str>,
     header: &str,
-) -> ResultType<String> {
+) -> ResultType<(u16, String)> {
     let headers = parse_json_header_entries(header)?;
     let body_bytes = body.unwrap_or("").as_bytes();
 
     let resp = tcp_proxy_request(method, url, body_bytes, headers).await?;
-    http_proxy_response_to_json(resp)
+    Ok((resp.status as u16, http_proxy_response_to_json(resp)?))
 }
 
 #[inline]
@@ -2117,12 +2046,6 @@ pub fn decode64<T: AsRef<[u8]>>(input: T) -> Result<Vec<u8>, base64::DecodeError
 }
 
 pub async fn get_key(sync: bool) -> String {
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.key.is_empty() {
-            return lic.key;
-        }
-    }
     #[cfg(target_os = "ios")]
     let mut key = Config::get_option("key");
     if let Some(k) = config::OVERWRITE_SETTINGS
@@ -2575,14 +2498,27 @@ pub fn get_kcp_cc_enabled() -> bool {
     config::option2bool(k, &Config::get_option(k))
 }
 
+// A pending send may become writable only after the network settings changed.
+// Restrict this guard to setup, never to traffic on an established session.
+pub(crate) async fn with_native_udp<T>(operation: impl Future<Output = T>) -> ResultType<T> {
+    tokio::pin!(operation);
+    poll_fn(|cx| {
+        if !crate::client::native_udp_allowed() {
+            return Poll::Ready(Err(anyhow!("UDP disabled by network settings")));
+        }
+        operation.as_mut().poll(cx).map(Ok)
+    })
+    .await
+}
+
 // this crate https://github.com/yoshd/stun-client supports nat type
 async fn stun_ipv6_test(stun_server: String) -> ResultType<(SocketAddr, String)> {
     use stunclient::StunClient;
     let local_addr = SocketAddr::from(([0u16; 8], 0)); // [::]:0
     let socket = UdpSocket::bind(&local_addr).await?;
     // Resolve via tokio so DNS never blocks the async runtime worker.
-    let Some(stun_addr) = tokio::net::lookup_host(&stun_server)
-        .await?
+    let Some(stun_addr) = with_native_udp(tokio::net::lookup_host(&stun_server))
+        .await??
         .find(|x| x.is_ipv6())
     else {
         bail!(
@@ -2591,7 +2527,7 @@ async fn stun_ipv6_test(stun_server: String) -> ResultType<(SocketAddr, String)>
         );
     };
     let client = StunClient::new(stun_addr);
-    let mut addr = client.query_external_address_async(&socket).await?;
+    let mut addr = with_native_udp(client.query_external_address_async(&socket)).await??;
     if !is_public_ipv6(addr) {
         bail!("STUN did not return a public IPv6 address");
     }
@@ -2628,6 +2564,9 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
 }
 
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
+    if !crate::client::native_udp_allowed() {
+        return None;
+    }
     {
         // One look and one claim of the minute, under one lock: two connections arriving
         // together would otherwise both find it over and both probe.
@@ -2737,6 +2676,14 @@ fn punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
     packet[4..].try_into().ok().map(u64::from_le_bytes)
 }
 
+async fn send_punch_packet(socket: &UdpSocket, packet: &[u8]) -> ResultType<()> {
+    // A transient network error is retriable. A policy change ends this attempt.
+    if let Err(err) = with_native_udp(socket.send(packet)).await? {
+        log::trace!("UDP punch send failed: {err}");
+    }
+    Ok(())
+}
+
 /// Punch until one of our own probes is acknowledged. Both ends run this identically - each
 /// probes, each answers the other's probes - and each returns only once a reply carrying its own
 /// transaction id comes back, the one thing that proves the pair carries traffic both ways.
@@ -2772,7 +2719,7 @@ pub async fn punch_udp(
     let mut probes_seen = 0u32;
     let mut acked = false;
     let mut recv_errors = 0u32;
-    socket.send(&probe).await.ok();
+    send_punch_packet(&socket, &probe).await?;
     probes_sent += 1;
     let tm = Instant::now();
     // Absolute instants, not relative sleeps: `select!` rebuilds every arm each iteration, so a
@@ -2788,12 +2735,12 @@ pub async fn punch_udp(
                 bail!("UDP punch is timed out, {probes_sent} probes sent, {probes_seen} probes received, acked: {acked}, {recv_errors} recv errors absorbed");
             }
             _ = tokio::time::sleep_until(next_probe) => {
-                socket.send(&probe).await.ok();
+                send_punch_packet(&socket, &probe).await?;
                 probes_sent += 1;
                 retry_interval = std::cmp::min(retry_interval.mul_f64(1.5), MAX_INTERVAL);
                 next_probe = Instant::now() + retry_interval;
             }
-            res = socket.recv_from(&mut data) => match res {
+            res = with_native_udp(socket.recv_from(&mut data)) => match res? {
                 Err(e) => {
                     // ICMP unreachable from the peer's NAT is expected while the hole forms and
                     // surfaces here as ConnectionReset/Refused; treat it as loss, MAX_TIME bounds
@@ -2824,7 +2771,7 @@ pub async fn punch_udp(
                         acked = true;
                     } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
                         probes_seen += 1;
-                        socket.send(&punch_packet(&PUNCH_ACK, peer_tid)).await.ok();
+                        send_punch_packet(&socket, &punch_packet(&PUNCH_ACK, peer_tid)).await?;
                     } else if ack.is_none() && n > 0 {
                         log::debug!(
                             "UDP punch confirmed by {n} bytes of peer data in {:?}, {probes_sent} probes sent",
@@ -2849,6 +2796,9 @@ fn test_ipv6_sync() {
 }
 
 pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
+    if !crate::client::native_udp_allowed() {
+        return None;
+    }
     let Some(addr) = PUBLIC_IPV6_ADDR.lock().unwrap().0 else {
         return None;
     };
@@ -2863,7 +2813,7 @@ pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
             }
             log::debug!("Failed to create UDP socket for IPv6: {err}");
         }
-        Ok(socket) => {
+        Ok(socket) if crate::client::native_udp_allowed() => {
             if let Ok(local_addr_v6) = socket.local_addr() {
                 return Some((
                     Arc::new(socket),
@@ -2871,6 +2821,7 @@ pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
                 ));
             }
         }
+        Ok(_) => {}
     }
     None
 }
@@ -3159,6 +3110,16 @@ mod tests {
             "not a url",
             "https://admin.example.com"
         ));
+    }
+
+    #[test]
+    fn lost_response_does_not_repeat_a_write() {
+        for status in [200, 401, 429, 500, 503] {
+            let response = Ok((status, String::new()));
+            assert!(!Replay::BeforeSend.permits(&response));
+            assert_eq!(Replay::Idempotent.permits(&response), status >= 500);
+        }
+        assert!(!Replay::BeforeSend.permits(&Err(anyhow!("unknown result"))));
     }
 
     #[test]

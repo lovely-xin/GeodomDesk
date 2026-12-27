@@ -144,7 +144,8 @@ pub enum ProxyScheme {
         host: String,
     },
     Socks5 {
-        addr: SocketAddr,
+        // Keep the authority until the asynchronous dial, including for SOCKS5.
+        addr: String,
         auth: Option<Auth>,
         remote_dns: bool,
     },
@@ -159,7 +160,7 @@ impl ProxyScheme {
         }
     }
 
-    fn socks5(addr: SocketAddr) -> Result<Self, ProxyError> {
+    fn socks5(addr: String) -> Result<Self, ProxyError> {
         Ok(ProxyScheme::Socks5 {
             addr,
             auth: None,
@@ -195,22 +196,15 @@ impl ProxyScheme {
     fn parse(url: Url) -> Result<Self, ProxyError> {
         use url::Position;
 
-        // Resolve URL to a host and port
-        let to_addr = || {
-            let addrs = url.socket_addrs(|| match url.scheme() {
-                "socks5" => Some(1080),
-                _ => None,
-            })?;
-            addrs
-                .into_iter()
-                .next()
-                .ok_or_else(|| ProxyError::UrlParseScheme(url::ParseError::EmptyHost))
-        };
-
+        let authority = &url[Position::BeforeHost..Position::AfterPort];
         let mut scheme: Self = match url.scheme() {
-            "http" => Self::http(&url[Position::BeforeHost..Position::AfterPort])?,
-            "https" => Self::https(&url[Position::BeforeHost..Position::AfterPort])?,
-            "socks5" => Self::socks5(to_addr()?)?,
+            "http" => Self::http(authority)?,
+            "https" => Self::https(authority)?,
+            "socks5" => Self::socks5(format!(
+                "{}:{}",
+                url.host_str().ok_or(url::ParseError::EmptyHost)?,
+                url.port().unwrap_or(1080)
+            ))?,
             e => return Err(ProxyError::UrlBadScheme(e.to_string())),
         };
 
@@ -226,15 +220,13 @@ impl ProxyScheme {
         match self {
             ProxyScheme::Http { host, .. } => self.resolve_host(host, 80).await,
             ProxyScheme::Https { host, .. } => self.resolve_host(host, 443).await,
-            ProxyScheme::Socks5 { addr, .. } => Ok(addr.clone()),
+            ProxyScheme::Socks5 { addr, .. } => self.resolve_host(addr, 1080).await,
         }
     }
 
     async fn resolve_host(&self, host: &str, default_port: u16) -> Result<SocketAddr, ProxyError> {
-        let addr = self
-            .http_url(host)?
-            .socket_addrs(|| Some(default_port))?
-            .into_iter()
+        let addr = tokio::net::lookup_host(self.append_default_port(host, default_port)?)
+            .await?
             .next()
             .ok_or_else(|| ProxyError::AddressResolutionFailed(host.to_string()))?;
         Ok(addr)
@@ -242,16 +234,12 @@ impl ProxyScheme {
 
     pub fn get_domain(&self) -> Result<String, ProxyError> {
         match self {
-            ProxyScheme::Http { host, .. } | ProxyScheme::Https { host, .. } => {
-                match self.http_url(host)?.host() {
-                    Some(url::Host::Ipv6(ip)) => Ok(ip.to_string()),
-                    Some(host) => Ok(host.to_string()),
-                    None => Err(ProxyError::AddressResolutionFailed(host.clone())),
-                }
-            }
-            ProxyScheme::Socks5 { addr, .. } => match addr {
-                SocketAddr::V4(addr_v4) => Ok(addr_v4.ip().to_string()),
-                SocketAddr::V6(addr_v6) => Ok(addr_v6.ip().to_string()),
+            ProxyScheme::Http { host, .. }
+            | ProxyScheme::Https { host, .. }
+            | ProxyScheme::Socks5 { addr: host, .. } => match self.http_url(host)?.host() {
+                Some(url::Host::Ipv6(ip)) => Ok(ip.to_string()),
+                Some(host) => Ok(host.to_string()),
+                None => Err(ProxyError::AddressResolutionFailed(host.clone())),
             },
         }
     }
@@ -259,7 +247,7 @@ impl ProxyScheme {
         match self {
             ProxyScheme::Http { host, .. } => self.append_default_port(host, 80),
             ProxyScheme::Https { host, .. } => self.append_default_port(host, 443),
-            ProxyScheme::Socks5 { addr, .. } => Ok(format!("{}", addr)),
+            ProxyScheme::Socks5 { addr, .. } => Ok(addr.clone()),
         }
     }
     fn append_default_port(&self, host: &str, default_port: u16) -> Result<String, ProxyError> {
@@ -275,10 +263,10 @@ impl ProxyScheme {
     }
 
     fn http_url(&self, host: &str) -> Result<Url, ProxyError> {
-        let scheme = if matches!(self, Self::Https { .. }) {
-            "https"
-        } else {
-            "http"
+        let scheme = match self {
+            Self::Https { .. } => "https",
+            Self::Http { .. } => "http",
+            Self::Socks5 { .. } => "socks5",
         };
         Ok(Url::parse(&format!("{scheme}://{host}"))?)
     }
@@ -385,28 +373,30 @@ impl Proxy {
     where
         T: IntoTargetAddr<'t>,
     {
-        log::trace!("Connect to proxy server");
-        let proxy = self.proxy_addrs().await?;
-
         let target_addr = target
             .into_target_addr()
             .map_err(|e| ProxyError::TargetParseError(e.to_string()))?;
+        super::timeout(
+            self.ms_timeout,
+            self.connect_via_proxy(target_addr, local_addr),
+        )
+        .await?
+    }
 
-        let local = if let Some(addr) = local_addr {
-            addr
-        } else {
-            crate::config::Config::get_any_listen_addr(proxy.is_ipv4())
-        };
-
-        let stream = self.new_stream(local, proxy).await?;
-        let addr = stream.local_addr()?;
+    async fn connect_via_proxy(
+        &self,
+        target_addr: TargetAddr<'_>,
+        local_addr: Option<SocketAddr>,
+    ) -> ResultType<FramedStream> {
+        let authority = self.intercept.get_host_and_port()?;
+        let (stream, addr) =
+            FramedStream::dial_socket(authority, local_addr, self.ms_timeout).await?;
+        let proxy = stream.peer_addr()?;
 
         return match self.intercept {
             ProxyScheme::Http { .. } => {
                 log::trace!("Connect to remote http proxy server: {}", proxy);
-                let stream =
-                    super::timeout(self.ms_timeout, self.http_connect(stream, &target_addr))
-                        .await??;
+                let stream = self.http_connect(stream, &target_addr).await?;
                 Ok(FramedStream(
                     Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
                     addr,
@@ -416,6 +406,8 @@ impl Proxy {
             }
             ProxyScheme::Https { .. } => {
                 log::trace!("Connect to remote https proxy server: {}", proxy);
+                let local = local_addr
+                    .unwrap_or_else(|| crate::config::Config::get_any_listen_addr(proxy.is_ipv4()));
                 let url = format!("https://{}", self.intercept.get_host_and_port()?);
                 let tls_type = get_cached_tls_type(&url);
                 let danger_accept_invalid_cert = get_cached_tls_accept_invalid_cert(&url);
@@ -457,22 +449,15 @@ impl Proxy {
             ProxyScheme::Socks5 { .. } => {
                 log::trace!("Connect to remote socket5 proxy server: {}", proxy);
                 let stream = if let Some(auth) = self.intercept.maybe_auth() {
-                    super::timeout(
-                        self.ms_timeout,
-                        Socks5Stream::connect_with_password_and_socket(
-                            stream,
-                            target_addr,
-                            &auth.user_name,
-                            &auth.password,
-                        ),
+                    Socks5Stream::connect_with_password_and_socket(
+                        stream,
+                        target_addr,
+                        &auth.user_name,
+                        &auth.password,
                     )
-                    .await??
+                    .await?
                 } else {
-                    super::timeout(
-                        self.ms_timeout,
-                        Socks5Stream::connect_with_socket(stream, target_addr),
-                    )
-                    .await??
+                    Socks5Stream::connect_with_socket(stream, target_addr).await?
                 };
                 Ok(FramedStream(
                     Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
@@ -729,6 +714,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::ProxyScheme;
+
+    #[test]
+    fn parsing_socks_preserves_an_unresolved_proxy_and_its_port() {
+        use super::IntoProxyScheme;
+        for (url, expected) in [
+            ("socks5://user:pass@proxy.invalid", "proxy.invalid:1080"),
+            ("socks5://[::1]:9000", "[::1]:9000"),
+            ("127.0.0.1:1081", "127.0.0.1:1081"),
+        ] {
+            let scheme = url.into_proxy_scheme().unwrap();
+            assert_eq!(scheme.get_host_and_port().unwrap(), expected);
+        }
+    }
 
     #[test]
     fn http_url_parses_hosts_and_ports() {

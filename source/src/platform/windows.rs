@@ -649,6 +649,24 @@ extern "system" {
     fn BlockInput(v: BOOL) -> BOOL;
 }
 
+async fn service_session_to_start(
+    running: Option<DWORD>,
+    active: DWORD,
+    selected: Option<DWORD>,
+    forwards: impl std::future::Future<Output = ResultType<usize>>,
+) -> Option<DWORD> {
+    let target = selected.unwrap_or(active);
+    if target == u32::MAX || running == Some(target) {
+        return None;
+    }
+    // Only poll the running server for an actual switch. A failed query does
+    // not establish that it is safe to interrupt the current desktop.
+    if running.is_some() && !matches!(forwards.await, Ok(0)) {
+        return None;
+    }
+    Some(target)
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
@@ -685,103 +703,64 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     // Tell the system that the service is running now
     status_handle.set_service_status(next_status)?;
 
-    let mut session_id = unsafe { get_current_session(share_rdp()) };
-    log::info!("session id {}", session_id);
-    let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+    let mut session_id = u32::MAX;
+    let mut h_process: HANDLE = NULL;
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
     loop {
-        let sids: Vec<_> = get_available_sessions(false)
-            .iter()
-            .map(|e| e.sid)
-            .collect();
-        if !sids.contains(&session_id) || !is_share_rdp() {
-            let current_active_session = unsafe { get_current_session(share_rdp()) };
-            if session_id != current_active_session {
-                session_id = current_active_session;
-                // https://github.com/rustdesk/rustdesk/discussions/10039
-                let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
-                if count == 0 {
-                    h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+        let mut exit_code = 0;
+        if !h_process.is_null()
+            && unsafe { GetExitCodeProcess(h_process, &mut exit_code) } == TRUE
+            && exit_code != STILL_ACTIVE
+        {
+            unsafe { CloseHandle(h_process) };
+            h_process = NULL;
+            session_id = u32::MAX;
+        }
+
+        let share = is_share_rdp();
+        stored_usid = stored_usid.filter(|sid| {
+            share && get_available_sessions(false).iter().any(|s| s.sid == *sid)
+        });
+        let running = (!h_process.is_null()).then_some(session_id);
+        if let Some(target) = service_session_to_start(
+            running,
+            get_current_session_id(share),
+            stored_usid,
+            ipc::get_port_forward_session_count(1000),
+        )
+        .await
+        {
+            if h_process.is_null() {
+                h_process = launch_server(target).await.unwrap_or(NULL);
+                if !h_process.is_null() {
+                    log::info!("Launched server in session {}", target);
+                    session_id = target;
                 }
+            } else {
+                // Only switch once the old process exits. A failed close
+                // leaves it supervised for the next tick.
+                send_close_async("").await.ok();
             }
         }
-        let res = timeout(super::SERVICE_INTERVAL, incoming.next()).await;
-        match res {
-            Ok(res) => match res {
-                Some(Ok(stream)) => {
-                    let mut stream = ipc::Connection::new(stream);
-                    // Keep IPC authorization consistent with the session we are currently serving.
-                    // Recompute expected session right before authorization to avoid using a stale
-                    // session_id after awaiting incoming.next().
-                    let expected_active_session_id =
-                        resolve_expected_active_session_id_for_service(session_id);
-                    if !authorize_service_scoped_ipc_connection(&stream, expected_active_session_id)
-                    {
-                        continue;
+
+        if let Ok(Some(Ok(stream))) = timeout(super::SERVICE_INTERVAL, incoming.next()).await {
+            let mut stream = ipc::Connection::new(stream);
+            // Recompute after awaiting incoming.next() to avoid stale authorization.
+            let expected_active_session_id =
+                resolve_expected_active_session_id_for_service(session_id);
+            if !authorize_service_scoped_ipc_connection(&stream, expected_active_session_id) {
+                continue;
+            }
+            if let Ok(Some(data)) = stream.next_timeout(1000).await {
+                match data {
+                    ipc::Data::Close => {
+                        log::info!("close received");
+                        break;
                     }
-                    if let Ok(Some(data)) = stream.next_timeout(1000).await {
-                        match data {
-                            ipc::Data::Close => {
-                                log::info!("close received");
-                                break;
-                            }
-                            ipc::Data::SAS => {
-                                send_sas();
-                            }
-                            ipc::Data::UserSid(usid) => {
-                                if let Some(usid) = usid {
-                                    if session_id != usid {
-                                        log::info!(
-                                            "session changed from {} to {}",
-                                            session_id,
-                                            usid
-                                        );
-                                        session_id = usid;
-                                        stored_usid = Some(session_id);
-                                        h_process =
-                                            launch_server(session_id, true).await.unwrap_or(NULL);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            },
-            Err(_) => {
-                // timeout
-                unsafe {
-                    let tmp = get_current_session(share_rdp());
-                    if tmp == 0xFFFFFFFF {
-                        continue;
-                    }
-                    let mut close_sent = false;
-                    if tmp != session_id && stored_usid != Some(session_id) {
-                        log::info!("session changed from {} to {}", session_id, tmp);
-                        session_id = tmp;
-                        let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
-                        if count == 0 {
-                            send_close_async("").await.ok();
-                            close_sent = true;
-                        }
-                    }
-                    let mut exit_code: DWORD = 0;
-                    if h_process.is_null()
-                        || (GetExitCodeProcess(h_process, &mut exit_code) == TRUE
-                            && exit_code != STILL_ACTIVE
-                            && CloseHandle(h_process) == TRUE)
-                    {
-                        match launch_server(session_id, !close_sent).await {
-                            Ok(ptr) => {
-                                h_process = ptr;
-                            }
-                            Err(err) => {
-                                log::error!("Failed to launch server: {}", err);
-                            }
-                        }
-                    }
+                    ipc::Data::SAS => send_sas(),
+                    ipc::Data::UserSid(Some(usid)) => stored_usid = Some(usid),
+                    _ => {}
                 }
             }
         }
@@ -805,11 +784,9 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     Ok(())
 }
 
-async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDLE> {
-    if close_first {
-        // in case started some elsewhere
-        send_close_async("").await.ok();
-    }
+async fn launch_server(session_id: DWORD) -> ResultType<HANDLE> {
+    // A separate server may have started outside the service.
+    send_close_async("").await.ok();
     let cmd = format!(
         "\"{}\" --server",
         std::env::current_exe()?.to_str().unwrap_or("")
@@ -932,6 +909,15 @@ async fn send_close_async(postfix: &str) -> ResultType<()> {
     Ok(())
 }
 
+// Disabled (0) and accessibility-only (2) are deliberate policy settings.
+fn sas_policy_missing(current: io::Result<u32>) -> io::Result<bool> {
+    match current {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 // https://docs.microsoft.com/en-us/windows/win32/api/sas/nf-sas-sendsas
 // https://www.cnblogs.com/doutu/p/4892726.html
 pub fn send_sas() {
@@ -939,79 +925,32 @@ pub fn send_sas() {
     extern "system" {
         pub fn SendSAS(AsUser: BOOL);
     }
-    unsafe {
-        log::info!("SAS received");
-
-        // Check and temporarily set SoftwareSASGeneration if needed
-        let mut original_value: Option<u32> = None;
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-
-        if let Ok(policy_key) = hklm.open_subkey_with_flags(
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+    const POLICY: &str = "SoftwareSASGeneration";
+    let temporary_policy = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
             KEY_READ | KEY_WRITE,
-        ) {
-            // Read current value
-            match policy_key.get_value::<u32, _>("SoftwareSASGeneration") {
-                Ok(value) => {
-                    /*
-                    - 0 = None (disabled)
-                    - 1 = Services
-                    - 2 = Ease of Access applications
-                    - 3 = Services and Ease of Access applications (Both)
-                                      */
-                    if value != 1 && value != 3 {
-                        original_value = Some(value);
-                        log::info!("SoftwareSASGeneration is {}, setting to 1", value);
-                        // Set to 1 for SendSAS to work
-                        if let Err(e) = policy_key.set_value("SoftwareSASGeneration", &1u32) {
-                            log::error!("Failed to set SoftwareSASGeneration: {}", e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::info!(
-                        "SoftwareSASGeneration not found or error reading: {}, setting to 1",
-                        e
-                    );
-                    original_value = Some(0); // Mark that we need to restore (delete) it
-                                              // Create and set to 1
-                    if let Err(e) = policy_key.set_value("SoftwareSASGeneration", &1u32) {
-                        log::error!("Failed to set SoftwareSASGeneration: {}", e);
-                    }
-                }
+        )
+        .and_then(|key| {
+            if sas_policy_missing(key.get_value(POLICY))? {
+                key.set_value(POLICY, &1u32)?;
+                Ok(Some(key))
+            } else {
+                Ok(None)
             }
-        } else {
-            log::error!("Failed to open registry key for SoftwareSASGeneration");
-        }
+        });
+    if let Err(e) = &temporary_policy {
+        log::warn!("Could not prepare temporary SAS policy: {e}");
+    }
 
-        // Send SAS
-        SendSAS(FALSE);
+    log::info!("SAS received");
+    unsafe { SendSAS(FALSE) };
 
-        // Restore original value if we changed it
-        if let Some(original) = original_value {
-            if let Ok(policy_key) = hklm.open_subkey_with_flags(
-                "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
-                KEY_WRITE,
-            ) {
-                if original == 0 {
-                    // It didn't exist before, delete it
-                    if let Err(e) = policy_key.delete_value("SoftwareSASGeneration") {
-                        log::error!("Failed to delete SoftwareSASGeneration: {}", e);
-                    } else {
-                        log::info!("Deleted SoftwareSASGeneration (restored to original state)");
-                    }
-                } else {
-                    // Restore the original value
-                    if let Err(e) = policy_key.set_value("SoftwareSASGeneration", &original) {
-                        log::error!(
-                            "Failed to restore SoftwareSASGeneration to {}: {}",
-                            original,
-                            e
-                        );
-                    } else {
-                        log::info!("Restored SoftwareSASGeneration to {}", original);
-                    }
-                }
+    // Clean up only our temporary setting, and retain any intervening change.
+    if let Ok(Some(key)) = temporary_policy {
+        if matches!(key.get_value::<u32, _>(POLICY), Ok(1)) {
+            if let Err(e) = key.delete_value(POLICY) {
+                log::error!("Failed to remove temporary SAS policy: {e}");
             }
         }
     }
@@ -1502,7 +1441,8 @@ fn get_install_info_with_subkey(subkey: String) -> (String, String, String, Stri
 
 pub fn copy_raw_cmd(src_raw: &str, _raw: &str, _path: &str) -> ResultType<String> {
     let main_raw = format!(
-        "XCOPY \"{}\" \"{}\" /Y /E /H /C /I /K /R /Z",
+        "XCOPY \"{}\" \"{}\" /Y /E /H /I /K /R /Z\n\
+         if not \"%errorlevel%\"==\"0\" exit /b %errorlevel%",
         PathBuf::from(src_raw)
             .parent()
             .ok_or(anyhow!("Can't get parent directory of {src_raw}"))?
@@ -1515,10 +1455,13 @@ pub fn copy_raw_cmd(src_raw: &str, _raw: &str, _path: &str) -> ResultType<String
 
 pub fn copy_exe_cmd(src_exe: &str, exe: &str, path: &str) -> ResultType<String> {
     let main_exe = copy_raw_cmd(src_exe, exe, path)?;
+    // RuntimeBroker is absent on Windows 7.
     Ok(format!(
         "
         {main_exe}
-        copy /Y \"{ORIGIN_PROCESS_EXE}\" \"{path}\\{broker_exe}\"
+        if exist \"{ORIGIN_PROCESS_EXE}\" (
+            copy /Y \"{ORIGIN_PROCESS_EXE}\" \"{path}\\{broker_exe}\" || exit /b 1
+        )
         ",
         ORIGIN_PROCESS_EXE = win_topmost_window::ORIGIN_PROCESS_EXE,
         broker_exe = win_topmost_window::INJECTED_PROCESS_EXE,
@@ -1538,7 +1481,7 @@ pub fn rename_exe_cmd(src_exe: &str, path: &str) -> ResultType<String> {
     } else {
         Ok(format!(
             "
-        move /Y \"{path}\\{src_exe_filename}\" \"{path}\\{app_name}.exe\"
+        move /Y \"{path}\\{src_exe_filename}\" \"{path}\\{app_name}.exe\" || exit /b 1
         ",
         ))
     }
@@ -1650,7 +1593,6 @@ fn get_after_install(
     netsh advfirewall firewall add rule name=\"{app_name} Service\" dir=in action=allow program=\"{exe}\" enable=yes
     )
     {create_service}
-    reg add HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /f /v SoftwareSASGeneration /t REG_DWORD /d 1
     ", create_service=get_create_service(&exe))
 }
 
@@ -1762,8 +1704,7 @@ if exist \"{tmp_path}\\{app_name} Tray.lnk\" del /f /q \"{tmp_path}\\{app_name} 
     );
     let src_exe = cur_exe.clone();
 
-    // potential bug here: if run_cmd cancelled, but config file is changed.
-    if let Some(lic) = get_license() {
+    if let Some(lic) = legacy_server_settings() {
         Config::set_option("key".into(), lic.key);
         Config::set_option("custom-rendezvous-server".into(), lic.host);
         Config::set_option("api-server".into(), lic.api);
@@ -2043,79 +1984,6 @@ fn get_reg_of(subkey: &str, name: &str) -> String {
     "".to_owned()
 }
 
-fn get_public_base_dir() -> PathBuf {
-    if let Ok(allusersprofile) = std::env::var("ALLUSERSPROFILE") {
-        let path = PathBuf::from(&allusersprofile);
-        if path.exists() {
-            return path;
-        }
-    }
-    if let Ok(public) = std::env::var("PUBLIC") {
-        let path = PathBuf::from(public).join("Documents");
-        if path.exists() {
-            return path;
-        }
-    }
-    let program_data_dir = PathBuf::from("C:\\ProgramData");
-    if program_data_dir.exists() {
-        return program_data_dir;
-    }
-    std::env::temp_dir()
-}
-
-#[inline]
-pub fn get_custom_client_staging_dir() -> PathBuf {
-    get_public_base_dir()
-        .join("GeodomDesk")
-        .join("GeodomDeskCustomClientStaging")
-}
-
-/// Removes the custom client staging directory.
-///
-/// Current behavior: intentionally a no-op (does not delete).
-///
-/// Rationale
-/// - The staging directory only contains a small `custom.txt`, leaving it is harmless.
-/// - Deleting directories under a public location (e.g., C:\\ProgramData\\RustDesk) is
-///   susceptible to TOCTOU attacks if an unprivileged user can replace the path with a
-///   symlink/junction between checks and deletion.
-///
-/// Future work:
-/// - Use the files (if needed) in the installation directory instead of a public location.
-///   This directory only contains a small `custom.txt` file.
-/// - Pass the custom client name directly via command line
-///   or environment variable during update installation. Then no staging directory is needed.
-#[inline]
-pub fn remove_custom_client_staging_dir(staging_dir: &Path) -> ResultType<bool> {
-    if !staging_dir.exists() {
-        return Ok(false);
-    }
-
-    // First explicitly removes `custom.txt` to ensure stale config is never replayed,
-    // even if the subsequent directory removal fails.
-    //
-    // `std::fs::remove_file` on a symlink removes the symlink itself, not the target,
-    // so this is safe even in a TOCTOU race.
-    let custom_txt_path = staging_dir.join("custom.txt");
-    if custom_txt_path.exists() {
-        allow_err!(std::fs::remove_file(&custom_txt_path));
-    }
-
-    // Intentionally not deleting. See the function docs for rationale.
-    log::debug!(
-        "Skip deleting staging directory {:?} (intentional to avoid TOCTOU)",
-        staging_dir
-    );
-    Ok(false)
-}
-
-// Connection settings are compiled; updates do not stage external presets.
-pub fn prepare_custom_client_update() -> ResultType<bool> { Ok(true) }
-
-pub fn get_license_from_exe_name() -> ResultType<CustomServer> {
-    hbb_common::bail!("GeodomDesk uses compiled server settings")
-}
-
 // We can't directly use `RegKey::set_value` to update the registry value, because it will fail with `ERROR_ACCESS_DENIED`
 // So we have to use `run_cmds` to update the registry value.
 pub fn update_install_option(k: &str, v: &str) -> ResultType<()> {
@@ -2145,10 +2013,6 @@ pub fn is_win_10_or_greater() -> bool {
 }
 
 pub fn bootstrap() -> bool {
-    if let Ok(lic) = get_license_from_exe_name() {
-        *config::EXE_RENDEZVOUS_SERVER.write().unwrap() = lic.host.clone();
-    }
-
     #[cfg(debug_assertions)]
     {
         true
@@ -3449,6 +3313,32 @@ fn get_directory_size_kb(path: &str) -> u64 {
     total_size / 1024
 }
 
+fn update_payload_commands(
+    src_exe: &str,
+    exe: &str,
+    path: &str,
+    is_msi: bool,
+    restore_service: Option<&str>,
+    reg_cmd: &str,
+) -> ResultType<String> {
+    let restore_service_cmd = restore_service
+        .map(|name| {
+            format!(
+                "sc start {name}\n\
+                 if not \"%errorlevel%\"==\"0\" if not \"%errorlevel%\"==\"{ERROR_SERVICE_ALREADY_RUNNING}\" exit /b %errorlevel%"
+            )
+        })
+        .unwrap_or_default();
+    // Publish the new version only after copying the files and restarting
+    // the service, if it was running before this update.
+    Ok(format!(
+        "{copy_exe}\n{rename_exe}\n{remove_meta_toml}\n{restore_service_cmd}\n{reg_cmd}",
+        copy_exe = copy_exe_cmd(src_exe, exe, path)?,
+        rename_exe = rename_exe_cmd(src_exe, path)?,
+        remove_meta_toml = remove_meta_toml_cmd(is_msi, path),
+    ))
+}
+
 pub fn update_me(debug: bool) -> ResultType<()> {
     let app_name = crate::get_app_name();
     let src_exe = std::env::current_exe()?.to_string_lossy().to_string();
@@ -3565,11 +3455,14 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
     };
 
     let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
-    let restore_service_cmd = if is_service_running {
-        format!("sc start {}", &app_name)
-    } else {
-        "".to_owned()
-    };
+    let payload = update_payload_commands(
+        &src_exe,
+        &exe,
+        &path,
+        is_msi.unwrap_or(true),
+        is_service_running.then_some(app_name.as_str()),
+        &reg_cmd,
+    )?;
 
     // No need to check the install option here, `is_rd_printer_installed` rarely fails.
     let is_printer_installed = remote_printer::is_rd_printer_installed(&app_name).unwrap_or(false);
@@ -3600,19 +3493,12 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
 chcp 65001
 sc stop {app_name}
 taskkill /F /IM {app_name}.exe{filter}
-{reg_cmd}
-{copy_exe}
-{rename_exe}
-{remove_meta_toml}
-{restore_service_cmd}
+{payload}
 {uninstall_printer_cmd}
 {install_printer_cmd}
 {sleep}
     ",
         app_name = app_name,
-        copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
-        rename_exe = rename_exe_cmd(&src_exe, &path)?,
-        remove_meta_toml = remove_meta_toml_cmd(is_msi.unwrap_or(true), &path),
         sleep = if debug { "timeout 300" } else { "" },
     );
 
@@ -3842,82 +3728,6 @@ fn kill_process_by_pids(name: &str, pids: Vec<Pid>) -> ResultType<()> {
             bail!("Failed to kill the process, the pid is not found");
         }
     }
-    Ok(())
-}
-
-pub fn handle_custom_client_staging_dir_before_update(
-    custom_client_staging_dir: &PathBuf,
-) -> ResultType<()> {
-    let Some(current_exe_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-    else {
-        bail!("Failed to get current exe directory");
-    };
-
-    // Clean up existing staging directory
-    if custom_client_staging_dir.exists() {
-        log::debug!(
-            "Removing existing custom client staging directory: {:?}",
-            custom_client_staging_dir
-        );
-        if let Err(e) = remove_custom_client_staging_dir(custom_client_staging_dir) {
-            bail!(
-                "Failed to remove existing custom client staging directory {:?}: {}",
-                custom_client_staging_dir,
-                e
-            );
-        }
-    }
-
-    let src_path = current_exe_dir.join("custom.txt");
-    if src_path.exists() {
-        // Verify that custom.txt is not a symlink before copying
-        let metadata = match std::fs::symlink_metadata(&src_path) {
-            Ok(m) => m,
-            Err(e) => {
-                bail!(
-                    "Failed to read metadata for custom.txt at {:?}: {}",
-                    src_path,
-                    e
-                );
-            }
-        };
-
-        if metadata.is_symlink() {
-            allow_err!(remove_custom_client_staging_dir(&custom_client_staging_dir));
-            bail!(
-                "custom.txt at {:?} is a symlink, refusing to stage for security reasons.",
-                src_path
-            );
-        }
-
-        if metadata.is_file() {
-            if !custom_client_staging_dir.exists() {
-                if let Err(e) = std::fs::create_dir_all(custom_client_staging_dir) {
-                    bail!("Failed to create parent directory {:?} when staging custom client files: {}", custom_client_staging_dir, e);
-                }
-            }
-            let dst_path = custom_client_staging_dir.join("custom.txt");
-            if let Err(e) = std::fs::copy(&src_path, &dst_path) {
-                allow_err!(remove_custom_client_staging_dir(&custom_client_staging_dir));
-                bail!(
-                    "Failed to copy custom txt from {:?} to {:?}: {}",
-                    src_path,
-                    dst_path,
-                    e
-                );
-            }
-        } else {
-            log::warn!(
-                "custom.txt at {:?} is not a regular file, skipping.",
-                src_path
-            );
-        }
-    } else {
-        log::info!("No custom txt found to stage for update.");
-    }
-
     Ok(())
 }
 
@@ -4161,16 +3971,14 @@ pub fn alloc_console() {
     }
 }
 
-fn get_license() -> Option<CustomServer> {
-    let mut lic: CustomServer = Default::default();
-    if let Ok(tmp) = get_license_from_exe_name() {
-        lic = tmp;
-    } else {
-        // for back compatibility from migrating from <= 1.2.1 to 1.2.2
-        lic.key = get_reg("Key");
-        lic.host = get_reg("Host");
-        lic.api = get_reg("Api");
-    }
+// Preserve registry settings when upgrading a client installed before 1.2.2.
+fn legacy_server_settings() -> Option<CustomServer> {
+    let lic = CustomServer {
+        key: get_reg("Key"),
+        host: get_reg("Host"),
+        api: get_reg("Api"),
+        ..Default::default()
+    };
     if lic.key.is_empty() || lic.host.is_empty() {
         return None;
     }
@@ -4345,9 +4153,9 @@ pub fn try_kill_rustdesk_main_window_process() -> ResultType<()> {
             log::info!("user id equal, continue");
             continue;
         }
-        log::info!("try kill process: {:?}, pid = {:?}", p.cmd(), p.pid());
+        log::info!("Stopping main window process, pid = {:?}", p.pid());
         nt_terminate_process(p.pid().as_u32())?;
-        log::info!("kill process success: {:?}, pid = {:?}", p.cmd(), p.pid());
+        log::info!("Main window process stopped, pid = {:?}", p.pid());
         return Ok(());
     }
     bail!("failed to find rustdesk main window process");
@@ -4629,24 +4437,49 @@ extern "C" {
     fn PrintXPSRawData(printer_name: *const u16, raw_data: *const u8, data_size: c_ulong) -> DWORD;
 }
 
+fn default_printer_name(
+    mut query: impl FnMut(&mut [u16], &mut DWORD) -> io::Result<()>,
+) -> ResultType<String> {
+    let mut buffer = Vec::new();
+    // Allow one resize if the default changed between the size and name queries.
+    for _ in 0..3 {
+        let mut chars = buffer.len() as DWORD;
+        match query(&mut buffer, &mut chars) {
+            Ok(()) => {
+                let name = buffer
+                    .get(..chars as usize)
+                    .and_then(|s| s.split(|c| *c == 0).next())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("Invalid default printer name"))?;
+                return Ok(String::from_utf16_lossy(name));
+            }
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32)
+                    && chars as usize > buffer.len() =>
+            {
+                buffer.resize(chars as usize, 0);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("Default printer name kept changing")
+}
+
 pub fn send_raw_data_to_printer(printer_name: Option<String>, data: Vec<u8>) -> ResultType<()> {
     let mut printer_name = printer_name.unwrap_or_default();
     if printer_name.is_empty() {
-        // use GetDefaultPrinter to get the default printer name
-        let mut needed_bytes = 0;
-        unsafe {
-            GetDefaultPrinterW(std::ptr::null_mut(), &mut needed_bytes);
-        }
-        if needed_bytes > 0 {
-            let mut default_printer_name = vec![0u16; needed_bytes as usize];
-            unsafe {
-                GetDefaultPrinterW(
-                    default_printer_name.as_mut_ptr() as *mut _,
-                    &mut needed_bytes,
-                );
+        printer_name = default_printer_name(|buffer, chars| {
+            let ptr = if buffer.is_empty() {
+                null_mut()
+            } else {
+                buffer.as_mut_ptr()
+            };
+            if unsafe { GetDefaultPrinterW(ptr, chars) } == FALSE {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
             }
-            printer_name = String::from_utf16_lossy(&default_printer_name[..needed_bytes as usize]);
-        }
+        })?;
     } else {
         if let Ok(names) = crate::platform::windows::get_printer_names() {
             if !names.contains(&printer_name) {
@@ -4917,6 +4750,72 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn service_retries_a_session_switch_when_the_last_tunnel_closes() {
+        let switch = |count| service_session_to_start(Some(4), 7, None, std::future::ready(count));
+        assert_eq!(switch(Ok(1)).await, None);
+        assert_eq!(switch(Err(anyhow!("IPC unavailable"))).await, None);
+        assert_eq!(switch(Ok(0)).await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn service_honors_manual_selection_and_waits_for_an_active_session() {
+        let choose = |running, active, selected| {
+            service_session_to_start(running, active, selected, std::future::ready(Ok(0)))
+        };
+        assert_eq!(choose(Some(4), 4, Some(7)).await, Some(7));
+        assert_eq!(choose(Some(7), 4, Some(7)).await, None);
+        assert_eq!(choose(Some(7), u32::MAX, None).await, None);
+        assert_eq!(
+            service_session_to_start(None, 4, None, async { Err(anyhow!("server stopped")) }).await,
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn sas_preserves_explicit_policy_and_read_errors() {
+        for policy in [0, 1, 2, 3, u32::MAX] {
+            assert!(!sas_policy_missing(Ok(policy)).unwrap());
+        }
+        assert!(sas_policy_missing(Err(io::ErrorKind::NotFound.into())).unwrap());
+        assert!(sas_policy_missing(Err(io::ErrorKind::PermissionDenied.into())).is_err());
+        assert!(sas_policy_missing(Err(io::ErrorKind::InvalidData.into())).is_err());
+    }
+
+    #[test]
+    fn default_printer_retries_when_the_name_grows() {
+        let name = default_printer_name(|buffer, chars| {
+            assert_eq!(buffer.len(), *chars as usize);
+            if buffer.len() < 3 {
+                *chars = if buffer.is_empty() { 2 } else { 3 };
+                return Err(io::Error::from_raw_os_error(ERROR_INSUFFICIENT_BUFFER as i32));
+            }
+            buffer.copy_from_slice(&['打' as u16, '印' as u16, 0]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(name, "打印");
+    }
+
+    #[test]
+    fn default_printer_rejects_a_failed_or_inconsistent_second_query() {
+        for success in [false, true] {
+            let result = default_printer_name(|buffer, chars| {
+                if buffer.is_empty() {
+                    *chars = 2;
+                    return Err(io::Error::from_raw_os_error(ERROR_INSUFFICIENT_BUFFER as i32));
+                }
+                *chars = 3;
+                if success {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+            });
+            assert!(result.is_err());
+        }
+    }
 
     #[test]
     fn vbs_files_use_utf16le_with_bom_and_crlf() {

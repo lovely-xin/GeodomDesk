@@ -76,8 +76,6 @@ class MainActivity : FlutterActivity() {
     private var pendingPicker: PendingPicker? = null
     private val documentPicker by lazy { DocumentPicker(this) }
 
-    private var isAudioStart = false
-    private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -255,7 +253,6 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         documentPicker.close()
-        Log.e(logTag, "onDestroy")
         // The process can outlive the UI whenever something keeps it alive:
         // MainService, or the accessibility InputService on its own. Only the
         // former gets onTaskRemoved, so close outgoing sessions here too,
@@ -265,6 +262,7 @@ class MainActivity : FlutterActivity() {
         // which must not tear down a live session.
         if (isFinishing) {
             FFI.closeAllSessions()
+            AudioRecordHandle.endOutgoing(this)
         }
         mainService?.let {
             unbindService(serviceConnection)
@@ -370,11 +368,13 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(true)
                 }
-                "cancel_notification" -> {
-                    if (call.arguments is Int) {
-                        val id = call.arguments as Int
-                        mainService?.cancelNotification(id)
+            "cancel_notification" -> {
+                val id = call.arguments as? Int
+                    val service = mainService
+                    if (id == null || service == null) {
+                        result.success(false)
                     } else {
+                    service.cancelNotification(id)
                         result.success(true)
                     }
                 }
@@ -668,12 +668,20 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                 }
-                "on_voice_call_started" -> {
-                    onVoiceCallStarted()
+            "on_voice_call_started", "on_voice_call_closed" -> {
+                val session = call.arguments as? String
+                val active = call.method == "on_voice_call_started"
+                val ok = !session.isNullOrEmpty() && AudioRecordHandle.outgoing(this, session, active)
+                if (!ok) {
+                    flutterMethodChannel?.invokeMethod("msgbox", mapOf(
+                        "type" to "custom-nook-nocancel-hasclose-error",
+                        "title" to "Voice call",
+                        "text" to if (active) AudioRecordHandle.getVoiceCallStartError(this)
+                            else "Failed to stop voice call."
+                    ))
                 }
-                "on_voice_call_closed" -> {
-                    onVoiceCallClosed()
-                }
+                result.success(ok)
+            }
                 else -> {
                     result.error("-1", "No such method", null)
                 }
@@ -982,45 +990,6 @@ class MainActivity : FlutterActivity() {
         FFI.setCodecInfo(result.toString())
     }
 
-    private fun onVoiceCallStarted() {
-        var ok = false
-        mainService?.let {
-            ok = it.onVoiceCallStarted()
-        } ?: let {
-            isAudioStart = true
-            ok = audioRecordHandle.onVoiceCallStarted(null)
-        }
-        if (!ok) {
-            // Rarely happens, So we just add log and msgbox here.
-            Log.e(logTag, "onVoiceCallStarted fail")
-            flutterMethodChannel?.invokeMethod("msgbox", mapOf(
-                "type" to "custom-nook-nocancel-hasclose-error",
-                "title" to "Voice call",
-                "text" to audioRecordHandle.getVoiceCallStartError()))
-        } else {
-            Log.d(logTag, "onVoiceCallStarted success")
-        }
-    }
-
-    private fun onVoiceCallClosed() {
-        var ok = false
-        mainService?.let {
-            ok = it.onVoiceCallClosed()
-        } ?: let {
-            isAudioStart = false
-            ok = audioRecordHandle.onVoiceCallClosed(null)
-        }
-        if (!ok) {
-            // Rarely happens, So we just add log and msgbox here.
-            Log.e(logTag, "onVoiceCallClosed fail")
-            flutterMethodChannel?.invokeMethod("msgbox", mapOf(
-                "type" to "custom-nook-nocancel-hasclose-error",
-                "title" to "Voice call",
-                "text" to "Failed to stop voice call."))
-        } else {
-            Log.d(logTag, "onVoiceCallClosed success")
-        }
-    }
 
     override fun onStop() {
         super.onStop()

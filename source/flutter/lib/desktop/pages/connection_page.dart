@@ -298,7 +298,9 @@ class _ConnectionPageState extends State<ConnectionPage> with WindowListener {
                       const BorderSide(color: MyTheme.accent, width: 1.5),
                 ),
               ),
-              onSubmitted: (_) => onConnect(),
+              onSubmitted: (_) {
+                if (!_idController.selectHighlighted()) onConnect();
+              },
             ).workaroundFreezeLinuxMint();
           },
         ),

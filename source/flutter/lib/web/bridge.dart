@@ -1247,7 +1247,10 @@ class RustdeskImpl {
   }
 
   Future<void> cmHandleIncomingVoiceCall(
-      {required int id, required bool accept, dynamic hint}) {
+      {required int id,
+      required String requestId,
+      required bool accept,
+      dynamic hint}) {
     throw UnimplementedError("cmHandleIncomingVoiceCall");
   }
 
@@ -1398,7 +1401,9 @@ class RustdeskImpl {
 
   Future<void> sessionSendPointer(
       {required UuidValue sessionId, required String msg, dynamic hint}) {
-    throw UnimplementedError("sessionSendPointer");
+    // The JS client only exposes send_mouse. Do not translate a touch or
+    // pinch packet into a synthetic mouse click.
+    return Future<void>.value();
   }
 
   void sessionEnqueueMouse(

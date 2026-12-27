@@ -43,6 +43,18 @@ class CanvasCoords {
 
   CanvasCoords();
 
+  // The painted origin in viewport units. A scroll fraction is relative to
+  // the full image, not the length of the scrollbar track.
+  Offset imageOrigin(Rect rect) {
+    if (scrollStyle == ScrollStyle.scrollauto) return Offset(x, y);
+    final width = rect.width * scale;
+    final height = rect.height * scale;
+    return Offset(
+      width <= size.width ? (size.width - width) / 2 : -width * scrollX,
+      height <= size.height ? (size.height - height) / 2 : -height * scrollY,
+    );
+  }
+
   Map<String, dynamic> toJson() {
     return {
       'x': x,
@@ -117,7 +129,14 @@ class RemoteWindowCoords {
   // Same inverse transform as CursorModel._getNewPos, without changing
   // the cursor or notifying listeners in the other window.
   Offset toRemote(Offset point) =>
-      remoteRect.topLeft + (point - Offset(canvas.x, canvas.y)) / canvas.scale;
+      remoteRect.topLeft + (point - canvas.imageOrigin(remoteRect)) / canvas.scale;
+
+  Offset? visibleRemotePoint(Offset point) {
+    if (!canvas.scale.isFinite || canvas.scale <= 0 ||
+        !(Offset.zero & canvas.size).contains(point)) return null;
+    final remote = toRemote(point);
+    return remoteRect.contains(remote) ? remote : null;
+  }
 
   Map<String, dynamic> toJson() {
     return {
@@ -531,6 +550,8 @@ class InputModel {
   // trackpad
   var _trackpadLastDelta = Offset.zero;
   int? _panZoomPointer;
+  Offset? _androidPanStart;
+  bool _trackpadScaling = false;
   Timer? _flingTimer;
   static const _flingPeriod = Duration(milliseconds: 30);
   final _trackpadAdjustPeerLinux = 0.06;
@@ -1812,7 +1833,11 @@ class InputModel {
     _panZoomPointer = e.pointer;
     _lastScale = 1.0;
     if (peerPlatform == kPeerPlatformAndroid) {
-      handlePointerEvent('touch', kMouseEventTypePanStart, e.position);
+      if (isWeb || !handlePointerEvent('touch', kMouseEventTypePanStart, e.position)) {
+        _panZoomPointer = null;
+        return;
+      }
+      _androidPanStart = e.position;
     }
   }
 
@@ -1829,6 +1854,8 @@ class InputModel {
 
       if (scale != 0) {
         _trackpadLastDelta = Offset.zero;
+        if (isWeb) return;
+        _trackpadScaling = true;
         bind.sessionSendPointer(
             sessionId: sessionId,
             msg: json.encode(
@@ -1898,8 +1925,23 @@ class InputModel {
     _flingTimer = null;
   }
 
-  void _endTrackpad() {
+  void _endTrackpad([Offset? position]) {
     _cancelFling();
+    final start = _androidPanStart;
+    _androidPanStart = null;
+    if (start != null && canControlPointer) {
+      if (position == null ||
+          !handlePointerEvent('touch', kMouseEventTypePanEnd, position)) {
+        handlePointerEvent('touch', kMouseEventTypePanEnd, start);
+      }
+    }
+    if (_trackpadScaling && canControlPointer) {
+      bind.sessionSendPointer(
+          sessionId: sessionId,
+          msg: json.encode(
+              PointerEventToRust(kPointerEventKindTouch, 'scale', 0).toJson()));
+    }
+    _trackpadScaling = false;
     _panZoomPointer = null;
     _trackpadLastDelta = Offset.zero;
     _trackpadScrollUnsent = Offset.zero;
@@ -1933,17 +1975,8 @@ class InputModel {
   void onPointerPanZoomEnd(PointerPanZoomEndEvent e) {
     if (_panZoomPointer != e.pointer) return;
     final delta = _trackpadLastDelta;
-    _endTrackpad();
-    if (!canControlPointer) return;
-    if (peerPlatform == kPeerPlatformAndroid) {
-      handlePointerEvent('touch', kMouseEventTypePanEnd, e.position);
-      return;
-    }
-
-    bind.sessionSendPointer(
-        sessionId: sessionId,
-        msg: json.encode(
-            PointerEventToRust(kPointerEventKindTouch, 'scale', 0).toJson()));
+    _endTrackpad(e.position);
+    if (!canControlPointer || peerPlatform == kPeerPlatformAndroid) return;
 
     double minFlingValue = 2.0 * _trackpadSpeedInner;
     if (isMacOS && peerPlatform == kPeerPlatformWindows) {
@@ -2205,11 +2238,11 @@ class InputModel {
     return Offset(x, y);
   }
 
-  void handlePointerEvent(String kind, String type, Offset offset) {
+  bool handlePointerEvent(String kind, String type, Offset offset) {
     double x = offset.dx;
     double y = offset.dy;
     if (_checkPeerControlProtected(x, y)) {
-      return;
+      return false;
     }
     // Only touch events are handled for now. So we can just ignore buttons.
     // to-do: handle mouse events
@@ -2230,7 +2263,7 @@ class InputModel {
         type,
       );
       if (pos == null) {
-        return;
+        return false;
       }
       evtValue = {
         'x': pos.x.toInt(),
@@ -2239,9 +2272,10 @@ class InputModel {
     }
 
     final evt = PointerEventToRust(kind, type, evtValue).toJson();
-    if (isViewCamera) return;
+    if (isViewCamera) return false;
     bind.sessionSendPointer(
         sessionId: sessionId, msg: json.encode(modify(evt)));
+    return true;
   }
 
   bool _checkPeerControlProtected(double x, double y) {
@@ -2476,23 +2510,9 @@ class InputModel {
     final nearThr = 3;
     var nearRight = (canvas.size.width - x) < nearThr;
     var nearBottom = (canvas.size.height - y) < nearThr;
-    final imageWidth = rect.width * canvas.scale;
-    final imageHeight = rect.height * canvas.scale;
-    if (canvas.scrollStyle != ScrollStyle.scrollauto) {
-      x += imageWidth * canvas.scrollX;
-      y += imageHeight * canvas.scrollY;
-
-      // boxed size is a center widget
-      if (canvas.size.width > imageWidth) {
-        x -= ((canvas.size.width - imageWidth) / 2);
-      }
-      if (canvas.size.height > imageHeight) {
-        y -= ((canvas.size.height - imageHeight) / 2);
-      }
-    } else {
-      x -= canvas.x;
-      y -= canvas.y;
-    }
+    final origin = canvas.imageOrigin(rect);
+    x -= origin.dx;
+    y -= origin.dy;
 
     x /= canvas.scale;
     y /= canvas.scale;

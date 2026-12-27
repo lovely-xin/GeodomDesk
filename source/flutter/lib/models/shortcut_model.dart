@@ -535,6 +535,7 @@ void registerSessionShortcutActions(
         if (mode != modeOnly) return;
       }
       await bind.sessionSetKeyboardMode(sessionId: sessionId, value: mode);
+      await markRecentChoice(sessionId, 'keyboard_mode', mode);
       await ffi.inputModel.updateKeyboardMode();
     });
   }

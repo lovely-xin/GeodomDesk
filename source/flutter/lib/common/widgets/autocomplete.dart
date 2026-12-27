@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -237,11 +238,73 @@ class AllPeersLoader extends ChangeNotifier {
 class RemoteIdController extends IDTextEditingController {
   final focusNode = FocusNode();
   final loader = AllPeersLoader();
+  final _highlight = ValueNotifier<String?>(null);
+  final _optionsScroll = ScrollController();
+  String _lastInput = '';
+
+  void _inputChanged() {
+    if (_lastInput == text) return;
+    _lastInput = text;
+    _highlight.value = null;
+    if (_optionsScroll.hasClients && _optionsScroll.offset != 0) {
+      _optionsScroll.jumpTo(0);
+    }
+  }
+
+  // Async matches can differ from the snapshot cached by RawAutocomplete.
+  // Only accept a row explicitly highlighted by the operator, by stable ID.
+  bool selectHighlighted() {
+    if (!value.composing.isCollapsed) return true;
+    final selected = _highlight.value;
+    if (selected == null) return false;
+    _highlight.value = null;
+    if (loader._options.any((peer) => peer.id == selected)) {
+      id = selected;
+      focusNode.unfocus();
+    }
+    return true;
+  }
+
+  KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
+    if (event is KeyUpEvent || !value.composing.isCollapsed) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final options = loader._options;
+    if (key == LogicalKeyboardKey.escape && options.isNotEmpty) {
+      _highlight.value = null;
+      focusNode.unfocus();
+      return KeyEventResult.handled;
+    }
+    if ((key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) &&
+        selectHighlighted()) return KeyEventResult.handled;
+    final down = key == LogicalKeyboardKey.arrowDown;
+    if (options.isEmpty || !down && key != LogicalKeyboardKey.arrowUp) {
+      return KeyEventResult.ignored;
+    }
+    final old = options.indexWhere((peer) => peer.id == _highlight.value);
+    final next = old < 0
+        ? (down ? 0 : options.length - 1)
+        : (old + (down ? 1 : -1)).clamp(0, options.length - 1);
+    _highlight.value = options[next].id;
+    if (_optionsScroll.hasClients) {
+      final position = _optionsScroll.position;
+      final row = (position.maxScrollExtent + position.viewportDimension - 5) /
+          options.length;
+      final top = next * row;
+      final bottom = top + row + 5;
+      if (position.pixels > top) {
+        _optionsScroll.jumpTo(top);
+      } else if (position.pixels + position.viewportDimension < bottom) {
+        _optionsScroll.jumpTo(bottom - position.viewportDimension);
+      }
+    }
+    return KeyEventResult.handled;
+  }
   bool _interacted = false;
   bool _disposed = false;
 
   void init() {
     loader.init();
+    addListener(_inputChanged);
     focusNode.addListener(_focusChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (_disposed || _interacted || text.isNotEmpty) return;
@@ -258,6 +321,7 @@ class RemoteIdController extends IDTextEditingController {
 
   void _focusChanged() {
     if (focusNode.hasFocus) _interacted = true;
+    _highlight.value = null;
     loader.setFocused(focusNode.hasFocus, text);
     if (focusNode.hasFocus && value.composing.isCollapsed) {
       selection = TextSelection(baseOffset: 0, extentOffset: text.length);
@@ -270,6 +334,8 @@ class RemoteIdController extends IDTextEditingController {
     focusNode.removeListener(_focusChanged);
     focusNode.dispose();
     loader.dispose();
+    _highlight.dispose();
+    _optionsScroll.dispose();
     super.dispose();
   }
 }
@@ -293,12 +359,18 @@ class RemoteIdAutocomplete extends StatelessWidget {
         optionsBuilder: controller.loader.optionsFor,
         displayStringForOption: (peer) =>
             peer.id.isEmpty ? controller.text : idForEditing(peer.id),
-        fieldViewBuilder: fieldViewBuilder,
+        fieldViewBuilder: (context, text, focus, submit) => Focus(
+          canRequestFocus: false,
+          onKeyEvent: controller._handleKey,
+          child: fieldViewBuilder(context, text, focus, submit),
+        ),
         onSelected: (peer) {
           if (peer.id.isNotEmpty) controller.focusNode.unfocus();
         },
         optionsViewBuilder: (context, select, _) => ListenableBuilder(
-          listenable: Listenable.merge([controller.loader, controller]),
+          listenable: Listenable.merge([
+            controller.loader, controller, controller._highlight,
+          ]),
           builder: (context, _) {
             final matches = controller.loader._options;
             if (matches.isEmpty) return const SizedBox.shrink();
@@ -317,13 +389,31 @@ class RemoteIdAutocomplete extends StatelessWidget {
                   clipBehavior: Clip.antiAlias,
                   child: ListView.builder(
                     primary: false,
+                    controller: controller._optionsScroll,
                     itemExtent: rowHeight,
                     itemCount: matches.length,
                     padding: const EdgeInsets.only(top: 5),
-                    itemBuilder: (context, index) => AutocompletePeerTile(
-                      onSelect: () => select(matches[index]),
-                      peer: matches[index],
-                    ),
+                    itemBuilder: (context, index) {
+                      final peer = matches[index];
+                      final active = controller._highlight.value == peer.id;
+                      return Semantics(
+                        selected: active,
+                        child: Ink(
+                          decoration: active
+                              ? BoxDecoration(
+                                  color: MyTheme.accent.withOpacity(.14),
+                                  border: const BorderDirectional(
+                                    start: BorderSide(color: MyTheme.accent, width: 3),
+                                  ),
+                                )
+                              : null,
+                          child: AutocompletePeerTile(
+                            onSelect: () => select(peer),
+                            peer: peer,
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               ),

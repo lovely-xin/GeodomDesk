@@ -12,16 +12,17 @@ mod imp {
     use crate::common::API_LOG_INTERVAL;
     use hbb_common::{
         config::{self, Config, RELAY_PORT},
-        log,
-        tokio::{
-            self,
-            sync::{mpsc, Semaphore},
+        futures::{
+            stream::{self, FuturesUnordered},
+            StreamExt,
         },
+        log,
+        tokio::{self, sync::mpsc},
     };
     use std::{
         collections::HashMap,
         net::SocketAddr,
-        sync::{Arc, OnceLock},
+        sync::OnceLock,
         time::{Duration, Instant},
     };
 
@@ -188,6 +189,9 @@ mod imp {
                 None
             };
 
+            if pre_batch.is_some() && !should_run_probe() {
+                continue;
+            }
             let outcome = match mode {
                 ProbeMode::DirectEndpoint => {
                     let payload =
@@ -266,11 +270,11 @@ mod imp {
 
                 let need_follow_up_probe =
                     pre_batch.is_none() || version_changed || immediate_failed_relay.is_some();
-                if need_follow_up_probe {
+                if need_follow_up_probe && should_run_probe() {
                     let cands = cap_candidates(&cached_servers, MAX_PROBE_CANDIDATES);
                     if cands.len() > 1 {
                         let measured = probe_candidates(&cands).await;
-                        if !measured.rtt.is_empty() {
+                        if !measured.rtt.is_empty() && should_run_probe() {
                             match mode {
                                 ProbeMode::DirectEndpoint => {
                                     let p = build_probe_payload_full(
@@ -310,6 +314,9 @@ mod imp {
         batch: Option<&ProbeMeasurementBatch>,
         backoff_secs: &mut Option<u64>,
     ) -> Option<(u64, Option<Vec<String>>, Option<u64>)> {
+        if !should_run_probe() {
+            return None;
+        }
         let payload = build_heartbeat_probe_payload_full(id, uuid, known_ver, batch);
         match crate::post_request_with_status(hb_url.to_owned(), payload, "").await {
             Ok((200, body)) => match parse_heartbeat_probes(&body) {
@@ -333,7 +340,6 @@ mod imp {
         !config::option2bool("stop-service", &Config::get_option("stop-service"))
             && !Config::is_proxy()
             && !config::use_ws()
-            && !Config::get_id().is_empty()
     }
 
     fn api_urls() -> Option<(String, String)> {
@@ -352,126 +358,70 @@ mod imp {
     }
 
     async fn probe_candidates(candidates: &[String]) -> ProbeMeasurementBatch {
-        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
-        let mut handles = Vec::with_capacity(candidates.len());
-        for raw in candidates {
-            let endpoint = raw.clone();
-            let permit_pool = sem.clone();
-            handles.push(tokio::spawn(async move {
-                let Ok(_permit) = permit_pool.acquire_owned().await else {
-                    return (endpoint, None);
-                };
-                let target = normalize_probe_target(&endpoint, RELAY_PORT as u16);
-                let measured = probe_tcp_target(&target).await;
-                (endpoint, measured)
-            }));
-        }
-        let mut rtt = HashMap::new();
-        let mut jitter = HashMap::new();
-        let mut loss = HashMap::new();
-        let mut raw_failed = Vec::new();
-        for handle in handles {
-            if let Ok((endpoint, measured)) = handle.await {
-                match measured {
-                    Some(stats) => {
-                        rtt.insert(endpoint.clone(), stats.rtt_ms);
-                        if stats.jitter_ms > 0.0 {
-                            jitter.insert(endpoint.clone(), stats.jitter_ms);
-                        }
-                        if stats.loss > 0.0 {
-                            loss.insert(endpoint, stats.loss);
-                        }
-                    }
-                    None => raw_failed.push(endpoint),
+        let mut probes = stream::iter(candidates)
+            .map(|endpoint| async move {
+                let target = normalize_probe_target(endpoint, RELAY_PORT as u16);
+                (endpoint, probe_tcp_target(&target).await)
+            })
+            .buffer_unordered(MAX_CONCURRENT_PROBES);
+        let mut batch = ProbeMeasurementBatch::default();
+        while let Some((endpoint, measured)) = probes.next().await {
+            if !should_run_probe() {
+                return ProbeMeasurementBatch::default();
+            }
+            if let Some(stats) = measured {
+                batch.rtt.insert(endpoint.clone(), stats.rtt_ms);
+                if stats.jitter_ms > 0.0 {
+                    batch.jitter.insert(endpoint.clone(), stats.jitter_ms);
                 }
+                if stats.loss > 0.0 {
+                    batch.loss.insert(endpoint.clone(), stats.loss);
+                }
+            } else {
+                batch.failed.push(endpoint.clone());
             }
         }
-        let failed = filter_reportable_failures(&rtt, raw_failed);
-        ProbeMeasurementBatch {
-            rtt,
-            jitter,
-            loss,
-            failed,
-            failed_now: Vec::new(),
-        }
+        batch.failed = filter_reportable_failures(&batch.rtt, batch.failed);
+        batch
     }
 
-    /// Happy Eyeballs (RFC 8305) staggered concurrent TCP connect so dual-stack
-    /// endpoints never stall serially on unreachable IPv6 addresses.
+    // Keep staggered dials in this future. Picking a winner or cancelling the
+    // batch also drops addresses still waiting for their start time.
     async fn single_tcp_sample(addrs: &[SocketAddr]) -> Option<f64> {
-        if addrs.is_empty() {
-            return None;
-        }
-        if addrs.len() == 1 {
-            let started = Instant::now();
-            let res = tokio::time::timeout(
-                PROBE_TCP_TIMEOUT,
-                tokio::net::TcpStream::connect(addrs[0]),
-            )
-            .await;
-            if let Ok(Ok(stream)) = res {
-                drop(stream);
-                let ms = (started.elapsed().as_secs_f64() * 1000.0).max(0.1);
-                return Some((ms * 10.0).round() / 10.0);
-            }
-            return None;
-        }
-        let (tx, mut rx) = mpsc::channel::<Option<f64>>(addrs.len());
-        let mut tasks = Vec::with_capacity(addrs.len());
+        let mut attempts = FuturesUnordered::new();
         for (idx, &addr) in addrs.iter().enumerate() {
-            let tx = tx.clone();
-            let delay = HAPPY_EYEBALLS_STAGGER.saturating_mul(idx as u32);
-            tasks.push(tokio::spawn(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
+            attempts.push(async move {
+                if idx > 0 {
+                    tokio::time::sleep(HAPPY_EYEBALLS_STAGGER.saturating_mul(idx as u32)).await;
+                }
+                if !should_run_probe() {
+                    return None;
                 }
                 let started = Instant::now();
-                let res = tokio::time::timeout(
-                    PROBE_TCP_TIMEOUT,
-                    tokio::net::TcpStream::connect(addr),
-                )
-                .await;
-                let sample = match res {
-                    Ok(Ok(stream)) => {
-                        drop(stream);
-                        let ms = (started.elapsed().as_secs_f64() * 1000.0).max(0.1);
-                        Some((ms * 10.0).round() / 10.0)
-                    }
-                    _ => None,
-                };
-                let _ = tx.send(sample).await;
-            }));
+                let dial = tokio::net::TcpStream::connect(addr);
+                tokio::time::timeout(PROBE_TCP_TIMEOUT, dial)
+                    .await
+                    .ok()?
+                    .ok()?;
+                let ms = (started.elapsed().as_secs_f64() * 1000.0).max(0.1);
+                Some((ms * 10.0).round() / 10.0)
+            });
         }
-        drop(tx);
-        let deadline = tokio::time::sleep(
-            PROBE_TCP_TIMEOUT
-                + HAPPY_EYEBALLS_STAGGER.saturating_mul(addrs.len().saturating_sub(1) as u32),
-        );
-        tokio::pin!(deadline);
-        let mut winner = None;
-        loop {
-            tokio::select! {
-                _ = &mut deadline => break,
-                maybe = rx.recv() => match maybe {
-                    Some(Some(ms)) => {
-                        winner = Some(ms);
-                        break;
-                    }
-                    Some(None) => continue,
-                    None => break,
-                }
+        while let Some(sample) = attempts.next().await {
+            if sample.is_some() || !should_run_probe() {
+                return sample;
             }
         }
-        for handle in tasks {
-            handle.abort();
-        }
-        winner
+        None
     }
 
     async fn probe_tcp_target(target: &str) -> Option<ProbeStats> {
         let addrs: Vec<SocketAddr> = if let Ok(sa) = target.parse::<SocketAddr>() {
             vec![sa]
         } else {
+            if !should_run_probe() {
+                return None;
+            }
             let Ok(Ok(resolved)) =
                 tokio::time::timeout(PROBE_DNS_TIMEOUT, tokio::net::lookup_host(target)).await
             else {
@@ -488,8 +438,37 @@ mod imp {
                 tokio::time::sleep(SAMPLE_GAP).await;
             }
             samples.push(single_tcp_sample(&addrs).await);
+            if !should_run_probe() {
+                return None;
+            }
         }
         summarize_samples(&samples)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn cancelling_a_sample_drops_delayed_dials() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let addrs = [local; 2];
+            let mut probe = Box::pin(single_tcp_sample(&addrs));
+            assert!(hbb_common::futures::poll!(&mut probe).is_pending());
+            // Let the first socket connect without polling the sample to completion.
+            tokio::time::timeout(PROBE_TCP_TIMEOUT, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(probe);
+            tokio::time::pause();
+            tokio::time::advance(HAPPY_EYEBALLS_STAGGER).await;
+            tokio::task::yield_now().await;
+            assert!(tokio::time::timeout(PROBE_TCP_TIMEOUT, listener.accept())
+                .await
+                .is_err());
+        }
     }
 }
 

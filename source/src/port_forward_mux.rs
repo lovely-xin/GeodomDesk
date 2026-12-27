@@ -4,8 +4,7 @@ use hbb_common::{
     tokio::{
         self,
         io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-        sync::{mpsc, watch, Notify},
-        time::Instant,
+        sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore},
     },
     tokio_util::task::AbortOnDropHandle,
     ResultType,
@@ -33,9 +32,7 @@ pub const MAX_PACKET: usize = 128 * 1024;
 pub const UPDATE_THRESHOLD: u32 = 128 * 1024;
 pub const MAX_CHANNELS: usize = 256;
 pub const DATA_QUEUE_FRAMES: usize = 128;
-/// Never keep more than our own advertised window in flight, whatever the peer
-/// offers. The controlled side's sink is unbounded, so credit is the only bound
-/// on how much target data it buffers, and the peer chooses that number.
+/// Cap outstanding data even when a peer advertises a larger window.
 pub const MAX_SEND_CREDIT: u32 = CHANNEL_WINDOW;
 
 pub fn effective_window(advertised: u32) -> u32 {
@@ -343,52 +340,35 @@ pub fn window_update_msg(id: i32, add: u32) -> Message {
     }))
 }
 
-/// Where a channel's frames go. The controller keeps two queues so
-/// `window_update` can bypass bulk data; the controlled side has the
-/// connection's single ordered `inner.tx`. `open` is not control: it rides
-/// the ordered queue so it can never arrive after the channel's first `data`.
+/// Queue open, data and close in order on both peers. Window updates use
+/// a separate queue so a full data queue cannot block the opposite direction.
 #[derive(Clone)]
-pub enum FrameSink {
-    Queued {
-        data: mpsc::Sender<Message>,
-        control: mpsc::UnboundedSender<Message>,
-    },
-    Direct(mpsc::UnboundedSender<(Instant, Arc<Message>)>),
+pub struct FrameSink {
+    data: mpsc::Sender<Message>,
+    control: mpsc::UnboundedSender<Message>,
 }
 
-fn writer_gone(what: &str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("{} gone", what))
+fn writer_gone() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "tunnel writer gone")
 }
 
 impl FrameSink {
+    pub fn queues(capacity: usize) -> (Self, mpsc::Receiver<Message>, mpsc::UnboundedReceiver<Message>) {
+        let (data, data_rx) = mpsc::channel(capacity);
+        let (control, control_rx) = mpsc::unbounded_channel();
+        (Self { data, control }, data_rx, control_rx)
+    }
+
     pub async fn send_ordered(&self, msg: Message) -> ResultType<()> {
-        match self {
-            FrameSink::Queued { data, .. } => data
-                .send(msg)
-                .await
-                .map_err(|_| writer_gone("tunnel writer").into()),
-            FrameSink::Direct(tx) => tx
-                .send((Instant::now(), Arc::new(msg)))
-                .map_err(|_| writer_gone("connection writer").into()),
-        }
+        self.data.send(msg).await.map_err(|_| writer_gone().into())
     }
 
     pub fn send_control(&self, msg: Message) -> ResultType<()> {
-        match self {
-            FrameSink::Queued { control, .. } => control
-                .send(msg)
-                .map_err(|_| writer_gone("tunnel writer").into()),
-            FrameSink::Direct(tx) => tx
-                .send((Instant::now(), Arc::new(msg)))
-                .map_err(|_| writer_gone("connection writer").into()),
-        }
+        self.control.send(msg).map_err(|_| writer_gone().into())
     }
 
     pub fn is_closed(&self) -> bool {
-        match self {
-            FrameSink::Queued { data, .. } => data.is_closed(),
-            FrameSink::Direct(tx) => tx.is_closed(),
-        }
+        self.data.is_closed()
     }
 }
 
@@ -472,16 +452,46 @@ async fn relay_tunnel_to_socket<W: AsyncWrite + Unpin>(
     }
 }
 
+/// A removed channel still owns its socket until the ordered tail is drained.
+/// Count it against the tunnel limit until the worker actually exits.
+pub(crate) struct ChannelLease {
+    _slot: OwnedSemaphorePermit,
+    removed: oneshot::Receiver<()>,
+}
+
+impl ChannelLease {
+    pub(crate) fn reserve(slots: &Arc<Semaphore>) -> Option<(oneshot::Sender<()>, Self)> {
+        let slot = slots.clone().try_acquire_owned().ok()?;
+        let (keep, removed) = oneshot::channel();
+        Some((
+            keep,
+            Self {
+                _slot: slot,
+                removed,
+            },
+        ))
+    }
+}
+
+const CHANNEL_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Cancellation covers connection setup, both socket halves and the ordered
 /// close. A full data queue must not hold a closed tunnel or socket alive.
 pub(crate) async fn while_tunnel_open(
     mut teardown: watch::Receiver<bool>,
+    mut lease: ChannelLease,
     channel: impl std::future::Future<Output = ()>,
 ) {
     tokio::select! {
         biased;
         _ = async { teardown.wait_for(|down| *down).await.is_ok() } => {}
         _ = channel => {}
+        _ = async {
+            // Removal is independent of the ordered inbound queue. In
+            // particular it reaches a worker parked on a local write.
+            let _ = (&mut lease.removed).await;
+            tokio::time::sleep(CHANNEL_DRAIN).await;
+        } => {}
     }
 }
 
@@ -523,7 +533,7 @@ mod tunnel {
     use hbb_common::{
         config::READ_TIMEOUT,
         protobuf::Message as _,
-        tokio::net::TcpStream,
+        tokio::{net::TcpStream, time::Instant},
         Stream,
     };
     use std::{
@@ -559,16 +569,26 @@ mod tunnel {
     /// establishes again.
     pub struct Tunnel {
         state: watch::Sender<TunnelState>,
-        /// Never sent on. The loop's receiver errors when the listener drops
-        /// this `Tunnel`, and that is what ends a tunnel nothing else ends.
+        /// Receivers live until each loop and its local channels have exited.
         lifetime: watch::Sender<()>,
+        peer_closed: watch::Sender<bool>,
     }
 
     impl Tunnel {
         pub fn new() -> Self {
             let (state, _) = watch::channel(TunnelState::Unset);
             let (lifetime, _) = watch::channel(());
-            Self { state, lifetime }
+            Self { state, lifetime, peer_closed: watch::channel(false).0 }
+        }
+
+        pub(crate) fn peer_closed(&self) -> watch::Receiver<bool> {
+            self.peer_closed.subscribe()
+        }
+
+        /// Call after stopping the listener and all pending opens.
+        pub(crate) async fn shutdown(&self) {
+            self.lifetime.send_replace(());
+            self.lifetime.closed().await;
         }
 
         pub fn claim(&self) -> Claim {
@@ -579,6 +599,7 @@ mod tunnel {
             }
         }
 
+        #[cfg(test)]
         pub fn set_muxed(&self, stream: Stream, kcp: Option<crate::kcp_stream::KcpStream>, interface: impl Interface) -> Arc<TunnelHandle> {
             self.set_muxed_with_guard(stream, kcp, interface, ())
         }
@@ -591,11 +612,11 @@ mod tunnel {
             guard: G,
         ) -> Arc<TunnelHandle> {
             cap_packet_size(&mut stream);
-            let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_FRAMES);
-            let (control_tx, control_rx) = mpsc::unbounded_channel();
+            let (sink, data_rx, control_rx) = FrameSink::queues(DATA_QUEUE_FRAMES);
             let handle = Arc::new(TunnelHandle {
-                sink: FrameSink::Queued { data: data_tx, control: control_tx },
+                sink,
                 channels: Mutex::new(HashMap::new()),
+                slots: Arc::new(Semaphore::new(MAX_CHANNELS)),
                 next_id: AtomicI32::new(1),
                 reported: Default::default(),
                 teardown: watch::channel(false).0,
@@ -614,6 +635,7 @@ mod tunnel {
                 interface,
                 state,
                 self.lifetime.subscribe(),
+                self.peer_closed.clone(),
                 guard,
             ));
             handle
@@ -635,6 +657,7 @@ mod tunnel {
     }
 
     struct ChannelEntry {
+        _keep: oneshot::Sender<()>,
         inbound: mpsc::UnboundedSender<Inbound>,
         credit: Arc<SendCredit>,
         window: Arc<Mutex<RecvWindow>>,
@@ -644,6 +667,7 @@ mod tunnel {
     pub struct TunnelHandle {
         sink: FrameSink,
         channels: Mutex<HashMap<i32, ChannelEntry>>,
+        slots: Arc<Semaphore>,
         next_id: AtomicI32,
         reported: Mutex<HashMap<String, Instant>>,
         /// Raised once, by `close_all`, for the channels its `clear` cannot
@@ -663,16 +687,19 @@ mod tunnel {
             socket: TcpStream,
             prebuf: Vec<u8>,
         ) -> ResultType<()> {
-            if self.sink.is_closed() {
+            if self.is_closed() {
                 hbb_common::bail!("port forward tunnel is gone");
             }
+            let Some((keep, lease)) = ChannelLease::reserve(&self.slots) else {
+                hbb_common::bail!("too many port forward channels");
+            };
             let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
             let credit = Arc::new(SendCredit::new(INITIAL_WINDOW));
             let window = Arc::new(Mutex::new(RecvWindow::new(CHANNEL_WINDOW)));
             let id = {
                 let mut channels = self.channels.lock().unwrap();
-                if channels.len() >= MAX_CHANNELS {
-                    hbb_common::bail!("too many port forward channels");
+                if self.is_closed() {
+                    hbb_common::bail!("port forward tunnel is gone");
                 }
                 // Once the counter has come all the way round it can land on
                 // a channel still up; fewer than MAX_CHANNELS are, so a free
@@ -684,6 +711,7 @@ mod tunnel {
                 channels.insert(
                     id,
                     ChannelEntry {
+                        _keep: keep,
                         inbound: inbound_tx,
                         credit: credit.clone(),
                         window: window.clone(),
@@ -698,7 +726,7 @@ mod tunnel {
             let teardown = self.teardown.subscribe();
             let handle = self.clone();
             tokio::spawn(async move {
-                while_tunnel_open(teardown, async move {
+                while_tunnel_open(teardown, lease, async move {
                     if sink.send_ordered(open).await.is_ok() {
                         run_channel(
                             id,
@@ -811,10 +839,10 @@ mod tunnel {
         }
 
         fn close_all(&self) {
-            self.channels.lock().unwrap().clear();
             // Not `send`: with no channel live it stores nothing, and one
             // opened as the tunnel closes would never see it.
             self.teardown.send_replace(true);
+            self.channels.lock().unwrap().clear();
         }
 
         pub fn live_channels(&self) -> usize {
@@ -840,6 +868,7 @@ mod tunnel {
         interface: impl Interface,
         state: watch::Sender<TunnelState>,
         mut lifetime: watch::Receiver<()>,
+        peer_closed: watch::Sender<bool>,
         guard: G,
     ) {
         let _guard = guard;
@@ -857,6 +886,7 @@ mod tunnel {
         let err = loop {
             tokio::select! {
                 result = super::poll_mux_writer(&mut writer) => {
+                    writer.take(); // Already joined. Do not poll this handle again.
                     break result.err().map_or_else(|| "tunnel writer stopped".to_owned(), |err| err.to_string());
                 }
                 Some(msg) = async {
@@ -898,6 +928,7 @@ mod tunnel {
                             }
                             Some(message::Union::Misc(misc)) => {
                                 if let Some(misc::Union::CloseReason(r)) = misc.union {
+                                    peer_closed.send_replace(true);
                                     break format!("closed by peer: {}", r);
                                 }
                             }
@@ -967,14 +998,28 @@ mod tunnel {
                 }
             }
         };
-        drop(writer);
+        handle.close_all();
+        if let Some(writer) = writer {
+            writer.abort();
+            let _ = writer.await;
+        }
         stream.close_webrtc();
         drop(stream);
         drop(kcp);
         drop(_guard);
         log::info!("port forward tunnel ended: {}", err);
-        handle.close_all();
-        state.send_replace(TunnelState::Unset);
+        state.send_if_modified(|active| {
+            if matches!(active, TunnelState::Muxed(current) if Arc::ptr_eq(current, &handle)) {
+                *active = TunnelState::Unset;
+                true
+            } else {
+                false
+            }
+        });
+        // A channel removed from the table can still be draining its socket.
+        // Its lease returns only after that I/O future has been dropped.
+        let _ = handle.slots.acquire_many(MAX_CHANNELS as u32).await;
+        drop(lifetime);
     }
 }
 
@@ -1278,6 +1323,7 @@ mod tests {
         data_rx: mpsc::Receiver<Message>,
         _control_rx: mpsc::UnboundedReceiver<Message>,
         _inbound_tx: mpsc::UnboundedSender<Inbound>,
+        keep: oneshot::Sender<()>,
         credit: Arc<SendCredit>,
         local: tokio::io::DuplexStream,
         _teardown: watch::Sender<bool>,
@@ -1293,6 +1339,7 @@ mod tests {
             initial_out,
             watch::channel(false).0,
             DATA_QUEUE_FRAMES,
+            1 << 20,
         )
     }
 
@@ -1302,18 +1349,19 @@ mod tests {
         initial_out: Vec<Bytes>,
         teardown: watch::Sender<bool>,
         queue_size: usize,
+        socket_capacity: usize,
     ) -> Harness {
-        let (data_tx, data_rx) = mpsc::channel(queue_size);
-        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (sink, data_rx, control_rx) = FrameSink::queues(queue_size);
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-        let (local, remote) = tokio::io::duplex(1 << 20);
+        let (local, remote) = tokio::io::duplex(socket_capacity);
         let (r, w) = tokio::io::split(remote);
         let credit = Arc::new(SendCredit::new(INITIAL_WINDOW));
         let window = Arc::new(Mutex::new(RecvWindow::new(CHANNEL_WINDOW)));
-        let sink = FrameSink::Queued { data: data_tx, control: control_tx };
         let teardown_rx = teardown.subscribe();
+        let (keep, lease) = ChannelLease::reserve(&Arc::new(Semaphore::new(1))).unwrap();
         let task = tokio::spawn(while_tunnel_open(
             teardown_rx,
+            lease,
             run_channel(
                 id,
                 r,
@@ -1326,7 +1374,16 @@ mod tests {
                 sink,
             ),
         ));
-        Harness { data_rx, _control_rx: control_rx, _inbound_tx: inbound_tx, credit, local, _teardown: teardown, task }
+        Harness {
+            data_rx,
+            _control_rx: control_rx,
+            _inbound_tx: inbound_tx,
+            keep,
+            credit,
+            local,
+            _teardown: teardown,
+            task,
+        }
     }
 
     // `PortForwardData.data` is generated as `bytes::Bytes` (hbb_common builds
@@ -1379,7 +1436,14 @@ mod tests {
     fn teardown_releases_a_full_queue_during_data_and_close() {
         rt().block_on(async {
             for len in [1, MAX_FRAME + 1] {
-                let h = harness_on(9, vec![1; len], Vec::new(), watch::channel(false).0, 1);
+                let h = harness_on(
+                    9,
+                    vec![1; len],
+                    Vec::new(),
+                    watch::channel(false).0,
+                    1,
+                    1 << 20,
+                );
                 drop(h.local);
                 tokio::time::timeout(std::time::Duration::from_secs(2), async {
                     while h.data_rx.is_empty() {
@@ -1394,6 +1458,47 @@ mod tests {
                 .expect("teardown must not depend on draining the writer");
             }
         });
+    }
+
+    #[test]
+    fn channel_close_bounds_a_stalled_tail_and_preserves_other_channels() {
+        rt().block_on(async {
+            let teardown = watch::channel(false).0;
+            let stalled = harness_on(7, vec![], vec![], teardown.clone(), 1, 32);
+            let mut draining = harness_on(8, vec![], vec![], teardown.clone(), 1, 32);
+            let mut other = harness_on(9, vec![], vec![], teardown, 1, 32);
+            for h in [&stalled, &draining] {
+                h._inbound_tx
+                    .send(Inbound::Data(Bytes::from(vec![42; 128])))
+                    .unwrap();
+                h._inbound_tx.send(Inbound::Close).unwrap();
+            }
+            drop(stalled.keep);
+            drop(draining.keep);
+            tokio::time::timeout(CHANNEL_DRAIN * 2, async {
+                let mut tail = Vec::new();
+                draining.local.read_to_end(&mut tail).await.unwrap();
+                assert_eq!(tail, vec![42; 128]);
+                draining.task.await.unwrap();
+                stalled.task.await.unwrap();
+                assert!(stalled.data_rx.is_closed());
+                other.local.write_all(b"live").await.unwrap();
+                let msg = other.data_rx.recv().await.unwrap();
+                assert_eq!(frame_kind(&msg), ("data", 9, b"live".to_vec()));
+            })
+            .await
+            .expect("a closed channel retained its blocked socket");
+        });
+    }
+
+    #[test]
+    fn removed_channel_keeps_its_slot_until_its_worker_exits() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (keep, lease) = ChannelLease::reserve(&slots).unwrap();
+        drop(keep);
+        assert!(ChannelLease::reserve(&slots).is_none());
+        drop(lease);
+        assert!(ChannelLease::reserve(&slots).is_some());
     }
 
     #[test]
@@ -1713,19 +1818,16 @@ mod tests {
         }
 
         use crate::server::port_forward_mux::PortForwardMux;
-        use hbb_common::tokio::time::Instant;
 
-        /// Stands in for `Connection`: one task owning the stream, draining
-        /// `inner.tx` into it and dispatching inbound frames to the mux.
         fn fake_controlled(mut stream: Stream, login_target: String) {
             tokio::spawn(async move {
-                let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
-                let mut mux = PortForwardMux::new(tx, login_target);
+                let (sink, data_rx, control_rx) = FrameSink::queues(DATA_QUEUE_FRAMES);
+                let mut mux = PortForwardMux::new(sink, login_target);
+                let mut writer = spawn_mux_writer(&mut stream, &mut Some(control_rx), &mut Some(data_rx))
+                    .expect("test stream has a write half");
                 loop {
                     tokio::select! {
-                        Some((_, m)) = rx.recv() => {
-                            if stream.send(&*m).await.is_err() { return; }
-                        }
+                        _ = &mut writer => return,
                         res = stream.next() => match res {
                             Some(Ok(bytes)) => {
                                 let Ok(m) = Message::parse_from_bytes(&bytes) else { continue };

@@ -11,7 +11,7 @@
 | 继续已知会话 | `status <ID> --session <会话ID> --json` | 已知会话优先按原标识查询，无需全量列表。 |
 | 查找可复用会话 | `devices --ready --json` | 有 `ready_filter` 时可用。返回就绪会话、收发状态与已有映射摘要。 |
 | 按名称或标识定位 | `devices --query <关键词> --json` | 只查本机。看 `total`、`truncated` 和完整 64 位 ID。同名时继续缩小范围，不默认选择第一项。 |
-| 确认可达 | `refresh --json`，再用 `devices --online --json` | 仅需更新已登记地址时调用。刷新进行中复用该轮结果。在线不等于会话就绪。 |
+| 确认可达 | `refresh --json`，再用 `devices --online --json` | 仅在需要更新已登记地址时刷新。`refreshing=true` 时结果可能不全，在任务时限内稍后复查列表，无需再次刷新。在线不等于会话就绪。 |
 | 等待已有连接 | `status <ID> --session <会话ID> --wait-ready 8 --json` | 连接中、待确认或恢复中沿用原会话，等待 1–90 秒。 |
 | 重新连接 | `reconnect <ID> --wait-ready 8 --json` | 已互信、有登记地址且任务需要时发起。保留 `session` 和 `reused`。 |
 
@@ -20,6 +20,7 @@
 - 仅在 `ready=true` 时执行。用 `signal <ID> <会话ID> available --json` 发送状态。可选 `available`、`need_help`、`received`、`finished`、`none`。`delivery=local` 表示本机接收了操作。
 - 有 `wait_signal` 时，`wait-signal <ID> <会话ID> received 8 --json` 等待对方当前状态为 `received`。已匹配则立即返回。默认 8 秒，可选 1–90 秒。它不发送消息，已有状态匹配也不能当作新回执。旧版本按需查单条 `status`。
 - `map <ID> <会话ID> --json` 自动分配本机状态端口，末尾可指定端口。保存 `port`、`mapping_id` 和 `reused`。本机链接从窗口复制。用 `tunnels --json` 查看 GeodomDesk 的已有映射。
+- `tunnels` 中的 `数字@…` 表示已隐藏服务器名，`read_only=true` 的记录仅供查看。按完整 `tunnel_id` 区分同号设备的映射，不要去掉后缀操作。
 - 分别记录映射和会话归属。只释放本任务明确创建且不再共用的资源。`reused=true` 或归属未知时保留。先 `unmap <ID> <会话ID> <端口> --mapping-id <原映射ID> --json`，再按需 `disconnect <ID> <会话ID> --json`，最后按原会话核对状态。
 
 ## 异常处理

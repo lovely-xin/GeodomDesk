@@ -583,7 +583,7 @@ impl CliprdrClientContext {
         let mut context = Box::new(context);
         unsafe {
             if FALSE == init_cliprdr(&mut (*context)) {
-                println!("Failed to init cliprdr");
+                log::error!("Failed to start the Windows file clipboard");
                 Err(CliprdrError::CliprdrInit)
             } else {
                 Ok(context)
@@ -594,12 +594,8 @@ impl CliprdrClientContext {
 
 impl Drop for CliprdrClientContext {
     fn drop(&mut self) {
-        unsafe {
-            if FALSE == uninit_cliprdr(&mut *self) {
-                println!("Failed to uninit cliprdr");
-            } else {
-                println!("Succeeded to uninit cliprdr");
-            }
+        if !self.Custom.is_null() && unsafe { uninit_cliprdr(self) } == FALSE {
+            log::error!("Failed to stop the Windows file clipboard");
         }
     }
 }
@@ -661,18 +657,14 @@ pub fn server_clip_file(
             );
         }
         ClipboardFile::FormatList { format_list } => {
-            log::debug!(
-                "server_format_list called, conn_id {}, format_list: {:?}",
-                conn_id,
-                &format_list
-            );
-            send_data_exclude(conn_id as _, ClipboardFile::TryEmpty);
+            // A busy clipboard or invalid list must not clear other sessions.
+            if !format_list.iter().any(|(_, name)| name == "FileGroupDescriptorW") {
+                return ERR_CODE_INVALID_PARAMETER;
+            }
             ret = server_format_list(context, conn_id, format_list);
-            log::debug!(
-                "server_format_list called, conn_id {}, return {}",
-                conn_id,
-                ret
-            );
+            if ret == CHANNEL_RC_OK {
+                send_data_exclude(conn_id, ClipboardFile::TryEmpty);
+            }
         }
         ClipboardFile::FormatListResponse { msg_flags } => {
             log::debug!("server_format_list_response called");
@@ -1118,16 +1110,10 @@ extern "C" fn client_format_list(
                 };
                 format_list.push((format_data.formatId as i32, format_name));
             }
-            // log::debug!("format list item {}: format id: {}, format name: {}", i, format_data.formatId, &format_name);
             i += 1;
         }
         conn_id = (*clip_format_list).connID as i32;
     }
-    log::debug!(
-        "client_format_list called, client id: {}, format_list: {:?}",
-        conn_id,
-        &format_list
-    );
     let data = ClipboardFile::FormatList { format_list };
     // no need to handle result here
     if conn_id == 0 {

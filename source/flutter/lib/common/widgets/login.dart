@@ -421,7 +421,8 @@ class _WidgetOPState extends State<WidgetOP> {
         _updateTimer?.cancel();
         _invalidateAuthAttempt();
         widget.curOP.value = '';
-        widget.cbLogin(authBody as Map<String, dynamic>);
+        widget.cbLogin(authBody is Map<String, dynamic>
+            ? authBody : const <String, dynamic>{});
         return;
       }
       final stateChanged = _stateMsg != stateMsg || _failedMsg != failedMsg;
@@ -740,6 +741,8 @@ Future<bool?> _openLoginDialog() async {
 
   String? usernameMsg;
   String? passwordMsg;
+  String? providerError;
+  Future<bool?>? webVerification;
   var isInProgress = false;
   final oidcAuth = _OidcAuthController();
   final curOP = oidcAuth.curOP;
@@ -784,18 +787,12 @@ Future<bool?> _openLoginDialog() async {
       close(false);
     }
 
-    handleLoginResponse(LoginResponse resp, bool storeIfAccessToken,
+    handleLoginResponse(LoginResponse resp,
         void Function([dynamic])? close) async {
       if (!active) return;
       switch (resp.type) {
         case HttpType.kAuthResTypeToken:
           if (resp.access_token?.isNotEmpty ?? false) {
-            if (storeIfAccessToken) {
-              await bind.mainSetLocalOption(
-                  key: 'access_token', value: resp.access_token!);
-              await bind.mainSetLocalOption(
-                  key: 'user_info', value: jsonEncode(resp.user ?? {}));
-            }
             if (active) close?.call(true);
             return;
           }
@@ -812,28 +809,20 @@ Future<bool?> _openLoginDialog() async {
             passwordMsg = translate('Invalid login response');
           }
           if (isEmailVerification != null) {
-            if (isMobile) {
-              setState(() => isInProgress = false);
-              FocusManager.instance.primaryFocus?.unfocus();
-              final res = await verificationCodeDialog(
+            setState(() => isInProgress = false);
+            focusTimer?.cancel();
+            FocusManager.instance.primaryFocus?.unfocus();
+            if (isWeb) {
+              // The first overlay steals selection from web verification
+              // fields. Close it, but keep the original login Future alive.
+              close?.call(null);
+              webVerification = verificationCodeDialog(
                   resp.user, resp.secret, isEmailVerification);
-              if (res == true) {
-                if (close != null) close(true);
-                return;
-              }
-            } else {
-              setState(() => isInProgress = false);
-              // Workaround for web, close the dialog first, then show the verification code dialog.
-              // Otherwise, the text field will keep selecting the text and we can't input the code.
-              // Not sure why this happens.
-              if (isWeb && close != null) close(null);
-              final res = await verificationCodeDialog(
-                  resp.user, resp.secret, isEmailVerification);
-              if (res == true) {
-                if (!isWeb && close != null) close(true);
-                return;
-              }
+              return;
             }
+            final verified = await verificationCodeDialog(
+                resp.user, resp.secret, isEmailVerification);
+            if (verified == true && active) close?.call(true);
           }
           break;
         default:
@@ -857,7 +846,7 @@ Future<bool?> _openLoginDialog() async {
       }
       curOP.value = 'rustdesk';
       setState(() {
-        usernameMsg = passwordMsg = null;
+        providerError = usernameMsg = passwordMsg = null;
         isInProgress = true;
       });
       try {
@@ -871,7 +860,7 @@ Future<bool?> _openLoginDialog() async {
                 type: HttpType.kAuthReqTypeAccount),
             isCurrent: () => active);
         if (active && resp != null) {
-          await handleLoginResponse(resp, true, close);
+          await handleLoginResponse(resp, close);
         }
       } catch (err) {
         passwordMsg = _loginError(err);
@@ -943,26 +932,43 @@ Future<bool?> _openLoginDialog() async {
                       .map((e) => ConfigOP(op: e['name'], icon: e['icon']))
                       .toList(),
                   curOP: curOP,
-                  startAuth: oidcAuth.start,
+                  startAuth: (op) {
+                    if (active) setState(() => providerError = passwordMsg = null);
+                    return oidcAuth.start(op);
+                  },
                   cancelAuth: oidcAuth.cancelCurrent,
                   canStartAuth: oidcAuth.canStart,
                   cbLogin: (Map<String, dynamic> authBody) async {
                     if (!active) return;
                     final LoginResponse resp;
                     try {
-                      // access_token is already stored in the rust side.
+                      // Rust has already committed this session. Ignore a
+                      // queued result from an earlier, replaced session.
+                      if (!isWeb &&
+                          authBody['type'] == HttpType.kAuthResTypeToken &&
+                          authBody['access_token'] is String &&
+                          (authBody['access_token'] as String).isNotEmpty &&
+                          authBody['access_token'] !=
+                              bind.mainGetLocalOption(key: 'access_token')) {
+                        return;
+                      }
                       resp =
                           gFFI.userModel.getLoginResponseFromAuthBody(authBody);
                     } catch (e) {
                       debugPrint('Invalid OIDC response (${e.runtimeType})');
                       if (active) {
                         curOP.value = '';
-                        setState(() => passwordMsg = _loginError(e));
+                        setState(() => providerError = _loginError(e));
                       }
                       return;
                     }
-                    await handleLoginResponse(resp, false, close);
-                    if (active && passwordMsg != null) setState(() {});
+                    await handleLoginResponse(resp, close);
+                    if (active && passwordMsg != null) {
+                      setState(() {
+                        providerError = passwordMsg;
+                        passwordMsg = null;
+                      });
+                    }
                   },
                 ),
               ],
@@ -1027,6 +1033,12 @@ Future<bool?> _openLoginDialog() async {
               showLoginButton: !android,
             ),
           thirdAuthWidget(),
+          if (providerError != null)
+            Semantics(
+              liveRegion: true,
+              child: Text(providerError!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error)),
+            ),
         ],
       ),
       actions: android
@@ -1058,7 +1070,8 @@ Future<bool?> _openLoginDialog() async {
     return oidcAuth.close();
   });
 
-  if (res == true && (!isDesktop || desktopType == DesktopType.main)) {
+  final result = webVerification == null ? res : await webVerification;
+  if (result == true && (!isDesktop || desktopType == DesktopType.main)) {
     try {
       await UserModel.updateOtherModels();
     } catch (_) {
@@ -1067,7 +1080,7 @@ Future<bool?> _openLoginDialog() async {
     }
   }
 
-  return res;
+  return result;
 }
 
 String _loginError(Object error) {
@@ -1116,8 +1129,6 @@ Future<bool?> verificationCodeDialog(
         if (!active || resp == null) return;
         if (resp.type == HttpType.kAuthResTypeToken &&
             (resp.access_token?.isNotEmpty ?? false)) {
-          await bind.mainSetLocalOption(
-              key: 'access_token', value: resp.access_token!);
           if (active) close(true);
           return;
         }
@@ -1192,8 +1203,6 @@ Future<bool?> verificationCodeDialog(
     active = false;
     WidgetsBinding.instance.addPostFrameCallback((_) => code.dispose());
   });
-  // For verification code, desktop update other models in login dialog, mobile need to close login dialog first,
-  // otherwise the soft keyboard will jump out on each key press, so mobile update in verification code dialog.
   return res;
 }
 

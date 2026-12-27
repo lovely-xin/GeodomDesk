@@ -39,18 +39,40 @@ class DisplayTexture {
 
   Future<void> _open(Future<int?> Function() create,
       Future<int?> Function(int) handle, void Function(int) publish) async {
-    try {
-      final id = await create();
-      if (id == null || id < 0) return;
-      _id = id;
-      if (_closed) return;
-      final ptr = await handle(id);
-      if (_closed || ptr == null || ptr == 0) return;
-      _register(ptr);
-      _attached = true;
-      publish(id);
-    } catch (error) {
-      debugPrint('Failed to initialize display texture: $error');
+    // A plugin can briefly be unavailable while a display is switching.
+    // Release an incomplete allocation before reusing the texture key.
+    for (var attempt = 0; attempt < 2 && !_closed; attempt++) {
+      try {
+        final id = await create();
+        if (id != null && id >= 0) {
+          _id = id;
+          if (_closed) return;
+          final ptr = await handle(id);
+          if (_closed) return;
+          if (ptr != null && ptr != 0) {
+            _register(ptr);
+            _attached = true;
+            publish(id);
+            return;
+          }
+        }
+      } catch (error) {
+        debugPrint('Failed to initialize display texture: $error');
+      }
+      if (_closed || _attached) return;
+      final failed = _id;
+      if (failed != null) {
+        _id = null;
+        try {
+          await _release(failed);
+        } catch (error) {
+          debugPrint('Failed to release incomplete display texture: $error');
+          return;
+        }
+      }
+      if (attempt == 0 && !_closed) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
     }
   }
 
@@ -103,8 +125,22 @@ class TextureModel {
   final WeakReference<FFI> parent;
   final Map<int, _Control> _control = {};
   final _textures = <int, List<DisplayTexture>>{};
+  bool _transferring = false;
 
   TextureModel(this.parent);
+
+  // A moved tab reuses its native session ID. Both views pause registration
+  // until the source returns its cached state. Detach before that reply, but
+  // let plugin cleanup finish independently of the new view.
+  void beginWindowTransfer() {
+    _transferring = true;
+    onRemotePageDispose(true);
+  }
+
+  void finishWindowTransfer(int display) {
+    _transferring = false;
+    updateCurrentDisplay(display);
+  }
 
   setTextureType({required int display, required bool gpuTexture}) {
     debugPrint("setTextureType: display=$display, isGpuTexture=$gpuTexture");
@@ -149,7 +185,8 @@ class TextureModel {
         Texture(textureId: textureId.value, filterQuality: quality));
   }
 
-  List<DisplayTexture> _createTextures(FFI ffi, int display) {
+  @protected
+  List<DisplayTexture> createTextures(FFI ffi, int display) {
     final session = ffi.sessionId;
     final key = bind.getNextTextureKey();
     final rgba = TextureRgbaRenderer();
@@ -181,6 +218,7 @@ class TextureModel {
   }
 
   void updateCurrentDisplay(int curDisplay) {
+    if (_transferring) return;
     if (isWeb || (isWindows && !bind.mainSupportsExternalTextures())) return;
     final ffi = parent.target;
     if (ffi == null || ffi.closed) return;
@@ -190,7 +228,7 @@ class TextureModel {
     for (var i = 0; i < (all ? count : 1); i++) {
       final display = all ? i : curDisplay;
       ensureControl(display);
-      _textures.putIfAbsent(display, () => _createTextures(ffi, display));
+      _textures.putIfAbsent(display, () => createTextures(ffi, display));
     }
     _textures.removeWhere((display, textures) {
       if (all ? display < count : display == curDisplay) return false;

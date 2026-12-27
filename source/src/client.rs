@@ -13,14 +13,10 @@ use ringbuf::{ring_buffer::RbBase, Rb};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    ffi::c_void,
     net::SocketAddr,
     ops::Deref,
     str::FromStr,
-    sync::{
-        mpsc::{self, RecvTimeoutError},
-        Arc, Mutex, RwLock,
-    },
+    sync::{mpsc, Arc, Mutex, RwLock},
 };
 use uuid::Uuid;
 
@@ -81,7 +77,7 @@ use scrap::{
     CodecFormat, ImageFormat, ImageRgb, ImageTexture,
 };
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(target_os = "android")]
 use crate::clipboard::CLIPBOARD_INTERVAL;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::clipboard::{check_clipboard, ClipboardSide};
@@ -105,8 +101,10 @@ pub mod file_trait;
 pub mod helper;
 pub mod connection_diagnostics;
 pub mod io_loop;
+mod ui_input;
 pub mod screenshot;
 mod video_queue;
+pub(crate) mod voice_call;
 
 use self::video_queue::{VideoData, VideoQueue};
 
@@ -161,6 +159,7 @@ struct ClipboardState {
     #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
     is_file_required: bool,
     running: bool,
+    generation: u64,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -175,10 +174,12 @@ lazy_static::lazy_static! {
 
 #[cfg(not(target_os = "ios"))]
 lazy_static::lazy_static! {
-    static ref CLIPBOARD_STATE: Arc<Mutex<ClipboardState>> = Arc::new(Mutex::new(ClipboardState::new()));
+    static ref CLIPBOARD_STATE: Mutex<ClipboardState> = Mutex::new(ClipboardState::new());
 }
 
 const PUBLIC_SERVER: &str = "public";
+const STALE_ACCOUNT: &str =
+    "Could not start this session. Close the previous window and try again.";
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn get_key_state(key: enigo::Key) -> bool {
@@ -398,12 +399,9 @@ impl Client {
             }
         };
 
-        let allow_p2p_v6 = crate::get_ipv6_punch_enabled()
-            && !crate::is_udp_disabled()
-            && !interface.is_force_relay();
-        let allow_udp_probe = crate::get_udp_punch_enabled()
-            && !crate::is_udp_disabled()
-            && !interface.is_force_relay();
+        let allow_native_udp = !interface.is_force_relay() && !crate::is_udp_disabled();
+        let allow_p2p_v6 = allow_native_udp && crate::get_ipv6_punch_enabled();
+        let allow_udp_probe = allow_native_udp && crate::get_udp_punch_enabled();
         let allow_webrtc = Self::should_create_webrtc_offerer(&interface);
         let probe_started_at = tokio::time::Instant::now();
         let ((udp, udp_sent_at), ipv6, webrtc_res, primary_socket, my_nat_type) = tokio::join!(
@@ -762,14 +760,7 @@ impl Client {
         let mut peer_is_udp = false;
         let mut feedback = 0;
         use hbb_common::protobuf::Enum;
-        let nat_type = if interface.is_force_relay() {
-            NatType::SYMMETRIC
-        } else {
-            NatType::from_i32(my_nat_type).unwrap_or(NatType::UNKNOWN_NAT)
-        };
-
         let switch_code = interface.get_switch_code();
-        let can_request_relay = !interface.is_force_relay() && switch_code.is_empty();
         let needs_secure_signaling = !token.is_empty() || !switch_code.is_empty();
         let carries_offer = webrtc_offerer.as_ref().and_then(|g| g.stream()).is_some();
         // Counted from before the key exchange, so the exchange spends the UDP NAT test's own
@@ -820,6 +811,23 @@ impl Client {
                 udp_mapping = refreshed;
             }
         }
+        // The network policy can change while the broker handshake is in flight.
+        let force_relay = interface.is_force_relay();
+        let udp_disabled = crate::is_udp_disabled();
+        if force_relay || udp_disabled {
+            udp.0 = None;
+            udp_mapping = UdpMapping::default();
+            ipv6 = None;
+        }
+        if udp_disabled || Config::is_proxy() {
+            webrtc_offerer = None;
+        }
+        let can_request_relay = !force_relay && switch_code.is_empty();
+        let nat_type = if force_relay {
+            NatType::SYMMETRIC
+        } else {
+            NatType::from_i32(my_nat_type).unwrap_or(NatType::UNKNOWN_NAT)
+        };
         let udp_nat_port = udp_mapping.port;
         let mut msg_out = RendezvousMessage::new();
         let mut ipv6 = ipv6
@@ -831,7 +839,8 @@ impl Client {
             .and_then(|g| g.stream())
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let allow_tcp_punch =
+            !force_relay && tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
         let combined_candidates = (exchanged || needs_secure_signaling)
             && (udp_nat_port > 0 || !webrtc_sdp_offer.is_empty());
         // Every direct transport this round carries, not one of them: a round can carry several
@@ -865,7 +874,7 @@ impl Client {
             version: crate::VERSION.to_owned(),
             udp_port: udp_nat_port as _,
             udp_mapping: udp_mapping.proof,
-            force_relay: interface.is_force_relay(),
+            force_relay,
             socket_addr_v6: ipv6.1.unwrap_or_default(),
             switch_code,
             // The offer's envelope itself declares its ICE policy (`ice_policy: "all"` under
@@ -1079,7 +1088,9 @@ impl Client {
                         signed_id_pk = rr.pk().into();
                         let mut webrtc_bridge_stop = None;
                         let mut webrtc_for_connect = None;
-                        if !rr.webrtc_sdp_answer.is_empty() {
+                        if !rr.webrtc_sdp_answer.is_empty()
+                            && Self::should_create_webrtc_offerer(&interface)
+                        {
                             if let Some(guard) = webrtc_offerer.take() {
                                 // Run the awaited setup on the guard's borrowed stream so a
                                 // cancellation during these awaits still closes the pc via the
@@ -1298,7 +1309,7 @@ impl Client {
         }
         let mut webrtc_bridge_stop = None;
         let mut webrtc_for_connect = None;
-        if !webrtc_sdp_answer.is_empty() {
+        if !webrtc_sdp_answer.is_empty() && Self::should_create_webrtc_offerer(&interface) {
             if let Some(guard) = webrtc_offerer.take() {
                 // Run the awaited setup on the guard's borrowed stream so a cancellation during
                 // these awaits still closes the pc via the guard's drop; take ownership only at
@@ -1839,15 +1850,15 @@ impl Client {
 
     #[cfg(not(target_os = "ios"))]
     fn try_stop_clipboard() {
-        // Disconnected Flutter sessions may keep UI handlers alive, so only connected sessions
-        // should block clipboard cleanup.
+        // Serialize the last-session check and unsubscribe with a reconnect.
+        let mut clipboard = CLIPBOARD_STATE.lock().unwrap();
         #[cfg(feature = "flutter")]
         if crate::flutter::sessions::has_connected_sessions_running(ConnType::DEFAULT_CONN) {
             return;
         }
+        clipboard.running = false;
         #[cfg(not(target_os = "android"))]
         clipboard_listener::unsubscribe(Self::CLIENT_CLIPBOARD_NAME);
-        CLIPBOARD_STATE.lock().unwrap().running = false;
         #[cfg(all(feature = "unix-file-copy-paste", target_os = "linux"))]
         if let Err(e) = crate::clipboard::try_empty_clipboard_files_sync(
             crate::clipboard::ClipboardSide::Client,
@@ -1859,105 +1870,72 @@ impl Client {
         clipboard::platform::unix::fuse::uninit_fuse_context(true);
     }
 
-    // `try_start_clipboard` is called by all session when connection is established. (When handling peer info).
-    // This function only create one thread with a loop, the loop is shared by all sessions.
-    // After all sessions are end, the loop exists.
-    //
-    // If clipboard update is detected, the text will be sent to all sessions by `send_clipboard_msg`.
+    // All desktop sessions in a process share one listener.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn try_start_clipboard(
-        _client_clip_ctx: Option<ClientClipboardContext>,
-    ) -> Option<UnboundedReceiver<()>> {
-        let mut clipboard_lock = CLIPBOARD_STATE.lock().unwrap();
-        if clipboard_lock.running {
-            return None;
+    fn try_start_clipboard(_client_clip_ctx: Option<ClientClipboardContext>) {
+        let mut clipboard = CLIPBOARD_STATE.lock().unwrap();
+        if clipboard.running {
+            return;
         }
 
-        let (tx_cb_result, rx_cb_result) = mpsc::channel();
+        let (events, receiver) = mpsc::channel();
         if let Err(e) =
-            clipboard_listener::subscribe(Self::CLIENT_CLIPBOARD_NAME.to_owned(), tx_cb_result)
+            clipboard_listener::subscribe(Self::CLIENT_CLIPBOARD_NAME.to_owned(), events)
         {
             log::error!("Failed to subscribe clipboard listener: {}", e);
-            return None;
+            return;
         }
-
-        clipboard_lock.running = true;
-        let (tx_started, rx_started) = unbounded_channel();
-
-        log::info!("Start client clipboard loop");
+        let generation = clipboard.start();
         std::thread::spawn(move || {
             let mut handler = ClientClipboardHandler {
+                generation,
                 ctx: None,
                 #[cfg(not(feature = "flutter"))]
                 client_clip_ctx: _client_clip_ctx,
             };
-
-            tx_started.send(()).ok();
-            loop {
-                if !CLIPBOARD_STATE.lock().unwrap().running {
+            while let Ok(event) = receiver.recv() {
+                if !handler.is_current() {
                     break;
                 }
-                match rx_cb_result.recv_timeout(Duration::from_millis(CLIPBOARD_INTERVAL)) {
-                    Ok(ClipboardEvent::Changed) => {
-                        handler.check_clipboard(true);
-                    }
+                match event {
+                    ClipboardEvent::Changed => handler.check_clipboard(true),
                     #[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
-                    Ok(ClipboardEvent::InitialSelection) => {
-                        // Preserve file startup sync without bypassing text initial-sync settings.
-                        handler.check_clipboard(false);
-                    }
-                    Ok(ClipboardEvent::Stop) => {
-                        log::debug!("Clipboard listener stopped");
-                        break;
-                    }
-                    Ok(ClipboardEvent::StopWithError(err)) => {
-                        log::error!("Clipboard listener stopped with error: {}", err);
-                        break;
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => {
-                        log::error!("Clipboard listener disconnected");
+                    ClipboardEvent::InitialSelection => handler.check_clipboard(false),
+                    ClipboardEvent::Stop => break,
+                    ClipboardEvent::StopWithError(err) => {
+                        log::error!("Clipboard listener stopped: {}", err);
                         break;
                     }
                 }
             }
-            log::info!("Stop client clipboard loop");
-            CLIPBOARD_STATE.lock().unwrap().running = false;
+            CLIPBOARD_STATE.lock().unwrap().finish(generation);
         });
-
-        Some(rx_started)
     }
 
     #[cfg(target_os = "android")]
-    fn try_start_clipboard(_p: Option<()>) -> Option<UnboundedReceiver<()>> {
-        let mut clipboard_lock = CLIPBOARD_STATE.lock().unwrap();
-        if clipboard_lock.running {
-            return None;
+    fn try_start_clipboard(_p: Option<()>) {
+        let mut clipboard = CLIPBOARD_STATE.lock().unwrap();
+        if clipboard.running {
+            return;
         }
-        clipboard_lock.running = true;
-
-        log::info!("Start client clipboard loop");
-        std::thread::spawn(move || {
-            loop {
-                if !CLIPBOARD_STATE.lock().unwrap().running {
-                    break;
+        let generation = clipboard.start();
+        std::thread::spawn(move || loop {
+            let required = {
+                let state = CLIPBOARD_STATE.lock().unwrap();
+                if !state.is_current(generation) {
+                    return;
                 }
-                if !CLIPBOARD_STATE.lock().unwrap().is_text_required {
-                    std::thread::sleep(Duration::from_millis(CLIPBOARD_INTERVAL));
-                    continue;
-                }
-
+                state.is_text_required
+            };
+            if required {
                 if let Some(msg) = crate::clipboard::get_clipboards_msg(true) {
-                    crate::flutter::send_clipboard_msg(msg, false);
+                    if CLIPBOARD_STATE.lock().unwrap().is_current(generation) {
+                        crate::flutter::send_clipboard_msg(msg, false);
+                    }
                 }
-
-                std::thread::sleep(Duration::from_millis(CLIPBOARD_INTERVAL));
             }
-            log::info!("Stop client clipboard loop");
-            CLIPBOARD_STATE.lock().unwrap().running = false;
+            std::thread::sleep(Duration::from_millis(CLIPBOARD_INTERVAL));
         });
-
-        None
     }
 }
 
@@ -1970,12 +1948,45 @@ impl ClipboardState {
             #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
             is_file_required: true,
             running: false,
+            generation: 0,
+        }
+    }
+
+    fn start(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.running = true;
+        self.generation
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.running && self.generation == generation
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn finish(&mut self, generation: u64) {
+        if self.is_current(generation) {
+            self.running = false;
         }
     }
 }
 
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+#[test]
+fn clipboard_worker_exit_cannot_disable_a_reconnected_session() {
+    let mut state = ClipboardState::new();
+    let old = state.start();
+    state.running = false;
+    let current = state.start();
+    state.finish(old);
+    assert!(state.is_current(current));
+    assert!(!state.is_current(old));
+    state.finish(current);
+    assert!(!state.is_current(current));
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct ClientClipboardHandler {
+    generation: u64,
     ctx: Option<crate::clipboard::ClipboardContext>,
     #[cfg(not(feature = "flutter"))]
     client_clip_ctx: Option<ClientClipboardContext>,
@@ -1983,6 +1994,10 @@ struct ClientClipboardHandler {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl ClientClipboardHandler {
+    fn is_current(&self) -> bool {
+        CLIPBOARD_STATE.lock().unwrap().is_current(self.generation)
+    }
+
     fn is_text_required(&self) -> bool {
         #[cfg(feature = "flutter")]
         {
@@ -2013,33 +2028,31 @@ impl ClientClipboardHandler {
     }
 
     fn check_clipboard(&mut self, check_text: bool) {
-        if CLIPBOARD_STATE.lock().unwrap().running {
-            #[cfg(feature = "unix-file-copy-paste")]
-            if self.is_file_required() {
-                if let Some(urls) = check_clipboard_files(&mut self.ctx, ClipboardSide::Client, false) {
-                    if !urls.is_empty() {
-                        #[cfg(target_os = "macos")]
-                        if crate::clipboard::is_file_url_set_by_rustdesk(&urls) {
-                            return;
-                        }
-                        match clipboard::platform::unix::serv_files::sync_files(&urls) {
-                            Ok(()) => {
-                                let msg = crate::clipboard_file::clip_2_msg(
-                                    unix_file_clip::get_format_list(),
-                                );
-                                self.send_msg(msg, true);
-                            }
-                            Err(e) => {
-                                log::error!("Failed to sync clipboard files: {}", e);
-                            }
-                        }
+        #[cfg(feature = "unix-file-copy-paste")]
+        if self.is_file_required() {
+            if let Some(urls) = check_clipboard_files(&mut self.ctx, ClipboardSide::Client, false) {
+                if !urls.is_empty() && self.is_current() {
+                    #[cfg(target_os = "macos")]
+                    if crate::clipboard::is_file_url_set_by_rustdesk(&urls) {
                         return;
                     }
+                    match clipboard::platform::unix::serv_files::sync_files(&urls) {
+                        Ok(()) if self.is_current() => {
+                            let msg = crate::clipboard_file::clip_2_msg(
+                                unix_file_clip::get_format_list(),
+                            );
+                            self.send_msg(msg, true);
+                        }
+                        Ok(()) => {}
+                        Err(e) => log::error!("Failed to sync clipboard files: {}", e),
+                    }
+                    return;
                 }
             }
-
-            if check_text && self.is_text_required() {
-                if let Some(msg) = check_clipboard(&mut self.ctx, ClipboardSide::Client, false) {
+        }
+        if check_text && self.is_text_required() {
+            if let Some(msg) = check_clipboard(&mut self.ctx, ClipboardSide::Client, false) {
+                if self.is_current() {
                     self.send_msg(msg, false);
                 }
             }
@@ -2130,13 +2143,16 @@ fn create_audio_resampler(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn prepare_decoded_audio(
-    input: &[f32],
+fn prepare_decoded_audio<'a>(
+    input: &'a [f32],
     resampler: Option<&mut crate::audio_resampler::AudioResampler>,
     config: DecodedAudioConfig,
-) -> Result<Vec<f32>, crate::audio_resampler::AudioResamplerError> {
+) -> Result<std::borrow::Cow<'a, [f32]>, crate::audio_resampler::AudioResamplerError> {
     let mut output = match resampler {
         Some(resampler) => resampler.process(input)?,
+        None if config.input_channels == config.output_channels => {
+            return Ok(std::borrow::Cow::Borrowed(input));
+        }
         None => input.to_owned(),
     };
     if config.input_channels != config.output_channels {
@@ -2148,119 +2164,93 @@ fn prepare_decoded_audio(
             config.output_channels,
         );
     }
-    Ok(output)
+    Ok(std::borrow::Cow::Owned(output))
 }
 
 #[cfg(not(target_os = "linux"))]
-struct AudioBuffer(
-    pub Arc<std::sync::Mutex<ringbuf::HeapRb<f32>>>,
-    usize,
-    [usize; 30],
-    Arc<std::sync::atomic::AtomicUsize>,
-);
+struct AudioBuffer {
+    samples: Arc<Mutex<ringbuf::HeapRb<f32>>>,
+    samples_per_second: usize,
+    channels: usize,
+    occupancy: [usize; 30],
+    measured_since: std::time::Instant,
+    discontinuity: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 #[cfg(not(target_os = "linux"))]
 impl Default for AudioBuffer {
     fn default() -> Self {
-        Self(
-            Arc::new(std::sync::Mutex::new(
-                ringbuf::HeapRb::<f32>::new(48000 * 2 * AUDIO_BUFFER_MS / 1000), // 48000hz, 2 channel
-            )),
-            48000 * 2,
-            [0; 30],
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        )
+        Self {
+            samples: Arc::new(Mutex::new(ringbuf::HeapRb::new(
+                48000 * 2 * AUDIO_BUFFER_MS / 1000,
+            ))),
+            samples_per_second: 48000 * 2,
+            channels: 2,
+            occupancy: [0; 30],
+            measured_since: std::time::Instant::now(),
+            discontinuity: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 impl AudioBuffer {
-    pub fn resize(&mut self, sample_rate: usize, channels: usize) {
-        let capacity = sample_rate * channels * AUDIO_BUFFER_MS / 1000;
-        let old_capacity = self.0.lock().unwrap().capacity();
-        if capacity != old_capacity {
-            *self.0.lock().unwrap() = ringbuf::HeapRb::<f32>::new(capacity);
-            self.1 = sample_rate * channels;
-            log::info!("Audio buffer resized from {old_capacity} to {capacity}");
+    fn resize(&mut self, sample_rate: usize, channels: usize) {
+        let samples_per_second = sample_rate * channels;
+        // The playback writer rejects invalid formats before playback starts.
+        if samples_per_second == 0
+            || (self.samples_per_second == samples_per_second && self.channels == channels)
+        {
+            return;
         }
+        let capacity = samples_per_second * AUDIO_BUFFER_MS / 1000;
+        *self.samples.lock().unwrap() = ringbuf::HeapRb::new(capacity);
+        self.samples_per_second = samples_per_second;
+        self.channels = channels;
+        self.occupancy.fill(0);
+        self.measured_since = std::time::Instant::now();
     }
 
     fn try_shrink(&mut self, having: usize) {
-        extern crate chrono;
-        use chrono::prelude::*;
-
-        let mut i = (having * 10) / self.1;
-        if i > 29 {
-            i = 29;
-        }
-        self.2[i] += 1;
-
-        #[allow(non_upper_case_globals)]
-        static mut tms: i64 = 0;
-        let dt = Local::now().timestamp_millis();
-        unsafe {
-            if tms == 0 {
-                tms = dt;
-                return;
-            } else if dt < tms + 12000 {
-                return;
-            }
-            tms = dt;
-        }
-
-        // the safer water mark to drop
-        let mut zero = 0;
-        // the water mark taking most of time
-        let mut max = 0;
-        for i in 0..30 {
-            if self.2[i] == 0 && zero == i {
-                zero += 1;
-            }
-
-            if self.2[i] > self.2[max] {
-                self.2[max] = 0;
-                max = i;
-            } else {
-                self.2[i] = 0;
-            }
-        }
-        zero = zero * 2 / 3;
-
-        // how many data can be dropped:
-        // 1. will not drop if buffered data is less than 600ms
-        // 2. choose based on min(zero, max)
-        const N: usize = 4;
-        self.2[max] = 0;
-        if max < 6 {
+        // Each session measures its own queue in 100 ms buckets.
+        let bucket = (having * 10 / self.samples_per_second).min(self.occupancy.len() - 1);
+        self.occupancy[bucket] += 1;
+        if self.measured_since.elapsed() < Duration::from_secs(12) {
             return;
-        } else if max > zero * N {
-            max = zero * N;
         }
+        self.measured_since = std::time::Instant::now();
 
-        let mut lock = self.0.lock().unwrap();
-        let cap = lock.capacity();
-        let having = lock.occupied_len();
-        let skip = (cap * max / (30 * N) + 1) & (!1);
-        if (having > skip * 3) && (skip > 0) {
+        // Remove at most a quarter of the modal queue depth. The low water
+        // mark limits the cut when playback occasionally catches up.
+        let history = std::mem::take(&mut self.occupancy);
+        let low = history.iter().position(|&n| n > 0).unwrap_or_default();
+        let mode = (0..history.len())
+            .rev()
+            .max_by_key(|&i| history[i])
+            .unwrap_or_default();
+        if mode < 6 {
+            return;
+        }
+        let depth = mode.min((low * 2 / 3) * 4);
+        let skip = self.samples_per_second * depth / 40 / self.channels * self.channels;
+        let mut lock = self.samples.lock().unwrap();
+        if skip > 0 && lock.occupied_len() > skip * 3 {
             lock.skip(skip);
             let generation = self.signal_discontinuity();
             drop(lock);
-            log::info!("skip {skip}, based {max} {zero}, generation={generation}");
+            log::debug!("Audio backlog trimmed: samples={skip}, generation={generation}");
         }
     }
 
     /// The caller must hold the PCM buffer lock while signaling the discard.
     fn signal_discontinuity(&self) -> usize {
-        self.3
+        self.discontinuity
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1)
     }
 
-    /// append pcm to audio buffer, if buffered data
-    /// exceeds AUDIO_BUFFER_MS,  only AUDIO_BUFFER_MS
-    /// will be kept.
-    fn append_pcm2(&self, buffer: &[f32]) -> usize {
-        let mut lock = self.0.lock().unwrap();
+    fn append_pcm(&mut self, buffer: &[f32]) {
+        let mut lock = self.samples.lock().unwrap();
         let cap = lock.capacity();
         let having = lock.occupied_len() + buffer.len();
         lock.push_slice_overwrite(buffer);
@@ -2274,15 +2264,7 @@ impl AudioBuffer {
                 "Audio buffer capacity discard: samples={discarded}, generation={generation}"
             );
         }
-        occupied
-    }
-
-    /// append pcm to audio buffer, trying to drop data
-    /// when data is too much (per 12 seconds) based
-    /// statistics.
-    pub fn append_pcm(&mut self, buffer: &[f32]) {
-        let having = self.append_pcm2(buffer);
-        self.try_shrink(having);
+        self.try_shrink(occupied);
     }
 }
 
@@ -2516,8 +2498,8 @@ impl AudioHandler {
         };
         self.audio_buffer
             .resize(config.sample_rate.0 as _, config.channels as _);
-        let audio_buffer = self.audio_buffer.0.clone();
-        let discontinuity_generation = self.audio_buffer.3.clone();
+        let audio_buffer = self.audio_buffer.samples.clone();
+        let discontinuity_generation = self.audio_buffer.discontinuity.clone();
         let mut playback_writer = audio_playback::AudioPlaybackWriter::new(
             audio_playback::AudioPlaybackConfig {
                 sample_rate: config.sample_rate.0,
@@ -2586,8 +2568,7 @@ pub struct VideoHandler {
     decoder: Decoder,
     pub rgb: ImageRgb,
     pub texture: ImageTexture,
-    recorder: Arc<Mutex<Option<Recorder>>>,
-    record: bool,
+    recorder: Option<Recorder>,
     _display: usize, // useful for debug
     fail_counter: usize,
     first_frame: bool,
@@ -2618,8 +2599,7 @@ impl VideoHandler {
             decoder: Decoder::new(format, luid),
             rgb: ImageRgb::new(rgba_format, crate::get_dst_align_rgba()),
             texture: Default::default(),
-            recorder: Default::default(),
-            record: false,
+            recorder: None,
             _display,
             fail_counter: 0,
             first_frame: true,
@@ -2630,11 +2610,11 @@ impl VideoHandler {
     #[inline]
     pub fn handle_frame(
         &mut self,
-        vf: VideoFrame,
+        vf: &VideoFrame,
         pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
-        let format = CodecFormat::from(&vf);
+        let format = CodecFormat::from(vf);
         if format != self.decoder.format() {
             self.reset(Some(format));
         }
@@ -2666,16 +2646,6 @@ impl VideoHandler {
                     }
                 }
                 self.first_frame = false;
-                if self.record {
-                    self.recorder.lock().unwrap().as_mut().map(|r| {
-                        let (w, h) = if *pixelbuffer {
-                            (self.rgb.w, self.rgb.h)
-                        } else {
-                            (self.texture.w, self.texture.h)
-                        };
-                        r.write_frame(frame, w, h).ok();
-                    });
-                }
                 res
             }
             _ => Ok(false),
@@ -2698,23 +2668,26 @@ impl VideoHandler {
     }
 
     /// Start or stop screen record.
-    pub fn record_screen(&mut self, start: bool, id: String, display_idx: usize, camera: bool) {
-        self.record = false;
-        if start {
-            self.recorder = Recorder::new(RecorderContext {
+    pub fn record_screen(
+        &mut self,
+        start: bool,
+        id: String,
+        display_idx: usize,
+        camera: bool,
+    ) -> ResultType<()> {
+        if !start {
+            self.recorder = None;
+        } else if self.recorder.is_none() {
+            self.recorder = Some(Recorder::new(RecorderContext {
                 server: false,
                 id,
                 dir: crate::ui_interface::video_save_directory(false),
                 display_idx,
                 camera,
                 tx: None,
-            })
-            .map_or(Default::default(), |r| Arc::new(Mutex::new(Some(r))));
-        } else {
-            self.recorder = Default::default();
+            })?);
         }
-
-        self.record = start;
+        Ok(())
     }
 }
 
@@ -2765,8 +2738,10 @@ impl PasswordSource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ConnToken {
+    peer: String,
+    scope: Option<String>,
     password: Vec<u8>,
     password_source: PasswordSource,
     session_id: u64,
@@ -2785,6 +2760,7 @@ pub struct LoginConfigHandler {
     hash: Hash,
     password: Vec<u8>, // remember password for reconnect
     pub remember: bool,
+    remember_input: bool,
     login_method: login_method::LoginMethod,
     config: PeerConfig,
     pub port_forward: (String, i32),
@@ -2808,12 +2784,7 @@ pub struct LoginConfigHandler {
     // Start time of the restart grace window. On Windows the peer may briefly
     // reconnect before the real reboot disconnect.
     restart_remote_device_at: Option<Instant>,
-    pub force_relay: bool,
-    // force_relay minus the WebSocket transport. ws forces relay for classic punching but says
-    // nothing about ICE, so every WebRTC decision keys off this: policy means Relay-only ICE,
-    // transport may still go direct.
-    pub policy_relay: bool,
-    // The peer-scoped part of it, and the only part that may be written back to the peer.
+    // Only the peer preference persists across reconnects. Proxy and WebSocket are local settings.
     pub peer_relay: bool,
     pub direct: Option<bool>,
     pub received: bool,
@@ -2867,6 +2838,7 @@ impl LoginConfigHandler {
         conn_token: Option<String>,
         login_method: &str,
     ) {
+        self.other_server = None;
         let mut id = id;
         if id.contains("@") {
             let mut v = id.split("@");
@@ -2918,35 +2890,28 @@ impl LoginConfigHandler {
             PeerConfig::default()
         };
         self.remember = !config.password.is_empty();
+        self.remember_input = false;
         self.config = config;
 
-        let conn_token = conn_token
-            .map(|x| serde_json::from_str::<ConnToken>(&x).ok())
-            .flatten();
-        let mut sid = 0;
-        if let Some(token) = conn_token {
-            sid = token.session_id;
-            self.password = token.password; // use as last password
+        // A child window can open after an account switch. Reuse the local handoff
+        // only for the same device in the profile that issued it.
+        let token = conn_token
+            .and_then(|raw| serde_json::from_str::<ConnToken>(&raw).ok())
+            .filter(|t| self.accepts_token(t));
+        self.session_id = if let Some(token) = token {
+            self.password = token.password;
             self.password_source = token.password_source;
-        }
-        if sid == 0 {
-            sid = rand::random();
-            if sid == 0 {
-                // you won the lottery
-                sid = 1;
-            }
-        }
-        self.session_id = sid;
+            token.session_id
+        } else {
+            self.password.clear();
+            self.password_source = Default::default();
+            rand::random::<u64>().max(1)
+        };
         self.supported_encoding = Default::default();
         self.clear_restarting_remote_device();
-        // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
-        // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
-        // config — persisting the others would make a local setup a permanent peer property.
         self.peer_relay =
             config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
                 || force_relay;
-        self.policy_relay = self.peer_relay || Config::is_proxy();
-        self.force_relay = self.policy_relay || use_ws();
         if let Some((real_id, server, key)) = &self.other_server {
             let other_server_key = self.get_option("other-server-key");
             if !other_server_key.is_empty() && key.is_empty() {
@@ -2991,20 +2956,14 @@ impl LoginConfigHandler {
         }
     }
 
-    /// Check if the client should auto login.
-    /// Return password if the client should auto login, otherwise return empty string.
     pub fn should_auto_login(&self) -> String {
-        if get_builtin_option(keys::OPTION_HIDE_TOOLBAR_OS_PASSWORD) == "Y" {
+        if !self.lock_after_session_end.v
+            || self.get_option("auto-login").is_empty()
+            || get_builtin_option(keys::OPTION_HIDE_TOOLBAR_OS_PASSWORD) == "Y"
+        {
             return String::new();
         }
-        let l = self.lock_after_session_end.v;
-        let a = !self.get_option("auto-login").is_empty();
-        let p = self.get_option("os-password");
-        if !p.is_empty() && l && a {
-            p
-        } else {
-            "".to_owned()
-        }
+        self.get_option("os-password")
     }
 
     /// Load [`PeerConfig`].
@@ -3021,6 +2980,18 @@ impl LoginConfigHandler {
 
     pub(crate) fn uses_current_profile(&self) -> bool {
         self.cli_identity.is_none() && self.config.is_current_scope()
+    }
+
+    fn account_changed(&self) -> bool {
+        // Explicit CLI logins have their own credentials and no desktop profile.
+        self.cli_identity.is_none() && !self.config.is_current_scope()
+    }
+
+    fn accepts_token(&self, token: &ConnToken) -> bool {
+        self.uses_current_profile()
+            && token.peer == self.id
+            && token.scope == self.config.loaded_scope
+            && token.session_id != 0
     }
 
     /// Save a [`PeerConfig`] into the handler.
@@ -3046,6 +3017,7 @@ impl LoginConfigHandler {
         if v == self.get_option(&k) {
             return;
         }
+        crate::geodomdesk_recent::mark_preference(&mut config, &k);
         config.options.insert(k, v);
         self.save_config(config);
     }
@@ -3114,6 +3086,7 @@ impl LoginConfigHandler {
     /// * `value` - The scroll style to be saved.
     pub fn save_scroll_style(&mut self, value: String) {
         let mut config = self.load_config();
+        crate::geodomdesk_recent::mark_preference(&mut config, "scroll_style");
         config.scroll_style = value;
         self.save_config(config);
     }
@@ -3292,25 +3265,20 @@ impl LoginConfigHandler {
             }
             .into();
         } else {
-            let is_set = self
+            // Use the freshly loaded profile like the named toggles above.
+            // The window's snapshot may predate a removal or password change.
+            let is_set = config
                 .options
                 .get(&name)
                 .map(|o| !o.is_empty())
                 .unwrap_or(false);
             if is_set {
-                self.config.options.remove(&name);
+                config.options.remove(&name);
             } else {
-                self.config.options.insert(name, "Y".to_owned());
+                config.options.insert(name, "Y".to_owned());
             }
-            if self.uses_current_profile() {
-                self.config.store(&self.id);
-            }
+            self.save_config(config);
             return None;
-        }
-
-        #[cfg(feature = "unix-file-copy-paste")]
-        if option.enable_file_transfer.enum_value() == Ok(BoolOption::No) {
-            crate::clipboard::try_empty_clipboard_files(crate::clipboard::ClipboardSide::Client, 0);
         }
 
         if !name.contains("block-input") {
@@ -3526,6 +3494,7 @@ impl LoginConfigHandler {
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
         let mut config = self.load_config();
+        crate::geodomdesk_recent::mark_preference(&mut config, "image_quality");
         config.image_quality = "custom".to_owned();
         config.custom_image_quality = vec![image_quality as _];
         self.save_config(config);
@@ -3556,6 +3525,7 @@ impl LoginConfigHandler {
         if value != "custom" {
             *self.custom_fps.lock().unwrap() = None;
         }
+        crate::geodomdesk_recent::mark_preference(&mut config, "image_quality");
         config.image_quality = value;
         self.save_config(config);
         res
@@ -3593,6 +3563,9 @@ impl LoginConfigHandler {
     }
 
     pub fn get_option(&self, k: &str) -> String {
+        if k == "os-password" && !self.uses_current_profile() {
+            return String::new();
+        }
         if let Some(v) = self.config.options.get(k) {
             v.clone()
         } else {
@@ -3666,19 +3639,24 @@ impl LoginConfigHandler {
         }
         let mut config = self.load_config();
         crate::geodomdesk_recent::mark_new_peer(&mut config);
+        crate::geodomdesk_recent::hydrate_for_edit(&self.id, &mut config);
         config.info = serde;
         let password = self.password.clone();
         let password0 = config.password.clone();
         let remember = self.remember;
+        let remember_input = std::mem::take(&mut self.remember_input);
         let hash = self.hash.clone();
         if remember && !self.skips_saved_password() {
             // remember is true: use PeerConfig password or ui login
             // not sync shared password to recent
             if !password.is_empty()
-                && password != password0
+                && (remember_input || (password != password0 && password != self.config.password))
                 && !self.password_source.is_shared_ab(&password, &hash)
             {
                 config.password = password.clone();
+                if remember_input {
+                    crate::geodomdesk_recent::mark_saved_credential(&mut config);
+                }
                 log::debug!("remember password of {}", self.id);
             }
         } else if !self.skips_saved_password() {
@@ -3691,6 +3669,9 @@ impl LoginConfigHandler {
                 log::debug!("remove password of {}", self.id);
             }
         }
+        if !remember_input && config.password != password0 {
+            crate::geodomdesk_recent::discard_credential_edit(&mut config);
+        }
         if let Some((_, b, c)) = self.other_server.as_ref() {
             if b != PUBLIC_SERVER {
                 config
@@ -3698,8 +3679,6 @@ impl LoginConfigHandler {
                     .insert("other-server-key".to_owned(), c.clone());
             }
         }
-        // peer_relay only — see `initialize`: neither the proxy nor the WebSocket transport is a
-        // fact about this peer, and writing one here makes it permanent.
         if self.peer_relay {
             config
                 .options
@@ -3742,7 +3721,7 @@ impl LoginConfigHandler {
                 config.keyboard_mode = KeyboardMode::Legacy.to_string();
             }
         }
-        // no matter if change, for update file time
+        crate::geodomdesk_recent::mark_visited(&mut config);
         self.save_config(config);
     }
 
@@ -3944,10 +3923,12 @@ impl LoginConfigHandler {
     }
 
     pub fn get_conn_token(&self) -> Option<String> {
-        if self.password.is_empty() {
+        if self.password.is_empty() || !self.uses_current_profile() {
             return None;
         }
         serde_json::to_string(&ConnToken {
+            peer: self.id.clone(),
+            scope: self.config.loaded_scope.clone(),
             password: self.password.clone(),
             password_source: self.password_source.clone(),
             session_id: self.session_id,
@@ -3988,6 +3969,7 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 /// * `video_callback` - The callback for video frame. Being called when a video frame is ready.
 fn start_video_thread<F, T>(
     session: Session<T>,
+    round: u32,
     display: usize,
     video_queue: Arc<VideoQueue>,
     fps: Arc<RwLock<Option<usize>>>,
@@ -4018,15 +4000,31 @@ fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        // The old transport can still be flushing its close reason after a
+        // retry has taken over the same views. Its queue may not be closed yet.
+        let active = || {
+            session
+                .connection_round_state
+                .lock()
+                .is_ok_and(|state| state.is_current_connected(round))
+        };
+        let stop_recording = |error| {
+            log::error!("Outgoing recording stopped on display {display}: {error}");
+            // The UI and the peer expose one recording state for this session.
+            session.send(Data::RecordScreen(false));
+        };
         while let Some((data, drained)) =
             video_queue.recv(video_handler.as_ref().and_then(|handler| {
-                if handler.record || handler.first_frame || handler.fail_counter != 0 {
+                if handler.recorder.is_some() || handler.first_frame || handler.fail_counter != 0 {
                     None
                 } else {
                     handler.decoder.batch_codec()
                 }
             }))
         {
+            if !active() {
+                break;
+            }
             match data {
                 VideoData::Frame(vf, stamp) => {
                     let display = vf.display as usize;
@@ -4039,7 +4037,11 @@ fn start_video_thread<F, T>(
                             (lc.record_state && lc.record_permission).then(|| lc.id.clone())
                         };
                         if let Some(id) = recording_id {
-                            handler.record_screen(true, id, display, is_view_camera);
+                            if let Err(error) =
+                                handler.record_screen(true, id, display, is_view_camera)
+                            {
+                                stop_recording(error);
+                            }
                         }
                         video_handler = Some(handler);
                     }
@@ -4052,11 +4054,18 @@ fn start_video_thread<F, T>(
                             count = 0;
                             duration = Duration::ZERO;
                         }
-                        match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
-                            Ok(true) => {
-                                if !video_queue.is_current(&stamp) {
-                                    continue;
-                                }
+                        let result = handler.handle_frame(&vf, &mut pixelbuffer, &mut tmp_chroma);
+                        if !active() {
+                            break;
+                        }
+                        let current = video_queue.is_current(&stamp);
+                        let size = if pixelbuffer {
+                            (handler.rgb.w, handler.rgb.h)
+                        } else {
+                            (handler.texture.w, handler.texture.h)
+                        };
+                        match result {
+                            Ok(true) if current => {
                                 video_callback(
                                     display,
                                     &mut handler.rgb,
@@ -4082,17 +4091,34 @@ fn start_video_thread<F, T>(
                                     &mut duration,
                                 );
                             }
-                            Err(e) => {
+                            Err(e) if current => {
                                 hbb_common::throttled_log!(
                                     Duration::from_secs(5),
                                     warn,
                                     "Failed to decode display {display}: {e}"
                                 );
-                                if video_queue.expect_key() {
-                                    session.refresh_video(display as _);
+                                if video_queue.recover_after_error(&stamp) {
+                                    session.send(Data::RecoverVideo(display));
                                 }
                             }
                             _ => {}
+                        }
+                        // Submit first. Keep muxing in decode order and do not
+                        // treat storage failures as decode errors.
+                        if let (Some(recorder), Some(frame)) = (&mut handler.recorder, &vf.union) {
+                            if size.0 != 0
+                                && size.1 != 0
+                                && active()
+                                && video_queue.can_record(&stamp)
+                            {
+                                if let Err(error) = recorder.write_frame(frame, size.0, size.1) {
+                                    handler.recorder = None;
+                                    stop_recording(error);
+                                }
+                            }
+                        }
+                        if !current {
+                            continue;
                         }
                     }
 
@@ -4103,6 +4129,9 @@ fn start_video_thread<F, T>(
                             || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
                         {
                             let mut lc = session.lc.write().unwrap();
+                            if !video_queue.is_current(&stamp) || !active() {
+                                continue;
+                            }
                             let format = handler.decoder.format();
                             if !lc.mark_unsupported.contains(&format) {
                                 lc.mark_unsupported.push(format);
@@ -4129,7 +4158,11 @@ fn start_video_thread<F, T>(
                 VideoData::RecordScreen(start) => {
                     let id = session.lc.read().unwrap().id.clone();
                     if let Some(handler) = video_handler.as_mut() {
-                        handler.record_screen(start, id, display, is_view_camera);
+                        if let Err(error) =
+                            handler.record_screen(start, id, display, is_view_camera)
+                        {
+                            stop_recording(error);
+                        }
                     }
                 }
             }
@@ -4434,7 +4467,7 @@ fn _input_os_password(p: String, activate: bool, interface: impl Interface) {
         activate_os(&interface, input_password);
         std::thread::sleep(Duration::from_millis(1200));
     }
-    if !input_password {
+    if !input_password || interface.get_lch().read().unwrap().account_changed() {
         return;
     }
     let mut key_event = KeyEvent::new();
@@ -4460,6 +4493,9 @@ pub fn auto_login(p: String, pi: &PeerInfo, interface: impl Interface) {
     std::thread::spawn(move || {
         activate_os(&interface, true);
         std::thread::sleep(Duration::from_millis(1200));
+        if interface.get_lch().read().unwrap().account_changed() {
+            return;
+        }
         let mut msg_out = Message::new();
         msg_out.set_os_login(OSLogin {
             password: p,
@@ -4645,8 +4681,11 @@ pub async fn handle_hash(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> bool {
+    if lc.read().unwrap().account_changed() {
+        interface.on_error(STALE_ACCOUNT);
+        return false;
+    }
     lc.write().unwrap().hash = hash.clone();
-    // Take care of password application order
 
     // switch_uuid
     #[cfg(feature = "flutter")]
@@ -4665,6 +4704,10 @@ pub async fn handle_hash(
                 {
                     log::warn!("Ignored untrusted switch_uuid");
                 } else {
+                    if lc.read().unwrap().account_changed() {
+                        interface.on_error(STALE_ACCOUNT);
+                        return false;
+                    }
                     lc.write().unwrap().allow_switch_back_once();
                     send_switch_login_request(lc.clone(), peer, uuid).await;
                     lc.write().unwrap().password_source = Default::default();
@@ -4828,6 +4871,9 @@ async fn send_login(
         .unwrap()
         .create_login_msg(os_username, os_password, password);
     let msg_out = trust.login(msg_out).await?;
+    if lc.read().unwrap().account_changed() {
+        bail!(STALE_ACCOUNT);
+    }
     peer.send(&msg_out).await
 }
 
@@ -4850,6 +4896,9 @@ pub async fn handle_login_from_ui(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    if lc.read().unwrap().account_changed() {
+        bail!(STALE_ACCOUNT);
+    }
     let mut hash_password = if password.is_empty() {
         let mut password2 = lc.read().unwrap().password.clone();
         if password2.is_empty() {
@@ -4865,7 +4914,9 @@ pub async fn handle_login_from_ui(
         hasher.update(password);
         hasher.update(&lc.read().unwrap().hash.salt);
         let res = hasher.finalize();
-        lc.write().unwrap().remember = remember;
+        let mut login = lc.write().unwrap();
+        login.remember = remember;
+        login.remember_input = remember;
         res[..].into()
     };
     lc.write().unwrap().password = hash_password.clone();
@@ -4943,11 +4994,12 @@ pub trait Interface: Send + Clone + 'static + Sized {
     }
 
     fn is_force_relay(&self) -> bool {
-        self.get_lch().read().unwrap().force_relay
+        // WebSocket carries signaling and relay traffic but still allows direct ICE.
+        self.is_policy_relay() || use_ws()
     }
 
     fn is_policy_relay(&self) -> bool {
-        self.get_lch().read().unwrap().policy_relay
+        Config::is_proxy() || self.get_lch().read().unwrap().peer_relay
     }
 
     fn get_switch_code(&self) -> String {
@@ -5023,6 +5075,8 @@ pub enum Data {
     RejectInsecureConnection,
     Login((String, String, String, bool)),
     Message(Message),
+    // Monotonic enqueue time for local diagnostics only. Never serialized.
+    TimedInput(Message, std::time::Instant),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     InitialClipboard(usize, Option<Message>),
     SendFiles((i32, JobType, String, String, i32, bool, bool)),
@@ -5048,6 +5102,7 @@ pub enum Data {
     CloseVoiceCall,
     ContinueInsecureConnection,
     ResetDecoder(Option<usize>),
+    RecoverVideo(usize),
     RenameFile((i32, String, String, bool)),
     TakeScreenshot((i32, String)),
 }
@@ -5470,6 +5525,10 @@ pub(crate) struct UdpMapping {
     pub(crate) proof: bytes::Bytes,
 }
 
+pub(crate) fn native_udp_allowed() -> bool {
+    !Config::is_proxy() && !use_ws() && !crate::is_udp_disabled()
+}
+
 async fn start_udp_probe(
     server: &str,
 ) -> (
@@ -5477,6 +5536,9 @@ async fn start_udp_probe(
     Option<oneshot::Receiver<UdpMapping>>,
     Option<tokio::time::Instant>,
 ) {
+    if !native_udp_allowed() {
+        return (None, None, None);
+    }
     let Ok((socket, addr)) = new_direct_udp_for_unverified(server).await else {
         return (None, None, None);
     };
@@ -5617,6 +5679,9 @@ async fn test_udp_uat(
     mut result_tx: oneshot::Sender<UdpMapping>,
     require_proof: bool,
 ) -> ResultType<()> {
+    if result_tx.is_closed() || !native_udp_allowed() {
+        return Ok(());
+    }
     // This exact socket advertises the mapping and later talks to the peer.
     const FIRST_RETRY: Duration = Duration::from_millis(20);
     const MAX_INTERVAL: Duration = Duration::from_millis(200);
@@ -5641,6 +5706,9 @@ async fn test_udp_uat(
             _ = result_tx.closed() => break UdpMapping::default(),
             _ = tokio::time::sleep_until(finish_at) => break legacy_mapping,
             _ = tokio::time::sleep_until(next_send) => {
+                if !native_udp_allowed() {
+                    break UdpMapping::default();
+                }
                 // Older servers accept only the short probe. A missed extended
                 // probe is retried on the same socket and shares the deadline.
                 let packet = if !require_proof && legacy_retry { &legacy } else { &extended };
@@ -5703,6 +5771,9 @@ async fn udp_nat_connect(
     typ: &'static str,
     ms_timeout: u64,
 ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+    if !native_udp_allowed() {
+        bail!("UDP disabled by network settings");
+    }
     hbb_common::timeout(ms_timeout.max(1), crate::punch_udp(socket.clone(), false))
         .await
         .map_err(|_| anyhow!("UDP punch timed out after {}ms", ms_timeout))?

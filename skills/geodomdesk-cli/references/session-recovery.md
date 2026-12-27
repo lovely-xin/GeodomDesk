@@ -13,13 +13,13 @@
 {"id":"exit","op":"exit"}
 ```
 
-- 连接健康时连续发送请求。只有连接失效或需要隔离时才用 `"connection":"fresh"` 为下一条命令新建连接。需要立即放弃卡住的连接时用 `reconnect`，等待新的 `ready`。`cancel` 取消当前和未开始请求，保留 CLI 进程。
-- `close` 释放连接，进程仍可接收新请求。结束会话用 `exit` 或关闭 stdin 并等待进程退出。旧版若不识别 `exit`，使用 stdin EOF。收尾时核对退出状态并释放该进程持有的隧道。
+- 连接健康时连续发送请求。只有连接失效或需要隔离时才用 `"connection":"fresh"` 为下一条命令新建连接。需要立即放弃卡住的连接时用 `reconnect`，等待新的 `ready`。`cancel` 中断本地等待并清空队列，保留 CLI 进程。不能据此推断远端进程已停止。
+- `close` 释放连接，进程仍可接收新请求。`exit` 中断并退出。希望已接受的请求处理完时关闭 stdin 并等待进程退出。旧版若不识别 `exit`，使用 stdin EOF。收尾时核对退出状态并释放该进程持有的隧道。
 - 解码 Base64 的 `stdout`/`stderr`，同时检查 `ok`、`exit_code` 和 `execution_state`。`not_started` 表示尚未开始执行。`unknown` 时先只读核对远端状态，再判断是否重试。
 
 ## 智能体如何恢复
 
-先读取请求 ID、`phase`、`code` 和 `execution_state`。以下为技能默认策略，结合用户要求和剩余时间调整。旧版缺字段、失去输出或只收到中断信号时，按结果未知处理。`retry_safe` 表示本次命令是否开始，不能单凭它重复登录或执行。
+先读取请求 ID、`phase`、`code` 和 `execution_state`。以下为技能默认策略，结合用户要求和剩余时间调整。旧版缺字段、输出断流、JSON 残缺或只收到中断信号时，按结果未知处理。`fatal=true` 后等待会话退出。`retry_safe` 表示本次命令是否开始，不能单凭它重复登录或执行。
 
 | 观察结果 | 下一步 |
 | --- | --- |
@@ -30,13 +30,13 @@
 | `not_started` 且参数、权限或服务有误 | 定位具体错误，先纠正再提交。缺少权限只询问对应层级，不尝试猜测。 |
 | `not_started` 且为临时建连故障 | 查看 `setup_errors`，把 CLI 内部尝试计入总预算。尚有时间且未进入审批时，可短暂退避后再试一次。仍失败则查明原因，不嵌套重试循环。 |
 
-**多轮效率。** 同一健康会话连续读写，无需每条命令前都跑发现、诊断和登录。用 `status` 的 `state`、`queued_requests` 和 `active_request_id` 控制提交速度。断开后即使旧版仍带有连接 ID，也不能据此复用。任务 ID 用于关联请求，业务写入另用任务号或前置条件防重。回收时只关本次创建的资源。
+**多轮效率。** 同一健康会话连续读写，无需每条命令前都跑发现、诊断和登录。用 `status` 的 `state`、`queued_requests` 和 `active_request_id` 控制提交速度。核对 `connection_id`、`reused_connection` 和新连接回执。`command_transport=ssh-relay` 是兼容字段，实际线路看 `ssh_route`、`direct` 和 `transport`。旧版本断开后即使还带连接编号，也不能据此复用。任务 ID 用于关联请求，业务写入另用任务号或前置条件防重。回收时只关本次创建的资源。
 
 ## 建连失败
 
 | 失败环节 | 核对方式 |
 | --- | --- |
-| 发起端与账号 | 核对 CLI 所在系统和配置、网络权限与登录期限。独立版支持 `account status` 时可查看会话来源，否则用只读 `probe` 检查当前登录。 |
+| 发起端与账号 | 核对 CLI 所在系统和配置、网络权限与登录期限。独立版用 `account status --json` 核对来源，旧版检查方法见[账号与授权](embedded-ssh.md)。 |
 | 设备接入与功能权限 | 核对 ID、在线状态、预期主机、设备密码或安全码，以及 TCP 转发或终端权限。必要时提示用户安全输入设备密码，例如 `--ask-device-password`。 |
 | 等待对端确认 | 保持当前请求，告知对端核对申请人、设备 ID 和类型。超时后先核对权限与执行状态，明确拒绝或主动断开时停止重试。 |
 | Windows 无人登录 | `windows_session` 或旧版 `No active console user logged on` 表示没有可用的桌面会话。核对[后台终端条件](windows-powershell.md)，先确认权限。普通认证失败时不切换管理员。 |

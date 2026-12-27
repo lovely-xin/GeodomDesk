@@ -1,4 +1,3 @@
-import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -709,13 +708,20 @@ abstract class BasePeerCard extends StatelessWidget {
         style: style,
       ),
       proc: () async {
-        String oldName = await _getAlias(id);
+        final token = bind.mainGetLocalOption(key: 'access_token');
+        final book = tab == PeerTabIndex.ab ? gFFI.abModel.current : null;
+        bool current() =>
+            token == bind.mainGetLocalOption(key: 'access_token') &&
+            (book == null || identical(book, gFFI.abModel.current));
+        final oldName = await _getAlias(id);
+        if (!current()) return;
         renameDialog(
             oldName: oldName,
             onSubmit: (String newName) async {
-              if (newName != oldName) {
+              if (newName != oldName && current()) {
                 if (tab == PeerTabIndex.ab) {
-                  await gFFI.abModel.changeAlias(id: id, alias: newName);
+                  if (!await gFFI.abModel.changeAlias(id: id, alias: newName) ||
+                      !current()) return;
                   await bind.mainSetPeerAlias(id: id, alias: newName);
                 } else {
                   await bind.mainSetPeerAlias(id: id, alias: newName);
@@ -750,7 +756,11 @@ abstract class BasePeerCard extends StatelessWidget {
         ],
       ),
       proc: () {
+        final token = bind.mainGetLocalOption(key: 'access_token');
+        final book = tab == PeerTabIndex.ab ? gFFI.abModel.current : null;
         onSubmit() async {
+          if (token != bind.mainGetLocalOption(key: 'access_token') ||
+              (book != null && !identical(book, gFFI.abModel.current))) return;
           switch (tab) {
             case PeerTabIndex.recent:
               if (!await gFFI.abModel.recentDevices.deleteDevices([id])) {
@@ -759,11 +769,11 @@ abstract class BasePeerCard extends StatelessWidget {
               }
               break;
             case PeerTabIndex.fav:
-              final favs = (await bind.mainGetFav()).toList();
-              if (favs.remove(id)) {
-                await bind.mainStoreFav(favs: favs);
-                bind.mainLoadFavPeers();
+              if (!await gFFI.abModel.recentDevices.editFavorites([id], add: false)) {
+                showToast(translate('Failed'));
+                return;
               }
+              bind.mainLoadFavPeers();
               break;
             case PeerTabIndex.lan:
               await bind.mainRemoveDiscovered(id: id);
@@ -797,21 +807,16 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () async {
         final recent = gFFI.abModel.recentDevices;
-        final dedicated = recent.supported.value;
-        final useAddressBook = !dedicated || tab == PeerTabIndex.ab;
-        final succ = !useAddressBook ||
+        final token = bind.mainGetLocalOption(key: 'access_token');
+        final useAddressBook = !recent.supported.value || tab == PeerTabIndex.ab;
+        final remote = !useAddressBook ||
             await gFFI.abModel.changePersonalHashPassword(id, '');
-        await bind.mainForgetPassword(id: id);
-        if (dedicated && !useAddressBook && recent.enabled) {
-          await recent.forgetCredential(id);
-        }
-        if (succ) {
-          showToast(translate('Successful'));
+        if (token != bind.mainGetLocalOption(key: 'access_token')) return;
+        final local = await recent.forgetCredential(id, sync: tab != PeerTabIndex.ab);
+        if (!local || (!remote && tab == PeerTabIndex.ab)) {
+          showToast(translate('Failed'));
         } else {
-          if (tab.index == PeerTabIndex.ab.index) {
-            BotToast.showText(
-                contentColor: Colors.red, text: translate("Failed"));
-          }
+          showToast(translate('Successful'));
         }
       },
       padding: menuPadding,
@@ -840,12 +845,8 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () {
         () async {
-          final favs = (await bind.mainGetFav()).toList();
-          if (!favs.contains(id)) {
-            favs.add(id);
-            await bind.mainStoreFav(favs: favs);
-          }
-          showToast(translate('Successful'));
+          final ok = await gFFI.abModel.recentDevices.editFavorites([id], add: true);
+          showToast(translate(ok ? 'Successful' : 'Failed'));
         }();
       },
       padding: menuPadding,
@@ -875,12 +876,9 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () {
         () async {
-          final favs = (await bind.mainGetFav()).toList();
-          if (favs.remove(id)) {
-            await bind.mainStoreFav(favs: favs);
-            await reloadFunc();
-          }
-          showToast(translate('Successful'));
+          final ok = await gFFI.abModel.recentDevices.editFavorites([id], add: false);
+          if (ok) await reloadFunc();
+          showToast(translate(ok ? 'Successful' : 'Failed'));
         }();
       },
       padding: menuPadding,
@@ -1144,7 +1142,7 @@ class AddressBookPeerCard extends BasePeerCard {
 
   MenuEntryBase<String> _existIn() {
     final names = gFFI.abModel.idExistIn(peer.id);
-    final text = names.join(', ');
+    final text = names.map(gFFI.abModel.translatedName).join(', ');
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Text(
         translate('Exist in'),
@@ -1424,12 +1422,15 @@ Future<void> connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
   bool isSharedPassword = false;
   if (tab == PeerTabIndex.ab) {
     final book = gFFI.abModel.current;
-    if (peer.alias.isNotEmpty &&
-        (await bind.mainGetPeerOption(id: peer.id, key: "alias")).isEmpty) {
-      await bind.mainSetPeerAlias(
-        id: peer.id,
-        alias: peer.alias,
-      );
+    if (peer.alias.isNotEmpty) {
+      if (!isWeb) {
+        // Opening an address-book entry is not a request to rename a device.
+        await bind.mainSetPeerOption(
+            id: peer.id, key: 'geodom-default-alias', value: peer.alias);
+      } else if ((await bind.mainGetPeerOption(id: peer.id, key: 'alias')).isEmpty &&
+          identical(book, gFFI.abModel.current)) {
+        await bind.mainSetPeerAlias(id: peer.id, alias: peer.alias);
+      }
     }
     if (!context.mounted || !identical(book, gFFI.abModel.current)) return;
     if (!book.isPersonal()) {

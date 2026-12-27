@@ -10,6 +10,7 @@ pub trait Service: Send + Sync {
     fn on_subscribe(&self, sub: ConnInner);
     fn on_unsubscribe(&self, id: i32);
     fn is_subed(&self, id: i32) -> bool;
+    fn request_screenshot(&self, id: i32, sid: &str, tx: &Sender) -> bool;
     fn join(&self);
     fn get_option(&self, opt: &str) -> Option<String>;
     fn set_option(&self, opt: &str, val: &str) -> Option<String>;
@@ -104,6 +105,15 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
         lock.subscribes.contains_key(&id) || lock.new_subscribes.contains_key(&id)
     }
 
+    fn request_screenshot(&self, id: i32, sid: &str, tx: &Sender) -> bool {
+        let lock = self.0.read().unwrap();
+        (lock.subscribes.contains_key(&id) || lock.new_subscribes.contains_key(&id))
+            && lock
+                .video
+                .get()
+                .is_some_and(|source| source.request_screenshot(id, sid, tx))
+    }
+
     fn on_subscribe(&self, sub: ConnInner) {
         let mut lock = self.0.write().unwrap();
         if lock.subscribes.contains_key(&sub.id()) {
@@ -129,6 +139,7 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
         }
         if let Some(controller) = lock.video.get() {
             controller.acknowledge(id, None);
+            controller.cancel_screenshot(id);
             super::video_service::VIDEO_QOS
                 .lock()
                 .unwrap()
@@ -172,6 +183,22 @@ impl<T: Subscriber + From<ConnInner>> Clone for ServiceTmpl<T> {
 }
 
 impl ServiceTmpl<ConnInner> {
+    // Publish a capture format and admit the corresponding subscribers in one
+    // critical section. A concurrent join must still get its format first.
+    pub(super) fn send_format(&self, format: &Arc<Message>, restart: bool) {
+        if !restart && self.0.read().unwrap().new_subscribes.is_empty() {
+            return;
+        }
+        let mut state = self.0.write().unwrap();
+        if restart {
+            for subscriber in state.subscribes.values_mut() {
+                subscriber.send(format.clone());
+            }
+        }
+        state.send_new_subscribes(format.clone());
+        state.swap_new_subscribes();
+    }
+
     pub(super) fn frame_controller(&self) -> Arc<super::video_service::VideoFrameController> {
         self.0
             .read()
@@ -205,18 +232,21 @@ impl ServiceTmpl<ConnInner> {
         switched
     }
 
-    pub(super) fn send_video_frame(&self, msg: Message) -> bool {
+    pub(super) fn send_video_frame(&self, msg: impl Into<Arc<Message>>) -> bool {
         let lock = self.0.read().unwrap();
         if lock.subscribes.is_empty() {
             return false;
         }
         let controller = lock.video.get_or_init(Default::default);
-        let generation = controller.begin(lock.subscribes.keys().copied());
-        let msg = Arc::new(msg);
+        let msg: Arc<Message> = msg.into();
+        let (generation, paused) = controller.begin_frame(lock.subscribes.keys().copied(), &msg);
         for (&id, subscriber) in &lock.subscribes {
+            if paused.contains(&id) {
+                continue;
+            }
             subscriber.send_video(msg.clone(), Some(controller.receipt(generation, id)));
         }
-        true
+        paused.len() < lock.subscribes.len()
     }
 }
 

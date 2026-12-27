@@ -193,8 +193,10 @@ class _TerminalPageState extends State<TerminalPage>
         bind.mainGetLocalOption(key: kOptionShowTerminalCtrlKeys) == 'Y';
     // Initialize terminal connection
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       _ffi.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+          .showLoading(translate('Connecting...'),
+              onCancel: _ffi.dialogManager.sessionCancel());
 
       if (_showTerminalExtraKeys) {
         _updateKeyboardHeight();

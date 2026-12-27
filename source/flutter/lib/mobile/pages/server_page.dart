@@ -728,18 +728,20 @@ class ConnectionManager extends StatelessWidget {
     return Column(
         children: serverModel.clients
             .map((client) => PaddingCard(
-                title: translate(
-                    client.isFileTransfer ? "Transfer file" : "Share screen"),
-                titleIcon: client.isFileTransfer
-                    ? Icon(Icons.folder_outlined)
-                    : Icon(Icons.mobile_screen_share),
+                title: translate(client.connectionLabel),
+                titleIcon: Icon(switch (client.type_()) {
+                  ClientType.file => Icons.folder_outlined,
+                  ClientType.camera => Icons.videocam_outlined,
+                  ClientType.terminal => Icons.terminal_rounded,
+                  ClientType.portForward => Icons.swap_horiz_rounded,
+                  ClientType.remote => Icons.mobile_screen_share,
+                }),
                 child: Column(children: [
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       Expanded(child: ClientInfo(client)),
-                      Expanded(
-                          flex: -1,
+                      Flexible(
                           child: client.isFileTransfer || !client.authorized
                               ? const SizedBox.shrink()
                               : IconButton(
@@ -765,8 +767,9 @@ class ConnectionManager extends StatelessWidget {
                   client.authorized
                       ? _buildDisconnectButton(client)
                       : _buildNewConnectionHint(serverModel, client),
-                  if (client.incomingVoiceCall && !client.inVoiceCall)
-                    ..._buildNewVoiceCallHint(context, serverModel, client),
+                  if (client.voiceRequestId case final String requestId)
+                    ..._buildNewVoiceCallHint(
+                        context, serverModel, client, requestId),
                 ])))
             .toList());
   }
@@ -792,7 +795,6 @@ class ConnectionManager extends StatelessWidget {
           label: Text(translate("Stop")),
           onPressed: () {
             bind.cmCloseVoiceCall(id: client.id);
-            gFFI.invokeMethod("cancel_notification", client.id);
           },
         ),
       );
@@ -818,7 +820,7 @@ class ConnectionManager extends StatelessWidget {
           onPressed: () {
             serverModel.sendLoginResponse(client, false);
           }).marginOnly(right: 15),
-      if (serverModel.approveMode != 'password')
+      if (serverModel.canAccept)
         ElevatedButton.icon(
             icon: const Icon(Icons.check),
             label: Text(translate("Accept")),
@@ -828,27 +830,30 @@ class ConnectionManager extends StatelessWidget {
     ]);
   }
 
-  List<Widget> _buildNewVoiceCallHint(
-      BuildContext context, ServerModel serverModel, Client client) {
+  List<Widget> _buildNewVoiceCallHint(BuildContext context,
+      ServerModel serverModel, Client client, String requestId) {
     return [
       Text(
         translate("android_new_voice_call_tip"),
         style: Theme.of(context).textTheme.bodyMedium,
       ).marginOnly(bottom: 5),
-      Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-        TextButton(
-            child: Text(translate("Dismiss")),
-            onPressed: () {
-              serverModel.handleVoiceCall(client, false);
-            }).marginOnly(right: 15),
-        if (serverModel.approveMode != 'password')
-          ElevatedButton.icon(
-              icon: const Icon(Icons.check),
-              label: Text(translate("Accept")),
-              onPressed: () {
-                serverModel.handleVoiceCall(client, true);
-              }),
-      ])
+      Row(
+          key: ValueKey((client.id, requestId)),
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: [
+            TextButton(
+                child: Text(translate("Dismiss")),
+                onPressed: () {
+                  serverModel.handleVoiceCall(client, requestId, false);
+                }).marginOnly(right: 15),
+            if (serverModel.canAnswerVoiceCall(client))
+              ElevatedButton.icon(
+                  icon: const Icon(Icons.check),
+                  label: Text(translate("Accept")),
+                  onPressed: () {
+                    serverModel.handleVoiceCall(client, requestId, true);
+                  }),
+          ])
     ];
   }
 }

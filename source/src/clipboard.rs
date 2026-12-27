@@ -996,20 +996,12 @@ pub mod clipboard_listener {
         }
 
         fn on_clipboard_error(&mut self, error: io::Error) -> CallbackResult {
-            let msg = format!("Clipboard listener error: {}", error);
-            let sub_lock = self.subscribers.lock().unwrap();
-            for tx in sub_lock.values() {
-                tx.send(ClipboardEvent::StopWithError(io::Error::new(
-                    io::ErrorKind::Other,
-                    msg.clone(),
-                )))
-                .ok();
-            }
             #[cfg(target_os = "linux")]
             if self.ready.is_some() {
-                // Subscribers must receive the error before a failed startup stops.
                 return CallbackResult::StopWithError(error);
             }
+            // The backend keeps listening after a transient read error.
+            log::warn!("Clipboard event failed: {error}");
             CallbackResult::Next
         }
     }
@@ -1025,13 +1017,12 @@ pub mod clipboard_listener {
     pub fn subscribe(name: String, tx: Sender<ClipboardEvent>) -> ResultType<()> {
         log::info!("Subscribe clipboard listener: {}", &name);
         let mut listener_lock = CLIPBOARD_LISTENER.lock().unwrap();
+        cleanup_stale_listener(&mut listener_lock);
         listener_lock
             .subscribers
             .lock()
             .unwrap()
             .insert(name.clone(), tx);
-
-        cleanup_stale_listener(&mut listener_lock);
         if listener_lock.handle.is_none() {
             log::info!("Start clipboard listener thread");
             #[cfg(target_os = "linux")]
@@ -1041,16 +1032,13 @@ pub mod clipboard_listener {
                 #[cfg(target_os = "linux")]
                 ready: Some(tx_ready),
             };
-            let (tx_start_res, rx_start_res) = channel();
-            let h = start_clipboard_master_thread(handler, tx_start_res);
-            let shutdown = match rx_start_res.recv() {
-                Ok((Some(s), _)) => s,
-                Ok((None, err)) => {
-                    bail!(err);
-                }
-
-                Err(e) => {
-                    bail!("Failed to create clipboard listener: {}", e);
+            let (tx, rx) = channel();
+            let h = start_clipboard_master_thread(handler, tx);
+            let shutdown = match rx.recv().unwrap_or_else(|e| Err(e.to_string())) {
+                Ok(shutdown) => shutdown,
+                Err(error) => {
+                    listener_lock.subscribers.lock().unwrap().remove(&name);
+                    bail!("Failed to create clipboard listener: {}", error);
                 }
             };
             listener_lock.handle = Some((shutdown, h));
@@ -1106,31 +1094,49 @@ pub mod clipboard_listener {
     }
 
     fn start_clipboard_master_thread(
-        handler: impl ClipboardHandler + Send + 'static,
-        tx_start_res: Sender<(Option<Shutdown>, String)>,
+        handler: Handler,
+        started: Sender<Result<Shutdown, String>>,
     ) -> JoinHandle<()> {
-        // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getmessage#:~:text=The%20window%20must%20belong%20to%20the%20current%20thread.
-        let h = std::thread::spawn(move || match Master::new(handler) {
-            Ok(mut master) => {
-                tx_start_res
-                    .send((Some(master.shutdown_channel()), "".to_owned()))
-                    .ok();
-                log::debug!("Clipboard listener started");
-                if let Err(err) = master.run() {
-                    log::error!("Failed to run clipboard listener: {}", err);
-                } else {
-                    log::debug!("Clipboard listener stopped");
+        // Windows requires the message loop on the thread that created its window.
+        let subscribers = handler.subscribers.clone();
+        std::thread::spawn(move || {
+            let mut master = match Master::new(handler) {
+                Ok(master) => master,
+                Err(error) => {
+                    let _ = started.send(Err(error.to_string()));
+                    return;
                 }
+            };
+            if started.send(Ok(master.shutdown_channel())).is_err() {
+                return;
             }
-            Err(err) => {
-                tx_start_res
-                    .send((
-                        None,
-                        format!("Failed to create clipboard listener: {}", err),
-                    ))
-                    .ok();
+            let result = master.run();
+            for (_, tx) in subscribers.lock().unwrap().drain() {
+                let event = match &result {
+                    Ok(_) => ClipboardEvent::Stop,
+                    Err(error) => ClipboardEvent::StopWithError(io::Error::new(
+                        io::ErrorKind::Other,
+                        error.to_string(),
+                    )),
+                };
+                let _ = tx.send(event);
             }
-        });
-        h
+        })
+    }
+
+    #[test]
+    fn recoverable_read_error_keeps_the_change_subscription() {
+        let (tx, rx) = channel();
+        let mut handler = Handler {
+            subscribers: Arc::new(Mutex::new(HashMap::from([("view".into(), tx)]))),
+            #[cfg(target_os = "linux")]
+            ready: None,
+        };
+        assert!(matches!(
+            handler.on_clipboard_error(io::ErrorKind::Interrupted.into()),
+            CallbackResult::Next
+        ));
+        handler.on_clipboard_change();
+        assert!(matches!(rx.try_recv(), Ok(ClipboardEvent::Changed)));
     }
 }

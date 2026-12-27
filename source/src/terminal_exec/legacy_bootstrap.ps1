@@ -53,7 +53,8 @@ function Flush-GdChunk([byte[]]$chunk) {
         if ([Console]::ReadLine() -ne 'GDOUTPUT') { exit 1 }
     }
 }
-$script | & $shell -NoLogo -NoProfile -NonInteractive -EncodedCommand $parts[0] 2>&1 | ForEach-Object {
+$bootstrap = "& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$($parts[0])'))))"
+$script | & $shell -NoLogo -NoProfile -NonInteractive -OutputFormat Text -Command $bootstrap 2>&1 | ForEach-Object {
     $bytes = $utf8.GetBytes($_.ToString() + "`n")
     $buf.AddRange($bytes)
     $off = 0

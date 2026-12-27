@@ -4,6 +4,8 @@ import 'dart:math' show Point;
 import 'dart:ui' show Offset, PointerDeviceKind, Rect, Size;
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_hbb/common/widgets/remote_input.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common.dart' show DialogBuilder, OverlayDialogManager, SessionID;
 import 'package:flutter_hbb/consts.dart';
@@ -43,7 +45,11 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   Future<void> sessionSendPointer(
-      {required SessionID sessionId, required String msg, dynamic hint}) async {}
+      {required SessionID sessionId, required String msg, dynamic hint}) async {
+    pointerEvents.add(jsonDecode(msg)['v']['t'] as String);
+  }
+
+  final pointerEvents = <String>[];
 
   final moves = <(String, String)>[];
 
@@ -56,7 +62,8 @@ class _Binding extends Fake implements RustdeskImpl {
       final modifier = event.containsKey('ctrl') ? 'ctrl ' : '';
       order.add('${modifier}wheel ${event['x']},${event['y']}');
     }
-    if ((event['type'] ?? '') == '') {
+    if ((event['type'] ?? '') == '' &&
+        event.containsKey('x') && event.containsKey('y')) {
       moves.add((event['x'] as String, event['y'] as String));
       order.add('${event['x']},${event['y']}');
     }
@@ -80,6 +87,7 @@ class _WaitingDialog extends Fake implements OverlayDialogManager {
           bool backDismiss = false,
           String? tag,
           bool useAnimation = true,
+          Listenable? refresh,
           bool forceGlobal = false}) async =>
       null;
 }
@@ -89,6 +97,24 @@ class _Cursor extends Fake implements CursorModel {
   bool isPeerControlProtected = false;
   @override
   bool gotMouseControl = true;
+
+  @override
+  bool shouldBlock(double x, double y) => false;
+  final queued = <Offset>[];
+  @override
+  bool queueMove(double x, double y) {
+    queued.add(Offset(x, y));
+    return true;
+  }
+  @override
+  bool isInRemoteRect(Offset offset) => true;
+  @override
+  void clearRemoteWindowCoords() {}
+  @override
+  void trySetRemoteWindowCoords() {}
+  @override
+  Future<void> updatePan(Offset delta, Offset localPosition, bool touch) async {}
+
 }
 
 class _Canvas extends Fake implements CanvasModel {
@@ -117,6 +143,12 @@ class _Canvas extends Fake implements CanvasModel {
 
 class _Display extends Fake implements FfiModel {
   @override
+  bool get isPeerMobile => true;
+  @override
+  bool get isPeerAndroid => true;
+  @override
+  bool get touchMode => true;
+  @override
   bool get keyboard => true;
   @override
   Rect get rect => const Rect.fromLTWH(0, 0, 1920, 1080);
@@ -131,6 +163,8 @@ class _PhysicalInput extends InputModel {
 }
 
 class _Session extends Fake implements FFI {
+  @override
+  late final InputModel inputModel;
   @override
   bool closed = false;
   @override
@@ -166,7 +200,7 @@ class _Input extends InputModel {
   @override
   bool keyboardPerm = true;
   @override
-  String get peerPlatform => 'Windows';
+  String peerPlatform = 'Windows';
 
   // The viewer can lose its entire image between a press and release.
   @override
@@ -190,6 +224,7 @@ void main() {
     platformFFI.setBindingForTesting(binding);
     session = _Session();
     input = _Input(session);
+    session.inputModel = input;
   });
   tearDown(() => input.disposeRelativeMouseMode());
 
@@ -495,6 +530,133 @@ void main() {
     input.disposeRelativeMouseMode();
     await tester.pump(const Duration(milliseconds: 90));
     expect(binding.scrolls, 6);
+  });
+
+  testWidgets('a second contact before a mobile pinch never clicks the target',
+      (tester) async {
+    input.peerPlatform = kPeerPlatformAndroid;
+    await tester.pumpWidget(RawTouchGestureDetectorRegion(
+      ffi: session,
+      child: const ColoredBox(color: Color(0xff123456)),
+    ));
+    for (final ms in [20, 80, 150]) {
+      final one = await tester.startGesture(const Offset(100, 100));
+      await tester.pump(Duration(milliseconds: ms));
+      final two = await tester.startGesture(const Offset(250, 100));
+      await two.moveBy(const Offset(60, 0));
+      await tester.pump();
+      await two.up();
+      await one.up();
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+    expect(binding.changes, isEmpty);
+    final tap = await tester.startGesture(const Offset(100, 100));
+    await tap.up();
+    expect(binding.changes, ['down left', 'up left']);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Android long press keeps a stationary down before dragging',
+      (tester) async {
+    input.peerPlatform = kPeerPlatformAndroid;
+    await tester.pumpWidget(RawTouchGestureDetectorRegion(
+      ffi: session,
+      child: const ColoredBox(color: Color(0xff123456)),
+    ));
+    const start = Offset(100, 100);
+    final drag = await tester.startGesture(start);
+    await tester.pump(kLongPressTimeout);
+    expect(binding.changes, ['down left']);
+    await drag.moveTo(const Offset(140, 120));
+    await drag.moveTo(const Offset(170, 120));
+    expect(session.cursorModel.queued, [start, start]);
+    await tester.pump(kLongPressTimeout + kPressTimeout);
+    expect(session.cursorModel.queued.last, const Offset(170, 120));
+    await drag.moveTo(const Offset(220, 120));
+    expect(session.cursorModel.queued.last, const Offset(220, 120));
+    await drag.up();
+    expect(binding.changes, ['down left', 'up left']);
+
+    final stationary = await tester.startGesture(start);
+    await tester.pump(kLongPressTimeout);
+    await stationary.up();
+    expect(binding.changes.last, 'down left');
+    await tester.pump(kLongPressTimeout + kPressTimeout);
+    expect(binding.changes.skip(2), ['down left', 'up left']);
+
+    final shortDrag = await tester.startGesture(start);
+    await tester.pump(kLongPressTimeout);
+    await shortDrag.moveTo(const Offset(260, 120));
+    await shortDrag.up();
+    await tester.tapAt(const Offset(300, 100));
+    await tester.pump(const Duration(seconds: 1));
+    expect(binding.changes.skip(4),
+        ['down left', 'up left', 'down left', 'up left']);
+    expect(session.cursorModel.queued.last, const Offset(300, 100));
+    expect(session.cursorModel.queued, isNot(contains(const Offset(260, 120))));
+  });
+
+  testWidgets('Android cancellation and disposal discard deferred movement',
+      (tester) async {
+    input.peerPlatform = kPeerPlatformAndroid;
+    await tester.pumpWidget(RawTouchGestureDetectorRegion(
+      ffi: session,
+      child: const ColoredBox(color: Color(0xff123456)),
+    ));
+    const start = Offset(100, 100);
+    for (final end in ['cancel', 'blur', 'dispose']) {
+      final drag = await tester.startGesture(start);
+      await tester.pump(kLongPressTimeout);
+      await drag.moveTo(const Offset(150, 100));
+      if (end == 'cancel') {
+        await drag.cancel();
+      } else if (end == 'blur') {
+        input.onWindowBlur();
+        await drag.up();
+        input.onWindowFocus();
+      } else {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await drag.up();
+      }
+      expect(binding.changes, ['down left', 'up left']);
+      await tester.pump(const Duration(seconds: 1));
+      expect(binding.changes, ['down left', 'up left']);
+      expect(session.cursorModel.queued.toSet(), {start});
+      binding.changes.clear();
+    }
+  });
+
+  test('cancel and loss of focus end the current Android pan exactly once', () {
+    input.peerPlatform = kPeerPlatformAndroid;
+    const start = PointerPanZoomStartEvent(pointer: 9, position: Offset(45, 66));
+    const end = PointerPanZoomEndEvent(pointer: 9, position: Offset(45, 66));
+    input.onPointerPanZoomStart(start);
+    input.onPointCancelImage(const PointerCancelEvent(pointer: 9));
+    input.onPointerPanZoomEnd(end);
+    expect(binding.pointerEvents, ['pan_start', 'pan_end']);
+    input.onPointerPanZoomStart(start);
+    input.onWindowBlur();
+    input.onPointerPanZoomEnd(end);
+    expect(binding.pointerEvents, ['pan_start', 'pan_end', 'pan_start', 'pan_end']);
+  });
+
+  test('touch coordinates include scrollbar offset, letterbox and display origin', () {
+    const rect = Rect.fromLTWH(-1920, 50, 1920, 300);
+    for (final dpr in [1.0, 1.5, 2.0]) {
+      final canvas = CanvasCoords()
+        ..size = const Size(800, 600)
+        ..scrollStyle = ScrollStyle.scrollbar
+        ..scale = 1 / dpr;
+      final target = RemoteWindowCoords('same', Rect.zero, canvas, rect);
+      const point = Offset(100, 300);
+      expect(target.visibleRemotePoint(point), Offset(-1920 + 100 * dpr, 200));
+      canvas.scrollX = 1 - 800 * dpr / 1920;
+      final remote = target.visibleRemotePoint(point)!;
+      expect(remote.dx, closeTo(-700 * dpr, 0.001));
+      expect(remote.dy, closeTo(200, 0.001));
+      expect(target.visibleRemotePoint(const Offset(100, 0)), isNull);
+      expect(target.visibleRemotePoint(const Offset(800, 300)), isNull);
+    }
   });
 
   test('only the same peer can receive a cross-display drag', () async {
