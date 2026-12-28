@@ -6844,7 +6844,8 @@ async fn connect_cm() -> ResultType<ipc::ConnectionTmpl<parity_tokio_ipc::Connec
     while crate::platform::is_prelogin() {
         sleep(1.).await;
     }
-    if let Ok(stream) = ipc::connect(1000, "_cm").await {
+    let connect = || ipc::connect(1000, "_cm");
+    if let Ok(stream) = connect().await {
         return Ok(stream);
     }
     let args = vec!["--cm"];
@@ -6869,13 +6870,26 @@ async fn connect_cm() -> ResultType<ipc::ConnectionTmpl<parity_tokio_ipc::Connec
         let task = crate::run_me(args)?;
         super::track_child(task);
     }
-    for _ in 0..20 {
-        sleep(0.3).await;
-        if let Ok(stream) = ipc::connect(1000, "_cm").await {
-            return Ok(stream);
+    wait_for_cm_listener(connect).await
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn wait_for_cm_listener<T, F>(connect: impl Fn() -> F) -> ResultType<T>
+where
+    F: std::future::Future<Output = ResultType<T>>,
+{
+    // Flutter binds the socket after initialization. A missing socket fails
+    // immediately, while a busy pipe can consume the entire per-probe timeout.
+    timeout(12_000, async {
+        loop {
+            sleep(0.3).await;
+            if let Ok(stream) = connect().await {
+                break stream;
+            }
         }
-    }
-    bail!("Failed to connect to connection manager")
+    })
+    .await
+    .context("Failed to connect to connection manager")
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -7471,6 +7485,26 @@ mod test {
 
     fn unauthorized_count() -> usize {
         UNAUTHORIZED_CONNS.lock().unwrap().len()
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test(start_paused = true)]
+    async fn cm_startup_waits_for_a_late_listener_but_bounds_a_stalled_probe() {
+        let ready = Instant::now() + Duration::from_secs(7);
+        wait_for_cm_listener(|| async {
+            if Instant::now() < ready {
+                bail!("listener not ready");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(Instant::now() - ready < Duration::from_secs(1));
+
+        let start = Instant::now();
+        let stalled = wait_for_cm_listener(std::future::pending::<ResultType<()>>);
+        assert!(stalled.await.is_err());
+        assert_eq!((Instant::now() - start).as_secs(), 12);
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
