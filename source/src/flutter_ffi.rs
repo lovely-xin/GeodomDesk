@@ -1225,7 +1225,7 @@ pub fn main_list_cli_tunnels(id: String) -> String {
         }
         // FRB 1.x runs ordinary functions on its worker pool and returns a Dart Future.
         return match desktop_ipc_runtime()
-            .and_then(|runtime| runtime.block_on(crate::terminal_exec::list_tunnels(&id))) {
+            .and_then(|runtime| runtime.block_on(crate::terminal_exec::list_tunnels(Some(&id)))) {
             Ok(value) => value.to_string(),
             Err(error) => serde_json::json!({"error":format!("{error:#}")}).to_string(),
         };
@@ -1238,7 +1238,7 @@ pub fn main_close_cli_tunnel(id: String, tunnel_id: String) -> String {
     #[cfg(any(windows, target_os = "linux"))]
     // FRB 1.x runs ordinary functions on its worker pool and returns a Dart Future.
     return match desktop_ipc_runtime()
-        .and_then(|runtime| runtime.block_on(crate::terminal_exec::close_tunnel(&id, &tunnel_id))) {
+        .and_then(|runtime| runtime.block_on(crate::terminal_exec::close_tunnel(Some(&id), &tunnel_id))) {
         Ok(value) => value.to_string(),
         Err(error) => serde_json::json!({"error":format!("{error:#}")}).to_string(),
     };

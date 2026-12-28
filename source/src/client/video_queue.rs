@@ -43,6 +43,7 @@ struct State {
     bytes: usize,
     sample: QueueSample,
     refresh: Option<Instant>,
+    replace_hidden_frame: bool,
     // A recorder can need a fresh key while the decoder still has every reference.
     decoder_needs_key: bool,
     // Earlier generations may drain to a recorder across a display reset,
@@ -205,6 +206,7 @@ impl VideoQueue {
             state.refresh = None;
         }
         let refresh = state.refresh.is_some() && state.request_refresh();
+        state.replace_hidden_frame = false;
         state.bytes += bytes;
         state.pending.push_back(VideoData::Frame(
             frame,
@@ -260,6 +262,7 @@ impl VideoQueue {
         if state.closed {
             return;
         }
+        state.replace_hidden_frame = false;
         let previous = self.generation.fetch_add(1, Ordering::AcqRel);
         if !recording {
             state.record_from = previous.wrapping_add(1);
@@ -325,9 +328,28 @@ impl VideoQueue {
         !found && state.request_key()
     }
 
-    pub(super) fn waiting_for_key(&self) -> bool {
-        let state = self.state.lock().unwrap();
-        !state.closed && state.refresh.is_some()
+    // A privacy transition can hide the last update on a motionless desktop.
+    // A newer picture or display reset supersedes it. Keep decoding deltas.
+    pub(super) fn request_hidden_frame_replacement(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed
+            || state.refresh.is_some()
+            || state.replace_hidden_frame
+            || state
+                .pending
+                .iter()
+                .any(|item| matches!(item, VideoData::Frame(..) | VideoData::Reset))
+        {
+            return false;
+        }
+        state.replace_hidden_frame = true;
+        true
+    }
+
+    pub(super) fn take_refresh_request(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let replace = std::mem::take(&mut state.replace_hidden_frame);
+        !state.closed && (replace || state.refresh.is_some())
     }
 
     // The UI paints one picture per result, while feedback measures the
@@ -429,6 +451,7 @@ mod tests {
         };
         assert!(!q.is_current(&before));
         assert!(!q.can_record(&before));
+        assert!(!q.request_hidden_frame_replacement());
         let Some((VideoData::Frame(_, after), 1)) = q.recv(Some(CodecFormat::VP9)) else {
             panic!()
         };
@@ -440,6 +463,34 @@ mod tests {
         assert!(q.can_record(&after));
         q.invalidate_output();
         assert!(!q.can_record(&after));
+    }
+
+    #[test]
+    fn replacing_a_hidden_last_frame_is_one_shot_and_yields_to_new_output() {
+        let q = VideoQueue::default();
+        q.push_frame(frame(false, 0));
+        q.push_frame(frame(false, 0));
+        q.invalidate_output();
+        q.recv(None).unwrap();
+        assert!(!q.request_hidden_frame_replacement());
+        q.recv(None).unwrap();
+        assert!(q.request_hidden_frame_replacement());
+        assert!(!q.request_hidden_frame_replacement());
+        assert!(!q.push_frame(frame(false, 0)));
+        assert!(!q.take_refresh_request());
+        assert_eq!(q.frame_count(), 1);
+
+        q.recv(None).unwrap();
+        q.invalidate_output();
+        assert!(q.request_hidden_frame_replacement());
+        q.switch_display(false);
+        assert!(!q.take_refresh_request());
+        assert!(!q.request_hidden_frame_replacement());
+        q.recv(None).unwrap();
+
+        assert!(q.request_record_key());
+        assert!(!q.request_hidden_frame_replacement());
+        assert!(q.take_refresh_request());
     }
 
     #[test]
@@ -455,7 +506,7 @@ mod tests {
         assert!(q.push_frame(frame(false, 0)));
         assert_eq!(q.frame_count(), 3);
         assert!(!q.push_frame(frame(true, 0)));
-        assert!(!q.waiting_for_key());
+        assert!(!q.take_refresh_request());
         assert!(!q.request_record_key());
     }
 
@@ -472,7 +523,7 @@ mod tests {
                 q.recv(None),
                 Some((VideoData::RecordScreen(false), _))
             ));
-            assert_eq!(q.waiting_for_key(), decoder_lost_reference);
+            assert_eq!(q.take_refresh_request(), decoder_lost_reference);
             q.push_frame(frame(false, 0));
             assert_eq!(q.is_idle(), decoder_lost_reference);
         }
@@ -519,7 +570,7 @@ mod tests {
             q.switch_display(recording);
             q.push_frame(frame(true, 1));
             assert!(!q.recover_after_error(&old));
-            assert!(!q.waiting_for_key());
+            assert!(!q.take_refresh_request());
             if recording {
                 assert!(matches!(q.recv(None), Some((VideoData::Frame(..), 1))));
             }
@@ -529,9 +580,9 @@ mod tests {
             };
             assert_eq!(f.display, 1);
             assert!(q.recover_after_error(&current));
-            assert!(q.waiting_for_key());
+            assert!(q.take_refresh_request());
             q.push_frame(frame(true, 1));
-            assert!(!q.waiting_for_key());
+            assert!(!q.take_refresh_request());
             assert_eq!(q.frame_count(), 1);
         }
     }

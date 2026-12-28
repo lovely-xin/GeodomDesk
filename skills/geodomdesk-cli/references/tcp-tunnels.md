@@ -10,7 +10,7 @@ geodomdesk-cli tunnel close --id DEVICE_ID --tunnel-id TUNNEL_UUID
 
 1. 保持 `tunnel open` 的进程和 stdin 打开。等待 `tunnel_ready`，记录本次 UUID、`local_host` 和 `local_port`。省略 `--local-port` 让 CLI 选择空闲端口。
 2. 在能访问该回环地址的发起端使用原生工具完成实际应用握手。`tunnel_ready` 表示映射已建成，仍需验证监听后的目标服务。SSH 校验目标主机密钥，HTTPS 保留实际 Host 和 SNI。文件传输按需要核对目标路径、大小或哈希。
-3. 收尾时给隧道进程发送一行 `{"op":"close"}`，或在同一用户和配置环境另起 `tunnel close`。只关闭本次任务持有的 UUID。核对 `tunnel_closed`、列表已无该记录且本地监听已释放。关闭回执丢失时按原 UUID 复核，必要时只重发关闭操作。仅对精确识别的本次子进程处理退出异常。
+3. 收尾时给隧道进程发送一行 `{"op":"close"}`，或在同一用户和配置环境另起 `tunnel close`。用同一设备号核对归属，只关闭本次任务持有的 UUID。省略 `--id` 会取消设备筛选，旧版传空值也可能取消筛选。核对 `tunnel_closed`、列表已无该记录且本地监听已释放。关闭回执丢失时按原 UUID 复核，必要时只重发关闭操作。仅对精确识别的本次子进程处理退出异常。
 
 ## 单个本地工具
 

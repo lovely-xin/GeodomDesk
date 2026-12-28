@@ -142,7 +142,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
   // File timestamps only. A new session checks older files for offline edits,
   // then leaves unchanged profiles encrypted during the regular poll.
   final _reviewed = <String, int>{};
-  // A settings write may have a newer mtime than a restored cloud row. Skip
+  // A settings write may have a newer mtime than the cloud row. Skip
   // that file only until either the local file or the cloud revision changes.
   final _staleVisits = <String, ({int file, int cloud})>{};
   final _rejected = <(String, String), ({int revision, DateTime retry})>{};
@@ -240,7 +240,9 @@ class GeodomRecentSync with WidgetsBindingObserver {
       _consecutiveFailures = 0;
       _next = DateTime.fromMillisecondsSinceEpoch(0);
     }
-    if (!available || _supportToken != token) _forgetSnapshot();
+    if (!available || _supportToken != token || _supportsRevisions != (edits && revisions)) {
+      _forgetSnapshot();
+    }
     _supportsEdits = available && edits;
     _supportsRevisions = _supportsEdits && revisions;
     _supportToken = available ? token : null;
@@ -601,10 +603,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
       final known = initialList.revisions;
       _reviewed.removeWhere((id, _) => !known.containsKey(id));
       _staleVisits.removeWhere((id, row) => known[id] != row.cloud);
-      final skip = <String, int>{
-        if (_supportsRevisions)
-          for (final entry in _staleVisits.entries) entry.key: entry.value.file,
-      };
+      final skip = <String, int>{};
       for (final entry in _rejected.entries) {
         final (action, id) = entry.key;
         if (action == 'update' && (_supportsRevisions ||
@@ -618,6 +617,12 @@ class GeodomRecentSync with WidgetsBindingObserver {
       for (final id in pending.keys.followedBy(forgotten.keys)) {
         skip[id] = ceiling;
       }
+      // A clock correction can give a later visit an earlier file timestamp.
+      // Match only that exact file and keep queued actions in control.
+      final unchanged = <String, int>{
+        for (final entry in _staleVisits.entries)
+          if (!skip.containsKey(entry.key)) entry.key: entry.value.file,
+      };
       // The forget write can have the same mtime as the queued action even
       // when an earlier rename is still outstanding.
       final urgent = <String, int>{
@@ -630,6 +635,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
         'known': skip.isEmpty ? known : {...known, ...skip},
         if (_supportsRevisions)
           'reviewed': skip.isEmpty ? _reviewed : {..._reviewed, ...skip},
+        if (unchanged.isNotEmpty) 'unchanged': unchanged,
         'removed': initialList.removals,
         'floor': initialList.historyFloor,
         'urgent': urgent,
@@ -724,8 +730,9 @@ class GeodomRecentSync with WidgetsBindingObserver {
               ? jsonDecode(remote.geodomRecent) as Map<String, dynamic>
               : <String, dynamic>{};
           final credentialAt = profile['hash_updated_at'];
-          if (_supportsRevisions && credentialAt is int && credentialAt > entry.value) {
-            // Another device saved a new credential after this offline forget.
+          // Older servers can supply a credential clock without supporting
+          // conditional writes. A later save still supersedes this forget.
+          if (credentialAt is int && credentialAt > entry.value) {
             cleared[entry.key] = entry.value;
             continue;
           }
@@ -808,10 +815,8 @@ class GeodomRecentSync with WidgetsBindingObserver {
           final remote = previousTime > 0 && previous != null
               ? jsonDecode(previous.geodomRecent) as Map<String, dynamic>
               : const <String, dynamic>{};
-          final fields = _supportsEdits
-              ? _newerFields(edits, remote, previousTime,
-                  removedAt: replacing ?? (previous == null ? initialList.historyFloor : 0))
-              : const <String>[];
+          final fields = _newerFields(edits, remote, previousTime,
+              removedAt: replacing ?? (previous == null ? initialList.historyFloor : 0));
           // Never reassert a credential on an alias edit, a passive visit or
           // a preference change. Legacy saved access can bootstrap an unknown
           // device only when there is no compacted deletion history.
@@ -825,14 +830,17 @@ class GeodomRecentSync with WidgetsBindingObserver {
           final changed = savedAt > (forgotten[peer.id] ?? 0) && savedAt > (replacing ?? 0) &&
               savedAt > credentialAt && (!restored || savedAt > reset);
           final sendHash = (bootstrap || changed) && _savedCredential(peer.hash);
-          // Only a real visit after the reset may resend full device details.
-          // Still apply explicit field edits made after that reset.
-          final rebase = timestamp <= previousTime || restored;
-          if (rebase && replacing == null && (!_supportsRevisions || previous == null ||
-              (fields.isEmpty && !sendHash))) {
-            if (_supportsRevisions) _reviewed[peer.id] = timestamp;
-            if (restored && timestamp > previousTime) {
+          // File writes can advance the timestamp without a visit. A timestamp-only
+          // update would reorder other clients' lists and hide a later connection.
+          final rebase = timestamp <= previousTime;
+          final editOnly = rebase || (previous != null && record.visited <= previousTime);
+          if (editOnly && replacing == null &&
+              ((rebase && (!_supportsRevisions || previous == null)) ||
+                  (fields.isEmpty && !sendHash))) {
+            if (timestamp > previousTime) {
               _staleVisits[peer.id] = (file: timestamp, cloud: previousTime);
+            } else if (_supportsRevisions) {
+              _reviewed[peer.id] = timestamp;
             }
             continue;
           }
@@ -841,16 +849,15 @@ class GeodomRecentSync with WidgetsBindingObserver {
             break;
           }
 
-          // Only the user's changes belong in an update to a newer cloud row.
           final source = jsonDecode(peer.geodomRecent) as Map<String, dynamic>;
-          final profile = rebase
+          final profile = editOnly
               ? <String, dynamic>{
                   'timestamp': timestamp > previousTime ? timestamp : previousTime + 1,
                   for (final key in fields)
                     if (key != 'alias' && source.containsKey(key)) key: source[key],
                 }
               : source;
-          if (fields.isNotEmpty) profile['edit_fields'] = fields;
+          if (_supportsEdits && fields.isNotEmpty) profile['edit_fields'] = fields;
           if (_supportsRevisions) {
             profile['base_revision'] = previous == null ? 0 : previousTime;
             if (replacing != null) profile['removed_at'] = replacing;
@@ -863,13 +870,13 @@ class GeodomRecentSync with WidgetsBindingObserver {
           }
           final update = <String, dynamic>{
             'id': peer.id,
-            if (!rebase) ...{
+            if (!editOnly) ...{
               'username': peer.username,
               'hostname': peer.hostname,
               'platform': peer.platform,
             },
             if (fields.contains('alias') ||
-                (!rebase && (peer.alias.isNotEmpty || previous != null)))
+                (!editOnly && (peer.alias.isNotEmpty || previous != null)))
               'alias': peer.alias,
             'geodom_recent': jsonEncode(profile),
             if (sendHash)

@@ -69,6 +69,7 @@ pub(super) const USAGE: &str =
                           Commands may set \"connection\":\"fresh\" to replace the transport
                           exec processes always create independent fresh connections
   probe                   Authenticate and report capabilities; no user script is run
+  --id ID                 Use --id=VALUE if the ID starts with --. Omit --id to list all tunnels.
   --relay                 Use a relay instead of trying a direct connection
   --account-user USER     Connection commands only. Request sign-out on exit
   --admin-user USER       Windows administrator terminal (also before console sign-in)
@@ -210,52 +211,47 @@ impl Connection {
     }
 }
 
-pub(super) fn normalize_device_id(raw: &str) -> (String, String, bool) {
-    let trimmed = raw.trim();
-    let (peer_raw, server_opt) = match trimmed.split_once('@') {
-        Some((peer, server)) => (peer.trim(), Some(server.trim())),
-        None => (trimmed, None),
-    };
-    let (peer_stripped, peer_relay_suffix) = if let Some(prefix) = peer_raw.strip_suffix("/r") {
-        (prefix.trim(), true)
-    } else if let Some(prefix) = peer_raw.strip_suffix(r"\r") {
-        (prefix.trim(), true)
-    } else {
-        (peer_raw, false)
-    };
-    let (server_opt, server_relay_suffix) = match server_opt {
-        Some(server) if !server.contains('?') => {
-            if let Some(prefix) = server.strip_suffix("/r") {
-                (Some(prefix.trim()), true)
-            } else if let Some(prefix) = server.strip_suffix(r"\r") {
-                (Some(prefix.trim()), true)
-            } else {
-                (Some(server), false)
-            }
+pub(super) fn parse_device_id(raw: &str) -> ResultType<(String, String, bool)> {
+    fn strip_relay(value: &str) -> (&str, bool) {
+        let value = value.trim();
+        match value.strip_suffix("/r").or_else(|| value.strip_suffix(r"\r")) {
+            Some(prefix) => (prefix.trim_end(), true),
+            None => (value, false),
         }
-        other => (other, false),
+    }
+
+    let (target, server) = match raw.split_once('@') {
+        Some((id, server)) => (id, Some(server)),
+        None => (raw, None),
     };
-    let relay_suffix = peer_relay_suffix || server_relay_suffix;
-    let peer = if !peer_stripped.is_empty()
-        && peer_stripped
-            .chars()
-            .all(|c| c.is_ascii_digit() || c.is_whitespace())
-    {
-        peer_stripped
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
+    let (peer, relay) = strip_relay(target);
+    if peer.is_empty() || matches!(peer, "/r" | r"\r") {
+        bail!("Missing --id");
+    }
+    let peer = if peer.chars().all(|c| c.is_ascii_digit() || c.is_whitespace()) {
+        peer.chars().filter(|c| !c.is_whitespace()).collect::<String>()
     } else {
-        peer_stripped.to_owned()
+        peer.to_owned()
     };
-    let (connect_id, canonical_id) = match server_opt {
-        Some(server) if !server.is_empty() => {
-            let server_host = server.split('?').next().unwrap_or(server);
-            (format!("{peer}@{server}"), format!("{peer}@{server_host}"))
-        }
-        _ => (peer.clone(), peer),
+
+    let Some(server) = server else {
+        return Ok((peer.clone(), peer, relay));
     };
-    (connect_id, canonical_id, relay_suffix)
+    // A query belongs to the connection address, never the local device key.
+    let (server, server_relay) = if server.contains('?') {
+        (server.trim(), false)
+    } else {
+        strip_relay(server)
+    };
+    let host = server.split('?').next().unwrap_or_default();
+    if host.trim().is_empty() {
+        bail!("Missing server in --id");
+    }
+    Ok((
+        format!("{peer}@{server}"),
+        format!("{peer}@{host}"),
+        relay || server_relay,
+    ))
 }
 
 #[derive(Clone)]
@@ -972,10 +968,7 @@ async fn run_invocation(
                 if !input::takes_value(flag) {
                     bail!("Unknown option: {flag}");
                 }
-                let value = match inline {
-                    Some(v) => v,
-                    None => args.next().with_context(|| format!("Missing value for {flag}"))?,
-                };
+                let value = input::take_value(flag, inline, &mut args)?;
                 match flag {
                     "--id" => {
                         if id.is_some() {
@@ -1145,12 +1138,7 @@ async fn run_invocation(
         .unwrap_or_else(|| "127.0.0.1".to_owned());
     let ssh_port_set = ssh_port.is_some();
     let ssh_port = ssh_port.unwrap_or(22u16);
-    let raw_id = id.map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty()).context("Missing --id")?;
-    let (connect_id, id, relay_suffix) = normalize_device_id(&raw_id);
-    if id.is_empty() {
-        bail!("Missing --id");
-    }
+    let (connect_id, id, relay_suffix) = parse_device_id(&id.context("Missing --id")?)?;
     relay |= relay_suffix;
     if !(1..=super::MAX_TIMEOUT).contains(&timeout) {
         bail!(
@@ -1646,6 +1634,20 @@ mod tests {
         assert!(read_local_command(std::iter::empty()).is_err());
     }
 
+    #[test]
+    fn device_addresses_keep_their_route_and_match_the_same_local_key() {
+        for (raw, address, key, relay) in [
+            (" 123 456/r@host?key=x ", "123456@host?key=x", "123456@host", true),
+            (r"desk-1@host\r", "desk-1@host", "desk-1@host", true),
+            ("--desk01", "--desk01", "--desk01", false),
+            ("[::1]:21118", "[::1]:21118", "[::1]:21118", false),
+            ("abc@host?k=/r", "abc@host?k=/r", "abc@host", false),
+        ] {
+            let (actual, canonical, forced) = parse_device_id(raw).unwrap();
+            assert_eq!((actual.as_str(), canonical.as_str(), forced), (address, key, relay));
+        }
+    }
+
     #[tokio::test]
     async fn diagnostic_and_tunnel_argument_errors_precede_authentication() {
         for (args, reason) in [
@@ -1655,6 +1657,13 @@ mod tests {
             (vec!["exec", "--id", "1", "--prelogin-user", "a", "--expect-platform", "Linux"], "--prelogin-user requires"),
             (vec!["session", "--id", "1", "--prelogin-user", "a"], "--prelogin-user requires"),
             (vec!["exec", "--id", "1", "--admin-user", r"DOMAIN\user\extra"], "Use a local Windows"),
+            (vec!["exec", "--id", "--json"], "Missing value for --id"),
+            (vec!["tunnel", "list", "--id="], "Missing --id"),
+            (vec!["tunnel", "list", "--id", "--json"], "Missing value for --id"),
+            (vec!["tunnel", "list", "--id", "/r@host"], "Missing --id"),
+            (vec!["tunnel", "list", "--id=", "--id=X"], "duplicate"),
+            (vec!["tunnel", "list", "--id", "desk@/r"], "Missing server"),
+            (vec!["tunnel", "close", "--tunnel-id", "invalid", "--id", " "], "Missing --id"),
             (vec!["doctor", "--id", "1", "--remote-host", "localhost"], "--remote-host requires --remote-port"),
             (vec!["doctor", "--id", "1", "--remote-port", "0"], "Specify a valid --remote-host"),
             (vec!["doctor", "--id", "1", "--remote-port", "22", "--transport", "ssh"], "TCP diagnostics do not use --transport"),

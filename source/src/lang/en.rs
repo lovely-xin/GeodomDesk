@@ -297,5 +297,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("login-wayland-drm-tip", "To access the Wayland login screen, try DRM screen capture or switch it to X11."),
         ("unicode-input-tip", "Capture Unicode text sent by tools such as KeePassXC Auto-Type. Requires input source 1."),
         ("CLI tunnel lifetime", "Closing this window does not stop tunnels managed by the CLI."),
+        ("Skip this version", "Mute this update alert"),
     ].iter().cloned().collect();
 }

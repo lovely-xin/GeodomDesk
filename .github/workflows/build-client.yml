@@ -309,7 +309,7 @@ jobs:
           cd "$GITHUB_WORKSPACE/source"
           "$VCPKG_ROOT/vcpkg" install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: always() && steps.native-cache.outputs.cache-hit != 'true'
+        if: steps.native-cache.outputs.cache-primary-key != '' && steps.native-cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/vcpkg-binary-cache
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
@@ -513,7 +513,7 @@ jobs:
           "$RUNNER_TEMP/geodomdesk-package/usr/bin/geodomdesk-cli" --help | grep -F 'geodomdesk-cli exec'
           cp geodomdesk-build-config.json ../ubuntu-artifact/
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: always() && steps.native-cache.outputs.cache-hit != 'true'
+        if: steps.native-cache.outputs.cache-primary-key != '' && steps.native-cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/vcpkg-binary-cache
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
@@ -563,12 +563,18 @@ jobs:
         with:
           ndk-version: r28c
           add-to-path: true
-      - name: Install Android build dependencies
+      - name: Refresh Android host package index
+        timeout-minutes: 10
+        run: sudo apt-get -o Acquire::Languages=none update -q
+      - name: Install Android host toolchain
+        timeout-minutes: 15
+        # The NDK targets arm64-v8a. vcpkg host tools run on x64 Linux.
+        run: sudo apt-get install -y --no-install-recommends build-essential clang curl libclang-dev nasm ninja-build pkg-config autoconf automake libtool
+      - name: Install Android Python dependencies
+        timeout-minutes: 8
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends build-essential clang cmake curl gcc-multilib g++-multilib libclang-dev nasm ninja-build pkg-config autoconf automake libtool
           python3 -m pip install cmake==4.3.0 -r ../distribution/requirements.txt
-          python3 -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> "$GITHUB_PATH"
+          python3 -c "import cmake; print(cmake.CMAKE_BIN_DIR)" >> "$GITHUB_PATH"
           echo "ANDROID_NDK_HOME=${{ steps.ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=${{ steps.ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
       - name: Ensure Android SDK platform and build tools
@@ -617,10 +623,11 @@ jobs:
         env:
           VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite
         run: |
+          cmake --version
           mkdir -p "$RUNNER_TEMP/vcpkg-binary-cache"
           ./flutter/build_android_deps.sh arm64-v8a
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: always() && steps.native-cache.outputs.cache-hit != 'true'
+        if: steps.native-cache.outputs.cache-primary-key != '' && steps.native-cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/vcpkg-binary-cache
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
@@ -646,6 +653,10 @@ jobs:
           # Flutter generates gradlew and local.properties for the Gradle test.
           flutter build apk --debug --no-pub --target-platform android-arm64 --build-name "$VERSION" --build-number "$BUILD_NUMBER"
           (cd android && bash gradlew :app:testDebugUnitTest --tests com.carriez.flutter_hbb.RemoteTextEditTest -Ptarget-platform=android-arm64)
+      - name: Check Android release resources before merging
+        if: github.event_name != 'push'
+        working-directory: source/flutter/android
+        run: bash gradlew :app:lintVitalRelease -Ptarget-platform=android-arm64
       - name: Verify a debug ARM64 candidate without release credentials
         if: github.event_name != 'push'
         working-directory: source/flutter

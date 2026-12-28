@@ -853,7 +853,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("New version", "新版本"),
         ("Later", "稍後再說"),
         ("Install update", "安裝更新"),
-        ("Skip this version", "略過此版本"),
+        ("Skip this version", "此版本不再提醒"),
         ("Check for updates", "檢查更新"),
         ("Checking for updates...", "正在檢查更新..."),
         ("Already up to date", "已是最新版本"),

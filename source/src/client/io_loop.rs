@@ -1612,10 +1612,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::RecoverVideo(display) => {
-                // An automatic refresh may wait behind other UI messages. A new
-                // key received in the meantime already repaired the decoder.
+                // A frame that arrived while this request was queued may have
+                // already restored the picture or repaired the decoder.
                 if let Some(thread) = self.video_threads.get_mut(&display) {
-                    if thread.video_queue.waiting_for_key() {
+                    if thread.video_queue.take_refresh_request() {
                         thread.fps_control.reset_history();
                         thread.fps_control.last_refresh_instant = Some(Instant::now());
                         let msg = self.handler.refresh_video_message(display);
@@ -4294,6 +4294,8 @@ mod decode_feedback_tests {
         )]);
         let mut confirmed = None;
         for (event, keep) in [
+            (PrvOnFailed, false),
+            (PrvOnFailed, true),
             (PrvOnSucceeded, false),
             (PrvOnSucceeded, true),
             (PrvOffFailed, true),
@@ -4309,7 +4311,12 @@ mod decode_feedback_tests {
             update_video_privacy(&mut threads, &mut confirmed, event);
             assert_eq!(queue.is_current(&stamp), keep);
             assert_eq!(queue.can_record(&stamp), keep);
-            assert!(!queue.waiting_for_key());
+            if !keep {
+                let active = !threads.is_empty();
+                assert_eq!(queue.request_hidden_frame_replacement(), active);
+                assert_eq!(queue.take_refresh_request(), active);
+            }
+            assert!(!queue.take_refresh_request());
         }
         assert!(threads.is_empty());
         queue.push_frame(VideoFrame::new());

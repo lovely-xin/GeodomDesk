@@ -13,6 +13,8 @@
 
 Windows 标准版安装后，可在更新提示中查看变更并确认校验和安装。Windows 便携版、Ubuntu 和 Android 会打开下载页，按系统提示安装对应软件包。升级前请保存工作，重启服务会中断连接。
 
+“稍后再说”只关闭当前提示。“此版本不再提醒”关闭本机对该版本的提醒，仍可手动检查更新。两项操作都不影响后台自动更新。Windows 安装版默认开启自动更新，可在“设置 → 常规 → 其他”中关闭。
+
 Windows 标准版使用 EXE 更新时，如果新版服务启动失败，安装程序会尝试恢复旧文件并重启原服务。若提示回滚未完成，请保留安装目录下的 `.geodomdesk-update`，暂停重试，交由管理员核对被占用或改动的文件。该目录可能包含恢复所需的原文件。
 
 ## 第一次连接
@@ -133,6 +135,8 @@ geodomdesk-cli exec --id DEVICE_ID --expect-platform Windows --expect-hostname H
 `status` 查询本地状态，`"connection":"fresh"` 为该条新请求重建连接。`cancel` 和 `close` 中断当前等待并清空队列，进程仍可接收新请求。`reconnect` 还会立即重建连接。`exit` 直接结束，关闭标准输入会等待已接受的请求处理完毕。取消只能确认本地操作。收到 `unknown`、中断或缺失回执时先只读核对远端状态，切勿重放可能已生效的操作。对 `finished` 仍要查 `ok`、`exit_code` 和 Base64 解码后的输出。
 
 需要复用显式隧道时用 `tunnel open --id DEVICE_ID --remote-port PORT`。保持输入打开，根据 `tunnel_ready` 的端口完成应用握手。退出应用后发送 `{"op":"close"}` 或用 `tunnel close --id DEVICE_ID --tunnel-id UUID` 关闭本次映射，核对 `tunnel list` 和本地端口。手工映射保持独立。
+
+`tunnel list` 省略 `--id` 时列出当前用户的全部 CLI 隧道。`tunnel close` 省略它时按隧道 UUID 关闭。传入 `--id` 时须提供非空设备号。以两个连字符开头的设备号用等号传入，如 `--id=--desk01`。
 
 ### Windows 被控端
 

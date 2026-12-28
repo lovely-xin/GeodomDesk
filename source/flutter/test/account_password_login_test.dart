@@ -1592,7 +1592,21 @@ void main() {
     ]);
     recent.schedule(force: true);
     await snapshot(tester, [active]);
+    // The clock moved back after a settings write. The visit still follows the cloud row.
+    expect(binding.requestPaths.last, '/api/recent/peers');
+    binding.recentRows = jsonEncode([
+      {
+        ...localRow(id, 390, hash: saved, edits: {'hash': 350}),
+        'geodom_visited_at': '385',
+      }
+    ]);
+    recent.schedule(force: true);
+    await snapshot(tester, [active]);
     final passive = await acknowledge(tester);
+    expect(binding.recentQueries.last['known'][id], 360);
+    expect(binding.recentQueries.last['reviewed'], isNull);
+    expect(binding.recentQueries.last['unchanged'], {id: 420});
+    expect(passive['platform'], 'Linux');
     expect(passive.containsKey('hash'), isFalse);
     expect(jsonDecode(passive['geodom_recent']).containsKey('edit_fields'),
         isFalse);
@@ -1653,9 +1667,6 @@ void main() {
     final recent = await startRecent();
     await recent.setSupport(true, binding.token, edits: true, revisions: true);
     const id = '123456789';
-    binding.recentRows = jsonEncode([
-      localRow(id, 200, edits: {'alias': 200})
-    ]);
     final cloud = {
       'id': id,
       'alias': 'Current',
@@ -1666,10 +1677,71 @@ void main() {
         'edit_versions_at': 100,
       }),
     };
+    for (final time in [200, 400]) {
+      binding.recentRows = jsonEncode([
+        {...localRow(id, time, edits: {'alias': 200}), 'geodom_visited_at': '150'}
+      ]);
+      recent.schedule(force: true);
+      await snapshot(tester, [cloud]);
+      expect(binding.requestPaths.where((p) => p == '/api/recent/peer'), isEmpty);
+      expect(recent.syncing.value, isFalse);
+    }
+    binding.recentRows = jsonEncode([
+      {...localRow(id, 350), 'geodom_visited_at': '345'}
+    ]);
     recent.schedule(force: true);
     await snapshot(tester, [cloud]);
-    expect(binding.requestPaths.where((p) => p == '/api/recent/peer'), isEmpty);
-    expect(recent.syncing.value, isFalse);
+    final visit = await acknowledge(tester);
+    await snapshot(tester, [visit]);
+    expect(binding.recentQueries.last['known'][id], 300);
+    expect(binding.recentQueries.last['reviewed'][id], 200);
+    expect(binding.recentQueries.last['unchanged'], {id: 400});
+    expect(jsonDecode(visit['geodom_recent'])['base_revision'], 300);
+  });
+
+  testWidgets('offline edits retain the cloud host and untouched fields',
+      (tester) async {
+    final recent = await startRecent();
+    const id = '987654321';
+    final cloud = {
+      'id': id,
+      'hostname': 'Current',
+      'alias': 'Other',
+      'platform': 'Windows',
+      'geodom_recent': jsonEncode({'timestamp': 200, 'view_style': 'original'}),
+    };
+    for (final (edits, revisions, visit, field) in [
+      (true, true, '100', 'alias'),
+      (true, false, '200', 'view_style'),
+      (false, true, null, 'alias'),
+      (false, false, null, 'view_style'),
+    ]) {
+      await recent.setSupport(true, binding.token,
+          edits: edits, revisions: revisions);
+      binding.recentRows = jsonEncode([
+        {
+          ...localRow(id, 300, edits: {field: 290}),
+          'hostname': 'Old',
+          'username': 'Old user',
+          if (visit != null) 'geodom_visited_at': visit,
+        }
+      ]);
+      recent.schedule(force: true);
+      await snapshot(tester, [cloud]);
+      final sent = await acknowledge(tester);
+      await snapshot(tester, [{...cloud, ...sent}]);
+      expect({...sent, 'geodom_recent': jsonDecode(sent['geodom_recent'])}, {
+        'id': id,
+        if (field == 'alias') 'alias': '本机别名',
+        'geodom_recent': {
+          'timestamp': 300,
+          if (field == 'view_style') 'view_style': 'adaptive',
+          if (edits) 'edit_fields': [field],
+          if (edits && revisions) 'base_revision': 200,
+          if (edits && revisions) 'edit_times': {field: 290},
+        },
+      });
+    }
   });
 
   testWidgets('a newer passive visit preserves an older offline rename',
@@ -1802,22 +1874,25 @@ void main() {
   testWidgets('a later credential change supersedes a queued forget',
       (tester) async {
     final recent = await startRecent();
-    await recent.setSupport(true, binding.token, edits: true, revisions: true);
     const id = '123456789';
     const queue = 'geodom-recent-sync-forgotten';
-    binding.options[queue] = jsonEncode({id: 120});
-    binding.recentRows = jsonEncode([localRow(id, 120)]);
-    recent.schedule(force: true);
-    await snapshot(tester, [
-      {
-        'id': id,
-        'hash': base64Encode(List.filled(32, 4)),
-        'geodom_recent': jsonEncode({'timestamp': 300, 'hash_updated_at': 180}),
-      }
-    ]);
-    expect(binding.requestPaths, isNot(contains('/api/recent/peer')));
-    expect(binding.options[queue], '{}');
-    expect(recent.syncing.value, isFalse);
+    for (final (edits, revisions) in [(false, false), (true, false), (true, true)]) {
+      await recent.setSupport(true, binding.token,
+          edits: edits, revisions: revisions);
+      binding.options[queue] = jsonEncode({id: 120});
+      binding.recentRows = jsonEncode([localRow(id, 120)]);
+      recent.schedule(force: true);
+      await snapshot(tester, [
+        {
+          'id': id,
+          'hash': base64Encode(List.filled(32, 4)),
+          'geodom_recent': jsonEncode({'timestamp': 300, 'hash_updated_at': 180}),
+        }
+      ]);
+      expect(binding.requestPaths, isNot(contains('/api/recent/peer')));
+      expect(binding.options[queue], '{}');
+      expect(recent.syncing.value, isFalse);
+    }
   });
 
   testWidgets('a visit after an offline delete replaces only pre-delete data',
@@ -1900,6 +1975,12 @@ void main() {
       expect(binding.requestPaths, isNot(contains('/api/recent/peer')));
       expect(recent.syncing.value, isFalse);
       if (reset > 200) {
+        binding.options[pending] = jsonEncode({id: 210});
+        recent.schedule(force: true);
+        await snapshot(tester, restored);
+        expect(binding.recentQueries.last['urgent'][id], 210);
+        expect(binding.recentQueries.last['unchanged'], isNull);
+        expect(binding.options[pending], '{}');
         binding.recentRows = jsonEncode([
           {...localRow(id, 350), 'geodom_visited_at': '340'}
         ]);
@@ -1907,7 +1988,8 @@ void main() {
         await snapshot(tester, restored);
         // Skip the stale file in subsequent native batches, but a newer
         // connection must still be eligible with the actual cloud base.
-        expect(binding.recentQueries.last['known'][id], 320);
+        expect(binding.recentQueries.last['known'][id], 300);
+        expect(binding.recentQueries.last['unchanged'], {id: 320});
         final visit = await acknowledge(tester);
         expect(visit['platform'], 'Linux');
         expect(jsonDecode(visit['geodom_recent'])['base_revision'], 300);

@@ -727,6 +727,26 @@ fn try_load_path<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
     }
 }
 
+// Startup tolerates fields written by older versions. Explicit imports must not
+// turn type errors into defaults and overwrite an otherwise valid installation.
+thread_local! {
+    static STRICT_CONFIG_IMPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn load_import<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> crate::ResultType<T> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STRICT_CONFIG_IMPORT.set(self.0);
+        }
+    }
+
+    let _restore = Restore(STRICT_CONFIG_IMPORT.replace(true));
+    try_load_path(path)
+}
+
 fn try_load_path_for_store<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
     path: PathBuf,
 ) -> crate::ResultType<T> {
@@ -796,7 +816,7 @@ impl Config {
     ) -> crate::ResultType<()> {
         use crate::get_modified_time;
 
-        let identity: Self = try_load_path(source)?;
+        let identity: Self = load_import(source)?;
         if identity.is_empty() {
             return Ok(());
         }
@@ -810,7 +830,8 @@ impl Config {
                 name.push(ext);
                 let companion = source.with_file_name(name);
                 if get_modified_time(&companion) > get_modified_time(&settings) {
-                    let options: Config2 = try_load_path(companion)?;
+                    let options: Config2 = load_import(&companion)?;
+                    options.trusted_devices_v2()?;
                     if options != Config2::default() {
                         updated_settings = Some(options);
                     }
@@ -819,12 +840,32 @@ impl Config {
         }
 
         let modified = get_modified_time(source);
-        if modified > get_modified_time(&target) && modified < installed {
-            store_path(target, identity)?;
+        let replace_identity = modified > get_modified_time(&target) && modified < installed;
+        if !replace_identity && updated_settings.is_none() {
+            return Ok(());
+        }
+
+        // Stage and sync both selected files before replacing either. The final
+        // renames are independent and the second one can still fail.
+        let staging = Self::staging_dir(&target)?;
+        let new_identity = replace_identity
+            .then(|| Self::stage_file(&staging, &target, &identity))
+            .transpose()?;
+        let new_settings = updated_settings
+            .map(|options| Self::stage_file(&staging, &settings, &options))
+            .transpose()?;
+
+        if let Some(file) = new_identity {
+            fs::rename(file, target)?;
             log::info!("Imported device identity");
         }
-        if let Some(options) = updated_settings {
-            store_path(settings, options)?;
+        if let Some(file) = new_settings {
+            if let Err(err) = fs::rename(file, settings) {
+                if replace_identity {
+                    return Err(anyhow!("Imported identity but could not replace settings: {err}"));
+                }
+                return Err(err.into());
+            }
             log::info!("Imported device settings");
         }
         Ok(())
@@ -967,18 +1008,42 @@ impl Config {
         }
     }
 
-    fn store_atomic(path: std::path::PathBuf, value: &impl serde::Serialize) -> Result<()> {
-        let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-        let write = || -> Result<()> {
-            store_path(temporary.clone(), value)?;
-            std::fs::OpenOptions::new().write(true).open(&temporary)?.sync_all()?;
-            std::fs::rename(&temporary, &path)?;
-            Ok(())
-        };
-        if let Err(err) = write() {
-            let _ = std::fs::remove_file(temporary);
-            return Err(err);
+    fn staging_dir(target: &Path) -> Result<tempfile::TempDir> {
+        let parent = target
+            .parent()
+            .ok_or_else(|| anyhow!("Missing configuration directory"))?;
+        fs::create_dir_all(parent)?;
+        Ok(tempfile::tempdir_in(parent)?)
+    }
+
+    fn stage_file(
+        staging: &tempfile::TempDir,
+        target: &Path,
+        value: &impl serde::Serialize,
+    ) -> Result<PathBuf> {
+        match fs::metadata(target) {
+            Ok(meta) if !meta.is_file() || (cfg!(windows) && meta.permissions().readonly()) => {
+                return Err(anyhow!(
+                    "Cannot replace configuration file '{}'",
+                    target.display()
+                ));
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
         }
+        let name = target
+            .file_name()
+            .ok_or_else(|| anyhow!("Missing configuration filename"))?;
+        // confy creates its own temporary file beside the output, including on write failure.
+        let file = staging.path().join(name);
+        store_path(file.clone(), value)?;
+        fs::OpenOptions::new().write(true).open(&file)?.sync_all()?;
+        Ok(file)
+    }
+
+    fn store_atomic(path: PathBuf, value: &impl serde::Serialize) -> Result<()> {
+        let staging = Self::staging_dir(&path)?;
+        fs::rename(Self::stage_file(&staging, &path, value)?, path)?;
         Ok(())
     }
 
@@ -3124,14 +3189,17 @@ impl Ab {
     }
 }
 
-// use default value when field type is wrong
+// Tolerate a mismatched field type only when reading the installed profile.
 macro_rules! deserialize_default {
     ($func_name:ident, $return_type:ty) => {
         fn $func_name<'de, D>(deserializer: D) -> Result<$return_type, D::Error>
         where
             D: de::Deserializer<'de>,
         {
-            Ok(de::Deserialize::deserialize(deserializer).unwrap_or_default())
+            match de::Deserialize::deserialize(deserializer) {
+                Err(_) if !STRICT_CONFIG_IMPORT.get() => Ok(Default::default()),
+                result => result,
+            }
         }
     };
 }
@@ -3537,16 +3605,86 @@ mod tests {
         assert!(!import().unwrap_err().to_string().contains("secret_marker"));
         assert!(!target.exists() && !settings.exists());
 
+        let mut options = Config2::default();
+        options.options.insert("language".into(), "zh-cn".into());
+        fs::create_dir(&settings).unwrap();
+        store_path(companion.clone(), &options).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&companion)
+            .unwrap()
+            .set_modified(crate::get_modified_time(&settings) + Duration::from_secs(60))
+            .unwrap();
+        assert!(import().is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        fs::remove_dir(&settings).unwrap();
+
         fs::write(&companion, "").unwrap();
         import().unwrap();
         assert_eq!(try_load_path::<Config>(&target).unwrap(), identity);
         assert!(!settings.exists());
 
-        let mut options = Config2::default();
-        options.options.insert("language".into(), "zh-cn".into());
         store_path(companion, &options).unwrap();
         import().unwrap();
         assert_eq!(try_load_path::<Config2>(&settings).unwrap(), options);
+    }
+
+    #[test]
+    fn importing_wrong_field_types_keeps_both_installed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Desk.toml");
+        let companion = dir.path().join("Desk2.toml");
+        let target = dir.path().join("installed.toml");
+        let settings = dir.path().join("installed2.toml");
+        let original = "id = 'previous'\nkey_pair = [[1], [2]]";
+        let prefs = "[options]\nlanguage = 'es'";
+        fs::write(&target, original).unwrap();
+        fs::write(&settings, prefs).unwrap();
+        let now = crate::get_modified_time(&target);
+        let newer = now + Duration::from_secs(60);
+        let write = |file: &Path, text: &str| {
+            fs::write(file, text).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(newer)
+                .unwrap();
+        };
+        let import = || {
+            Config::import_files(
+                &source,
+                target.clone(),
+                settings.clone(),
+                newer + Duration::from_secs(60),
+            )
+        };
+        let identity = "id = 'incoming'\nkey_pair = [[3], [4]]";
+        write(&source, identity);
+        for bad in [
+            "serial = 1\noptions = false",
+            "serial = 1\n[options]\nlanguage = 'en'\nsecret_marker = 7",
+            "serial = 1\n[socks]\nproxy = 3",
+            "serial = 1\ntrusted_devices_v2 = false",
+        ] {
+            write(&companion, bad);
+            assert!(!import().unwrap_err().to_string().contains("secret_marker"));
+            assert_eq!(fs::read_to_string(&target).unwrap(), original);
+            assert_eq!(fs::read_to_string(&settings).unwrap(), prefs);
+            // Ordinary startup on the same thread still accepts older profiles.
+            assert_eq!(try_load_path::<Config2>(&companion).unwrap().serial, 1);
+        }
+        write(&companion, "future = 2\n[options]\nlanguage = 'en'");
+        write(&source, &format!("{identity}\nsalt = 5"));
+        assert!(import().is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), prefs);
+        write(&source, identity);
+        import().unwrap();
+        assert_eq!(try_load_path::<Config>(&target).unwrap().id, "incoming");
+        let saved: Config2 = try_load_path(&settings).unwrap();
+        assert_eq!(saved.options["language"], "en");
     }
 
     #[test]
