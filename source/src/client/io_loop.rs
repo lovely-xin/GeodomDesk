@@ -1718,14 +1718,9 @@ impl<T: InvokeUiSession> Remote<T> {
     async fn cancel_transfer_job(&mut self, id: i32, peer: &mut Stream) {
         self.unconfirmed_uploads.remove(&id);
         self.last_update_jobs_status.1.remove(&id);
-        let mut msg_out = Message::new();
-        let mut file_action = FileAction::new();
-        file_action.set_cancel(FileTransferCancel {
-            id,
-            ..Default::default()
-        });
-        msg_out.set_file_action(file_action);
-        allow_err!(peer.send(&msg_out).await);
+        // Drop local resume state even when the cancel message stalls on the wire.
+        let _ = fs::remove_job(id, &mut self.read_jobs);
+        self.remove_jobs.remove(&id);
         if let Some(job) = fs::remove_job(id, &mut self.write_jobs) {
             #[cfg(target_os = "android")]
             let mut job = job;
@@ -1735,8 +1730,14 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             job.remove_download_file();
         }
-        let _ = fs::remove_job(id, &mut self.read_jobs);
-        self.remove_jobs.remove(&id);
+        let mut msg_out = Message::new();
+        let mut file_action = FileAction::new();
+        file_action.set_cancel(FileTransferCancel {
+            id,
+            ..Default::default()
+        });
+        msg_out.set_file_action(file_action);
+        allow_err!(peer.send(&msg_out).await);
     }
 
     // None leaves the resume queue intact. An empty snapshot clears completed jobs.
@@ -3800,7 +3801,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_interrupted_download_request_keeps_its_resume_point() {
+    async fn interrupted_sends_preserve_requested_downloads_but_not_cancelled_ones() {
         let (mut remote, ..) = remote_and_peer().await;
         remote.is_connected = true;
         remote.handler.lc.write().unwrap().conn_type = ConnType::FILE_TRANSFER;
@@ -3830,6 +3831,21 @@ mod tests {
         assert_eq!(job.id, 19);
         assert_eq!(job.remote, "report.pdf");
         assert_eq!(job.to, "saved.pdf");
+
+        // A cancelled job must stay out of the snapshot even if the peer cannot be notified.
+        let (stream, _unread_cancel) = tokio::io::duplex(1);
+        let mut peer = Stream::Tcp(hbb_common::tcp::FramedStream::from(
+            stream,
+            "127.0.0.1:0".parse().unwrap(),
+        ));
+        tokio::select! {
+            biased;
+            _ = remote.handle_msg_from_ui(Data::CancelJob(job.id), &mut peer) => {
+                panic!("cancellation should block")
+            }
+            _ = std::future::ready(()) => {}
+        }
+        assert!(remote.transfer_snapshot().unwrap().unwrap().write_jobs.is_empty());
     }
 
     #[tokio::test]
