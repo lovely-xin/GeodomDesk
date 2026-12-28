@@ -117,10 +117,16 @@ class FileModel {
         getOtherSideDirectoryData: () => localController.directoryData());
   }
 
-  Future<void> onReady() async {
+  // Invalidate replies and prompts without losing the paths or paused jobs
+  // that belong to the next connection to the same peer.
+  void cancelPendingRequests() {
     fileFetcher.beginRemoteSession();
     jobController.cancelFileActions();
     _confirmations = Future.value();
+  }
+
+  Future<void> onReady() async {
+    cancelPendingRequests();
     await Future.wait([
       if (!isWeb) localController.onReady(),
       remoteController.onReady(),
@@ -128,17 +134,16 @@ class FileModel {
   }
 
   Future<void> close({bool dismissDialogs = true}) async {
-    fileFetcher.beginRemoteSession();
-    jobController.cancelFileActions();
-    _confirmations = Future.value();
+    cancelPendingRequests();
     if (dismissDialogs) parent.target?.dialogManager.dismissAll();
     await Future.wait(
         [if (!isWeb) localController.close(), remoteController.close()]);
   }
 
   Future<void> refreshAll() async {
+    final current = fileFetcher.sessionGuard();
     if (!isWeb) await localController.refresh();
-    await remoteController.refresh();
+    if (current()) await remoteController.refresh();
   }
 
   void receiveFileDir(Map<String, dynamic> evt) {
@@ -486,7 +491,7 @@ class FileController {
       await bind.sessionPeerOption(
           sessionId: sessionId, name: "local_dir", value: savedDir);
     }
-    Future<bool> tryOpenReadyDirs() async {
+    Future<bool> tryOpenReadyDirs({bool lastAttempt = false}) async {
       final dirs = <String>{
         if (directory.value.path.isNotEmpty) directory.value.path,
         if (savedDir.isNotEmpty) savedDir,
@@ -495,7 +500,12 @@ class FileController {
       for (final dir in dirs) {
         if (isAndroid && isLocal) await _restoreWorkspaceHome(dir);
         if (!current()) return true;
-        if (await _openDirectoryPath(dir, mode: _DirectoryRead.background)) {
+        final reportError =
+            lastAttempt && dir == dirs.last && directory.value.path.isEmpty;
+        if (await _openDirectoryPath(dir,
+            mode: reportError
+                ? _DirectoryRead.replace
+                : _DirectoryRead.background)) {
           final documentRoot = RegExp(r'^/@rustdesk/tree/[^/]+/[^/]+')
               .stringMatch(directory.value.path);
           if (isLocal && documentRoot != null) {
@@ -513,7 +523,7 @@ class FileController {
     if (current() && tried == _directoryRequestGeneration) {
       // The peer may become ready during the reconnect delay, so retry the
       // same candidates instead of only retrying the default home directory.
-      await tryOpenReadyDirs();
+      await tryOpenReadyDirs(lastAttempt: true);
     }
   }
 
@@ -583,7 +593,9 @@ class FileController {
     final requestedPath = path;
     void reportFailure([Object? error]) {
       if (mode == _DirectoryRead.background) return;
-      if (error != null &&
+      if (error is TimeoutException) {
+        showToast(translate('Folder request timed out. Refresh or reconnect.'));
+      } else if (error != null &&
           isAndroid &&
           isLocal &&
           AndroidDocuments.isPath(path)) {
@@ -1019,7 +1031,9 @@ class FileController {
   Future<void> showNameDialog({Entry? item}) async {
     final dialogs = dialogManager;
     if (dialogs == null) return;
-    final current = dialogs.sessionGuard(sameAttempt: true);
+    final sameSession = fileFetcher.sessionGuard();
+    final connected = dialogs.sessionGuard(sameAttempt: true);
+    bool current() => sameSession() && connected();
     final parent = directory.value.path;
     final windows = options.value.isWindows;
     if (!directoryData().canReceiveFiles) {
@@ -1577,7 +1591,8 @@ class FileFetcher {
     _remoteReadTasks[path] = task;
     task.timer = Timer(_kRemoteReadDirTimeout, () {
       if (!_removeRemoteReadTask(path, task)) return;
-      task.completer.completeError("Failed to read dir, timeout");
+      task.completer
+          .completeError(TimeoutException('Folder request timed out'));
     });
     return task;
   }

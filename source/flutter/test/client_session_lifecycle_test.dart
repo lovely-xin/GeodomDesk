@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/material.dart' show MaterialApp;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/common.dart';
@@ -16,7 +17,32 @@ import 'fixtures/client_binding.dart';
 
 class _ViewerBinding extends ClientBinding {
   final sizes = <int, (int, int)>{};
+  final remoteReads = <String>[];
+  final created = <String>[];
   bool viewOnly = false;
+
+  @override
+  String mainGetCommonSync({required String key, dynamic hint}) =>
+      key == 'transfer-job-id' ? '1' : super.mainGetCommonSync(key: key);
+
+  @override
+  Future<void> sessionReadRemoteDir(
+      {required SessionID sessionId,
+      required String path,
+      required bool includeHidden,
+      dynamic hint}) async {
+    remoteReads.add(path);
+  }
+
+  @override
+  Future<void> sessionCreateDir(
+      {required SessionID sessionId,
+      required int actId,
+      required String path,
+      required bool isRemote,
+      dynamic hint}) async {
+    if (isRemote) created.add(path);
+  }
 
   @override
   int versionToNumber({required String v, dynamic hint}) =>
@@ -388,6 +414,48 @@ void main() {
     await ready;
     expect(firstRect?.width, 640);
     expect(model.waitForFirstImage.value, isFalse);
+  });
+
+  testWidgets('file service loss preserves reconnect over pending file actions',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      theme: MyTheme.lightTheme,
+      home: const SizedBox(),
+    ));
+    final view = FFI(null)..connType = ConnType.fileTransfer;
+    final other = FFI(null)..connType = ConnType.fileTransfer;
+    final fetcher = view.fileModel.fileFetcher;
+    final otherActive = other.fileModel.fileFetcher.sessionGuard();
+    final remote = view.fileModel.remoteController;
+    remote.directory.value.path = '/home';
+    final creating = remote.showNameDialog();
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText), 'folder');
+    await tester.tap(find.text('OK'));
+    await tester.pump();
+    expect(binding.created, ['/home/folder']);
+
+    final pending = fetcher.fetchDirectory('/pending', false, false);
+    final interrupted = expectLater(pending, throwsStateError);
+    expect(fetcher.hasPendingRemoteRead('/pending'), isTrue);
+
+    view.ffiModel.handleMsgBox({
+      'type': 'error-manual-reconnect',
+      'title': 'Connection Error',
+      'text': 'File transfer service failed. Reconnect to try again.',
+      'link': '',
+    }, view.sessionId, 'file-test');
+
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 31));
+    await Future.wait([interrupted, creating]);
+    expect(binding.remoteReads, ['/pending']);
+    expect(fetcher.hasPendingRemoteRead('/pending'), isFalse);
+    expect(otherActive(), isTrue);
+    expect(find.text('Reconnect'), findsOneWidget);
+    view.dialogManager.dismissAll();
+    await tester.pumpAndSettle();
   });
 
   test('concurrent tabs share account and device state, never input or frames',

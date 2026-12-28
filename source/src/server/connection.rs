@@ -241,14 +241,14 @@ fn update_display_layout(last: &mut Vec<DisplayInfo>, next: &[DisplayInfo]) -> b
 fn peer_close_timeout(
     stream: &Stream,
     is_kcp: bool,
-    manual_disconnect: bool,
+    wait_for_reason: bool,
     authorized: bool,
 ) -> Option<Duration> {
     // KCP uses a loopback TCP stream and can wait until the timeout when its endpoint stops.
     if is_kcp || stream.is_webrtc() {
         return Some(Duration::from_secs(1));
     }
-    if manual_disconnect {
+    if wait_for_reason {
         return Some(Duration::from_secs(if authorized { 10 } else { 1 }));
     }
     None
@@ -858,7 +858,7 @@ impl Connection<'_> {
         }
 
         let mut mux_writer = None;
-        let mut manual_disconnect = false;
+        let mut wait_for_reason = false;
         let mut raw_forward = None;
         loop {
             // Both manual and automatic approval must drain the last framed
@@ -899,7 +899,7 @@ impl Connection<'_> {
                     conn.on_close("Timeout", true).await;
                     break;
                 }
-                Some(data) = rx_from_cm.recv() => {
+                Some(data) = next_cm_event(&mut rx_from_cm, conn.file_transfer.is_some()) => {
                     match data {
                         ipc::Data::Authorize => {
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
@@ -912,7 +912,7 @@ impl Connection<'_> {
                         ipc::Data::Close => {
                             conn.chat_unanswered = false; // seen
                             conn.file_transferred = false; //seen
-                            manual_disconnect = true;
+                            wait_for_reason = true;
                             conn.close_no_retry("connection manager", true, "").await;
                             break;
                         }
@@ -929,7 +929,18 @@ impl Connection<'_> {
                             break;
                         }
                         ipc::Data::CmErr(e) => {
-                            conn.on_close(&format!("connection manager error: {}", e), false).await;
+                            if conn.file_transfer.is_some() {
+                                // Drain in-flight uploads so a TCP reset doesn't hide
+                                // the reason and trigger an automatic reconnect.
+                                wait_for_reason = true;
+                                conn.close_no_retry(
+                                    "file transfer manager unavailable",
+                                    false,
+                                    crate::client::FILE_TRANSFER_SERVICE_FAILED,
+                                ).await;
+                            } else {
+                                conn.on_close(&format!("connection manager error: {}", e), false).await;
+                            }
                             break;
                         }
                         ipc::Data::ChatMessage{text} => {
@@ -1237,7 +1248,7 @@ impl Connection<'_> {
                 }
                 Ok(conns) = hbbs_rx.recv() => {
                     if conns.contains(&id) {
-                        manual_disconnect = true;
+                        wait_for_reason = true;
                         conn.close_no_retry("web console", true, "Closed manually by web console").await;
                         break;
                     }
@@ -1514,7 +1525,7 @@ impl Connection<'_> {
         crate::port_forward_mux::flush_mux_writer(&mut mux_writer).await;
         log::info!("#{} connection loop exited", id);
         let close_timeout = if conn.sent_final_message {
-            peer_close_timeout(conn.stream, is_kcp, manual_disconnect, conn.authorized)
+            peer_close_timeout(conn.stream, is_kcp, wait_for_reason, conn.authorized)
         } else {
             None
         };
@@ -6817,6 +6828,17 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
     false
 }
 
+async fn next_cm_event(events: &mut CmReceiver, file_transfer: bool) -> Option<Data> {
+    // Desktop file operations run in CM. Drain queued replies and any explicit
+    // Close first. A lost manager must not leave the peer waiting for a reply.
+    match events.recv().await {
+        None if file_transfer && !cfg!(any(target_os = "android", target_os = "ios")) => {
+            Some(Data::CmErr("file transfer channel closed".into()))
+        }
+        event => event,
+    }
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn connect_cm() -> ResultType<ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>> {
     while crate::platform::is_prelogin() {
@@ -7451,6 +7473,54 @@ mod test {
         UNAUTHORIZED_CONNS.lock().unwrap().len()
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn file_transfer_detects_lost_manager_without_overriding_manual_close() {
+        let (tx, pipe, mut events) = ipc::cm::channel();
+        let (here, peer) = tokio::io::duplex(512);
+        let mut manager = ipc::ConnectionTmpl::new(peer);
+        tx.send(Data::FS(ipc::FS::ReadDir {
+            dir: String::new(),
+            include_hidden: false,
+        }))
+        .unwrap();
+        let transfer = pipe.run(
+            ipc::ConnectionTmpl::new(here),
+            &CLICK_TIME,
+            Duration::from_secs(1),
+        );
+        let disconnect = async {
+            assert!(matches!(
+                manager.next().await.unwrap(),
+                Some(Data::FS(ipc::FS::ReadDir { .. }))
+            ));
+            drop(manager);
+        };
+        let (result, ()) = timeout(3_000, async { tokio::join!(transfer, disconnect) })
+            .await
+            .unwrap();
+        assert!(result.is_err());
+        assert!(matches!(
+            next_cm_event(&mut events, true).await,
+            Some(Data::CmErr(_))
+        ));
+        assert!(next_cm_event(&mut events, false).await.is_none());
+        assert!(!crate::client::check_if_retry(
+            "error",
+            "Connection Error",
+            crate::client::FILE_TRANSFER_SERVICE_FAILED,
+            false,
+        ));
+
+        let (_, pipe, mut events) = ipc::cm::channel();
+        pipe.incoming.send(Data::Close).await.unwrap();
+        drop(pipe);
+        assert!(matches!(
+            next_cm_event(&mut events, true).await,
+            Some(Data::Close)
+        ));
+    }
+
     #[test]
     fn display_snapshot_only_refreshes_new_or_unknown_layouts() {
         let mut display = DisplayInfo {
@@ -7487,13 +7557,16 @@ mod test {
     }
 
     #[tokio::test]
-    async fn tcp_upload_receives_manual_disconnect_reason() {
+    async fn tcp_upload_receives_manual_disconnect_reason_and_service_errors() {
         use hbb_common::{
             bytes::Bytes,
             futures::{stream, StreamExt},
         };
 
-        let reason = "Closed manually by the peer";
+        let reasons = [
+            "Closed manually by the peer",
+            crate::client::FILE_TRANSFER_SERVICE_FAILED,
+        ];
         let block = fs::new_block(FileTransferBlock {
             data: vec![0; 128 * 1024].into(),
             ..Default::default()
@@ -7501,7 +7574,7 @@ mod test {
         let upload_block = Bytes::from(block.write_to_bytes().unwrap());
 
         // A queued close reason can beat the reset even without the wait. Exercise several connections.
-        for _ in 0..4 {
+        for reason in reasons.iter().copied().cycle().take(4) {
             let (mut controlled, mut controller, _) = stalled_incoming().await;
             let block = &block;
             let host = async move {

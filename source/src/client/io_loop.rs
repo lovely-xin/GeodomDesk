@@ -2645,7 +2645,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::CloseReason(c)) => {
                         log::info!("Received CloseReason from the controlled side: {c:?}");
                         self.sent_close_reason = true; // The controlled end will close, no need to send close reason
-                        self.handler.msgbox("error", "Connection Error", &c, "");
+                        let kind = if self.handler.is_file_transfer()
+                            && c == client::FILE_TRANSFER_SERVICE_FAILED
+                        {
+                            "error-manual-reconnect"
+                        } else {
+                            "error"
+                        };
+                        self.handler.msgbox(kind, "Connection Error", &c, "");
                         return false;
                     }
                     Some(misc::Union::BackNotification(notification)) => {

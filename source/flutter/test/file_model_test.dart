@@ -650,6 +650,42 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
   });
 
+  testWidgets('only the final startup timeout prompts a folder retry',
+      (tester) async {
+    await _showFileManagerOverlay(tester);
+    late final FileFetcher fetcher;
+    var homeReads = 0;
+    fetcher =
+        FileFetcher(() => _sessionId, readRemoteDirectory: (_, path, __) async {
+      if (path.isNotEmpty) {
+        fetcher.tryCompleteRemoteTaskWithError('denied', path: path);
+      } else {
+        homeReads++;
+      }
+    });
+    final controller = _createController(fetcher);
+    final opening = controller.onReady();
+    await tester.pump();
+    expect(homeReads, 1);
+    await tester.pump(const Duration(seconds: 30));
+    await tester.pump(const Duration(seconds: 1));
+    expect(homeReads, 2);
+    expect(find.byType(Text), findsNothing);
+    await tester.pump(const Duration(seconds: 30));
+    await opening;
+    await tester.pump();
+    expect(find.text('[Folder request timed out. Refresh or reconnect.]'),
+        findsOneWidget);
+    expect(find.byType(Text), findsOneWidget);
+    expect(controller.directory.value.path, isEmpty);
+
+    final retry = controller.refresh(reportErrors: true);
+    fetcher.tryCompleteTask(_directoryJson('/home'), 'false');
+    expect(await retry, isTrue);
+    expect(controller.directory.value.path, '/home');
+    await tester.pump(const Duration(seconds: 3));
+  });
+
   testWidgets('back keeps its target until a retry succeeds', (tester) async {
     await _showFileManagerOverlay(tester);
     final fetcher = FileFetcher(

@@ -43,6 +43,7 @@ LIB_FILTERS = [
     "port_forward_mux::",
     "server::connection::test::tcp_pending_manual_disconnect_has_a_one_second_grace_period",
     "server::connection::test::display_snapshot_only_refreshes_new_or_unknown_layouts",
+    "server::connection::test::file_transfer_detects_lost_manager",
     "receives_manual_disconnect_reason",
     "server::connection::test::service_stop_",
     "ipc::cm::tests::",

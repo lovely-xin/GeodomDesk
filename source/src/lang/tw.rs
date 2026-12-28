@@ -931,5 +931,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Could not save the change. The tunnel rule may return next time.", "無法儲存變更。下次連線時，這條通道規則可能會再次出現。"),
         ("Printer installed. Check the printer settings after your next update.", "印表機已安裝。下次升級後，請檢查印表機設定。"),
         ("Could not open the folder. Check permissions and try again.", "無法開啟資料夾，請檢查存取權限後再試。"),
+        ("Folder request timed out. Refresh or reconnect.", "讀取資料夾逾時，請重新整理或重新連線。"),
+        ("File transfer service failed. Reconnect to try again.", "對方的檔案傳輸服務已中斷，請重新連線。"),
     ].iter().cloned().collect();
 }

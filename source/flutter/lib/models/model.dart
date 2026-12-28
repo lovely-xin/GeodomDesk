@@ -994,6 +994,7 @@ class FfiModel with ChangeNotifier {
     // (including approval or password entry) supersedes that retry.
     if (type != 'restarting') _cancelReconnect();
     if (title == 'Connection Error' || type == 'account-login-required') {
+      _cancelPendingFileRequests();
       _privacyFailure?.cancel();
       _privacyFailure = null;
     }
@@ -1256,8 +1257,16 @@ class FfiModel with ChangeNotifier {
     _pendingRestoreTimer = null;
   }
 
+  void _cancelPendingFileRequests() {
+    final owner = parent.target;
+    if (owner != null && owner.connType == ConnType.fileTransfer) {
+      owner.fileModel.cancelPendingRequests();
+    }
+  }
+
   void _startReconnect(bool forceRelay) {
     _resetAttempt();
+    _cancelPendingFileRequests();
     parent.target?.chatModel.onVoiceCallClosed('');
     final input = parent.target?.inputModel;
     input?.endPointerInput();
