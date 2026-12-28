@@ -25,6 +25,34 @@ enum UserStatus { kDisabled, kNormal, kUnverified }
 // Is all the fields of the user needed?
 class UserPayload {
   String name = '';
+  String? accountId;
+
+  // Keep the same non-login namespace and UUID format as LocalConfig.
+  static String accountKey(String name, String? id) =>
+      name.isEmpty || id == null ? name : '\taccount-id:$id';
+
+  static final _uuid = RegExp(
+      r'^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$',
+      caseSensitive: false);
+
+  static String? parseAccountId(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is! String || !_uuid.hasMatch(raw)) {
+      throw const FormatException('Invalid account identifier');
+    }
+    final value = raw.replaceAll('-', '').toLowerCase();
+    if (value == '00000000000000000000000000000000') {
+      throw const FormatException('Invalid account identifier');
+    }
+    return [
+      value.substring(0, 8),
+      value.substring(8, 12),
+      value.substring(12, 16),
+      value.substring(16, 20),
+      value.substring(20),
+    ].join('-');
+  }
+
   String displayName = '';
   String avatar = '';
   String email = '';
@@ -35,6 +63,7 @@ class UserPayload {
 
   UserPayload.fromJson(Map<String, dynamic> json)
       : name = json['name'] ?? '',
+        accountId = parseAccountId(json['account_id']),
         displayName = json['display_name'] ?? '',
         avatar = json['avatar'] ?? '',
         email = json['email'] ?? '',
@@ -50,6 +79,7 @@ class UserPayload {
   Map<String, dynamic> toJson() {
     final Map<String, dynamic> map = {
       'name': name,
+      if (accountId != null) 'account_id': accountId,
       'display_name': displayName,
       'avatar': avatar,
       'status': status == UserStatus.kDisabled

@@ -52,11 +52,22 @@ class AndroidReleaseTests(unittest.TestCase):
                     ), self.assertRaises(ValueError):
                         android_release.verify(root, apk)
                 with zipfile.ZipFile(apk, "a") as archive:
-                    archive.writestr("lib/x86_64/libapp.so", b"unexpected ABI")
+                    archive.writestr("lib/x86_64/libflutter.so", b"unexpected ABI")
+                debug_cert = certificate.replace("a" * 64, "b" * 64)
+                with mock.patch.object(
+                    subprocess, "check_output", side_effect=[debug_cert, badging]
+                ), self.assertRaisesRegex(ValueError, "Unexpected ABI"):
+                    android_release.verify(root, apk, debug=True)
                 with mock.patch.object(
                     subprocess, "check_output", side_effect=[certificate, badging]
                 ), self.assertRaises(ValueError):
                     android_release.verify(root, apk)
+                # Flutter debug runs Dart from a kernel snapshot, without libapp.so.
+                with zipfile.ZipFile(apk, "w") as archive:
+                    for name in ["librustdesk.so", "libflutter.so"]:
+                        archive.writestr("lib/arm64-v8a/" + name, b"x" * (1024 * 1024))
+                with mock.patch.object(subprocess, "check_output", side_effect=[debug_cert, badging]):
+                    android_release.verify(root, apk, debug=True)
 
 
 if __name__ == "__main__":

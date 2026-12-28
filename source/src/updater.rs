@@ -18,14 +18,11 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc::{channel, Receiver, Sender},
+        mpsc::{channel, Receiver, RecvTimeoutError, Sender},
         Mutex,
     },
     time::{Duration, Instant},
 };
-
-#[cfg(target_os = "windows")]
-use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
 use std::os::{
@@ -121,8 +118,9 @@ pub fn stop_auto_update() {
 /// Returns true when there are no active incoming or outgoing connections.
 /// Used to avoid updating while a remote session is in progress.
 pub fn has_no_active_conns() -> bool {
-    let conns = crate::Connection::alive_conns();
-    conns.is_empty() && has_no_controlling_conns()
+    crate::Connection::alive_conns().is_empty()
+        && has_no_controlling_conns()
+        && !crate::terminal_service::has_terminal_work()
 }
 
 #[cfg(any(not(target_os = "windows"), feature = "flutter"))]
@@ -151,57 +149,85 @@ fn has_no_controlling_conns() -> bool {
 fn start_auto_update_check() -> Sender<UpdateMsg> {
     let (tx, rx) = channel();
     std::thread::spawn(move || start_auto_update_check_(rx));
-    return tx;
+    tx
 }
 
-fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
-    std::thread::sleep(INITIAL_CHECK_DELAY);
-    if let Err(e) = check_update(false) {
-        log::error!("Error checking for updates: {}", e);
-    }
+enum CheckOutcome {
+    Complete,
+    Deferred,
+}
 
-    let mut last_check_time = Instant::now();
-    let mut check_interval = DUR_ONE_DAY;
-    loop {
-        let recv_res = rx_msg.recv_timeout(check_interval);
-        match &recv_res {
-            Ok(UpdateMsg::CheckUpdate) | Err(_) => {
-                if last_check_time.elapsed() < MIN_INTERVAL {
-                    // log::debug!("Update check skipped due to minimum interval.");
-                    continue;
-                }
-                // Don't check update if there are alive connections.
-                if !has_no_active_conns() {
-                    check_interval = RETRY_INTERVAL;
-                    continue;
-                }
-                if let Err(e) = check_update(matches!(recv_res, Ok(UpdateMsg::CheckUpdate))) {
-                    log::error!("Error checking for updates: {}", e);
-                    check_interval = RETRY_INTERVAL;
-                } else {
-                    last_check_time = Instant::now();
-                    check_interval = DUR_ONE_DAY;
-                }
-            }
-            Ok(UpdateMsg::Exit) => break,
+fn update_check_interval(result: &ResultType<CheckOutcome>) -> Duration {
+    match result {
+        Ok(CheckOutcome::Complete) => DUR_ONE_DAY,
+        Ok(CheckOutcome::Deferred) => RETRY_INTERVAL,
+        Err(e) => {
+            log::error!("Error checking for updates: {}", e);
+            RETRY_INTERVAL
         }
     }
 }
 
-fn check_update(manually: bool) -> ResultType<()> {
+struct CheckSchedule {
+    due: Instant,
+    manual_after: Instant,
+}
+
+impl CheckSchedule {
+    fn wait(&self, rx: &Receiver<UpdateMsg>) -> Option<bool> {
+        loop {
+            // An ignored click must not restart the whole wait.
+            match rx.recv_timeout(self.due.saturating_duration_since(Instant::now())) {
+                Ok(UpdateMsg::Exit) | Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => return Some(false),
+                Ok(UpdateMsg::CheckUpdate) if Instant::now() >= self.manual_after => {
+                    return Some(true);
+                }
+                Ok(UpdateMsg::CheckUpdate) => {}
+            }
+        }
+    }
+
+    fn finished(&mut self, now: Instant, manual: bool, interval: Duration) {
+        self.manual_after = now + MIN_INTERVAL;
+        // Keep an earlier retry if a manual attempt also failed or was deferred.
+        self.due = if manual && interval == RETRY_INTERVAL && self.due > now {
+            self.due.min(now + interval).max(self.manual_after)
+        } else {
+            now + interval
+        };
+    }
+}
+
+fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
+    let now = Instant::now();
+    let mut schedule = CheckSchedule {
+        due: now + INITIAL_CHECK_DELAY,
+        manual_after: now,
+    };
+    while let Some(manual) = schedule.wait(&rx_msg) {
+        let interval = update_check_interval(&check_update(manual));
+        schedule.finished(Instant::now(), manual, interval);
+    }
+}
+
+fn check_update(manually: bool) -> ResultType<CheckOutcome> {
     // On macOS, auto-update is handled by check_update_as_root() in the service process.
     // The shared check_update() path is only used for manual update checks from the GUI.
     #[cfg(target_os = "macos")]
     if !manually {
-        return Ok(());
+        return Ok(CheckOutcome::Complete);
+    }
+    if !manually && !config::Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE) {
+        return Ok(CheckOutcome::Complete);
+    }
+    if !has_no_active_conns() {
+        return Ok(CheckOutcome::Deferred);
     }
     #[cfg(target_os = "windows")]
     let update_msi = crate::platform::is_msi_installed()? && !crate::is_custom_client();
     #[cfg(not(target_os = "windows"))]
     let update_msi = false;
-    if !(manually || config::Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE)) {
-        return Ok(());
-    }
     do_check_software_update()?;
 
     let update_url = crate::common::SOFTWARE_UPDATE_URL.lock().unwrap().clone();
@@ -211,7 +237,7 @@ fn check_update(manually: bool) -> ResultType<()> {
         let update_format = current_update_format(update_msi);
         if update_format == "unknown" {
             log::debug!("Automatic update is not supported on this platform.");
-            return Ok(());
+            return Ok(CheckOutcome::Complete);
         }
         let query = crate::update_metadata::UpdateArtifactQuery {
             platform: current_update_platform(),
@@ -228,26 +254,25 @@ fn check_update(manually: bool) -> ResultType<()> {
             bail!("Failed to get the file path from the URL: {}", download_url);
         };
         ensure_verified_update_artifact(download_url, &file_path, artifact.size, &artifact.sha256)?;
-        // We have checked if the `conns` is empty before, but we need to check again.
-        // No need to care about the downloaded file here, because it's rare case that the `conns` are empty
-        // before the download, but not empty after the download.
-        if has_no_active_conns() {
-            #[cfg(target_os = "windows")]
-            update_new_version(update_msi, version, &file_path, &artifact.sha256);
-            #[cfg(target_os = "macos")]
-            {
-                let Some(file_path) = file_path.to_str() else {
-                    bail!("Invalid UTF-8 path: {}", file_path.display());
-                };
-                crate::platform::macos::update_to_verified_dmg(
-                    file_path,
-                    &artifact.sha256,
-                    Some(artifact.size),
-                )?;
-            }
+        // A session may have started while downloading the artifact.
+        if !has_no_active_conns() {
+            return Ok(CheckOutcome::Deferred);
+        }
+        #[cfg(target_os = "windows")]
+        return update_new_version(manually, update_msi, version, &file_path, &artifact.sha256);
+        #[cfg(target_os = "macos")]
+        {
+            let Some(file_path) = file_path.to_str() else {
+                bail!("Invalid UTF-8 path: {}", file_path.display());
+            };
+            crate::platform::macos::update_to_verified_dmg(
+                file_path,
+                &artifact.sha256,
+                Some(artifact.size),
+            )?;
         }
     }
-    Ok(())
+    Ok(CheckOutcome::Complete)
 }
 
 #[cfg(target_os = "windows")]
@@ -279,108 +304,67 @@ fn verified_update_path(
 }
 
 #[cfg(target_os = "windows")]
-fn update_new_version(update_msi: bool, version: &str, file_path: &PathBuf, expected_sha256: &str) {
-    log::debug!(
-        "New version is downloaded, update begin, update msi: {update_msi}, version: {version}, file: {:?}",
-        file_path.to_str()
-    );
-    if let Some(p) = file_path.to_str() {
-        if let Some(session_id) = crate::platform::get_current_process_session_id() {
-            if update_msi {
-                let Some((update_file, update_path)) =
-                    verified_update_path(p, expected_sha256, "msi", file_path)
-                else {
-                    return;
-                };
-                let result = crate::platform::update_me_msi(&update_path, expected_sha256, true);
-                update_file.cleanup();
-                match result {
-                    Ok(_) => {
-                        log::debug!("New version \"{}\" updated.", version);
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "Failed to install the new msi version  \"{}\": {}",
-                            version,
-                            e
-                        );
-                        remove_update_file(file_path);
-                    }
-                }
-            } else {
-                let Some((update_file, update_path)) =
-                    verified_update_path(p, expected_sha256, "exe", file_path)
-                else {
-                    return;
-                };
-                let custom_client_staging_dir = if crate::is_custom_client() {
-                    let custom_client_staging_dir =
-                        crate::platform::get_custom_client_staging_dir();
-                    if let Err(e) = crate::platform::handle_custom_client_staging_dir_before_update(
-                        &custom_client_staging_dir,
-                    ) {
-                        log::error!(
-                            "Failed to handle custom client staging dir before update: {}",
-                            e
-                        );
-                        update_file.cleanup();
-                        remove_update_file(file_path);
-                        return;
-                    }
-                    Some(custom_client_staging_dir)
-                } else {
-                    // Clean up any residual staging directory from previous custom client
-                    let staging_dir = crate::platform::get_custom_client_staging_dir();
-                    hbb_common::allow_err!(crate::platform::remove_custom_client_staging_dir(
-                        &staging_dir
-                    ));
-                    None
-                };
-                let update_launched = match crate::platform::launch_privileged_process(
-                    session_id,
-                    &format!("\"{}\" --update", update_path),
-                ) {
-                    Ok(h) => {
-                        if h.is_null() {
-                            log::error!("Failed to update to the new version: {}", version);
-                            false
-                        } else {
-                            log::debug!("New version \"{}\" is launched.", version);
-                            unsafe {
-                                winapi::um::handleapi::CloseHandle(h);
-                            }
-                            true
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("Failed to run the new version: {}", e);
-                        false
-                    }
-                };
-                if !update_launched {
-                    if let Some(dir) = custom_client_staging_dir {
-                        hbb_common::allow_err!(crate::platform::remove_custom_client_staging_dir(
-                            &dir
-                        ));
-                    }
-                    update_file.cleanup();
-                    remove_update_file(file_path);
-                }
-            }
-        } else {
-            log::error!(
-                "Failed to get the current process session id, Error {}",
-                std::io::Error::last_os_error()
-            );
-            remove_update_file(file_path);
-        }
-    } else {
-        // unreachable!()
-        log::error!(
-            "Failed to convert the file path to string: {}",
-            file_path.display()
-        );
+fn update_new_version(
+    manually: bool,
+    update_msi: bool,
+    version: &str,
+    file_path: &Path,
+    expected_sha256: &str,
+) -> ResultType<CheckOutcome> {
+    let Some(p) = file_path.to_str() else {
+        bail!("Invalid UTF-8 path: {}", file_path.display());
+    };
+    let Some(session_id) = crate::platform::get_current_process_session_id() else {
+        let err = std::io::Error::last_os_error();
+        remove_update_file(file_path);
+        bail!("Failed to get the current process session id: {err}");
+    };
+    let kind = if update_msi { "msi" } else { "exe" };
+    let Some((update_file, update_path)) =
+        verified_update_path(p, expected_sha256, kind, file_path)
+    else {
+        bail!("Failed to prepare verified {kind} update for {version}");
+    };
+    if !manually && !config::Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE) {
+        update_file.cleanup();
+        return Ok(CheckOutcome::Complete);
     }
+    if !has_no_active_conns() {
+        update_file.cleanup();
+        return Ok(CheckOutcome::Deferred);
+    }
+
+    // MSI waits for installation. A launched EXE cleans up its own verified copy.
+    let result = if update_msi {
+        crate::platform::update_me_msi(&update_path, expected_sha256, true)
+    } else {
+        crate::platform::launch_privileged_process(
+            session_id,
+            &format!("\"{}\" --update", update_path),
+        )
+        .and_then(|handle| {
+            if handle.is_null() {
+                bail!("Failed to launch the update for {version}");
+            }
+            unsafe {
+                winapi::um::handleapi::CloseHandle(handle);
+            }
+            Ok(())
+        })
+    };
+    if update_msi || result.is_err() {
+        update_file.cleanup();
+    }
+    if let Err(err) = result {
+        remove_update_file(file_path);
+        return Err(err);
+    }
+    if update_msi {
+        log::debug!("Installed MSI update {version}.");
+    } else {
+        log::debug!("Launched EXE update {version}.");
+    }
+    Ok(CheckOutcome::Complete)
 }
 
 /// Queries all active connections (remote, file-transfer, port-forward, camera, terminal)
@@ -617,15 +601,17 @@ pub fn check_update_as_root() -> ResultType<bool> {
         return Err(err);
     }
     log::info!("[root-update] Downloaded and verified at {}", tmp_path);
-    // Recheck active sessions before installing — download can take minutes
-    if !has_no_active_conns_ipc() {
-        if let Err(e) = std::fs::remove_dir_all(&private_tmp) {
-            log::warn!("[root-update] Failed to remove temp dir {}: {}", private_tmp, e);
-        }
-        bail!("[root-update] Active session started during download, deferring update.");
-    }
-    // Install silently as root
-    let result = crate::platform::update_from_dmg_as_root(&tmp_path, &artifact.version);
+    // Session state and the automatic update setting can change during a download.
+    let result = if !config::Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE) {
+        Ok(false)
+    } else if !has_no_active_conns_ipc() {
+        Err(hbb_common::anyhow::anyhow!(
+            "[root-update] Active session started during download, deferring update."
+        ))
+    } else {
+        crate::platform::update_from_dmg_as_root(&tmp_path, &artifact.version).map(|_| true)
+    };
+
     // Clean up download directory
     if let Err(e) = std::fs::remove_dir_all(&private_tmp) {
         log::warn!(
@@ -634,5 +620,56 @@ pub fn check_update_as_root() -> ResultType<bool> {
             e
         );
     }
-    result.map(|_| true)
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_or_deferred_update_retries_before_the_daily_interval() {
+        let failure = Err(hbb_common::anyhow::anyhow!("offline"));
+        assert_eq!(update_check_interval(&failure), RETRY_INTERVAL);
+        assert_eq!(update_check_interval(&Ok(CheckOutcome::Deferred)), RETRY_INTERVAL);
+        assert_eq!(update_check_interval(&Ok(CheckOutcome::Complete)), DUR_ONE_DAY);
+    }
+
+    #[test]
+    fn repeated_manual_requests_do_not_restart_the_retry_wait() {
+        let now = Instant::now();
+        let mut schedule = CheckSchedule {
+            due: now,
+            manual_after: now,
+        };
+        let (tx, rx) = channel();
+        assert_eq!(schedule.wait(&rx), Some(false));
+        schedule.finished(now, false, RETRY_INTERVAL);
+        for _ in 0..3 {
+            assert!(tx.send(UpdateMsg::CheckUpdate).is_ok());
+        }
+        assert!(tx.send(UpdateMsg::Exit).is_ok());
+        assert_eq!(schedule.wait(&rx), None);
+        assert_eq!(schedule.due, now + RETRY_INTERVAL);
+
+        schedule.finished(now + MIN_INTERVAL, true, RETRY_INTERVAL);
+        assert_eq!(schedule.due, now + RETRY_INTERVAL);
+        assert_eq!(schedule.manual_after, now + MIN_INTERVAL * 2);
+    }
+
+    #[test]
+    fn update_wait_handles_manual_request_exit_and_disconnect_without_sleeping() {
+        let now = Instant::now();
+        let schedule = CheckSchedule {
+            due: now + INITIAL_CHECK_DELAY,
+            manual_after: now,
+        };
+        let (tx, rx) = channel();
+        assert!(tx.send(UpdateMsg::CheckUpdate).is_ok());
+        assert!(tx.send(UpdateMsg::Exit).is_ok());
+        assert_eq!(schedule.wait(&rx), Some(true));
+        assert_eq!(schedule.wait(&rx), None);
+        drop(tx);
+        assert_eq!(schedule.wait(&rx), None);
+    }
 }

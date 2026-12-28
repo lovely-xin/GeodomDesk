@@ -36,39 +36,32 @@ static void* dlopen_bundled_lib() {
   return librustdesk;
 }
 
-bool flutter_rustdesk_core_main() {
-   void* librustdesk = dlopen_bundled_lib();
-   if (!librustdesk) {
-      librustdesk = dlopen(RUSTDESK_LIB_PATH, RTLD_LAZY);
-   }
-   if (!librustdesk) {
-      fprintf(stderr,"Failed to load \"librustdesk.so\"\n");
-      char* error;
-      if ((error = dlerror()) != nullptr) {
-        fprintf(stderr, "%s\n", error);
-        char* libmissed = strstr(error, ": cannot open shared object file: No such file or directory");
-        if (libmissed != nullptr) {
-          *libmissed = '\0';
-          char* so = strdup(error);
-          print_help_install_pkg(so);
-          free(so);
-        }
-      }
-     return false;
-   }
-   auto core_main = (RustDeskCoreMain) dlsym(librustdesk,"rustdesk_core_main");
-   char* error;
-   if ((error = dlerror()) != nullptr) {
-       fprintf(stderr, "Program entry \"rustdesk_core_main\" is not found: %s\n", error);
-       return false;
-   }
-   return core_main();
-}
-
 int main(int argc, char** argv) {
-  if (!flutter_rustdesk_core_main()) {
-      return 0;
+  void* librustdesk = dlopen_bundled_lib();
+  if (!librustdesk) {
+    librustdesk = dlopen(RUSTDESK_LIB_PATH, RTLD_LAZY);
   }
+  if (!librustdesk) {
+    fprintf(stderr, "Failed to load librustdesk.so\n");
+    if (const char* error = dlerror()) {
+      fprintf(stderr, "%s\n", error);
+      const char* missing = strstr(error, ": cannot open shared object file: No such file or directory");
+      if (missing) {
+        g_autofree char* so = g_strndup(error, missing - error);
+        print_help_install_pkg(so);
+      }
+    }
+    return 1;
+  }
+  dlerror();
+  auto core_main = reinterpret_cast<RustDeskCoreMain>(
+      dlsym(librustdesk, "rustdesk_core_main"));
+  if (const char* error = dlerror()) {
+    fprintf(stderr, "Program entry rustdesk_core_main is not found: %s\n", error);
+    return 1;
+  }
+  if (!core_main()) return 0;
+
   for (int i = 0; i < argc; i++) {
     if (strcmp(argv[i], "--cm") == 0) {
       gIsConnectionManager = true;
@@ -110,23 +103,9 @@ const PkgMgrSearch g_mgrs[] = {
   },
 };
 
-int is_command_exists(const char* command) {
-    char* path = getenv("PATH");
-    char* path_copy = strdup(path);
-    char* dir = strtok(path_copy, ":");
-
-    while (dir != NULL) {
-        char command_path[256];
-        snprintf(command_path, sizeof(command_path), "%s/%s", dir, command);
-        if (access(command_path, X_OK) == 0) {
-            free(path_copy);
-            return 1;
-        }
-        dir = strtok(NULL, ":");
-    }
-
-    free(path_copy);
-    return 0;
+static bool is_command_exists(const char* command) {
+  g_autofree gchar* path = g_find_program_in_path(command);
+  return path != nullptr;
 }
 
 // We do not automatically search pkg 

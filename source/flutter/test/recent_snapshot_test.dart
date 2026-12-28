@@ -7,24 +7,23 @@ void main() {
   const first = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const second = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-  test('concurrent edits survive delayed writes, a failure and late ACKs', () async {
+  test('a failed write releases later device edits in order', () async {
     final writes = RecentLocalWrites();
-    var saved = <String, int>{};
-    Future<void> stage(String id) => writes.run(() async {
-          final pending = Map.of(saved);
-          RecentLocalWrites.mark(pending, [id], 10);
-          await Future<void>.delayed(Duration.zero);
-          saved = pending;
-        });
-    await Future.wait(List.generate(32, (i) => stage('row-$i')));
-    expect(saved.length, 32);
-    final ack = Map.of(saved);
-    await expectLater(writes.run<void>(() async => throw StateError('write failed')),
-        throwsStateError);
-    await stage('row-0');
-    expect(RecentLocalWrites.confirm(saved, ack), isTrue);
-    expect(saved, {'row-0': 11});
-    expect(RecentLocalWrites.confirm(saved, ack), isFalse);
+    final active = Completer<void>();
+    final applied = <int>[];
+    final first = writes.run(() async {
+      await active.future;
+      throw StateError('write failed');
+    });
+    final following = List.generate(32, (i) => writes.run(() async {
+      await Future<void>.value();
+      applied.add(i);
+    }));
+    expect(applied, isEmpty);
+    active.complete();
+    await expectLater(first, throwsStateError);
+    await Future.wait(following);
+    expect(applied, List.generate(32, (i) => i));
   });
 
   test('idle write queue releases the previous scheduling zone', () async {

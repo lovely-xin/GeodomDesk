@@ -208,8 +208,23 @@ pub(super) fn change<T>(affected: bool, apply: impl FnOnce() -> ResultType<T>) -
 }
 
 pub fn set_options(options: HashMap<String, String>) -> ResultType<()> {
+    let preserved = keys::IPC_PRESERVED_KEYS;
+    #[cfg(target_os = "android")]
+    let android_keys = {
+        // Removing a locked key from a replacement map would reset it to its default.
+        let locked = crate::ui_cm_interface::locked_permission_options();
+        if !locked.is_empty() && options.keys().all(|key| locked.contains(&key.as_str())) {
+            return Ok(());
+        }
+        [preserved, locked].concat()
+    };
+    #[cfg(target_os = "android")]
+    let preserved = android_keys.as_slice();
     policy::change_options(effective_options(options.clone()), || {
-        Config::set_options_preserving_keys(options, keys::IPC_PRESERVED_KEYS);
+        if changes_authentication(&options) {
+            return Config::try_set_auth_options(options, preserved);
+        }
+        Config::set_options_preserving_keys(options, preserved);
         Ok(())
     })
 }

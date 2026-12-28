@@ -1,5 +1,5 @@
 pkgname=rustdesk
-pkgver=1.5.5
+pkgver=${HBB_VERSION:-1.5.5}
 pkgrel=0
 epoch=
 pkgdesc=""
@@ -22,19 +22,23 @@ noextract=()
 md5sums=() #generate with 'makepkg -g'
 
 package() {
+  local appdir="${pkgdir}/usr/share/rustdesk"
   if [[ ${FLUTTER} ]]; then
-	  mkdir -p "${pkgdir}/usr/share/rustdesk" && cp -r ${HBB}/flutter/build/linux/x64/release/bundle/* -t "${pkgdir}/usr/share/rustdesk"
-	  so=$(find "${DRMTAP_PREBUILT_DIR:-${HBB}/third_party/libdrmtap/build-pkg}" -maxdepth 1 -type f -name 'libdrmtap.so.0.*' 2>/dev/null || true)
-	  if [[ -n "$so" ]]; then
-	    install -Dm 755 "$so" -t "${pkgdir}/usr/lib/geodomdesk"
-	    ln -s "$(basename "$so")" "${pkgdir}/usr/lib/geodomdesk/libdrmtap.so.0"
-	  fi
+    mkdir -p "$appdir"
+    cp -r "${HBB}"/flutter/build/linux/x64/release/bundle/* -t "$appdir"
+    if [[ -n "${HBB_DRMTAP_SO:-}" ]]; then
+      install -Dm 755 "$HBB_DRMTAP_SO" -t "${pkgdir}/usr/lib/geodomdesk"
+      ln -s "$(basename "$HBB_DRMTAP_SO")" "${pkgdir}/usr/lib/geodomdesk/libdrmtap.so.0"
+    fi
+  else
+    install -Dm 755 "$HBB/target/release/rustdesk" "$appdir/rustdesk"
+    install -Dm 755 "$HBB/libsciter-gtk.so" "$appdir/libsciter-gtk.so"
   fi
   mkdir -p "${pkgdir}/usr/bin"
-  pushd ${pkgdir} && ln -s /usr/share/rustdesk/rustdesk usr/bin/rustdesk && popd
-  install -Dm 644 $HBB/res/rustdesk.service -t "${pkgdir}/usr/share/rustdesk/files"
-  install -Dm 644 $HBB/res/rustdesk.desktop -t "${pkgdir}/usr/share/rustdesk/files"
-  install -Dm 644 $HBB/res/rustdesk-link.desktop -t "${pkgdir}/usr/share/rustdesk/files"
-  install -Dm 644 $HBB/res/128x128@2x.png "${pkgdir}/usr/share/icons/hicolor/256x256/apps/rustdesk.png"
-  install -Dm 644 $HBB/res/scalable.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/rustdesk.svg"
+  ln -s /usr/share/rustdesk/rustdesk "${pkgdir}/usr/bin/rustdesk"
+  install -Dm 644 "$HBB/res/rustdesk.service" -t "$appdir/files"
+  install -Dm 644 "$HBB/res/rustdesk.desktop" -t "$appdir/files"
+  install -Dm 644 "$HBB/res/rustdesk-link.desktop" -t "$appdir/files"
+  install -Dm 644 "$HBB/res/128x128@2x.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/rustdesk.png"
+  install -Dm 644 "$HBB/res/scalable.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/rustdesk.svg"
 }

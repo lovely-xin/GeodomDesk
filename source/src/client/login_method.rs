@@ -57,6 +57,60 @@ mod tests {
             .to_vec()
     }
 
+    #[tokio::test]
+    async fn account_switch_rejects_old_credentials_and_child_window_tokens() {
+        let session = Session::<FlutterHandler>::default();
+        {
+            let mut login = session.lc.write().unwrap();
+            login.id = "profile-bound-device".into();
+            login.config.loaded_scope = PeerConfig::scope();
+            login.session_id = 12;
+            login.password = vec![1; 32];
+            login.config.password = vec![2; 32];
+            login.config.options.insert("os-password".into(), "fixture".into());
+            let mut token: client::ConnToken =
+                serde_json::from_str(&login.get_conn_token().unwrap()).unwrap();
+            assert!(login.accepts_token(&token));
+            token.peer = "other-device".into();
+            assert!(!login.accepts_token(&token));
+            token.peer = login.id.clone();
+            token.scope = Some("different-company".into());
+            assert!(!login.accepts_token(&token));
+
+            login.config.loaded_scope = Some("old-profile".into());
+            assert!(login.get_conn_token().is_none());
+            assert!(login.get_option("os-password").is_empty());
+            assert!(login.account_changed());
+        }
+        let (mut stream, mut peer) = connection().await;
+        let mut trust = Default::default();
+        assert!(!client::handle_hash(
+            session.lc.clone(),
+            "preset",
+            Hash::default(),
+            &session,
+            &mut trust,
+            &mut stream,
+        )
+        .await);
+        assert!(client::handle_login_from_ui(
+            session.lc.clone(),
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            &mut trust,
+            &mut stream,
+        )
+        .await
+        .is_err());
+        assert!(peer.next_timeout(50).await.is_none());
+        let mut login = session.lc.write().unwrap();
+        login.cli_identity = Some("independent-cli".into());
+        assert!(!login.account_changed());
+        assert!(login.get_conn_token().is_none());
+    }
+
     #[test]
     fn session_creation_initializes_login_method() {
         let remote_id = hbb_common::config::LocalConfig::get_remote_id();

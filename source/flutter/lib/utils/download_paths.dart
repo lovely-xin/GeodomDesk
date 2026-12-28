@@ -29,24 +29,24 @@ class DownloadPaths {
   }
 
   static String mapDirectory(
-      String remoteRoot, String remotePath, String localRoot,
-      {required bool remoteWindows, required bool localWindows}) {
-    final remote = path.Context(
-        style: remoteWindows ? path.Style.windows : path.Style.posix);
-    final local = path.Context(
-        style: localWindows ? path.Style.windows : path.Style.posix);
-    if (remotePath.contains('\x00') ||
-        remote.split(remotePath).contains('..') ||
-        (!remote.equals(remoteRoot, remotePath) &&
-            !remote.isWithin(remoteRoot, remotePath))) {
-      throw FormatException('Invalid download directory: $remotePath');
+      String sourceRoot, String sourcePath, String targetRoot,
+      {required bool sourceWindows, required bool targetWindows}) {
+    final source = path.Context(
+        style: sourceWindows ? path.Style.windows : path.Style.posix);
+    final target = path.Context(
+        style: targetWindows ? path.Style.windows : path.Style.posix);
+    if (sourcePath.contains('\x00') ||
+        source.split(sourcePath).contains('..') ||
+        (!source.equals(sourceRoot, sourcePath) &&
+            !source.isWithin(sourceRoot, sourcePath))) {
+      throw FormatException('Invalid directory: $sourcePath');
     }
-    final relative = remote.relative(remotePath, from: remoteRoot);
-    if (relative == '.') return localRoot;
-    final names = remote.split(relative);
-    if (names.any((name) => !validName(name, windows: localWindows))) {
-      throw FormatException('Invalid download directory: $remotePath');
+    final relative = source.relative(sourcePath, from: sourceRoot);
+    if (relative == '.') return targetRoot;
+    final names = source.split(relative);
+    if (names.any((name) => !validName(name, windows: targetWindows))) {
+      throw FormatException('Invalid directory: $sourcePath');
     }
-    return local.joinAll([localRoot, ...names]);
+    return target.joinAll([targetRoot, ...names]);
   }
 }

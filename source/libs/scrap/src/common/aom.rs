@@ -54,6 +54,7 @@ pub struct AomEncoder {
     height: usize,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    force_keyframe: bool,
 }
 
 // https://webrtc.googlesource.com/src/+/refs/heads/main/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
@@ -228,6 +229,7 @@ impl EncoderApi for AomEncoder {
                     height: config.height as _,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    force_keyframe: false,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -247,6 +249,10 @@ impl EncoderApi for AomEncoder {
         } else {
             Err(anyhow!("no valid frame"))
         }
+    }
+
+    fn request_keyframe(&mut self) {
+        self.force_keyframe = true;
     }
 
     fn yuvfmt(&self) -> crate::EncodeYuvFormat {
@@ -311,12 +317,17 @@ impl AomEncoder {
         ));
         let pts = webrtc::kTimeBaseDen / 1000 * ms;
         let duration = webrtc::kTimeBaseDen / 1000;
+        let flags = if std::mem::take(&mut self.force_keyframe) {
+            AOM_EFLAG_FORCE_KF
+        } else {
+            0
+        };
         call_aom!(aom_codec_encode(
             &mut self.ctx,
             &image,
             pts as _,
             duration as _, // Duration
-            0,             // Flags
+            flags as _,
         ));
 
         Ok(EncodeFrames {
@@ -509,29 +520,16 @@ pub struct DecodeFrames<'a> {
 }
 
 impl<'a> Iterator for DecodeFrames<'a> {
-    type Item = Image;
+    type Item = Image<'a>;
     fn next(&mut self) -> Option<Self::Item> {
         let img = unsafe { aom_codec_get_frame(self.ctx, &mut self.iter) };
-        if img.is_null() {
-            return None;
-        } else {
-            return Some(Image(img));
-        }
+        // The decoder owns the frame list until the next decode (including flush).
+        unsafe { img.as_ref() }.map(Image)
     }
 }
 
-pub struct Image(*mut aom_image_t);
-impl Image {
-    #[inline]
-    pub fn new() -> Self {
-        Self(std::ptr::null_mut())
-    }
-
-    #[inline]
-    pub fn is_null(&self) -> bool {
-        self.0.is_null()
-    }
-
+pub struct Image<'a>(&'a aom_image_t);
+impl Image<'_> {
     #[inline]
     pub fn format(&self) -> aom_img_fmt_t {
         self.inner().fmt
@@ -539,11 +537,11 @@ impl Image {
 
     #[inline]
     pub fn inner(&self) -> &aom_image_t {
-        unsafe { &*self.0 }
+        self.0
     }
 }
 
-impl GoogleImage for Image {
+impl GoogleImage for Image<'_> {
     #[inline]
     fn width(&self) -> usize {
         self.inner().d_w as _
@@ -568,14 +566,6 @@ impl GoogleImage for Image {
         match self.inner().fmt {
             aom_img_fmt::AOM_IMG_FMT_I444 => Chroma::I444,
             _ => Chroma::I420,
-        }
-    }
-}
-
-impl Drop for Image {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { aom_img_free(self.0) };
         }
     }
 }

@@ -70,7 +70,7 @@ use windows::{
                 CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
                 STARTUPINFOW,
             },
-            IO::{GetOverlappedResult, OVERLAPPED},
+            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         },
     },
 };
@@ -616,41 +616,36 @@ pub fn wait_for_pipe_connection(
     overlapped.hEvent = event_handle.as_raw();
 
     let result = unsafe { ConnectNamedPipe(pipe_handle.as_raw(), Some(&mut overlapped)) };
-    if result.is_err() {
-        let err = std::io::Error::last_os_error();
-        let err_code = err.raw_os_error().unwrap_or(0);
-
+    if let Err(err) = result {
         // ERROR_PIPE_CONNECTED means client already connected, which is OK
-        if err_code == ERROR_PIPE_CONNECTED.0 as i32 {
+        if err.code() == ERROR_PIPE_CONNECTED.to_hresult() {
             log::debug!("Pipe already connected: {}", pipe_name);
             return Ok(unsafe { File::from_raw_handle(pipe_handle.into_raw().0 as RawHandle) });
         }
 
         // ERROR_IO_PENDING means we need to wait
-        if err_code == ERROR_IO_PENDING.0 as i32 {
+        if err.code() == ERROR_IO_PENDING.to_hresult() {
             log::debug!("Pipe connection pending, waiting with timeout...");
             let wait_result = unsafe { WaitForSingleObject(event_handle.as_raw(), timeout_ms) };
 
-            if wait_result != WAIT_OBJECT_0 {
-                log::error!("Timeout waiting for pipe connection: {}", pipe_name);
-                return Err(anyhow!(
-                    "Timeout waiting for pipe connection: {}",
-                    pipe_name
-                ));
-            }
-
-            // Check if connection was successful
+            // CancelIoEx only requests cancellation. Even if connection wins
+            // the race, keep the event and stack OVERLAPPED alive through completion.
             let mut bytes_transferred = 0u32;
             let overlapped_result = unsafe {
+                if wait_result != WAIT_OBJECT_0 {
+                    let _ = CancelIoEx(pipe_handle.as_raw(), Some(&overlapped));
+                }
                 GetOverlappedResult(
                     pipe_handle.as_raw(),
                     &overlapped,
                     &mut bytes_transferred,
-                    false,
+                    true,
                 )
             };
-            if overlapped_result.is_err() {
-                let err = std::io::Error::last_os_error();
+            if wait_result != WAIT_OBJECT_0 {
+                return Err(anyhow!("Timeout waiting for pipe connection: {pipe_name}"));
+            }
+            if let Err(err) = overlapped_result {
                 log::error!("Failed to complete pipe connection {}: {}", pipe_name, err);
                 return Err(anyhow!(
                     "Failed to complete pipe connection {}: {}",
@@ -901,7 +896,8 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
 
     // Thread: Read from input pipe, parse messages, write data to PTY or handle control commands
     let exiting_clone = exiting.clone();
-    let pty_master_clone = pty_master.clone();
+    // A blocked input read must not keep the pseudoconsole open after shell exit.
+    let pty_master_weak = Arc::downgrade(&pty_master);
     let input_thread = thread::spawn(move || {
         let mut input_pipe = input_pipe;
         let mut header_buf = [0u8; MSG_HEADER_SIZE];
@@ -977,14 +973,17 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
                         let rows = u16::from_le_bytes([payload_buf[0], payload_buf[1]]);
                         let cols = u16::from_le_bytes([payload_buf[2], payload_buf[3]]);
                         log::debug!("Resize: {}x{}", cols, rows);
-                        if let Ok(master) = pty_master_clone.lock() {
+                        let Some(pty_master) = pty_master_weak.upgrade() else {
+                            break;
+                        };
+                        if let Ok(master) = pty_master.lock() {
                             let _ = master.resize(PtySize {
                                 rows,
                                 cols,
                                 pixel_width: 0,
                                 pixel_height: 0,
                             });
-                        }
+                        };
                     }
                 }
                 _ => {
@@ -998,14 +997,10 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     });
 
     // Thread: Read from PTY, write to output pipe
-    let exiting_clone = exiting.clone();
     let output_thread = thread::spawn(move || {
         let mut output_pipe = output_pipe;
         let mut buf = vec![0u8; 4096];
         loop {
-            if exiting_clone.load(Ordering::SeqCst) {
-                break;
-            }
             match pty_reader.read(&mut buf) {
                 Ok(0) => {
                     log::debug!("PTY EOF");
@@ -1034,17 +1029,17 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     });
 
     // Wait for child process to exit
-    let exit_status = child.wait();
+    let exit_status = child.wait().context("Failed to wait for shell")?;
     log::info!("Shell exited: {:?}", exit_status);
 
     exiting.store(true, Ordering::SeqCst);
 
-    // Wait for threads
-    let _ = input_thread.join();
-    let _ = output_thread.join();
-
-    // pty_master will be dropped here, releasing PTY resources
+    // Closing the pseudoconsole lets the output worker drain through EOF.
+    // The input worker can still be waiting for the next named-pipe header.
+    // This dedicated helper exits after output drains; never wait for a key.
     drop(pty_master);
+    drop(input_thread);
+    let _ = output_thread.join();
 
     log::info!("Terminal helper exiting");
     Ok(())

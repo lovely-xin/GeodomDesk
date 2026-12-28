@@ -1,5 +1,4 @@
 use super::HbbHttpResponse;
-use crate::hbbs_http::create_http_client_with_url;
 use hbb_common::{config::LocalConfig, log, ResultType};
 use serde_derive::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
@@ -79,6 +78,8 @@ pub enum UserStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserPayload {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
@@ -89,6 +90,7 @@ pub struct UserPayload {
     pub note: Option<String>,
     #[serde(default)]
     pub status: UserStatus,
+    #[serde(default)]
     pub info: UserInfo,
     #[serde(default)]
     pub is_admin: bool,
@@ -108,7 +110,6 @@ pub struct AuthBody {
 }
 
 pub struct OidcSession {
-    warmed_api_server: Option<String>,
     state_msg: &'static str,
     failed_msg: String,
     code_url: Option<OidcAuthUrl>,
@@ -135,7 +136,6 @@ impl Default for UserStatus {
 impl OidcSession {
     fn new() -> Self {
         Self {
-            warmed_api_server: None,
             state_msg: REQUESTING_ACCOUNT_AUTH,
             failed_msg: "".to_owned(),
             code_url: None,
@@ -146,24 +146,12 @@ impl OidcSession {
         }
     }
 
-    fn ensure_client(api_server: &str) {
-        let mut write_guard = OIDC_SESSION.write().unwrap();
-        if write_guard.warmed_api_server.as_deref() == Some(api_server) {
-            return;
-        }
-        // This URL is used to detect the appropriate TLS implementation for the server.
-        let login_option_url = format!("{}/api/login-options", api_server);
-        let _ = create_http_client_with_url(&login_option_url);
-        write_guard.warmed_api_server = Some(api_server.to_owned());
-    }
-
     fn auth(
         api_server: &str,
         op: &str,
         id: &str,
         uuid: &str,
     ) -> ResultType<HbbHttpResponse<OidcAuthUrl>> {
-        Self::ensure_client(api_server);
         let body = serde_json::json!({
             "op": op,
             "id": id,
@@ -186,7 +174,6 @@ impl OidcSession {
             &format!("{}/api/oidc/auth-query", api_server),
             &[("code", code), ("id", id), ("uuid", uuid)],
         )?;
-        Self::ensure_client(api_server);
         #[derive(Deserialize)]
         struct HttpResponseBody {
             body: String,
@@ -253,9 +240,9 @@ impl OidcSession {
         uuid: String,
         remember_me: bool,
         auth_attempt: u64,
+        expected: String,
     ) {
         let auth_request_res = Self::auth(&api_server, &op, &id, &uuid);
-        log::info!("Request oidc auth result: {:?}", &auth_request_res);
         if !Self::auth_attempt_is_current(auth_attempt) {
             return;
         }
@@ -301,22 +288,24 @@ impl OidcSession {
                     if !session.is_current_auth_attempt(auth_attempt) {
                         return;
                     }
-                    if auth_body.r#type == "access_token" {
-                        if remember_me {
-                            LocalConfig::set_option(
-                                "access_token".to_owned(),
-                                auth_body.access_token.clone(),
-                            );
-                            LocalConfig::set_option(
-                                "user_info".to_owned(),
-                                serde_json::json!({
-                                    "name": auth_body.user.name,
-                                    "display_name": auth_body.user.display_name,
-                                    "avatar": auth_body.user.avatar,
-                                    "status": auth_body.user.status
-                                })
-                                .to_string(),
-                            );
+                    if auth_body.r#type == "access_token" && remember_me {
+                        let info = serde_json::json!({
+                            "name": auth_body.user.name,
+                            "account_id": auth_body.user.account_id,
+                            "display_name": auth_body.user.display_name,
+                            "avatar": auth_body.user.avatar,
+                            "status": auth_body.user.status
+                        });
+                        if auth_body.access_token.is_empty()
+                            || LocalConfig::set_account_session(
+                                &expected,
+                                &auth_body.access_token,
+                                &info.to_string(),
+                                false,
+                            ).is_err()
+                        {
+                            session.set_state(WAITING_ACCOUNT_AUTH, "Could not save account".into());
+                            return;
                         }
                     }
                     session.set_state(LOGIN_ACCOUNT_AUTH, "".to_owned());
@@ -334,8 +323,8 @@ impl OidcSession {
                 Ok(_) => {
                     // ignore
                 }
-                Err(err) => {
-                    log::trace!("Failed query oidc {}", err);
+                Err(_) => {
+                    log::trace!("Failed to query OIDC status");
                     // ignore
                 }
             }
@@ -366,6 +355,7 @@ impl OidcSession {
         uuid: String,
         remember_me: bool,
     ) {
+        let expected = LocalConfig::get_option("access_token");
         let auth_attempt = OIDC_SESSION.write().unwrap().start_auth_attempt();
         Self::wait_stop_querying();
         {
@@ -376,7 +366,7 @@ impl OidcSession {
             session.before_task();
         }
         std::thread::spawn(move || {
-            Self::auth_task(api_server, op, id, uuid, remember_me, auth_attempt);
+            Self::auth_task(api_server, op, id, uuid, remember_me, auth_attempt, expected);
             OIDC_SESSION.write().unwrap().after_task();
         });
     }

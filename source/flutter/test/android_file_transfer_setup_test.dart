@@ -1,3 +1,4 @@
+import 'package:back_button_interceptor/back_button_interceptor.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
@@ -80,6 +81,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
+    expect(find.byType(CustomAlertDialog), findsNothing);
+    expect(session.dialogManager.hasAny, isFalse);
     expect(await first, isFalse);
 
     final retry = showAndroidFileTransferSetup(session);
@@ -88,5 +91,35 @@ void main() {
     await tester.tap(find.text('Skip'));
     await tester.pumpAndSettle();
     expect(await retry, isTrue);
+  });
+
+  testWidgets('Enter selects nothing over a focused page and Back cancels',
+      (tester) async {
+    var presses = 0;
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      home: Scaffold(
+        body: TextButton(
+          autofocus: true,
+          onPressed: () => presses++,
+          child: const Text('Start service'),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(
+        Focus.of(tester.element(find.text('Start service'))).hasFocus, isTrue);
+
+    final result = showAndroidFileTransferSetup(session);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(presses, 0);
+    expect(find.byType(CustomAlertDialog), findsOneWidget);
+
+    await BackButtonInterceptor.popRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(CustomAlertDialog), findsNothing);
+    expect(await result, isFalse);
   });
 }

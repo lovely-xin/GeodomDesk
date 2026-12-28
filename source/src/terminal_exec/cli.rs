@@ -28,7 +28,7 @@ pub(super) const USAGE: &str =
        geodomdesk-cli session --id ID [--shell SHELL] [authentication options]
        geodomdesk-cli probe --id ID [authentication options]
   device list --recent [--online] [--query TEXT] [--limit N] [--json] [--pretty]
-                          List account-owned recent devices; --online checks current presence
+                          List recent devices for a saved sign-in. --online checks presence
   doctor --id ID [--remote-host HOST --remote-port PORT] [--json] [--pretty]
                           Check terminal or TCP forwarding without sending a user command
   session                 Read JSON Lines from stdin and reuse one authenticated connection
@@ -36,15 +36,18 @@ pub(super) const USAGE: &str =
                           Results: JSON Lines; stdout/stderr are Base64 encoded
   tunnel open --id ID --remote-port PORT [--remote-host HOST] [--local-port PORT]
                           Own a loopback TCP mapping (default: free local port; use --relay to force relay)
-                          Keep stdin open; JSON controls status/close; EOF or exit cleans up
+                          Keep stdin open; JSON controls status/close; EOF closes the mapping
+                          Verify application TLS/SSH separately, especially on raw forwarding
   tunnel run --id ID --remote-port PORT [--remote-host HOST] -- PROGRAM [ARG ...]
                           Run a local program with a managed TCP mapping; use {port} or {address}
   tunnel list [--id ID]    List only live CLI-owned tunnels; includes owner and real status
   tunnel close --tunnel-id UUID [--id ID]
                           Close that CLI-owned mapping and all of its connections
-  --transport MODE        auto (default): Bash uses managed TCP forwarding for SSH
-                          terminal: require GeodomDesk terminal; ssh: require SSH
-                          Session without --shell uses the GeodomDesk terminal
+  --transport MODE        auto (default): Bash uses SSH over managed TCP
+                          PowerShell without SSH settings and sessions without a
+                          default shell use the GeodomDesk terminal
+                          ssh: require SSH; terminal: require the authorized terminal
+                          No automatic switch on failure. Diagnose with doctor first.
   --ssh-user USER         Target SSH login (default: authenticated peer username)
   --ssh-host HOST         Target SSH host inside peer relay (default 127.0.0.1)
   --ssh-port PORT         Target SSH service port (default 22)
@@ -67,7 +70,7 @@ pub(super) const USAGE: &str =
                           exec processes always create independent fresh connections
   probe                   Authenticate and report capabilities; no user script is run
   --relay                 Use a relay instead of trying a direct connection
-  --account-user USER     Sign in to GeodomDesk for this invocation
+  --account-user USER     Connection commands only. Request sign-out on exit
   --admin-user USER       Windows administrator terminal (also before console sign-in)
                           Requires device and Windows credentials. Defaults exec to powershell.
   --prelogin-user USER    PowerShell exec: use this admin only if Windows has no console user
@@ -80,9 +83,9 @@ Environment: GEODOMDESK_ACCOUNT_PASSWORD, GEODOMDESK_DEVICE_PASSWORD,
              GEODOMDESK_ADMIN_PASSWORD, GEODOMDESK_DEVICE_CODE, GEODOMDESK_SSH_PASSWORD
 
 Examples:
-  geodomdesk-cli probe --id 123456789 --pretty
-  geodomdesk-cli exec --id 123456789 --shell bash --command 'uname -a'
-  geodomdesk-cli tunnel open --id 123456789 --remote-port 22 --local-port 2222";
+  geodomdesk-cli doctor --id DEVICE_ID --remote-port 22 --expect-hostname HOST
+  geodomdesk-cli exec --id DEVICE_ID --transport ssh --shell bash --command 'uname -a'
+  geodomdesk-cli tunnel open --id DEVICE_ID --remote-port 22 --local-port 0";
 
 pub(super) enum Backend {
     Terminal(Stream),
@@ -100,7 +103,7 @@ pub(super) struct Connection {
     _kcp: Option<crate::kcp_stream::KcpStream>,
     pub(super) setup_errors: Vec<super::stage::SetupError>,
     pub(super) required_approval: bool,
-    connect_elapsed: Duration,
+    pub(super) connect_elapsed: Duration,
 }
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -111,6 +114,22 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    #[cfg(test)]
+    pub(super) fn test_kcp(pump: KcpStream, stream: Stream) -> Self {
+        Connection {
+            id: "test".into(),
+            backend: Backend::Terminal(stream),
+            peer: PeerInfo::default(),
+            direct: true,
+            transport: "UDP",
+            _keep_alive: None,
+            _kcp: Some(pump),
+            setup_errors: Vec::new(),
+            required_approval: false,
+            connect_elapsed: Duration::ZERO,
+        }
+    }
+
     pub(super) fn from_ssh(session:super::ssh::Session,elapsed:Duration)->Self {
         let direct = session.tunnel.direct();
         let transport = session.tunnel.transport();
@@ -154,10 +173,16 @@ impl Connection {
     }
     // Terminal messages are framed. Never send a close frame into a raw TCP forward.
     pub(super) async fn finish_terminal(&mut self) {
-        if self._kcp.is_some() {
-            if let Backend::Terminal(stream) = &mut self.backend {
+        match &mut self.backend {
+            Backend::Terminal(stream) if self._kcp.is_some() => {
                 KcpStream::send_close_reason(stream).await;
             }
+            Backend::Ssh(session) => {
+                if let Err(error) = session.tunnel.shutdown().await {
+                    eprintln!("SSH tunnel shutdown unconfirmed: {error:#}");
+                }
+            }
+            _ => {}
         }
     }
     pub(super) async fn receive_idle(&mut self)->ResultType<Message> {
@@ -310,18 +335,20 @@ impl ConnectOptions {
         if let Some(token) = &self.token_override {
             return Ok(token.clone());
         }
-        #[cfg(feature = "embedded-ssh")]
-        if let Some((_, token)) = auth::saved_cli_account()? {
-            return Ok(token);
-        }
-        let token = hbb_common::config::LocalConfig::get_option_from_file("access_token");
-        if token.is_empty() {
-            bail!("{}", auth::missing_account_message());
-        }
-        Ok(token)
+        auth::active_account().map(|(_, token)| token)
     }
     pub(super) fn credential_bound(&self) -> bool {
         self.admin.is_some() || !self.device_password.is_empty() || std::env::var_os("GEODOMDESK_DEVICE_CODE").is_some()
+    }
+    async fn dial_token(&self) -> ResultType<(String, Duration)> {
+        let started = Instant::now();
+        let token = self.current_token().map_err(auth::account_error)?;
+        let budget = Duration::from_secs(self.timeout.into());
+        #[cfg(feature = "embedded-ssh")]
+        tokio::time::timeout(budget, auth::verify_ssh_account(&token))
+            .await
+            .map_err(|error| auth::account_error(error.into()))??;
+        Ok((token, budget.saturating_sub(started.elapsed())))
     }
     fn verify_target(&self, connection: &Connection) -> ResultType<()> {
         for (expected, actual, label) in [
@@ -350,9 +377,9 @@ impl ConnectOptions {
     }
     pub(super) async fn open_forward(&self, host: &str, port: u16, allow_mux: bool) -> ResultType<Connection> {
         let started = Instant::now();
-        let token = self.current_token()?;
+        let (token, budget) = self.dial_token().await?;
         let (mut connection, history) = super::stage::connect_with_recovery(
-            Duration::from_secs(self.timeout.into()),
+            budget,
             self.credential_bound(),
             |progress| {
                 connect_for(
@@ -377,47 +404,24 @@ impl ConnectOptions {
         self.open_with_keep_alive(true).await
     }
     pub(super) async fn open_with_keep_alive(&self, keep_alive: bool) -> ResultType<Connection> {
-        let mut ssh_fallback_errors = Vec::new();
-        let overall_started = Instant::now();
         let budget = Duration::from_secs(self.timeout.into());
         if let Some(ssh) = &self.ssh {
-            let ssh_started = Instant::now();
-            let attempt = tokio::time::timeout(
-                budget,
-                super::ssh::open(self, ssh),
-            )
-            .await
-            .context("SSH setup timed out before script dispatch")
-            .and_then(|v| v);
-            match attempt {
-                Ok(connection) => return Ok(connection),
-                Err(error) => {
-                    #[cfg(feature = "embedded-ssh")]
-                    let eligible = error.is::<super::ssh::Unavailable>();
-                    #[cfg(not(feature = "embedded-ssh"))]
-                    let eligible = error.is::<ForwardUnavailable>() || error.is::<super::ssh::MissingProgram>();
-                    let wrapped = if error.downcast_ref::<super::stage::Stage>().is_none() {
-                        super::stage::wrap(error, "ssh", "not_started")
-                    } else {
+            return tokio::time::timeout(budget, super::ssh::open(self, ssh))
+                .await
+                .context("SSH setup timed out before script dispatch")
+                .and_then(|v| v)
+                .map_err(|error| {
+                    if error.is::<super::stage::Stage>() {
                         error
-                    };
-                    if !ssh.allow_fallback || !eligible {
-                        return Err(wrapped);
+                    } else {
+                        super::stage::wrap(error, "ssh", "not_started")
                     }
-                    ssh_fallback_errors.push(super::stage::SetupError::new(
-                        &wrapped,
-                        ssh_started.elapsed(),
-                    ));
-                }
-            }
+                });
         }
-        let remaining = budget
-            .checked_sub(overall_started.elapsed())
-            .context("Connection budget exhausted")?;
         let started = Instant::now();
-        let token = self.current_token()?;
+        let (token, budget) = self.dial_token().await?;
         let (mut connection, history) = super::stage::connect_with_recovery(
-            remaining,
+            budget,
             self.credential_bound(),
             |progress| {
                 connect_for(
@@ -434,8 +438,7 @@ impl ConnectOptions {
         )
         .await?;
         connection.connect_elapsed = started.elapsed();
-        ssh_fallback_errors.extend(history);
-        connection.setup_errors = ssh_fallback_errors;
+        connection.setup_errors = history;
         self.verify_target(&connection)?;
         Ok(connection)
     }
@@ -461,6 +464,7 @@ pub(super) fn connection_info(
     if let Backend::Ssh(session)=&connection.backend {
         info["protocol"]=serde_json::json!("ssh");
         info["command_transport"]=serde_json::json!("ssh-relay");
+        info["ssh_route"] = serde_json::json!(if connection.direct { "direct" } else { "relay" });
         #[cfg(not(feature = "embedded-ssh"))]
         { info["ssh_destination"] = serde_json::json!(session.destination); }
         #[cfg(feature = "embedded-ssh")]
@@ -542,7 +546,7 @@ pub(super) async fn receive(stream: &mut Stream) -> ResultType<Message> {
         let message = Message::parse_from_bytes(&frame)?;
         if let Some(message::Union::Misc(misc)) = &message.union {
             if let Some(misc::Union::CloseReason(reason)) = &misc.union {
-                bail!("Remote device closed the connection: {reason}");
+                return Err(super::stage::PeerClosed(reason.clone()).into());
             }
         }
         return Ok(message);
@@ -560,7 +564,11 @@ impl std::fmt::Display for ForwardUnavailable {
 impl std::error::Error for ForwardUnavailable {}
 
 fn forward_unavailable(error: &str, host: &str, port: u16) -> bool {
-    let address = format!("{host}:{port}");
+    let address = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     error == format!("Failed to access remote {address}, please make sure if it is open")
         || error == format!("Failed to access remote {address}. Please make sure it is reachable/open.")
 }
@@ -792,8 +800,10 @@ pub(super) async fn receive_terminal_response(stream: &mut Stream) -> ResultType
     }
 }
 
-fn print_usage() {
+pub(super) fn print_usage() {
     println!("{USAGE}");
+    #[cfg(not(feature = "embedded-ssh"))]
+    println!("\nBundled CLI:\n  Use the desktop sign-in or --account-user for one invocation.\n  Bash SSH uses local OpenSSH through a loopback listener.\n  For Windows SSH or WinRM, use tunnel run/open with an authorized local tool.");
     #[cfg(feature = "embedded-ssh")]
     println!("\nStandalone CLI:\n  account login [--user USER] [--non-interactive]\n  account status [--json] [--pretty]\n  account logout\n  --ssh-host-fingerprint SHA256:HASH  Pin the destination host key for this invocation\n  --ssh-host requires --ssh-user, --shell and a trusted host key\n  PowerShell uses embedded SSH over TCP with explicit SSH settings\n  GEODOMDESK_SSH_KEY_PASSPHRASE unlocks an encrypted SSH identity.");
 }
@@ -809,6 +819,10 @@ pub(super) async fn run_cli(args: impl Iterator<Item = String>) -> ResultType<i3
     let result = run(args.into_iter(), started).await;
     if json {
         if let Err(error) = &result {
+            // A partial line may already be visible. Do not append another receipt.
+            if super::stage::describe(error).1 == "output" {
+                return result;
+            }
             let mut failure = output::failure(None, error, true, started.elapsed());
             if doctor {
                 add_diagnostic(&mut failure, false);
@@ -819,7 +833,28 @@ pub(super) async fn run_cli(args: impl Iterator<Item = String>) -> ResultType<i3
     result
 }
 
-async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> ResultType<i32> {
+// Decide the transport once, before authentication. A rejected SSH login or
+// unavailable service must never turn into a terminal login.
+fn select_ssh(mode: &str, shell: Option<ExecShell>, ssh_options: bool, admin: bool) -> bool {
+    mode == "ssh" || (mode == "auto" && !admin
+        && (shell == Some(ExecShell::BASH)
+            || (cfg!(feature = "embedded-ssh") && shell.is_some() && ssh_options)))
+}
+
+async fn run(args: impl Iterator<Item = String>, started: Instant) -> ResultType<i32> {
+    let mut temporary = None;
+    let result = run_invocation(args, started, &mut temporary).await;
+    if let Some(token) = temporary {
+        auth::release_temporary(&token).await;
+    }
+    result
+}
+
+async fn run_invocation(
+    mut args: impl Iterator<Item = String>,
+    started: Instant,
+    temporary: &mut Option<String>,
+) -> ResultType<i32> {
     let first = args.next();
     if matches!(first.as_deref(), Some("--help" | "-h")) {
         print_usage();
@@ -1171,21 +1206,12 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         expected_platform.get_or_insert_with(|| "Windows".to_owned());
     }
     #[cfg(not(feature = "embedded-ssh"))]
-    let (use_ssh, ssh_fallback_to_terminal) = {
-        let use_ssh=!tunnel && (command_transport=="ssh" || (command_transport=="auto" && shell==Some(ExecShell::BASH)));
-        let ssh_fallback_to_terminal = use_ssh
-            && command_transport == "auto"
-            && ssh_user.is_none()
-            && !ssh_host_set
-            && ssh_identity.is_none()
-            && ssh_known_hosts.is_none()
-            && !ssh_strict
-            && !ask_ssh_password
-            && !ssh_port_set;
+    let use_ssh = {
+        let use_ssh = !tunnel && select_ssh(&command_transport, shell, false, admin_user.is_some());
         if use_ssh && (ssh_port==0 || admin_user.is_some() || shell.is_some_and(|shell|shell!=ExecShell::BASH) || ssh_host.trim().is_empty() || ssh_host.len()>253 || ssh_host.chars().any(char::is_control)) {bail!("SSH transport requires Bash, a valid SSH host/port and a Linux login");}
         if !use_ssh && (ssh_user.is_some() || ssh_host_set || ssh_identity.is_some() || ssh_known_hosts.is_some() || ssh_strict || ask_ssh_password || ssh_port_set) {bail!("SSH options require --shell bash or --transport ssh");}
         if use_ssh && shell.is_none(){shell=Some(ExecShell::BASH);}
-        (use_ssh, ssh_fallback_to_terminal)
+        use_ssh
     };
     #[cfg(feature = "embedded-ssh")]
     let use_ssh = {
@@ -1195,10 +1221,7 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         let has_ssh_opts = ssh_user.is_some() || ssh_host_set || ssh_identity.is_some()
             || ssh_known_hosts.is_some() || ssh_fingerprint.is_some() || ssh_strict
             || ask_ssh_password || ssh_port_set;
-        let use_ssh = !tunnel && (command_transport == "ssh"
-            || (command_transport == "auto"
-                && admin_user.is_none()
-                && (shell == Some(ExecShell::BASH) || (shell.is_some() && has_ssh_opts))));
+        let use_ssh = !tunnel && select_ssh(&command_transport, shell, has_ssh_opts, admin_user.is_some());
         if use_ssh && (ssh_port == 0 || admin_user.is_some()
             || (ssh_host_set && (ssh_host.trim().is_empty() || ssh_host.len() > 253 || ssh_host.chars().any(char::is_control))))
         {
@@ -1254,12 +1277,18 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
     let explicit_account = account_user.is_some();
     let account_token = auth::account_token(account_user, non_interactive)
         .await
-        .map_err(|error| super::stage::wrap(error, "account_auth", "not_started"))?;
+        .map_err(auth::account_error)?;
+    if explicit_account {
+        *temporary = Some(account_token.clone());
+    }
+    let account = auth::account_digest(&account_token);
     let token_override = explicit_account.then_some(account_token);
-    let device_password = auth::device_password(ask_device_password, non_interactive)?;
+    let device_password = auth::device_password(ask_device_password, non_interactive)
+        .map_err(|error| super::stage::wrap(error, "authentication", "not_started"))?;
     let admin = admin_user
         .map(|name| auth::admin_credentials(name, non_interactive))
-        .transpose()?
+        .transpose()
+        .map_err(|error| super::stage::wrap(error, "authentication", "not_started"))?
         .map(|credentials| WindowsAdmin { credentials, prelogin: None });
     #[cfg(not(feature = "embedded-ssh"))]
     let ssh=if use_ssh {
@@ -1271,7 +1300,6 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         };
         let mut askpass=std::env::current_exe()?;askpass.set_file_name(if cfg!(windows){"geodomdesk-cli.exe"}else{"geodomdesk-cli"});
         Some(super::ssh::Options{host:ssh_host,username:ssh_user,port:ssh_port,identity:ssh_identity,
-            allow_fallback:ssh_fallback_to_terminal && password.is_none(),
             known_hosts:ssh_known_hosts.unwrap_or_else(||hbb_common::config::Config::path("cli-ssh-known_hosts")),strict_host_key:ssh_strict,password,askpass})
     } else {None};
     #[cfg(feature = "embedded-ssh")]
@@ -1279,19 +1307,19 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         if !non_interactive && (ask_ssh_password || ssh_identity.is_some()) {
             let token = match &token_override {
                 Some(token) => token.clone(),
-                None => auth::account_token(None, true).await?,
+                None => auth::active_account().map_err(auth::account_error)?.1,
             };
-            auth::verify_ssh_account(&token).await?;
+            wait_or_interrupt(Box::pin(async {
+                tokio::time::timeout(Duration::from_secs(connect_timeout.into()), auth::verify_ssh_account(&token))
+                    .await
+                    .map_err(|error| auth::account_error(error.into()))?
+            })).await?;
         }
-        let allow_fallback = command_transport == "auto" && !ssh_host_set && ssh_user.is_none()
-            && ssh_port == 22 && ssh_identity.is_none() && ssh_known_hosts.is_none()
-            && ssh_fingerprint.is_none() && !ssh_strict && !ask_ssh_password;
         let authentication = super::ssh::Authentication::prepare(
             ssh_identity.as_deref(), ask_ssh_password, non_interactive,
         ).map_err(|error| super::stage::wrap(error, "ssh", "not_started"))?;
         Some(super::ssh::Options {
             username: ssh_user,
-            allow_fallback,
             host: ssh_host_set.then_some(ssh_host),
             port: ssh_port,
             authentication,
@@ -1317,9 +1345,8 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         expected_hostname,
         ssh,
     };
+    let token = auth::session_account(options.current_token(), account)?;
     if tunnel {
-        #[cfg(feature = "embedded-ssh")]
-        auth::verify_ssh_account(&options.current_token()?).await?;
         let port = remote_port.context("Missing --remote-port")?;
         let purpose = if tunnel_run { "tunnel run" } else { "port proxy" };
         let mapping = wait_or_interrupt(Box::pin(super::tunnel::Managed::start(
@@ -1332,8 +1359,6 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         };
     }
     if tcp_diagnostic {
-        #[cfg(feature = "embedded-ssh")]
-        auth::verify_ssh_account(&options.current_token()?).await?;
         let port = remote_port.context("Missing --remote-port")?;
         let connection =
             wait_or_interrupt(Box::pin(options.open_forward(&remote_host, port, false))).await?;
@@ -1342,19 +1367,13 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         info["remote_host"] = serde_json::json!(remote_host);
         info["remote_port"] = serde_json::json!(port);
         info["application_verified"] = serde_json::json!(false);
+        info["authentication_encrypted"] = info["encrypted"].clone();
+        info["payload_encryption"] = serde_json::json!(super::tunnel::RAW_PAYLOAD);
         drop(connection);
         add_diagnostic(&mut info, true);
         return write_diagnostic(info, pretty);
     }
-    let launch_session = if session {
-        let token = options.current_token()?;
-        let account = auth::account_digest(&token);
-        let pinned = ConnectOptions { token_override: Some(token), ..options.clone() };
-        Some((account, pinned))
-    } else {
-        None
-    };
-    let initial = launch_session.as_ref().map(|(_, pinned)| pinned).unwrap_or(&options);
+    let initial = ConnectOptions { token_override: Some(token), ..options.clone() };
     let keep_alive = session || options.ssh.is_some();
     let opened = wait_or_interrupt(Box::pin(initial.open_with_keep_alive(keep_alive))).await;
     let mut connection = match opened {
@@ -1385,13 +1404,11 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         result => result?,
     };
     let setup_elapsed = started.elapsed();
-    let info = connection_info(&connection, timeout, connecting.elapsed(), setup_elapsed);
-    connection.setup_errors.clear();
     if doctor {
         let available = matches!(connection.backend, Backend::Ssh(_))
             || connection.peer.features.terminal
             || connection.peer.features.terminal_exec;
-        let mut info = info;
+        let mut info = connection_info(&connection, timeout, connecting.elapsed(), setup_elapsed);
         if !available {
             info["phase"] = serde_json::json!("capability");
             info["code"] = serde_json::json!("terminal_unavailable");
@@ -1401,6 +1418,7 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         return write_diagnostic(info, pretty);
     }
     if probe {
+        let info = connection_info(&connection, timeout, connecting.elapsed(), setup_elapsed);
         connection.finish_terminal().await;
         if pretty {
             output::write_pretty(info)?;
@@ -1409,7 +1427,9 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         }
         return Ok(0);
     }
-    if let Some((account, _)) = launch_session {
+    if session {
+        let info = connection_info(&connection, timeout, connecting.elapsed(), setup_elapsed);
+        connection.setup_errors.clear();
         return Box::pin(session::run(
             connection,
             options,
@@ -1425,12 +1445,17 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
     let execution = Instant::now();
     let request = request.context("Missing command")?;
     let result = match wait_or_interrupt(Box::pin(async {
-        session::execute_with_setup_recovery(&mut connection, &options, request, 1).await
+        let token = auth::session_account(options.current_token(), account)?;
+        let pinned = ConnectOptions { token_override: Some(token), ..options.clone() };
+        session::execute_with_setup_recovery(&mut connection, &pinned, request, 1).await
     }))
     .await
     {
         Ok(res) => res,
-        Err(error) => return Err(connection.command_error(super::stage::during_execution(error))),
+        Err(error) => {
+            connection.finish_terminal().await;
+            return Err(connection.command_error(super::stage::during_execution(error)));
+        }
     };
     let execution_elapsed = execution.elapsed();
     connection.finish_terminal().await;
@@ -1450,7 +1475,7 @@ async fn run(mut args: impl Iterator<Item = String>, started: Instant) -> Result
         } else {
             output::write(value)
         }
-        .map_err(|error| connection.command_error(super::stage::wrap(error, "output", "finished")))?;
+        .map_err(|error| connection.command_error(error))?;
         return Ok(if result.error.is_empty() {
             process_exit_code(result.exit_code)
         } else {
@@ -1572,6 +1597,30 @@ mod tests {
         tokio::net::{TcpListener, TcpStream},
     };
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn transport_selection_is_explicit_for_windows_and_shell_less_sessions() {
+        assert!(select_ssh("auto", Some(ExecShell::BASH), false, false));
+        assert!(select_ssh("ssh", None, false, false));
+        assert!(!select_ssh("auto", None, false, false));
+        assert!(!select_ssh("terminal", Some(ExecShell::BASH), false, false));
+        for shell in [ExecShell::WINDOWS_POWERSHELL, ExecShell::POWERSHELL_CORE] {
+            assert!(!select_ssh("auto", Some(shell), false, false));
+            assert_eq!(select_ssh("auto", Some(shell), true, false), cfg!(feature = "embedded-ssh"));
+        }
+    }
+
+    #[test]
+    fn forwarding_failure_matches_ipv6_with_or_without_input_brackets() {
+        for host in ["::1", "[::1]"] {
+            assert!(forward_unavailable(
+                "Failed to access remote [::1]:443, please make sure if it is open", host, 443,
+            ));
+        }
+        assert!(!forward_unavailable(
+            "Failed to access remote [::1]:443, please make sure if it is open", "::1", 22,
+        ));
+    }
 
     #[test]
     fn windows_console_error_is_distinct_from_bad_credentials() {
@@ -1699,6 +1748,8 @@ mod tests {
         server.send(&message).await.unwrap();
         let error = receive(&mut client).await.unwrap_err();
         assert!(error.to_string().contains("Terminal permission denied"));
+        assert!(error.is::<super::super::stage::PeerClosed>());
+        assert!(!super::super::stage::transient_setup_error(&error));
     }
 
     async fn terminal_login(
@@ -1783,18 +1834,7 @@ mod tests {
     #[tokio::test]
     async fn ending_a_kcp_terminal_notifies_the_peer_before_the_cli_exits() {
         let ((pump, stream), (_remote, mut peer)) = crate::kcp_stream::tests::establish().await;
-        let mut connection = Connection {
-            id: "test".into(),
-            backend: Backend::Terminal(stream),
-            peer: PeerInfo::default(),
-            direct: true,
-            transport: "UDP",
-            _keep_alive: None,
-            _kcp: Some(pump),
-            setup_errors: Vec::new(),
-            required_approval: false,
-            connect_elapsed: Duration::ZERO,
-        };
+        let mut connection = Connection::test_kcp(pump, stream);
         connection.finish_terminal().await;
         drop(connection);
         expect_terminal_close(&mut peer).await;

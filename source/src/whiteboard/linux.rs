@@ -1,9 +1,9 @@
 use super::{
-    server::{Ripple, EVENT_PROXY},
+    server::{serve, Ripple, FRAME_INTERVAL},
     win_linux::{create_font_face, draw_text},
     Cursor, CustomEvent,
 };
-use hbb_common::{bail, log, tokio::sync::mpsc::unbounded_channel, ResultType};
+use hbb_common::{bail, log, ResultType};
 use softbuffer::{Context, Surface};
 use std::{
     collections::HashMap,
@@ -15,13 +15,13 @@ use std::{
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 use ttf_parser::Face;
 use winit::raw_window_handle::{
-    DisplayHandle, HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
+    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
 use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
-    event::WindowEvent,
-    event_loop::{ActiveEventLoop, EventLoop},
+    event::{StartCause, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle},
     platform::x11::{WindowAttributesExtX11, WindowType},
     window::{Window, WindowId, WindowLevel},
 };
@@ -107,62 +107,40 @@ pub fn run() {
         }
     };
 
-    let event_loop_proxy = event_loop.create_proxy();
-    EVENT_PROXY.write().unwrap().replace(event_loop_proxy);
-
-    let (tx_exit, rx_exit) = unbounded_channel();
-    std::thread::spawn(move || {
-        super::server::start_ipc(rx_exit);
-    });
-
     let mut app = match WhiteboardApplication::new(&event_loop) {
         Ok(app) => app,
         Err(e) => {
             log::error!("Failed to create whiteboard application: {}", e);
-            tx_exit.send(()).ok();
             return;
         }
     };
 
+    let _ipc = serve(event_loop.create_proxy());
     if let Err(e) = event_loop.run_app(&mut app) {
         log::error!("Failed to run app: {}", e);
-        tx_exit.send(()).ok();
-        return;
     }
 }
 
 struct WindowState {
+    surface: Surface<OwnedDisplayHandle, Arc<Window>>,
     window: Arc<Window>,
-    // NOTE: This surface must be dropped before the `Window`.
-    surface: Surface<DisplayHandle<'static>, Arc<Window>>,
+    overlay_origin: (f32, f32),
     ripples: Vec<Ripple>,
+    retry_pending: bool,
     last_cursors: HashMap<String, Cursor>,
 }
 
 struct WhiteboardApplication {
-    windows: Vec<WindowState>,
-    // Drawing context.
-    //
-    // With OpenGL it could be EGLDisplay.
-    context: Option<Context<DisplayHandle<'static>>>,
+    window: Option<WindowState>,
+    context: Context<OwnedDisplayHandle>,
     face: Option<Face<'static>>,
     close_requested: bool,
 }
 
 impl WhiteboardApplication {
     fn new<T>(event_loop: &EventLoop<T>) -> ResultType<Self> {
-        // https://github.com/rust-windowing/winit/blob/f6893a4390dfe6118ce4b33458d458fd3efd3025/examples/window.rs#L91
-        // SAFETY: we drop the context right before the event loop is stopped, thus making it safe.
-        let context = match Context::new(unsafe {
-            std::mem::transmute::<DisplayHandle<'_>, DisplayHandle<'static>>(
-                event_loop.display_handle()?,
-            )
-        }) {
-            Ok(ctx) => Some(ctx),
-            Err(e) => {
-                bail!("Failed to create context: {}", e);
-            }
-        };
+        let context = Context::new(event_loop.owned_display_handle())
+            .map_err(|e| hbb_common::anyhow::anyhow!("Failed to create context: {e}"))?;
         let face = match create_font_face() {
             Ok(face) => Some(face),
             Err(err) => {
@@ -171,7 +149,7 @@ impl WhiteboardApplication {
             }
         };
         Ok(Self {
-            windows: Vec::new(),
+            window: None,
             context,
             face,
             close_requested: false,
@@ -183,7 +161,8 @@ impl ApplicationHandler<(String, CustomEvent)> for WhiteboardApplication {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, (k, evt): (String, CustomEvent)) {
         match evt {
             CustomEvent::Cursor(cursor) => {
-                if let Some(state) = self.windows.first_mut() {
+                if let Some(state) = self.window.as_mut() {
+                    let cursor = cursor.into_overlay(state.overlay_origin);
                     if cursor.btns != 0 {
                         state.ripples.push(Ripple {
                             x: cursor.x,
@@ -195,14 +174,24 @@ impl ApplicationHandler<(String, CustomEvent)> for WhiteboardApplication {
                     state.window.request_redraw();
                 }
             }
+            CustomEvent::Clear => {
+                if let Some(state) = self.window.as_mut() {
+                    if state.last_cursors.remove(&k).is_some() {
+                        state.window.request_redraw();
+                    }
+                }
+            }
             CustomEvent::Exit => {
                 self.close_requested = true;
             }
-            _ => {}
         }
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // One input-transparent surface covers the entire X11 display.
+        if self.window.is_some() || self.close_requested {
+            return;
+        }
         let (x, y, w, h) = match super::server::get_displays_rect() {
             Ok(r) => r,
             Err(err) => {
@@ -285,13 +274,7 @@ impl ApplicationHandler<(String, CustomEvent)> for WhiteboardApplication {
             }
         }
 
-        let Some(ctx) = self.context.as_ref() else {
-            // unreachable
-            self.close_requested = true;
-            return;
-        };
-
-        let surface = match Surface::new(ctx, window.clone()) {
+        let surface = match Surface::new(&self.context, window.clone()) {
             Ok(s) => s,
             Err(e) => {
                 log::error!("Failed to create surface: {}", e);
@@ -302,51 +285,69 @@ impl ApplicationHandler<(String, CustomEvent)> for WhiteboardApplication {
 
         let state = WindowState {
             window,
+            overlay_origin: (x as f32, y as f32),
             surface,
             ripples: Vec::new(),
+            retry_pending: false,
             last_cursors: HashMap::new(),
         };
 
-        self.windows.push(state);
+        state.window.request_redraw();
+        self.window = Some(state);
+    }
+
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            if let Some(state) = &self.window {
+                if state.retry_pending || !state.ripples.is_empty() {
+                    state.window.request_redraw();
+                }
+            }
+        }
     }
 
     fn window_event(
         &mut self,
-        _event_loop: &ActiveEventLoop,
+        event_loop: &ActiveEventLoop,
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        let Some(state) = self.window.as_mut().filter(|w| w.window.id() == window_id) else {
+            return;
+        };
         match event {
-            WindowEvent::CloseRequested => {
-                self.close_requested = true;
-            }
+            WindowEvent::CloseRequested => self.close_requested = true,
+            WindowEvent::Resized(_) => state.window.request_redraw(),
             WindowEvent::RedrawRequested => {
-                let Some(state) = self.windows.iter_mut().find(|w| w.window.id() == window_id)
-                else {
-                    log::error!("No window found for id: {:?}", window_id);
-                    return;
+                Ripple::retain_active(&mut state.ripples);
+                let failed = match state.draw(&self.face) {
+                    Ok(()) => false,
+                    Err(err) => {
+                        log::error!("Failed to draw window: {}", err);
+                        true
+                    }
                 };
-                if let Err(err) = state.draw(&self.face) {
-                    log::error!("Failed to draw window: {}", err);
-                }
+                // A failed final clear has no later animation frame to repair it.
+                state.retry_pending = failed && state.ripples.is_empty() && !state.retry_pending;
+                event_loop.set_control_flow(if state.retry_pending || !state.ripples.is_empty() {
+                    ControlFlow::WaitUntil(Instant::now() + FRAME_INTERVAL)
+                } else {
+                    ControlFlow::Wait
+                });
             }
             _ => (),
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.close_requested {
-            for state in self.windows.iter() {
-                state.window.request_redraw();
-            }
-        } else {
+        if self.close_requested {
             event_loop.exit();
         }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        // We must drop the context here.
-        self.context = None;
+        self.window = None;
     }
 }
 
@@ -380,7 +381,6 @@ impl WindowState {
         };
         pixmap.fill(Color::TRANSPARENT);
 
-        Ripple::retain_active(&mut self.ripples);
         for ripple in &self.ripples {
             let (radius, alpha) = ripple.get_radius_alpha();
 
@@ -453,7 +453,7 @@ impl WindowState {
         self.window.pre_present_notify();
 
         if let Err(e) = buffer.present() {
-            log::error!("Failed to present buffer: {}", e);
+            bail!("Failed to present buffer: {}", e);
         }
 
         self.window.set_cursor_hittest(false).ok();

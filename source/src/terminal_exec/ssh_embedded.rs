@@ -4,7 +4,6 @@ use base::message_proto::{ExecShell, TerminalExecRequest, TerminalExecResult};
 use hbb_common::{
     anyhow::{anyhow, Context},
     bail,
-    base64::{engine::general_purpose::STANDARD, Engine},
     tokio, ResultType,
 };
 use russh::{
@@ -36,7 +35,6 @@ pub(super) struct Options {
     pub known_hosts: PathBuf,
     pub strict_host_key: bool,
     pub fingerprint: Option<String>,
-    pub allow_fallback: bool,
     pub shell: ExecShell,
 }
 
@@ -50,7 +48,7 @@ pub(super) enum Unavailable {
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Service => f.write_str("No SSH service responded through the authenticated TCP relay"),
+            Self::Service => f.write_str("No SSH response on the managed TCP route. Check the forwarding target and service handshake"),
             Self::Credentials => f.write_str(
                 "No SSH credentials are available. Use --ssh-identity or --ask-ssh-password",
             ),
@@ -170,10 +168,11 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn destination(&self) -> serde_json::Value {
+        let (host, port, via_device) = self.tunnel.destination();
         serde_json::json!({
-            "host": self.tunnel.info["remote_host"],
-            "port": self.tunnel.info["remote_port"],
-            "via_device": self.tunnel.info["device_id"],
+            "host": host,
+            "port": port,
+            "via_device": via_device,
             "shell": match self.shell {
                 ExecShell::BASH => "bash",
                 ExecShell::WINDOWS_POWERSHELL => "powershell",
@@ -316,13 +315,9 @@ bash --noprofile --norc "$script" </dev/null"#;
                 "$geodomdeskExpectedBytes = {script_len}\n{}",
                 include_str!("exec_bootstrap.ps1")
             );
-            let code: Vec<u8> = bootstrap
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect();
             format!(
-                "{program} -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
-                STANDARD.encode(code)
+                r#"{program} -NoLogo -NoProfile -NonInteractive -OutputFormat Text -Command "{}""#,
+                super::powershell_bootstrap(&bootstrap)
             )
         }
     }
@@ -396,10 +391,10 @@ pub(super) async fn open(
 ) -> ResultType<cli::Connection> {
     let started = Instant::now();
     ssh.authentication.preflight()?;
-    let token = options.current_token()?;
-    auth::verify_ssh_account(&token).await?;
+    let token = options.current_token().map_err(auth::account_error)?;
+    let pinned = cli::ConnectOptions { token_override: Some(token.clone()), ..options.clone() };
     let host = ssh.host.as_deref().unwrap_or("127.0.0.1");
-    let (tunnel, stream) = tunnel::Managed::start_stream(options, host.into(), ssh.port)
+    let (tunnel, stream) = tunnel::Managed::start_stream(&pinned, host.into(), ssh.port)
         .await
         .map_err(|error| {
             if error.is::<cli::ForwardUnavailable>() {
@@ -407,6 +402,26 @@ pub(super) async fn open(
             }
             error
         })?;
+    let history = tunnel.setup_errors.clone();
+    open_with_tunnel(&pinned, ssh, token, tunnel, stream, started)
+        .await
+        .map_err(|error| {
+            if history.is_empty() || error.is::<stage::SetupHistory>() {
+                error
+            } else {
+                error.context(stage::SetupHistory(history))
+            }
+        })
+}
+
+async fn open_with_tunnel(
+    options: &cli::ConnectOptions,
+    ssh: &Options,
+    token: String,
+    tunnel: tunnel::Managed,
+    stream: DuplexStream,
+    started: Instant,
+) -> ResultType<cli::Connection> {
     if ssh.host.is_none() {
         let required = match ssh.shell {
             ExecShell::BASH => "Linux",
@@ -518,7 +533,6 @@ fn is_early_disconnect(error: &hbb_common::anyhow::Error) -> bool {
 pub(super) struct Authentication {
     identities: Vec<Arc<keys::PrivateKey>>,
     skipped_encrypted: Vec<PathBuf>,
-    explicit_identity: bool,
     password: Option<Arc<str>>,
 }
 
@@ -547,7 +561,6 @@ impl Authentication {
             )?),
             None => None,
         };
-        let explicit_identity = identity.is_some();
         let mut skipped_encrypted = Vec::new();
         let identities = if let Some(path) = identity {
             vec![Arc::new(load_identity(path, true, non_interactive)?)]
@@ -572,7 +585,6 @@ impl Authentication {
         Ok(Self {
             identities,
             skipped_encrypted,
-            explicit_identity,
             password: password.map(Arc::from),
         })
     }
@@ -585,8 +597,8 @@ impl Authentication {
     }
 
     fn missing_credentials_error(&self) -> hbb_common::anyhow::Error {
-        if self.explicit_identity {
-            return anyhow!("SSH destination rejected the private key");
+        if !self.identities.is_empty() {
+            return anyhow!("SSH destination rejected the offered private key(s)");
         }
         if !self.skipped_encrypted.is_empty() {
             let names = self
@@ -698,13 +710,15 @@ mod tests {
             process::{Command, Stdio},
         };
 
-        let script = "[Console]::Write('中文')\n[Console]::Write('END')";
+        let script = "[Console]::Write('中文')\n[Console]::Write('END')\n1..500 | ForEach-Object { Write-Host ok }";
         let command = launcher(ExecShell::WINDOWS_POWERSHELL, script.len());
-        let mut args = command.split_whitespace();
+        let (options, bootstrap) = command.split_once(" -Command ").unwrap();
+        let mut args = options.split_whitespace();
         let program = args.next().unwrap();
         let run = |source: &str| {
             let mut child = Command::new(program)
                 .args(args.clone())
+                .args(["-Command", bootstrap.trim_matches('"')])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -715,7 +729,9 @@ mod tests {
         };
         let complete = run(script);
         assert!(complete.status.success());
-        assert_eq!(complete.stdout, "中文END".as_bytes());
+        assert_eq!(String::from_utf8(complete.stdout).unwrap().replace("\r\n", "\n"),
+            format!("中文END{}", "ok\n".repeat(500)));
+        assert!(complete.stderr.is_empty());
         let incomplete = run(script.lines().next().unwrap());
         assert_eq!(incomplete.status.code(), Some(1));
         assert!(incomplete.stdout.is_empty());
@@ -723,6 +739,7 @@ mod tests {
     }
 
     fn test_key(byte: u8) -> keys::PublicKey {
+        use hbb_common::base64::{engine::general_purpose::STANDARD, Engine};
         let mut wire = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
         wire.extend([byte; 32]);
         keys::parse_public_key_base64(&STANDARD.encode(wire)).unwrap()

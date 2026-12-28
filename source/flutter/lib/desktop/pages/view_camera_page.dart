@@ -59,12 +59,11 @@ class ViewCameraPage extends StatefulWidget {
 
   FFI get ffi => (_lastState.value! as _ViewCameraPageState)._ffi;
 
+  // A tab may receive a second activation before its first frame.
+  FFI? get mountedFfi => _lastState.value?.mounted == true ? ffi : null;
+
   @override
-  State<ViewCameraPage> createState() {
-    final state = _ViewCameraPageState(id);
-    _lastState.value = state;
-    return state;
-  }
+  State<ViewCameraPage> createState() => _ViewCameraPageState(id);
 }
 
 class _ViewCameraPageState extends State<ViewCameraPage>
@@ -98,6 +97,11 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    widget._lastState.value = this;
+    // A replacement may mount in the same frame as the old page is removed.
+    if (Get.isRegistered<FFI>(tag: widget.id)) {
+      Get.delete<FFI>(tag: widget.id);
+    }
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
       showKBLayoutTypeChooserIfNeeded(
@@ -118,9 +122,11 @@ class _ViewCameraPageState extends State<ViewCameraPage>
       connToken: widget.connToken,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       _ffi.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+          .showLoading(translate('Connecting...'),
+              onCancel: _ffi.dialogManager.sessionCancel());
     });
     WakelockManager.enable(_uniqueKey);
 
@@ -132,7 +138,12 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     _blockableOverlayState.applyFfi(_ffi);
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      widget.tabController?.onSelected?.call(widget.id);
+      if (!mounted) return;
+      final tabs = widget.tabController;
+      if (tabs != null && tabs.length > 0 &&
+          identical(tabs.state.value.selectedTabInfo.page, widget)) {
+        tabs.onSelected?.call(widget.id);
+      }
     });
   }
 
@@ -218,16 +229,19 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     _ffi.imageModel.disposeImage();
     _ffi.cursorModel.disposeImages();
     _rawKeyFocusNode.dispose();
-    await _ffi.close(closeSession: closeSession);
     _timer?.cancel();
     _ffi.dialogManager.dismissAll();
-    if (closeSession) {
+    WakelockManager.disable(_uniqueKey);
+    if (Get.isRegistered<FFI>(tag: widget.id) &&
+        identical(Get.find<FFI>(tag: widget.id), _ffi)) {
+      Get.delete<FFI>(tag: widget.id);
+      removeSharedStates(widget.id);
+    }
+    await _ffi.close(closeSession: closeSession);
+    if (closeSession && !Get.isRegistered<FFI>(tag: widget.id)) {
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
           overlays: SystemUiOverlay.values);
     }
-    WakelockManager.disable(_uniqueKey);
-    await Get.delete<FFI>(tag: widget.id);
-    removeSharedStates(widget.id);
   }
 
   Widget emptyOverlay() => BlockableOverlay(

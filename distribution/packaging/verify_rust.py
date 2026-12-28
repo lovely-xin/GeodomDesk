@@ -34,6 +34,10 @@ def verify(source=None, update_lock=False, target_dir=None, use_cache=True):
         crate = work / "crate"
         (crate / "src/update_metadata").mkdir(parents=True)
         (crate / "fixtures").mkdir()
+        (crate / "src/config").mkdir()
+        (crate / "src/config/peer_file.rs").write_bytes(
+            (source / "libs/hbb_common/src/config/peer_file.rs").read_bytes()
+        )
         for name in [
             "src/update_metadata.rs",
             "src/geodomdesk_update.rs",
@@ -108,7 +112,8 @@ mod tests {
         assert!(!fixed.read().unwrap().contains_key("password"));
     }
 }
-"""
+""",
+            encoding="utf-8",
         )
         policy = source / "src/update_metadata/artifact.rs"
         (crate / "src/update_metadata/artifact.rs").write_bytes(policy.read_bytes())
@@ -136,7 +141,8 @@ serde_json = "1"
 sodiumoxide = "0.2"
 url = "=2.5.4"
 toml = "0.5"
-"""
+""",
+            encoding="utf-8",
         )
         (crate / "src/lib.rs").write_text(
             """#![allow(dead_code)]
@@ -158,6 +164,9 @@ mod common {
 }
 mod geodomdesk_update;
 mod geodomdesk_auth;
+mod config {
+    pub mod peer_file;
+}
 mod geodomdesk_import_data;
 #[path = "geodomdesk_relay_probe_logic.rs"]
 mod geodomdesk_relay_probe_logic;
@@ -187,7 +196,8 @@ mod account_retry_tests {
         assert!(!check_if_retry("error", "Connection Error", "Incoming only mode", false));
     }
 }
-"""
+""",
+            encoding="utf-8",
         )
         release_id = "1.5.2-r102"
         artifacts = []
@@ -275,7 +285,7 @@ mod geodomdesk_contract_tests {
 """.replace("{KEY_ID}", channel.KEY_ID).replace("{BASE_URL}", channel.BASE_URL.rstrip("/")).replace(
             "KEY_BYTES", str(list(channel.public_key(seed)))
         )
-        with (crate / "src/update_metadata.rs").open("a") as stream:
+        with (crate / "src/update_metadata.rs").open("a", encoding="utf-8") as stream:
             stream.write(verifier_test)
         cargo = shutil.which("cargo")
         if not cargo:

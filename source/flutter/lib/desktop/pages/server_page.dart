@@ -24,14 +24,6 @@ import '../../models/file_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
 
-/// Set only by this window's own close control, and only once the user has confirmed. Any other
-/// way the window can go - a session logout closing every window, the window manager, a native
-/// title-bar button this app does not draw - leaves it false, which is the honest answer:
-/// nothing in that close says who asked for it. It lives at file scope because the control that
-/// sets it (`ConnectionManagerState`) and the handler that reads it (`_DesktopServerPageState`)
-/// are different widgets.
-bool _cmClosedByOperator = false;
-
 class DesktopServerPage extends StatefulWidget {
   const DesktopServerPage({Key? key}) : super(key: key);
 
@@ -43,6 +35,7 @@ class _DesktopServerPageState extends State<DesktopServerPage>
     with WindowListener, AutomaticKeepAliveClientMixin {
   final tabController = gFFI.serverModel.tabController;
   bool _closing = false;
+  bool _confirming = false;
 
   _DesktopServerPageState() {
     Get.put<DesktopTabController>(tabController);
@@ -70,17 +63,44 @@ class _DesktopServerPageState extends State<DesktopServerPage>
   }
 
   @override
-  void onWindowClose() async {
+  void onWindowClose() {
+    // GTK also closes the window on logout. Only an explicit button press
+    // should send a manual disconnect reason on Linux.
+    unawaited(_closeWindow(byOperator: !isLinux));
+    super.onWindowClose();
+  }
+
+  Future<bool> _onCloseButton() async {
+    await _closeWindow(byOperator: true);
+    // The manager handles the native close after the sessions have ended.
+    return false;
+  }
+
+  Future<void> _closeWindow({required bool byOperator}) async {
     if (_closing) return;
     final model = gFFI.serverModel;
-    // Linux session logout also closes its windows. The in-app close button
-    // handles tunnel-only dismissal separately there.
-    if (!isLinux && !_cmClosedByOperator && model.hasOnlyAuthorizedTunnels) {
-      await model.dismissCmWindow();
-      return;
+    if (byOperator && model.clients.isNotEmpty) {
+      if (_confirming) return;
+      if (model.hasOnlyAuthorizedTunnels) {
+        await model.dismissCmWindow();
+        return;
+      }
+      if (tabController.length > 1 &&
+          option2bool(kOptionEnableConfirmClosingTabs,
+              bind.mainGetLocalOption(key: kOptionEnableConfirmClosingTabs))) {
+        _confirming = true;
+        model.cmHiddenTimer?.cancel();
+        model.cmHiddenTimer = null;
+        try {
+          if (await windowManager.isMinimized()) await windowManager.restore();
+          if (!mounted || _closing || !await closeConfirmDialog()) return;
+        } finally {
+          _confirming = false;
+        }
+        if (!mounted || _closing) return;
+      }
     }
     _closing = true;
-    final byOperator = _cmClosedByOperator || !isLinux;
     try {
       await Future.wait([model.closeAll(byOperator: byOperator), gFFI.close()]);
     } catch (error, stackTrace) {
@@ -94,7 +114,6 @@ class _DesktopServerPageState extends State<DesktopServerPage>
         await windowManager.close();
       }
     }
-    super.onWindowClose();
   }
 
   void onRemoveId(String id) {
@@ -115,7 +134,7 @@ class _DesktopServerPageState extends State<DesktopServerPage>
         builder: (context, serverModel, child) {
           final body = Scaffold(
             backgroundColor: Theme.of(context).colorScheme.background,
-            body: ConnectionManager(),
+            body: ConnectionManager(onClose: _onCloseButton),
           );
           return isLinux
               ? buildVirtualWindowFrame(context, body)
@@ -137,6 +156,10 @@ class _DesktopServerPageState extends State<DesktopServerPage>
 }
 
 class ConnectionManager extends StatefulWidget {
+  const ConnectionManager({required this.onClose});
+
+  final Future<bool> Function() onClose;
+
   @override
   State<StatefulWidget> createState() => ConnectionManagerState();
 }
@@ -164,7 +187,6 @@ class ConnectionManagerState extends State<ConnectionManager>
             });
           }
           windowManager.setTitle(getWindowNameWithId(client.peerId));
-          gFFI.cmFileModel.updateCurrentClientId(client.id);
         }
       }
     };
@@ -232,7 +254,7 @@ class ConnectionManagerState extends State<ConnectionManager>
               showMaximize: false,
               showMinimize: true,
               showClose: true,
-              onWindowCloseButton: handleWindowCloseButton,
+              onWindowCloseButton: widget.onClose,
               controller: serverModel.tabController,
               selectedBorderColor: MyTheme.accent,
               maxLabelWidth: 100,
@@ -376,36 +398,6 @@ class ConnectionManagerState extends State<ConnectionManager>
                 icon: Icons.arrow_right, iconSize: 22, onTap: sc.forward),
           ],
         ));
-  }
-
-  Future<bool> handleWindowCloseButton() async {
-    final model = gFFI.serverModel;
-    if (model.hasOnlyAuthorizedTunnels) {
-      await model.dismissCmWindow();
-      return false;
-    }
-    final tabController = model.tabController;
-    final connLength = tabController.length;
-    if (connLength <= 1) {
-      _cmClosedByOperator = true;
-      windowManager.close();
-      return true;
-    } else {
-      final bool res;
-      if (!option2bool(kOptionEnableConfirmClosingTabs,
-          bind.mainGetLocalOption(key: kOptionEnableConfirmClosingTabs))) {
-        res = true;
-      } else {
-        res = await closeConfirmDialog();
-      }
-      if (res) {
-        // After the dialog, never before it: an external close while it is open must not
-        // inherit an intent the user had not expressed yet.
-        _cmClosedByOperator = true;
-        windowManager.close();
-      }
-      return res;
-    }
   }
 }
 
@@ -1041,6 +1033,7 @@ class _CmControlPanel extends StatelessWidget {
   buildAuthorized(BuildContext context) {
     final bool canElevate = bind.cmCanElevate();
     final model = Provider.of<ServerModel>(context);
+    final requestId = client.voiceRequestId;
     final showElevation = canElevate &&
         model.showElevation &&
         client.type_() == ClientType.remote;
@@ -1135,27 +1128,30 @@ class _CmControlPanel extends StatelessWidget {
             ],
           ),
         ),
-        Offstage(
-          offstage: !client.incomingVoiceCall,
-          child: Row(
+        if (requestId != null)
+          Row(
+            key: ValueKey((client.id, requestId)),
             children: [
-              Expanded(
-                child: buildButton(context,
-                    color: MyTheme.accent,
-                    onClick: () => handleVoiceCall(true),
-                    icon: Icon(
-                      Icons.call_rounded,
-                      color: Colors.white,
-                      size: 14,
-                    ),
-                    text: "Accept",
-                    textColor: Colors.white),
-              ),
+              if (model.canAnswerVoiceCall(client))
+                Expanded(
+                  child: buildButton(context,
+                      color: MyTheme.accent,
+                      onClick: () =>
+                          model.handleVoiceCall(client, requestId, true),
+                      icon: Icon(
+                        Icons.call_rounded,
+                        color: Colors.white,
+                        size: 14,
+                      ),
+                      text: "Accept",
+                      textColor: Colors.white),
+                ),
               Expanded(
                 child: buildButton(
                   context,
                   color: Colors.red,
-                  onClick: () => handleVoiceCall(false),
+                  onClick: () =>
+                      model.handleVoiceCall(client, requestId, false),
                   icon: Icon(
                     Icons.phone_disabled_rounded,
                     color: Colors.white,
@@ -1167,7 +1163,6 @@ class _CmControlPanel extends StatelessWidget {
               )
             ],
           ),
-        ),
         Offstage(
           offstage: !client.fromSwitch,
           child: buildButton(context,
@@ -1385,10 +1380,6 @@ class _CmControlPanel extends StatelessWidget {
     bind.cmSwitchBack(connId: client.id);
   }
 
-  void handleVoiceCall(bool accept) {
-    bind.cmHandleIncomingVoiceCall(id: client.id, accept: accept);
-  }
-
   void closeVoiceCall() {
     bind.cmCloseVoiceCall(id: client.id);
   }
@@ -1494,15 +1485,16 @@ class __FileTransferLogPageState extends State<_FileTransferLogPage> {
   }
 
   Widget statusList() {
+    final server = Provider.of<ServerModel>(context);
     return PreferredSize(
       preferredSize: const Size(200, double.infinity),
       child: Container(
           padding: const EdgeInsets.all(12.0),
           child: Obx(
             () {
-              final jobTable = gFFI.cmFileModel.currentJobTable;
+              final jobTable = server.selectedClient?.fileTransfers;
               statusListView(List<CmFileLog> jobs) => ListView.builder(
-                    controller: ScrollController(),
+                    primary: false,
                     itemBuilder: (BuildContext context, int index) {
                       final item = jobs[index];
                       return Padding(
@@ -1550,20 +1542,27 @@ class __FileTransferLogPageState extends State<_FileTransferLogPage> {
                                               ),
                                             ),
                                           ),
-                                        Offstage(
-                                          offstage: !(item.isTransfer() &&
-                                              item.state !=
-                                                  JobState.inProgress),
-                                          child: Text(
-                                            translate(
-                                              item.display(),
+                                        if (item.state == JobState.error)
+                                          Text(
+                                            item.err.isEmpty
+                                                ? item.display()
+                                                : translate(item.err),
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: Theme.of(context)
+                                                  .colorScheme
+                                                  .error,
                                             ),
+                                          )
+                                        else if (item.isTransfer() &&
+                                            item.state != JobState.inProgress)
+                                          Text(
+                                            item.display(),
                                             style: TextStyle(
                                               fontSize: 12,
                                               color: MyTheme.darkGray,
                                             ),
                                           ),
-                                        ),
                                         if (item.totalSize > 0)
                                           Offstage(
                                             offstage: item.state !=
@@ -1588,10 +1587,6 @@ class __FileTransferLogPageState extends State<_FileTransferLogPage> {
                                       ],
                                     ),
                                   ),
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.end,
-                                    children: [],
-                                  ),
                                 ],
                               ),
                             ],
@@ -1599,10 +1594,10 @@ class __FileTransferLogPageState extends State<_FileTransferLogPage> {
                         ),
                       );
                     },
-                    itemCount: jobTable.length,
+                    itemCount: jobs.length,
                   );
 
-              return jobTable.isEmpty
+              return jobTable == null || jobTable.isEmpty
                   ? generateCard(
                       Center(
                         child: Column(

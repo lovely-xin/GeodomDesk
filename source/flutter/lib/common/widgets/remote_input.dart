@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -141,6 +142,20 @@ class _RawTouchGestureDetectorRegionState
   int? _gestureEpoch;
   TouchDrag? _pan;
   TouchDrag? _hold;
+  final _touches = <int>{};
+  bool _multiTouch = false;
+  Timer? _androidHold;
+  Offset? _pendingDrag;
+
+  // Scrollbar mode installs the listener inside the moving image. CursorModel
+  // always accepts viewport coordinates, including on monitor-to-monitor drags.
+  Offset _viewport(Offset local, Offset global) {
+    if ((isDesktop || isWebDesktop) &&
+        ffi.canvasModel.scrollStyle != ScrollStyle.scrollauto) {
+      return global - Offset(CanvasModel.leftToEdge, CanvasModel.topToEdge);
+    }
+    return local;
+  }
 
   FFI get ffi => widget.ffi;
   FfiModel get ffiModel => widget.ffiModel;
@@ -156,9 +171,16 @@ class _RawTouchGestureDetectorRegionState
       !inputModel.shouldIgnoreTouchTap(global) &&
       !ffi.cursorModel.shouldBlock(local.dx, local.dy);
 
-  void _endPan() {
+  void _releasePan() {
+    _androidHold?.cancel();
+    _androidHold = null;
+    _pendingDrag = null;
     _pan?.end();
     _pan = null;
+  }
+
+  void _endPan() {
+    _releasePan();
     _start = null;
     if (isDesktop || isWebDesktop) ffi.cursorModel.clearRemoteWindowCoords();
   }
@@ -174,8 +196,7 @@ class _RawTouchGestureDetectorRegionState
     if (!identical(oldWidget.ffi, ffi)) {
       _gestureEpoch = null;
       oldWidget.ffi.cursorModel.clearRemoteWindowCoords();
-      _pan?.end();
-      _pan = null;
+      _releasePan();
       _start = null;
       _endHold();
     }
@@ -193,12 +214,18 @@ class _RawTouchGestureDetectorRegionState
     return Listener(
       onPointerDown: (event) {
         if (kTouchBasedDeviceKinds.contains(event.kind)) {
+          if (_androidHold != null) _releasePan();
+          if (_touches.isEmpty) _multiTouch = false;
+          _touches.add(event.pointer);
+          if (_touches.length > 1) _multiTouch = true;
           _gestureEpoch = inputModel.gestureEpoch;
           _mouseScrollIntegral = 0;
         }
       },
+      onPointerUp: (event) => _touches.remove(event.pointer),
       onPointerCancel: (event) {
         if (kTouchBasedDeviceKinds.contains(event.kind)) {
+          _touches.remove(event.pointer);
           _gestureEpoch = null;
           _endPan();
           _endHold();
@@ -220,48 +247,77 @@ class _RawTouchGestureDetectorRegionState
   }
 
   void onTapUp(TapUpDetails d) {
-    if (_directMobile) {
-      _endPan();
-    } else {
-      _tap(d.localPosition, d.globalPosition);
-    }
+    if (_directMobile && _multiTouch) return;
+    _tap(_viewport(d.localPosition, d.globalPosition), d.globalPosition);
   }
 
   void onDoubleTap(TapDownDetails d) {
-    _tap(d.localPosition, d.globalPosition, twice: true);
+    _tap(_viewport(d.localPosition, d.globalPosition), d.globalPosition, twice: true);
   }
 
   void onLongPressDown(LongPressDownDetails d) {
-    final point = d.localPosition;
+    final point = _viewport(d.localPosition, d.globalPosition);
+    // Do not send a left press until a tap or drag has actually won. A
+    // second contact may turn this pending press into a pinch instead.
     _start = _allowed(point, d.globalPosition) ? point : null;
-    // Android needs the original press duration. It recognizes the double
-    // tap and long press natively, so do not synthesize a second click.
-    if (_directMobile && _start != null && _pan?.active != true &&
-        ffi.cursorModel.queueMove(point.dx, point.dy)) {
-      _pan = inputModel.beginTouchDrag();
-      _pan?.press();
-    }
   }
 
   void onLongPress() {
     final point = _start;
-    if (point == null || !_canPress || ffiModel.isPeerMobile) return;
+    if (point == null || !_canPress || _multiTouch) return;
+    if (_directMobile) {
+      if (!ffi.cursorModel.queueMove(point.dx, point.dy)) return;
+      _pan = inputModel.beginTouchDrag();
+      _pan?.press();
+      if (_pan?.pressed != true) return;
+      // Android InputService starts the stroke on the first move after
+      // down. Keep that move stationary and coalesce motion until the peer
+      // has had time to recognize the hold, even if the finger lifts early.
+      ffi.cursorModel.queueMove(point.dx, point.dy);
+      _androidHold = Timer(kLongPressTimeout + kPressTimeout, () {
+        _androidHold = null;
+        final target = _pendingDrag;
+        _pendingDrag = null;
+        if (!_canPress || _multiTouch || _pan?.pressed != true) {
+          _endPan();
+          return;
+        }
+        if (target != null) ffi.cursorModel.queueMove(target.dx, target.dy);
+        if (_touches.isEmpty) _endPan();
+      });
+      return;
+    }
+    if (ffiModel.isPeerMobile) return;
     if (handleTouch && !ffi.cursorModel.queueMove(point.dx, point.dy)) return;
     inputModel.tap(MouseButtons.right);
   }
 
+  void onLongPressUp() {
+    if (_androidHold == null) _endPan();
+  }
+
   void onLongPressMoveUpdate(LongPressMoveUpdateDetails d) {
-    if (_directMobile && _pan?.pressed == true) {
-      ffi.cursorModel.queueMove(d.localPosition.dx, d.localPosition.dy);
+    if (!_directMobile || _multiTouch || !_canPress || _pan?.pressed != true) {
+      return;
+    }
+    final start = _start;
+    final point = _viewport(d.localPosition, d.globalPosition);
+    if (start != null && (point - start).distance < kTouchSlop) return;
+    _start = null;
+    if (_androidHold != null) {
+      _pendingDrag = point;
+    } else {
+      ffi.cursorModel.queueMove(point.dx, point.dy);
     }
   }
 
   void onTwoFingerTap(TapDownDetails d) {
     _endPan();
-    if (isSpecialHoldDragActive || !_allowed(d.localPosition, d.globalPosition)) return;
+    final point = _viewport(d.localPosition, d.globalPosition);
+    if (isSpecialHoldDragActive || !_allowed(point, d.globalPosition)) return;
     if ((isMobile && !ffiModel.touchMode) ||
         ((isDesktop || isWebDesktop) &&
-            ffi.cursorModel.isInRemoteRect(d.localPosition))) {
+            ffi.cursorModel.isInRemoteRect(point))) {
       inputModel.tap(MouseButtons.right);
     }
   }
@@ -280,8 +336,8 @@ class _RawTouchGestureDetectorRegionState
   }
 
   void onOneFingerPanStart(BuildContext context, DragStartDetails d) {
-    final point = d.localPosition;
-    if (!_allowed(point, d.globalPosition)) {
+    final point = _viewport(d.localPosition, d.globalPosition);
+    if (_directMobile && _multiTouch || !_allowed(point, d.globalPosition)) {
       _endPan();
       return;
     }
@@ -313,27 +369,28 @@ class _RawTouchGestureDetectorRegionState
 
   void onOneFingerPanUpdate(DragUpdateDetails d) {
     if (!_canPress || (handleTouch && _pan?.active != true)) return;
-    if (ffi.cursorModel.shouldBlock(d.localPosition.dx, d.localPosition.dy)) {
+    final point = _viewport(d.localPosition, d.globalPosition);
+    if (ffi.cursorModel.shouldBlock(point.dx, point.dy)) {
       return;
     }
     if (inputModel.relativeMouseMode.value) {
       inputModel.sendMobileRelativeMouseMove(d.delta.dx, d.delta.dy);
     } else {
-      ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
+      ffi.cursorModel.updatePan(d.delta, point, handleTouch);
     }
   }
 
   void onTwoFingerScaleStart(ScaleStartDetails d) {
     _endPan();
     _scale = 1;
-    if (isSpecialHoldDragActive) _lastSpecialHoldDragFocalPoint = d.focalPoint;
+    if (isSpecialHoldDragActive) _lastSpecialHoldDragFocalPoint = d.localFocalPoint;
   }
 
   void onTwoFingerScaleUpdate(ScaleUpdateDetails d) {
     if (isSpecialHoldDragActive) {
-      final delta = d.focalPoint - _lastSpecialHoldDragFocalPoint;
-      _lastSpecialHoldDragFocalPoint = d.focalPoint;
-      if (_canPress) ffi.cursorModel.updatePan(delta * 2.0, d.focalPoint, handleTouch);
+      final delta = d.localFocalPoint - _lastSpecialHoldDragFocalPoint;
+      _lastSpecialHoldDragFocalPoint = d.localFocalPoint;
+      if (_canPress) ffi.cursorModel.updatePan(delta * 2.0, d.localFocalPoint, handleTouch);
       return;
     }
     if (canvasLocked || !d.scale.isFinite || d.scale <= 0) return;
@@ -341,7 +398,8 @@ class _RawTouchGestureDetectorRegionState
       final scale = ((d.scale - _scale) * 1000).toInt();
       if (scale != 0 && _canPress) _sendScale(scale);
     } else {
-      ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
+      ffi.canvasModel.updateScale(
+          d.scale / _scale, d.localFocalPoint - d.focalPointDelta);
       ffi.canvasModel.panX(d.focalPointDelta.dx);
       ffi.canvasModel.panY(d.focalPointDelta.dy);
     }
@@ -349,6 +407,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   void _sendScale(int scale) {
+    if (isWeb) return;
     bind.sessionSendPointer(
         sessionId: ffi.sessionId,
         msg: json.encode(
@@ -382,7 +441,7 @@ class _RawTouchGestureDetectorRegionState
                 () => LongPressGestureRecognizer(supportedDevices: kTouchBasedDeviceKinds),
                 (instance) => instance
                   ..onLongPressDown = onLongPressDown
-                  ..onLongPressUp = _endPan
+                  ..onLongPressUp = onLongPressUp
                   ..onLongPress = onLongPress
                   ..onLongPressMoveUpdate = onLongPressMoveUpdate),
         if (!_directMobile)

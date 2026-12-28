@@ -1,6 +1,7 @@
 """Run native packaging tools against inert fixtures; never installs a client."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -12,6 +13,25 @@ from unittest import mock
 from pathlib import Path
 
 from packaging import repack_deb
+
+
+class RustRunnerTests(unittest.TestCase):
+    def test_conflicting_subcrate_scopes_fail_before_running_cargo(self):
+        from packaging import run_rust_tests
+
+        with mock.patch.object(run_rust_tests, "run_step") as step:
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+                with self.assertRaises(SystemExit) as rejected:
+                    run_rust_tests.main(["--subcrates-only", "--skip-subcrates"])
+            self.assertEqual(rejected.exception.code, 2)
+            self.assertIn("--subcrates-only", errors.getvalue())
+            self.assertIn("--skip-subcrates", errors.getvalue())
+            step.assert_not_called()
+            run_rust_tests.main(["--subcrates-only"])
+            self.assertEqual(step.call_count, len(run_rust_tests.SUBCRATE_COMMANDS))
+            step.reset_mock()
+            run_rust_tests.main(["--skip-subcrates"])
+            step.assert_called()
 
 
 class PrinterBundleTests(unittest.TestCase):
@@ -48,13 +68,6 @@ class PackagingTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="geodomdesk-package-test-")
         self.root = Path(self.temp.name)
-        self.config = {
-            "host": "www.qcjcpt.com",
-            "relay": "",
-            "api": "",
-            "websocket_port": 21114,
-            "key": "AKJROlsG4WAI103ADqoVrBs4Nb7+6dpbHYVO+MVd81Y=",
-        }
 
     def tearDown(self):
         self.temp.cleanup()
@@ -153,6 +166,7 @@ class PackagingTests(unittest.TestCase):
         tracked = [
             "source/Cargo.toml",
             "source/src/terminal_exec/ssh_embedded.rs",
+            "shared/windows/flutter_runner.cpp",
             "source/libs/hbb_common/Cargo.toml",
             "distribution/config/client-channel.json",
         ]
@@ -173,6 +187,7 @@ class PackagingTests(unittest.TestCase):
         with tarfile.open(output) as package:
             entries = set(package.getnames())
         expected = set(tracked) | {f"source/{name}" for name in archive_source.GENERATED}
+        self.assertIn("geodomdesk-client/source/flutter/macos/Runner/bridge_generated.h", entries)
         self.assertEqual(entries, {f"geodomdesk-client/{name}" for name in expected})
 
 if __name__ == "__main__":

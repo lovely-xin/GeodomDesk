@@ -3,8 +3,7 @@ use hbb_common::whoami;
 use hbb_common::{
     allow_err,
     anyhow::bail,
-    config::Config,
-    config::{self, RENDEZVOUS_PORT},
+    config::{self, Config},
     log,
     protobuf::Message as _,
     rendezvous_proto::*,

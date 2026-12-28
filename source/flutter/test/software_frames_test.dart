@@ -6,10 +6,18 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/utils/image.dart' show ImagePainter;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart' show ChangeNotifierProvider;
 import 'package:uuid/uuid.dart';
+
+import 'fixtures/client_binding.dart';
+
+class _TextureBinding extends ClientBinding {
+  @override
+  bool mainSupportsExternalTextures({dynamic hint}) => true;
+}
 
 class _Canvas extends Fake implements CanvasModel {
   @override
@@ -61,6 +69,59 @@ class _View extends Fake implements FFI {
   late final imageModel = ImageModel(WeakReference<FFI>(this));
 }
 
+class _WindowTextures extends TextureModel {
+  _WindowTextures(FFI view, this.id, this.outputs)
+      : super(WeakReference<FFI>(view));
+
+  final int id;
+  final Map<int, int> outputs;
+  final created = <int>[];
+  final released = <int>[];
+  Completer<int>? pendingHandle;
+
+  @override
+  List<DisplayTexture> createTextures(FFI ffi, int display) {
+    created.add(display);
+    return [
+      DisplayTexture(
+        create: () async => id + display,
+        handle: (id) => pendingHandle?.future ?? Future.value(id),
+        register: (ptr) => outputs[display] = ptr,
+        publish: (_) {},
+        release: (id) async { released.add(id); },
+      ),
+    ];
+  }
+}
+
+class _RecoveringTextures extends _WindowTextures {
+  _RecoveringTextures(FFI view, this.failCreate) : super(view, 20, {});
+
+  final bool failCreate;
+  int attempts = 0;
+  final recovered = Completer<int>();
+  final registrations = <int>[];
+
+  @override
+  List<DisplayTexture> createTextures(FFI ffi, int display) => [
+        // Both displays have a healthy renderer. Only display 0 has a failure.
+        ...super.createTextures(ffi, display),
+        if (display == 0)
+          DisplayTexture(
+            create: () async {
+              attempts++;
+              return failCreate && attempts <= 2 ? null : attempts;
+            },
+            handle: (id) => id <= 2 ? Future.value(0) : recovered.future,
+            register: registrations.add,
+            publish: (id) => getTextureId(display).value = id,
+            release: (id) async {
+              released.add(id);
+            },
+          ),
+      ];
+}
+
 class _VideoPainter extends ImagePainter {
   final List<ui.Image?> painted;
   _VideoPainter(ImageModel model, this.painted)
@@ -75,6 +136,122 @@ class _VideoPainter extends ImagePainter {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() => platformFFI.setBindingForTesting(_TextureBinding()));
+
+  for (final failCreate in [true, false]) {
+    testWidgets('same display can recover after two failed '
+        '${failCreate ? 'allocations' : 'handles'}', (tester) async {
+      final view = _View();
+      final model = _RecoveringTextures(view, failCreate);
+      void refresh() => model.updateCurrentDisplay(kAllDisplayValue);
+      refresh();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+      expect(model.attempts, 2);
+      expect(model.getTextureId(0).value, -1);
+      expect(model.released, failCreate ? isEmpty : equals([1, 2]));
+      expect(model.outputs, {0: 20, 1: 21});
+      for (var i = 0; i < 20; i++) {
+        refresh();
+      }
+      await tester.pump(const Duration(seconds: 1));
+      expect(model.attempts, 3);
+      refresh();
+      await tester.pump(const Duration(seconds: 1));
+      expect(model.attempts, 3);
+      model.recovered.complete(71);
+      await tester.pump();
+      refresh();
+      await tester.pump(const Duration(seconds: 1));
+      expect(model.getTextureId(0).value, 3);
+      expect(model.created, [0, 1]);
+      expect(model.attempts, 3);
+      expect(model.registrations, [71]);
+      expect(model.outputs, {0: 20, 1: 21});
+      final closing = model.onRemotePageDispose(true);
+      await tester.pump(const Duration(milliseconds: 100));
+      await closing;
+      expect(model.registrations, [71, 0]);
+      expect(model.released,
+          unorderedEquals([if (!failCreate) ...[1, 2], 3, 20, 21]));
+    });
+  }
+
+  for (final pending in [false, true]) {
+    testWidgets('teardown stops same-display recovery (in flight=$pending)',
+        (tester) async {
+      final view = _View();
+      final model = _RecoveringTextures(view, false);
+      model.updateCurrentDisplay(0);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      model.updateCurrentDisplay(0);
+      if (pending) await tester.pump(const Duration(seconds: 1));
+      final closing = model.onRemotePageDispose(true);
+      model.recovered.complete(42);
+      await tester.pump(const Duration(seconds: 1));
+      await closing;
+      expect(model.attempts, pending ? 3 : 2);
+      expect(model.registrations, isEmpty);
+      expect(model.released, unorderedEquals([1, 2, if (pending) 3, 20]));
+    });
+  }
+
+  testWidgets('repeated refreshes request only one further failed allocation',
+      (tester) async {
+    final view = _View();
+    final model = _RecoveringTextures(view, false);
+    model.recovered.complete(0);
+    model.updateCurrentDisplay(0);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    for (var i = 0; i < 20; i++) {
+      model.updateCurrentDisplay(0);
+      await tester.pump(const Duration(milliseconds: 10));
+    }
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(seconds: 2));
+    expect(model.attempts, 3);
+    expect(model.released, [1, 2, 3]);
+    final closing = model.onRemotePageDispose(true);
+    await tester.pump(const Duration(milliseconds: 100));
+    await closing;
+  });
+
+  testWidgets('tab handoff detaches before reply and rejects late old handles',
+      (tester) async {
+    final view = _View();
+    final outputs = <int, int>{};
+    final source = _WindowTextures(view, 11, outputs);
+    final next = _WindowTextures(view, 22, outputs);
+    source.updateCurrentDisplay(1);
+    await tester.pump();
+    expect(outputs, {1: 12});
+    source.pendingHandle = Completer<int>();
+    source.updateCurrentDisplay(kAllDisplayValue);
+    await tester.pump();
+
+    next.beginWindowTransfer();
+    next.updateCurrentDisplay(0);
+    expect(next.created, isEmpty);
+    source.beginWindowTransfer();
+    expect(outputs, {1: 0});
+    next.finishWindowTransfer(1);
+    source.updateCurrentDisplay(0);
+    await tester.pump();
+    expect(outputs, {1: 23});
+    source.pendingHandle!.complete(33);
+    await source.onRemotePageDispose(false);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(outputs, {1: 23});
+    expect(source.released, unorderedEquals([11, 12]));
+    expect(next.created, [1]);
+    final closing = next.onRemotePageDispose(true);
+    await tester.pump(const Duration(milliseconds: 100));
+    await closing;
+    expect(outputs, {1: 0});
+  });
+
   test('closing during texture setup cannot attach to the next display', () async {
     for (final waitForHandle in [false, true]) {
       final created = Completer<int>();
@@ -102,6 +279,80 @@ void main() {
       await texture.close(true);
       expect(events, ['release 42']);
     }
+  });
+
+  testWidgets('a missing handle is released before the one retry',
+      (tester) async {
+    var creates = 0;
+    final events = <int>[];
+    final texture = DisplayTexture(
+      create: () async => ++creates,
+      handle: (id) async => id == 1 ? null : 77,
+      register: events.add,
+      publish: events.add,
+      release: (id) async { events.add(-id); },
+    );
+    await tester.pump();
+    expect(events, [-1]);
+    await tester.pump(const Duration(milliseconds: 100));
+    await texture.ready;
+    expect(events, [-1, 77, 2]);
+    final closing = texture.close(true);
+    expect(events.last, 0);
+    await tester.pump(const Duration(milliseconds: 100));
+    await closing;
+    await texture.close(true);
+    expect(events, [-1, 77, 2, 0, -2]);
+  });
+
+  testWidgets('failed texture setup is bounded and close cancels a retry',
+      (tester) async {
+    for (final cancel in [false, true]) {
+      var creates = 0;
+      final released = <int>[];
+      final texture = DisplayTexture(
+        create: () async => ++creates,
+        handle: (_) async => 0,
+        register: (_) => fail('invalid registration'),
+        publish: (_) => fail('invalid publication'),
+        release: (id) async { released.add(id); },
+      );
+      await tester.pump();
+      final closing = cancel ? texture.close(true) : null;
+      await tester.pump(const Duration(milliseconds: 100));
+      await texture.ready;
+      await closing;
+      await texture.close(true);
+      expect(released, cancel ? [1] : [1, 2]);
+      expect(creates, released.length);
+    }
+  });
+
+  test('close during failed handle cleanup never registers a stale pointer',
+      () async {
+    final releasing = Completer<void>();
+    final released = Completer<void>();
+    final events = <String>[];
+    final texture = DisplayTexture(
+      create: () async {
+        events.add('create');
+        return 17;
+      },
+      handle: (_) async => throw StateError('no output'),
+      register: (ptr) => events.add('register $ptr'),
+      publish: (id) => events.add('publish $id'),
+      release: (id) async {
+        events.add('release $id');
+        releasing.complete();
+        await released.future;
+      },
+    );
+    await releasing.future;
+    final closing = texture.close(false);
+    released.complete();
+    await closing;
+    await texture.close(true);
+    expect(events, ['create', 'release 17']);
   });
 
   testWidgets('display teardown detaches immediately and releases once',

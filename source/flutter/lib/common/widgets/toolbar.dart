@@ -16,11 +16,15 @@ import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-bool isEditOsPassword = false;
 const String kPeerOptionAllowWaylandKeyboard = 'allow-wayland-keyboard';
 const String kWaylandKeyboardIssueUrl =
     'https://github.com/rustdesk/rustdesk/issues/14586';
 final Set<String> _waylandKeyboardPromptSuppressedConnectionIds = <String>{};
+
+// A mobile page can replace the owner of the same native ID before dispose.
+String waylandKeyboardConnectionId(FFI ffi) => isMobile
+    ? '${ffi.sessionId}:${ffi.sessionEpoch}'
+    : ffi.sessionId.toString();
 
 Future<bool> openWaylandKeyboardIssueUrl() {
   return launchUrl(
@@ -254,35 +258,12 @@ List<TRadioMenu<T>> _registerRadioMenuShortcuts<T>(
   return menus;
 }
 
-handleOsPasswordEditIcon(
-    SessionID sessionId, OverlayDialogManager dialogManager) {
-  isEditOsPassword = true;
-  showSetOSPassword(
-      sessionId, false, dialogManager, null, () => isEditOsPassword = false);
-}
-
-handleOsPasswordAction(
-    SessionID sessionId, OverlayDialogManager dialogManager) async {
-  if (isEditOsPassword) {
-    isEditOsPassword = false;
-    return;
-  }
-  final password =
-      await bind.sessionGetOption(sessionId: sessionId, arg: 'os-password') ??
-          '';
-  if (password.isEmpty) {
-    showSetOSPassword(sessionId, true, dialogManager, password,
-        () => isEditOsPassword = false);
-  } else {
-    bind.sessionInputOsPassword(sessionId: sessionId, value: password);
-  }
-}
-
 void showWaylandKeyboardInputWarningDialog(
     {required String id,
     required String connectionId,
     required FFI ffi,
     required Future<void> Function() onEnable}) {
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
   bool remember = false;
   bool consentInProgress = false;
   bool dialogClosed = false;
@@ -311,11 +292,13 @@ void showWaylandKeyboardInputWarningDialog(
       if (consentInProgress || dialogClosed) {
         return;
       }
+      if (!active()) return closeDialog();
       consentInProgress = true;
       safeSetState(() {});
       try {
         await onEnable();
       } catch (e, st) {
+        if (!active() || dialogClosed) return closeDialog();
         debugPrint('Failed to enable Wayland keyboard input consent: $e');
         debugPrintStack(stackTrace: st);
         consentInProgress = false;
@@ -323,6 +306,7 @@ void showWaylandKeyboardInputWarningDialog(
         return;
       }
 
+      if (!active() || dialogClosed) return closeDialog();
       ffi.inputModel.keyboardInputAllowed = true;
       var rememberPersisted = true;
       if (remember) {
@@ -336,7 +320,7 @@ void showWaylandKeyboardInputWarningDialog(
           debugPrint('Failed to persist Wayland keyboard input consent: $e');
         }
       }
-      // Always suppress prompt for current connection after explicit consent.
+      if (!active() || dialogClosed) return closeDialog();
       setWaylandKeyboardPromptSuppressedForConnection(connectionId, true);
       closeDialog();
       if (remember && !rememberPersisted) {
@@ -451,6 +435,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   final sessionId = ffi.sessionId;
   final isDefaultConn = ffi.connType == ConnType.defaultConn;
   final isWaylandPeer = pi.platform == kPeerPlatformLinux && pi.isWayland;
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
+  final connectionId = waylandKeyboardConnectionId(ffi);
 
   // Wipe stale registrations from previous menu builds before re-registering
   // below; runs unconditionally so mid-session enable works without reconnect.
@@ -479,6 +465,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   if (isDefaultConn &&
       perms['keyboard'] != false &&
       bind.mainGetBuildinOption(key: kOptionHideToolbarOsPassword) != 'Y') {
+    var editing = false;
     v.add(
       TTextMenu(
         child: Row(children: [
@@ -487,16 +474,24 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
         trailingIcon: Transform.scale(
           scale: (isDesktop || isWebDesktop) ? 0.8 : 1,
           child: IconButton(
-            onPressed: () {
+            onPressed: () async {
+              if (editing || !active()) return;
               if (isMobile && Navigator.canPop(context)) {
                 Navigator.pop(context);
               }
-              handleOsPasswordEditIcon(sessionId, ffi.dialogManager);
+              editing = true;
+              try {
+                await showSetOSPassword(ffi, login: false);
+              } finally {
+                editing = false;
+              }
             },
             icon: Icon(Icons.edit, color: isMobile ? MyTheme.accent : null),
           ),
         ),
-        onPressed: () => handleOsPasswordAction(sessionId, ffi.dialogManager),
+        onPressed: () {
+          if (!editing && active()) showSetOSPassword(ffi, login: true);
+        },
       ),
     );
   }
@@ -509,25 +504,25 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
     v.add(TTextMenu(
         child: Text(translate('Send clipboard keystrokes')),
         onPressed: () async {
+          if (!active() || !ffiModel.keyboard) return;
           Future<void> sendClipboardKeystrokes() async {
-            ClipboardData? data = await Clipboard.getData(Clipboard.kTextPlain);
-            if (data != null && data.text != null) {
-              bind.sessionInputString(
-                  sessionId: sessionId, value: data.text ?? "");
+            final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+            if (active() && ffiModel.keyboard && text != null) {
+              bind.sessionInputString(sessionId: sessionId, value: text);
             }
           }
 
           final allowWaylandKeyboard =
               mainGetPeerBoolOptionSync(id, kPeerOptionAllowWaylandKeyboard);
           if (shouldShowWaylandKeyboardPrompt(
-            connectionId: sessionId.toString(),
+            connectionId: connectionId,
             isWaylandPeer: isWaylandPeer,
             allowWaylandKeyboardRemembered: allowWaylandKeyboard,
           )) {
             ffi.inputModel.keyboardInputAllowed = false;
             showWaylandKeyboardInputWarningDialog(
               id: id,
-              connectionId: sessionId.toString(),
+              connectionId: connectionId,
               ffi: ffi,
               onEnable: sendClipboardKeystrokes,
             );
@@ -540,11 +535,11 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   if (isDefaultConn &&
       isWaylandPeer &&
       (mainGetPeerBoolOptionSync(id, kPeerOptionAllowWaylandKeyboard) ||
-          isWaylandKeyboardPromptSuppressedForConnection(
-              sessionId.toString()))) {
+          isWaylandKeyboardPromptSuppressedForConnection(connectionId))) {
     v.add(TTextMenu(
         child: Text(translate('wayland-keyboard-input-reset-choice-tip')),
         onPressed: () async {
+          if (!active()) return;
           var persistedCleared = false;
           try {
             await bind.mainSetPeerOption(
@@ -555,13 +550,13 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
           } catch (e) {
             debugPrint(
                 'Failed to clear persisted Wayland keyboard permission: $e');
-          } finally {
-            clearWaylandKeyboardPromptSuppressedForConnection(
-                sessionId.toString());
-            ffi.inputModel.keyboardInputAllowed = false;
-            if (isMobile) {
-              await ffi.invokeMethod("enable_soft_keyboard", false);
-            }
+          }
+          if (!active()) return;
+          clearWaylandKeyboardPromptSuppressedForConnection(connectionId);
+          ffi.inputModel.keyboardInputAllowed = false;
+          if (isMobile) {
+            await ffi.invokeMethod("enable_soft_keyboard", false);
+            if (!active()) return;
           }
           showToast(translate(persistedCleared ? 'Successful' : 'Failed'));
         }));
@@ -643,7 +638,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
                     WindowType.Main, kWindowRefreshCurrentUser, "");
               }
             }
-            showAuditDialog(ffi);
+            if (active()) showAuditDialog(ffi);
           }),
     );
   }
@@ -818,13 +813,16 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
 
 Future<List<TRadioMenu<String>>> toolbarViewStyle(
     BuildContext context, String id, FFI ffi) async {
+  // These builders register shortcuts before returning to the caller. A
+  // reconnect may reuse both the FFI and the native ID while a read is pending.
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
   final groupValue =
       await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '';
+  if (!active()) return [];
   void onChanged(String? value) async {
-    if (value == null) return;
-    final epoch = ffi.sessionEpoch;
+    if (value == null || !active()) return;
     await bind.sessionSetViewStyle(sessionId: ffi.sessionId, value: value);
-    if (!ffi.closed && ffi.sessionEpoch == epoch) {
+    if (active()) {
       await ffi.canvasModel.updateViewStyle(userInitiated: true);
     }
   }
@@ -865,10 +863,12 @@ Future<void> applyTextClarity(FFI ffi) async {
 
 Future<List<TRadioMenu<String>>> toolbarImageQuality(
     BuildContext context, String id, FFI ffi) async {
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
   final groupValue =
       await bind.sessionGetImageQuality(sessionId: ffi.sessionId) ?? '';
+  if (!active()) return [];
   onChanged(String? value) async {
-    if (value == null) return;
+    if (value == null || !active()) return;
     await bind.sessionSetImageQuality(sessionId: ffi.sessionId, value: value);
   }
 
@@ -896,6 +896,7 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
       value: kRemoteImageQualityCustom,
       groupValue: groupValue,
       onChanged: (value) {
+        if (!active()) return;
         onChanged(value);
         customImageQualityDialog(ffi.sessionId, id, ffi);
       },
@@ -905,12 +906,15 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
 
 Future<List<TRadioMenu<String>>> toolbarCodec(
     BuildContext context, String id, FFI ffi) async {
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
   final sessionId = ffi.sessionId;
   final alternativeCodecs =
       await bind.sessionAlternativeCodecs(sessionId: sessionId);
+  if (!active()) return [];
   final groupValue = await bind.sessionGetOption(
           sessionId: sessionId, arg: kOptionCodecPreference) ??
       '';
+  if (!active()) return [];
   final List<bool> codecs = [];
   try {
     final Map codecsJson = jsonDecode(alternativeCodecs);
@@ -932,10 +936,10 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
         ownedActionIds: _kToolbarCodecActionIds);
   }
   onChanged(String? value) async {
-    if (value == null) return;
+    if (value == null || !active()) return;
     await bind.sessionPeerOption(
         sessionId: sessionId, name: kOptionCodecPreference, value: value);
-    bind.sessionChangePreferCodec(sessionId: sessionId);
+    if (active()) bind.sessionChangePreferCodec(sessionId: sessionId);
   }
 
   TRadioMenu<String> radio(
@@ -965,6 +969,8 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
 
 Future<List<TToggleMenu>> toolbarCursor(
     BuildContext context, String id, FFI ffi) async {
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
+  if (!active()) return [];
   List<TToggleMenu> v = [];
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
@@ -988,9 +994,10 @@ Future<List<TToggleMenu>> toolbarCursor(
         actionId: kShortcutActionToggleShowRemoteCursor,
         onChanged: enabled && !lockState.value
             ? (value) async {
-                if (value == null) return;
+                if (value == null || !active()) return;
                 await bind.sessionToggleOption(
                     sessionId: sessionId, value: option);
+                if (!active()) return;
                 state.value = bind.sessionGetToggleOptionSync(
                     sessionId: sessionId, arg: option);
               }
@@ -1016,6 +1023,7 @@ Future<List<TToggleMenu>> toolbarCursor(
     if (value && !showCursorEnabled) {
       await bind.sessionToggleOption(
           sessionId: sessionId, value: showCursorOption);
+      if (!active()) return [];
       showCursorState.value = bind.sessionGetToggleOptionSync(
           sessionId: sessionId, arg: showCursorOption);
     }
@@ -1024,14 +1032,16 @@ Future<List<TToggleMenu>> toolbarCursor(
         value: value,
         actionId: kShortcutActionToggleFollowRemoteCursor,
         onChanged: (value) async {
-          if (value == null) return;
+          if (value == null || !active()) return;
           await bind.sessionToggleOption(sessionId: sessionId, value: option);
+          if (!active()) return;
           value = bind.sessionGetToggleOptionSync(
               sessionId: sessionId, arg: option);
           showCursorLockState.value = value;
           if (!showCursorEnabled) {
             await bind.sessionToggleOption(
                 sessionId: sessionId, value: showCursorOption);
+            if (!active()) return;
             showCursorState.value = bind.sessionGetToggleOptionSync(
                 sessionId: sessionId, arg: showCursorOption);
           }
@@ -1053,14 +1063,16 @@ Future<List<TToggleMenu>> toolbarCursor(
         value: value,
         actionId: kShortcutActionToggleFollowRemoteWindow,
         onChanged: (value) async {
-          if (value == null) return;
+          if (value == null || !active()) return;
           await bind.sessionToggleOption(sessionId: sessionId, value: option);
+          if (!active()) return;
           value = bind.sessionGetToggleOptionSync(
               sessionId: sessionId, arg: option);
         }));
   }
   // zoom cursor
   final viewStyle = await bind.sessionGetViewStyle(sessionId: sessionId) ?? '';
+  if (!active()) return [];
   if (!isMobile &&
       pi.platform != kPeerPlatformAndroid &&
       viewStyle != kRemoteViewStyleOriginal) {
@@ -1071,8 +1083,9 @@ Future<List<TToggleMenu>> toolbarCursor(
       value: peerState.value,
       actionId: kShortcutActionToggleZoomCursor,
       onChanged: (value) async {
-        if (value == null) return;
+        if (value == null || !active()) return;
         await bind.sessionToggleOption(sessionId: sessionId, value: option);
+        if (!active()) return;
         peerState.value =
             bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
       },
@@ -1084,6 +1097,8 @@ Future<List<TToggleMenu>> toolbarCursor(
 
 Future<List<TToggleMenu>> toolbarDisplayToggle(
     BuildContext context, String id, FFI ffi) async {
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
+  if (!active()) return [];
   List<TToggleMenu> v = [];
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
@@ -1097,9 +1112,11 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
       value: bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option),
       actionId: kShortcutActionToggleQualityMonitor,
       onChanged: (value) async {
-        if (value == null) return;
+        if (value == null || !active()) return;
         await bind.sessionToggleOption(sessionId: sessionId, value: option);
-        ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+        if (active()) {
+          ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+        }
       },
       child: Text(translate('Show quality monitor'))));
   // mute
@@ -1111,7 +1128,7 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         value: value,
         actionId: kShortcutActionToggleMute,
         onChanged: (value) {
-          if (value == null) return;
+          if (value == null || !active()) return;
           bind.sessionToggleOption(sessionId: sessionId, value: option);
         },
         child: Text(translate('Mute'))));
@@ -1137,7 +1154,7 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         actionId: kShortcutActionToggleEnableFileCopyPaste,
         onChanged: enabled
             ? (value) {
-                if (value == null) return;
+                if (value == null || !active()) return;
                 bind.sessionToggleOption(
                     sessionId: sessionId, value: kOptionEnableFileCopyPaste);
               }
@@ -1156,7 +1173,7 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         actionId: kShortcutActionToggleDisableClipboard,
         onChanged: enabled
             ? (value) {
-                if (value == null) return;
+                if (value == null || !active()) return;
                 bind.sessionToggleOption(sessionId: sessionId, value: option);
               }
             : null,
@@ -1173,7 +1190,7 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         actionId: kShortcutActionToggleLockAfterSessionEnd,
         onChanged: enabled
             ? (value) {
-                if (value == null) return;
+                if (value == null || !active()) return;
                 bind.sessionToggleOption(sessionId: sessionId, value: option);
               }
             : null,
@@ -1192,7 +1209,7 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
     v.add(TToggleMenu(
         value: value,
         onChanged: (value) {
-          if (value == null) return;
+          if (value == null || !active()) return;
           bind.sessionSetDisplaysAsIndividualWindows(
               sessionId: sessionId, value: value ? 'Y' : 'N');
         },
@@ -1200,6 +1217,7 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
   }
 
   final isMultiScreens = !isWeb && (await getScreenRectList()).length > 1;
+  if (!active()) return [];
   if (pi.isSupportMultiDisplay && isMultiScreens) {
     final value = bind.sessionGetUseAllMyDisplaysForTheRemoteSession(
             sessionId: ffi.sessionId) ==
@@ -1207,7 +1225,7 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
     v.add(TToggleMenu(
         value: value,
         onChanged: (value) {
-          if (value == null) return;
+          if (value == null || !active()) return;
           bind.sessionSetUseAllMyDisplaysForTheRemoteSession(
               sessionId: sessionId, value: value ? 'Y' : 'N');
         },
@@ -1225,9 +1243,9 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         value: value,
         actionId: kShortcutActionToggleTrueColor,
         onChanged: (value) async {
-          if (value == null) return;
+          if (value == null || !active()) return;
           await bind.sessionToggleOption(sessionId: sessionId, value: option);
-          bind.sessionChangePreferCodec(sessionId: sessionId);
+          if (active()) bind.sessionChangePreferCodec(sessionId: sessionId);
         },
         child: Text(translate('True color (4:4:4)'))));
   }
@@ -1245,10 +1263,10 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
     v.add(TToggleMenu(
         value: ffiModel.viewOnly,
         onChanged: (value) async {
-          if (value == null) return;
+          if (value == null || !active()) return;
           await bind.sessionToggleOption(
               sessionId: ffi.sessionId, value: kOptionToggleViewOnly);
-          ffiModel.setViewOnly(id, value);
+          if (active()) ffiModel.setViewOnly(id, value);
         },
         child: Text(translate('View Mode'))));
   }

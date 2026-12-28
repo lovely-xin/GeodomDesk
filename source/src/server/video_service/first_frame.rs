@@ -30,9 +30,39 @@ impl FirstFrame {
     }
 }
 
+// A still GDI screen yields WouldBlock. Only a sustained sequence of
+// hard errors should ask the consumer to recreate the capture session.
+#[derive(Default)]
+pub(crate) struct GdiFailures {
+    first: Option<Instant>,
+    count: u32,
+}
+
+impl GdiFailures {
+    pub(crate) fn failed(&mut self, now: Instant) -> bool {
+        let first = self.first.get_or_insert(now);
+        self.count = self.count.saturating_add(1);
+        self.count >= 3 && now.duration_since(*first) >= HELPER_GRACE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gdi_recovery_requires_both_repeated_errors_and_a_grace_period() {
+        let t = Instant::now();
+        let mut failures = GdiFailures::default();
+        for i in 0..100 {
+            assert!(!failures.failed(t + Duration::from_millis(i * 20)));
+        }
+        assert!(failures.failed(t + HELPER_GRACE));
+        failures = GdiFailures::default();
+        assert!(!failures.failed(t));
+        assert!(!failures.failed(t + HELPER_GRACE));
+        assert!(failures.failed(t + HELPER_GRACE * 2));
+    }
 
     #[test]
     fn a_live_helper_without_pixels_cannot_keep_the_stream_waiting() {

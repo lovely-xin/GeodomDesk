@@ -6,11 +6,16 @@ use hbb_common::{bail, chrono, log, ResultType};
 #[cfg(feature = "hwcodec")]
 use hwcodec::mux::{MuxContext, Muxer};
 use std::{
+    convert::TryFrom,
     fs::{File, OpenOptions},
-    io,
+    io::{self, Seek, SeekFrom, Write},
     ops::{Deref, DerefMut},
     path::PathBuf,
-    sync::mpsc::Sender,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+        Arc,
+    },
     time::Instant,
 };
 use webm::mux::{self, Segment, Track, VideoTrack, Writer};
@@ -74,10 +79,23 @@ impl RecorderContext2 {
             } else {
                 ".mp4"
             };
-        self.filename = PathBuf::from(&ctx.dir)
-            .join(file)
-            .to_string_lossy()
-            .to_string();
+        let dir = PathBuf::from(&ctx.dir);
+        let mut path = dir.join(&file);
+        if path.try_exists()? {
+            let Some((stem, ext)) = file.rsplit_once('.') else {
+                bail!("missing recording extension");
+            };
+            for suffix in 1..=100 {
+                path = dir.join(format!("{stem}_{suffix}.{ext}"));
+                if !path.try_exists()? {
+                    break;
+                }
+            }
+            if path.try_exists()? {
+                bail!("recording path already in use");
+            }
+        }
+        self.filename = path.to_string_lossy().into_owned();
         Ok(())
     }
 }
@@ -105,7 +123,7 @@ pub struct Recorder {
     ctx: RecorderContext,
     ctx2: Option<RecorderContext2>,
     pts: Option<i64>,
-    check_failed: bool,
+    needs_key: bool,
 }
 
 impl Deref for Recorder {
@@ -129,66 +147,46 @@ impl Recorder {
             ctx,
             ctx2: None,
             pts: None,
-            check_failed: false,
+            needs_key: true,
         })
     }
 
-    fn check(&mut self, w: usize, h: usize, format: CodecFormat) -> ResultType<()> {
-        match self.ctx2 {
-            Some(ref ctx2) => {
-                if ctx2.width != w || ctx2.height != h || ctx2.format != format {
-                    let mut ctx2 = RecorderContext2 {
-                        width: w,
-                        height: h,
-                        format,
-                        filename: Default::default(),
-                    };
-                    ctx2.set_filename(&self.ctx)?;
-                    self.ctx2 = Some(ctx2);
-                    self.inner = None;
-                }
-            }
-            None => {
-                let mut ctx2 = RecorderContext2 {
-                    width: w,
-                    height: h,
-                    format,
-                    filename: Default::default(),
-                };
-                ctx2.set_filename(&self.ctx)?;
-                self.ctx2 = Some(ctx2);
-                self.inner = None;
-            }
-        }
-        let Some(ctx2) = &self.ctx2 else {
-            bail!("ctx2 is None");
+    // A skipped reference breaks the recording even when the live decoder
+    // kept it. Preserve the last timestamp to detect a stream restart.
+    pub fn require_key_frame(&mut self) {
+        self.needs_key = true;
+    }
+
+    fn open(&mut self, width: usize, height: usize, format: CodecFormat) -> ResultType<()> {
+        let mut ctx = RecorderContext2 {
+            width,
+            height,
+            format,
+            filename: String::new(),
         };
-        if self.inner.is_none() {
-            self.inner = match format {
-                CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1 => Some(Box::new(
-                    WebmRecorder::new(self.ctx.clone(), (*ctx2).clone())?,
-                )),
-                #[cfg(feature = "hwcodec")]
-                _ => Some(Box::new(HwRecorder::new(
-                    self.ctx.clone(),
-                    (*ctx2).clone(),
-                )?)),
-                #[cfg(not(feature = "hwcodec"))]
-                _ => bail!("unsupported codec type"),
-            };
-            // pts is None when new inner is created
-            self.pts = None;
-            self.send_state(RecordState::NewFile(ctx2.filename.clone()));
-        }
+        ctx.set_filename(&self.ctx)?;
+        self.inner = Some(match format {
+            CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1 => {
+                Box::new(WebmRecorder::new(self.ctx.clone(), ctx.clone())?)
+            }
+            #[cfg(feature = "hwcodec")]
+            CodecFormat::H264 | CodecFormat::H265 => {
+                Box::new(HwRecorder::new(self.ctx.clone(), ctx.clone())?)
+            }
+            _ => bail!("unsupported recording format"),
+        });
+        self.send_state(RecordState::NewFile(ctx.filename.clone()));
+        self.ctx2 = Some(ctx);
         Ok(())
     }
 
-    pub fn write_message(&mut self, msg: &Message, w: usize, h: usize) {
+    pub fn write_message(&mut self, msg: &Message, w: usize, h: usize) -> ResultType<()> {
         if let Some(message::Union::VideoFrame(vf)) = &msg.union {
             if let Some(frame) = &vf.union {
-                self.write_frame(frame, w, h).ok();
+                self.write_frame(frame, w, h)?;
             }
         }
+        Ok(())
     }
 
     pub fn write_frame(
@@ -197,83 +195,48 @@ impl Recorder {
         w: usize,
         h: usize,
     ) -> ResultType<()> {
-        if self.check_failed {
-            bail!("check failed");
-        }
+        use video_frame::Union::*;
         let format = CodecFormat::from(frame);
-        if format == CodecFormat::Unknown {
-            bail!("unsupported frame type");
-        }
-        let res = self.check(w, h, format);
-        if res.is_err() {
-            self.check_failed = true;
-            log::error!("check failed: {:?}", res);
-            res?;
-        }
-        match frame {
-            video_frame::Union::Vp8s(vp8s) => {
-                for f in vp8s.frames.iter() {
-                    self.check_pts(f.pts, f.key, w, h, format)?;
-                    self.as_mut().map(|x| x.write_video(f));
-                }
-            }
-            video_frame::Union::Vp9s(vp9s) => {
-                for f in vp9s.frames.iter() {
-                    self.check_pts(f.pts, f.key, w, h, format)?;
-                    self.as_mut().map(|x| x.write_video(f));
-                }
-            }
-            video_frame::Union::Av1s(av1s) => {
-                for f in av1s.frames.iter() {
-                    self.check_pts(f.pts, f.key, w, h, format)?;
-                    self.as_mut().map(|x| x.write_video(f));
-                }
-            }
+        let frames = match frame {
+            Vp8s(v) | Vp9s(v) | Av1s(v) => v,
             #[cfg(feature = "hwcodec")]
-            video_frame::Union::H264s(h264s) => {
-                for f in h264s.frames.iter() {
-                    self.check_pts(f.pts, f.key, w, h, format)?;
-                    self.as_mut().map(|x| x.write_video(f));
-                }
-            }
-            #[cfg(feature = "hwcodec")]
-            video_frame::Union::H265s(h265s) => {
-                for f in h265s.frames.iter() {
-                    self.check_pts(f.pts, f.key, w, h, format)?;
-                    self.as_mut().map(|x| x.write_video(f));
-                }
-            }
+            H264s(v) | H265s(v) => v,
             _ => bail!("unsupported frame type"),
-        }
-        self.send_state(RecordState::NewFrame);
-        Ok(())
-    }
-
-    fn check_pts(
-        &mut self,
-        pts: i64,
-        key: bool,
-        w: usize,
-        h: usize,
-        format: CodecFormat,
-    ) -> ResultType<()> {
-        // https://stackoverflow.com/questions/76379101/how-to-create-one-playable-webm-file-from-two-different-video-tracks-with-same-c
-        if self.pts.is_none() && !key {
-            bail!("first frame is not key frame");
-        }
-        let old_pts = self.pts;
-        self.pts = Some(pts);
-        if old_pts.clone().unwrap_or_default() > pts {
-            log::info!("pts {:?} -> {}, change record filename", old_pts, pts);
-            self.inner = None;
-            self.ctx2 = None;
-            let res = self.check(w, h, format);
-            if res.is_err() {
-                self.check_failed = true;
-                log::error!("check failed: {:?}", res);
-                res?;
+        };
+        let mut written = false;
+        for f in &frames.frames {
+            if self.pts.is_some_and(|p| f.pts < p)
+                || self
+                    .ctx2
+                    .as_ref()
+                    .is_some_and(|c| c.width != w || c.height != h || c.format != format)
+            {
+                self.inner = None;
+                self.ctx2 = None;
+                self.pts = None;
+                self.needs_key = true;
+                written = false;
             }
-            self.pts = Some(pts);
+            // A recording may start mid-GOP. Wait for a decodable segment
+            // before creating a file or notifying the uploader.
+            if self.needs_key && !f.key {
+                continue;
+            }
+            if w == 0 || h == 0 {
+                bail!("invalid recording dimensions");
+            }
+            if self.inner.is_none() {
+                self.open(w, h, format)?;
+            }
+            if !self.inner.as_mut().is_some_and(|mux| mux.write_video(f)) {
+                bail!("failed to write {format:?} video");
+            }
+            self.pts = Some(f.pts);
+            self.needs_key = false;
+            written = true;
+        }
+        if written {
+            self.send_state(RecordState::NewFrame);
         }
         Ok(())
     }
@@ -283,9 +246,72 @@ impl Recorder {
     }
 }
 
+// rust-webm treats a short Ok(n) as success and unwraps current-position
+// queries in its native callback. This newly created file has one writer.
+struct RecordingFile<T> {
+    file: T,
+    position: u64,
+    failed: Arc<AtomicBool>,
+}
+
+impl<T: Write> Write for RecordingFile<T> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if let Err(err) = self.file.write_all(data) {
+            self.failed.store(true, Ordering::Relaxed);
+            return Err(err);
+        }
+        self.position += data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl<T: Seek> Seek for RecordingFile<T> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        if pos != SeekFrom::Current(0) {
+            self.position = self.file.seek(pos).inspect_err(|_| {
+                self.failed.store(true, Ordering::Relaxed);
+            })?;
+        }
+        Ok(self.position)
+    }
+}
+
+fn finish_recording(
+    ctx: &RecorderContext,
+    file: &RecorderContext2,
+    written: bool,
+    start: Instant,
+    finalized: bool,
+) {
+    if !finalized {
+        log::error!(
+            "Failed to finalize recording on display {}",
+            ctx.display_idx
+        );
+    }
+    let short = !written || start.elapsed().as_secs() < MIN_SECS;
+    if short {
+        std::fs::remove_file(&file.filename).ok();
+    }
+    if let Some(tx) = &ctx.tx {
+        // Each recorder owns a separate upload queue. Cancel only this
+        // unfinished upload and keep any usable local data.
+        let _ = tx.send(if short || !finalized {
+            RecordState::RemoveFile
+        } else {
+            RecordState::WriteTail
+        });
+    }
+}
+
 struct WebmRecorder {
     vt: VideoTrack,
-    webm: Option<Segment<Writer<File>>>,
+    webm: Option<Segment<Writer<RecordingFile<File>>>>,
+    failed: Arc<AtomicBool>,
     ctx: RecorderContext,
     ctx2: RecorderContext2,
     key: bool,
@@ -295,15 +321,14 @@ struct WebmRecorder {
 
 impl RecorderApi for WebmRecorder {
     fn new(ctx: RecorderContext, ctx2: RecorderContext2) -> ResultType<Self> {
-        let out = match {
-            OpenOptions::new()
+        let failed = Arc::new(AtomicBool::new(false));
+        let out = RecordingFile {
+            file: OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&ctx2.filename)
-        } {
-            Ok(file) => file,
-            Err(ref e) if e.kind() == io::ErrorKind::AlreadyExists => File::create(&ctx2.filename)?,
-            Err(e) => return Err(e.into()),
+                .open(&ctx2.filename)?,
+            position: 0,
+            failed: failed.clone(),
         };
         let mut webm = match mux::Segment::new(mux::Writer::new(out)) {
             Some(v) => v,
@@ -331,6 +356,7 @@ impl RecorderApi for WebmRecorder {
         Ok(WebmRecorder {
             vt,
             webm: Some(webm),
+            failed,
             ctx,
             ctx2,
             key: false,
@@ -344,11 +370,15 @@ impl RecorderApi for WebmRecorder {
             self.key = true;
         }
         if self.key {
-            let ok = self
-                .vt
-                .add_frame(&frame.data, frame.pts as u64 * 1_000_000, frame.key);
+            let ok = u64::try_from(frame.pts)
+                .ok()
+                .and_then(|pts| pts.checked_mul(1_000_000))
+                .is_some_and(|ns| self.vt.add_frame(&frame.data, ns, frame.key))
+                && !self.failed.load(Ordering::Relaxed);
             if ok {
                 self.written = true;
+            } else {
+                self.failed.store(true, Ordering::Relaxed);
             }
             ok
         } else {
@@ -359,13 +389,14 @@ impl RecorderApi for WebmRecorder {
 
 impl Drop for WebmRecorder {
     fn drop(&mut self) {
-        let _ = std::mem::replace(&mut self.webm, None).map_or(false, |webm| webm.finalize(None));
-        let mut state = RecordState::WriteTail;
-        if !self.written || self.start.elapsed().as_secs() < MIN_SECS {
-            std::fs::remove_file(&self.ctx2.filename).ok();
-            state = RecordState::RemoveFile;
-        }
-        self.ctx.tx.as_ref().map(|tx| tx.send(state));
+        let finalized = self.webm.take().is_some_and(|webm| {
+            let result = webm.try_finalize(None);
+            let success = result.is_ok();
+            // Writer::unwrap releases rust-webm's native writer.
+            drop(result.unwrap_or_else(|writer| writer).unwrap());
+            success && !self.failed.load(Ordering::Relaxed)
+        });
+        finish_recording(&self.ctx, &self.ctx2, self.written, self.start, finalized);
     }
 }
 
@@ -375,6 +406,7 @@ struct HwRecorder {
     ctx: RecorderContext,
     ctx2: RecorderContext2,
     written: bool,
+    failed: bool,
     key: bool,
     start: Instant,
 }
@@ -395,6 +427,7 @@ impl RecorderApi for HwRecorder {
             ctx,
             ctx2,
             written: false,
+            failed: false,
             key: false,
             start: Instant::now(),
         })
@@ -412,6 +445,8 @@ impl RecorderApi for HwRecorder {
                 .unwrap_or_default();
             if ok {
                 self.written = true;
+            } else {
+                self.failed = true;
             }
             ok
         } else {
@@ -423,21 +458,97 @@ impl RecorderApi for HwRecorder {
 #[cfg(feature = "hwcodec")]
 impl Drop for HwRecorder {
     fn drop(&mut self) {
-        self.muxer.as_mut().map(|m| m.write_tail().ok());
-        let mut state = RecordState::WriteTail;
-        if !self.written || self.start.elapsed().as_secs() < MIN_SECS {
-            // The process cannot access the file because it is being used by another process
-            self.muxer = None;
-            std::fs::remove_file(&self.ctx2.filename).ok();
-            state = RecordState::RemoveFile;
-        }
-        self.ctx.tx.as_ref().map(|tx| tx.send(state));
+        let finalized = self
+            .muxer
+            .take()
+            .is_some_and(|mut m| m.write_tail().is_ok());
+        finish_recording(
+            &self.ctx,
+            &self.ctx2,
+            self.written,
+            self.start,
+            finalized && !self.failed,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_filename_component;
+    use super::*;
+    use base::message_proto::EncodedVideoFrames;
+
+    #[test]
+    fn recording_writer_completes_short_writes_and_reports_exhaustion() {
+        struct Short(Vec<u8>);
+        impl Write for Short {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = buf.len().min(2).min(5 - self.0.len());
+                self.0.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = RecordingFile {
+            file: Short(Vec::new()),
+            position: 0,
+            failed: Default::default(),
+        };
+        assert_eq!(out.write(b"abcd").unwrap(), 4);
+        assert_eq!(out.position, 4);
+        assert!(out.write(b"ef").is_err());
+        assert!(out.failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn only_accepted_recording_packets_advance_the_uploader() {
+        struct Sink;
+        impl RecorderApi for Sink {
+            fn new(_: RecorderContext, _: RecorderContext2) -> ResultType<Self> {
+                Ok(Sink)
+            }
+            fn write_video(&mut self, frame: &EncodedVideoFrame) -> bool {
+                frame.key
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut r = Recorder::new(RecorderContext {
+            server: true,
+            id: String::new(),
+            dir: String::new(),
+            display_idx: 0,
+            camera: false,
+            tx: Some(tx),
+        })
+        .unwrap();
+        let frame = |pts, key| {
+            video_frame::Union::Vp9s(EncodedVideoFrames {
+                frames: vec![EncodedVideoFrame {
+                    pts,
+                    key,
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            })
+        };
+        r.write_frame(&frame(0, false), 4, 4).unwrap();
+        assert!(r.inner.is_none() && rx.try_recv().is_err());
+        r.inner = Some(Box::new(Sink));
+        r.write_frame(&frame(1, true), 4, 4).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(RecordState::NewFrame)));
+        r.require_key_frame();
+        r.write_frame(&frame(2, false), 4, 4).unwrap();
+        assert!(rx.try_recv().is_err());
+        r.write_frame(&frame(3, true), 4, 4).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(RecordState::NewFrame)));
+        assert!(r.write_frame(&frame(4, false), 4, 4).is_err());
+        assert!(rx.try_recv().is_err());
+        r.require_key_frame();
+        r.write_frame(&frame(0, false), 4, 4).unwrap();
+        assert!(r.inner.is_none() && rx.try_recv().is_err());
+    }
 
     #[test]
     fn sanitize_recording_filename_component() {

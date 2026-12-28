@@ -20,6 +20,11 @@ fn provider(output: &Path, request: &str) -> ResultType<String> {
         Some("home") => json!("/@rustdesk/tree/selected/Documents"),
         Some("allowed") => json!(true),
         Some("list") => json!([metadata]),
+        Some("stat")
+            if request["path"].as_str().unwrap().ends_with("/new.txt") && !output.exists() =>
+        {
+            Value::Null
+        }
         Some("stat") if request["path"].as_str().unwrap().ends_with(".txt") => metadata,
         Some("stat") => json!({"name": "Documents", "directory": true, "size": 0, "modified": 0}),
         Some("begin") if request["path"].as_str().unwrap().contains("write-error") => {
@@ -111,6 +116,10 @@ async fn receive(path: &str, succeeds: bool, output: &Path) {
     job.write(block(0, b"hello, world")).await.unwrap();
     let eof = job.write(block(0, b"")).await;
     assert_eq!(eof.is_ok(), succeeds);
+    if succeeds {
+        let meta = job.gen_meta();
+        assert_eq!((meta.file_num, meta.paused), (0, true));
+    }
     assert_eq!(job.finish_document().await.is_ok(), succeeds);
     assert_eq!(job.job_error().is_some(), !succeeds);
     job.cancel_document().await.unwrap();
@@ -158,7 +167,12 @@ async fn overwrite_requires_matching_confirmation(path: &str, output: &Path) {
 
 #[cfg(unix)]
 async fn host_upload_respects_overwrite_support(path: &str, output: &Path) {
-    for (overwrite_detection, exists) in [(false, false), (false, true), (true, true)] {
+    for (overwrite_detection, exists, created_late) in [
+        (false, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         if exists {
             std::fs::write(output, b"original").unwrap();
         }
@@ -166,7 +180,7 @@ async fn host_upload_respects_overwrite_support(path: &str, output: &Path) {
             1,
             JobType::Generic,
             String::new(),
-            DataSource::FilePath(format!("{path}/notes.txt").into()),
+            DataSource::FilePath(format!("{path}/new.txt").into()),
             0,
             false,
             false,
@@ -174,8 +188,25 @@ async fn host_upload_respects_overwrite_support(path: &str, output: &Path) {
         )
         .with_files(vec![FileEntry::default()])
         .unwrap();
+        if overwrite_detection {
+            let digest = super::super::FileTransferDigest {
+                id: job.id(),
+                file_size: 11,
+                last_modified: 1,
+                ..Default::default()
+            };
+            assert!(job.set_digest(0, digest.file_size, digest.last_modified));
+            let check = job.receive_digest(false, &digest).await.unwrap();
+            assert_eq!(
+                matches!(check, super::super::DigestCheckResult::NoSuchFile),
+                !exists
+            );
+        }
+        if created_late {
+            std::fs::write(output, b"original").unwrap();
+        }
         let result = job.write(block(0, b"replacement")).await;
-        if exists && !overwrite_detection {
+        if created_late || (exists && !overwrite_detection) {
             assert_eq!(
                 result.unwrap_err().to_string(),
                 "Document overwrite requires confirmation"
@@ -186,6 +217,7 @@ async fn host_upload_respects_overwrite_support(path: &str, output: &Path) {
             job.finish_document().await.unwrap();
             assert_eq!(std::fs::read(output).unwrap(), b"replacement");
         }
+        std::fs::remove_file(output).unwrap();
     }
 }
 
@@ -216,6 +248,7 @@ async fn selected_folder_transfers_directly_and_preserves_data_on_publish_failur
     assert!(remove_empty_tree(path).unwrap_err().to_string() == "Cannot delete a shared root");
     assert!(super::super::remove_file(path).is_err());
     host_upload_respects_overwrite_support(path, &output).await;
+    incomplete_documents_do_not_get_published(path, &output).await;
     overwrite_requires_matching_confirmation(path, &output).await;
     for (name, succeeds) in [("notes.txt", true), ("failed.txt", false)] {
         receive(&format!("{path}/{name}"), succeeds, &output).await;
@@ -241,6 +274,30 @@ async fn selected_folder_transfers_directly_and_preserves_data_on_publish_failur
     empty.write(block(0, b"")).await.unwrap();
     assert_eq!(std::fs::metadata(&output).unwrap().len(), 0);
     std::fs::remove_file(output).unwrap();
+}
+
+#[cfg(unix)]
+async fn incomplete_documents_do_not_get_published(path: &str, output: &Path) {
+    for with_eof in [true, false] {
+        let mut job = receiving(&format!("{path}/new.txt"));
+        assert!(job.set_digest(0, 12, 1));
+        job.write(block(0, b"partial")).await.unwrap();
+        assert!(!job.set_digest(0, 7, 2));
+        let mut late = FileTransferSendConfirmRequest {
+            id: job.id(),
+            file_num: 0,
+            ..Default::default()
+        };
+        late.set_skip(true);
+        assert!(!job.confirm(&late).await);
+        let result = if with_eof {
+            job.write(block(0, b"")).await
+        } else {
+            job.finish_document().await
+        };
+        assert!(result.is_err());
+        assert!(!output.exists());
+    }
 }
 
 #[cfg(unix)]

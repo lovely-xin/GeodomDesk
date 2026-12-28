@@ -11,6 +11,8 @@ import '../utils/http_service.dart' as http;
 import 'model.dart';
 import 'platform_model.dart';
 
+typedef OidcProvider = ({String op, String? icon});
+
 class UserModel {
   String? _refreshingToken;
   final RxString userName = ''.obs;
@@ -22,7 +24,10 @@ class UserModel {
   // connectivity failure; netWorkErrorWidget hides the network tip then.
   final RxBool networkErrorFromServer = false.obs;
   bool get isLogin => userName.isNotEmpty;
-  // Only the verified name scopes local data. Shorten it for display only.
+  String? _accountId;
+  String get accountKey => UserPayload.accountKey(userName.value, _accountId);
+
+  // Display labels may change independently of the stable subject.
   String get accountLabel {
     final login = userName.value.trim();
     if (login.isEmpty) return '';
@@ -49,6 +54,7 @@ class UserModel {
   void refreshCurrentUser() async {
     if (bind.isDisableAccount()) return;
     final token = bind.mainGetLocalOption(key: 'access_token');
+    parent.target?.abModel.discardStaleSession();
     if (token == _refreshingToken) return;
     networkError.value = '';
     networkErrorFromServer.value = false;
@@ -77,9 +83,10 @@ class UserModel {
       if (!current()) return;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
-        await reset(resetOther: status == 401);
+        await reset(resetOther: true);
         return;
       }
+      if (status != 200) throw RequestException(status, 'HTTP $status');
       final data = json.decode(decode_http_response(response));
       final error = data['error'];
       if (error != null) {
@@ -94,7 +101,11 @@ class UserModel {
       if (user.name.trim().isEmpty) {
         throw const FormatException('Invalid account identity');
       }
-      _parseAndUpdateUser(user);
+      // A temporarily older server must not downgrade the same session to
+      // a name-based directory. A fresh login never inherits this value.
+      if (user.name == userName.value) user.accountId ??= _accountId;
+      await _storeSession(token, token, user, refresh: true);
+      if (current()) _parseAndUpdateUser(user);
     } catch (e) {
       if (!current()) return;
       debugPrint('Failed to refresh current account (${e.runtimeType})');
@@ -128,34 +139,72 @@ class UserModel {
   _updateLocalUserInfo() {
     final userInfo = getLocalUserInfo();
     if (userInfo != null) {
+      _accountId = UserPayload.parseAccountId(userInfo['account_id']);
       userName.value = (userInfo['name'] ?? '').toString();
       displayName.value = (userInfo['display_name'] ?? '').toString();
       avatar.value = (userInfo['avatar'] ?? '').toString();
     }
   }
 
+  Future<void> _storeSession(String expected, String token, UserPayload? user,
+      {bool refresh = false}) async {
+    final info = user == null ? '' : jsonEncode(user);
+    if (isWeb) {
+      await bind.mainSetLocalOption(key: 'access_token', value: token);
+      await bind.mainSetLocalOption(key: 'user_info', value: info);
+      return;
+    }
+    await bind.mainSetCommon(
+        key: 'geodom-account-session',
+        value: jsonEncode({
+          'expected': expected,
+          'token': token,
+          'user_info': info,
+          'refresh': refresh,
+        }));
+  }
+
   Future<void> reset({bool resetOther = false}) async {
     _refreshingToken = null;
-    isAdmin.value = false;
-    await bind.mainSetLocalOption(key: 'access_token', value: '');
-    await bind.mainSetLocalOption(key: 'user_info', value: '');
-    if (resetOther) {
-      await gFFI.abModel.reset();
-      await gFFI.groupModel.reset();
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    try {
+      await _storeSession(token, '', null);
+    } catch (_) {
+      if (bind.mainGetLocalOption(key: 'access_token') == token) {
+        networkError.value = '${translate('Local')} ${translate('Logout')} ${translate('Failed')}';
+        showToast(networkError.value);
+      }
+      return;
     }
+    if (bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return;
+    parent.target?.abModel.discardStaleSession();
+    isAdmin.value = false;
+    _accountId = null;
+    gFFI.recentPeersModel.clearAccountData();
+    gFFI.favoritePeersModel.clearAccountData();
     userName.value = '';
     displayName.value = '';
     avatar.value = '';
+    if (resetOther) {
+      await Future.wait([gFFI.abModel.reset(), gFFI.groupModel.reset()]);
+    }
   }
 
-  _parseAndUpdateUser(UserPayload user) {
+  void _parseAndUpdateUser(UserPayload user) {
+    parent.target?.abModel.discardStaleSession();
+    final previous = accountKey;
+    _accountId = user.accountId;
     userName.value = user.name;
     displayName.value = user.displayName;
     avatar.value = user.avatar;
     isAdmin.value = user.isAdmin;
-    bind.mainSetLocalOption(key: 'user_info', value: jsonEncode(user));
+    if (previous != accountKey && !isWeb) {
+      gFFI.recentPeersModel.clearAccountData();
+      gFFI.favoritePeersModel.clearAccountData();
+      unawaited(bind.mainLoadRecentPeers());
+      unawaited(bind.mainLoadFavPeers());
+    }
     if (isWeb) {
-      // ugly here, tmp solution
       bind.mainSetLocalOption(key: 'verifier', value: user.verifier ?? '');
     }
   }
@@ -171,25 +220,31 @@ class UserModel {
   Future<void> logOut({String? apiServer}) async {
     final token = bind.mainGetLocalOption(key: 'access_token');
     final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
+    var revoked = false;
     try {
       final url = apiServer ?? await bind.mainGetApiServer();
       if (bind.mainGetLocalOption(key: 'access_token') != token) return;
       final authHeaders = getHttpHeaders();
       authHeaders['Content-Type'] = "application/json";
-      await http
+      final response = await http
           .post(Uri.parse('$url/api/logout'),
               body: jsonEncode({
                 'id': await bind.mainGetMyId(),
                 'uuid': await bind.mainGetUuid(),
               }),
               headers: authHeaders)
-          .timeout(Duration(seconds: 2));
+          .timeout(const Duration(seconds: 2));
+      revoked = (response.statusCode >= 200 && response.statusCode < 300) ||
+          response.statusCode == 401;
     } catch (e) {
-      debugPrint("request /api/logout failed: err=$e");
+      debugPrint('Could not confirm server logout (${e.runtimeType})');
     } finally {
       try {
         if (bind.mainGetLocalOption(key: 'access_token') == token) {
           await reset(resetOther: true);
+          if (!revoked && bind.mainGetLocalOption(key: 'access_token').isEmpty) {
+            showToast('${translate('Server')} ${translate('Logout')} ${translate('Failed')}');
+          }
         }
       } finally {
         gFFI.dialogManager.dismissByTag(tag);
@@ -200,6 +255,7 @@ class UserModel {
   /// throw [RequestException]
   Future<LoginResponse?> login(LoginRequest loginRequest,
       {required bool Function() isCurrent}) async {
+    final expected = bind.mainGetLocalOption(key: 'access_token');
     final url = await bind.mainGetApiServer();
     if (!isCurrent()) return null;
     final resp = await http.post(Uri.parse('$url/api/login'),
@@ -217,10 +273,19 @@ class UserModel {
       throw RequestException(resp.statusCode, error is String ? error : '');
     }
 
-    return getLoginResponseFromAuthBody(body);
+    final result = getLoginResponseFromAuthBody(body, update: false);
+    final token = result.access_token;
+    if (result.type == HttpType.kAuthResTypeToken && token != null &&
+        token.isNotEmpty) {
+      await _storeSession(expected, token, result.user);
+      if (bind.mainGetLocalOption(key: 'access_token') != token) return null;
+      _parseAndUpdateUser(result.user!);
+    }
+    return result;
   }
 
-  LoginResponse getLoginResponseFromAuthBody(Map<String, dynamic> body) {
+  LoginResponse getLoginResponseFromAuthBody(Map<String, dynamic> body,
+      {bool update = true}) {
     final LoginResponse loginResponse;
     try {
       loginResponse = LoginResponse.fromJson(body);
@@ -236,7 +301,7 @@ class UserModel {
       if (user == null || user.name.trim().isEmpty) {
         throw const FormatException('Invalid login response');
       }
-      _parseAndUpdateUser(user);
+      if (update) _parseAndUpdateUser(user);
     }
 
     return loginResponse;
@@ -245,29 +310,45 @@ class UserModel {
   /// Throws on network failures, non-success responses, and invalid response
   /// data. Returns an empty list when no API server is configured or a
   /// successful response contains no third-party login options.
-  static Future<List<dynamic>> queryOidcLoginOptions() async {
+  static Future<List<OidcProvider>> queryOidcLoginOptions() async {
     final url = await bind.mainGetApiServer();
     if (url.trim().isEmpty) return [];
     final resp = await http.get(Uri.parse('$url/api/login-options'));
-    const successStatusCodeStart = 200;
-    const successStatusCodeEnd = 300;
-    if (resp.statusCode < successStatusCodeStart ||
-        resp.statusCode >= successStatusCodeEnd) {
-      throw RequestException(
-          resp.statusCode, resp.reasonPhrase ?? 'Request failed');
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw RequestException(resp.statusCode, resp.reasonPhrase ?? '');
     }
-    final List<String> ops = [];
-    for (final item in jsonDecode(resp.body)) {
-      ops.add(item as String);
+
+    if (resp.statusCode == 204) return [];
+
+    const invalid = FormatException('Invalid login options');
+    OidcProvider provider(Object? name, [Object? icon]) {
+      if (name is! String || name.trim().isEmpty) throw invalid;
+      if (icon == null || icon == '') return (op: name, icon: null);
+      if (icon is! String) throw invalid;
+      return (op: name, icon: icon);
     }
-    for (final item in ops) {
-      if (item.startsWith('common-oidc/')) {
-        return jsonDecode(item.substring('common-oidc/'.length));
+
+    const common = 'common-oidc/';
+    const legacy = 'oidc/';
+    final options = jsonDecode(decode_http_response(resp));
+    if (options is! List) throw invalid;
+
+    // A common provider list supersedes the legacy per-provider entries.
+    final legacyNames = <String>[];
+    for (final item in options) {
+      if (item is! String) throw invalid;
+      if (item.startsWith(common)) {
+        final entries = jsonDecode(item.substring(common.length));
+        if (entries is! List) throw invalid;
+        return entries.map<OidcProvider>((entry) {
+          if (entry is! Map) throw invalid;
+          return provider(entry['name'], entry['icon']);
+        }).toList();
+      }
+      if (item.startsWith(legacy)) {
+        legacyNames.add(item.substring(legacy.length));
       }
     }
-    return ops
-        .where((item) => item.startsWith('oidc/'))
-        .map((item) => {'name': item.substring('oidc/'.length)})
-        .toList();
+    return legacyNames.map(provider).toList();
   }
 }

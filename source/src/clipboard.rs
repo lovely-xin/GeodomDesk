@@ -47,6 +47,277 @@ const CLIPBOARD_GET_MAX_RETRY: usize = 3;
 const CLIPBOARD_GET_RETRY_INTERVAL_DUR: Duration = Duration::from_millis(33);
 
 #[cfg(not(target_os = "android"))]
+mod writes {
+    use super::ClipboardSide;
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Condvar, Mutex, Weak},
+        time::Duration,
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Slot {
+        Content(ClipboardSide),
+        #[cfg(feature = "unix-file-copy-paste")]
+        Files(ClipboardSide),
+        #[cfg(feature = "unix-file-copy-paste")]
+        Clear(ClipboardSide),
+    }
+
+    // The connection owns the only strong reference. Revocation never waits
+    // for a decode or OS call, and re-enabling cannot revive an old write.
+    #[derive(Default)]
+    pub(crate) struct ClipboardWrites(Option<Arc<()>>);
+
+    impl ClipboardWrites {
+        pub(crate) fn ticket(&mut self) -> Weak<()> {
+            Arc::downgrade(self.0.get_or_insert_with(Default::default))
+        }
+
+        pub(crate) fn revoke(&mut self) {
+            self.0 = None;
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Ticket(Option<Weak<()>>);
+
+    impl Ticket {
+        pub(super) fn remote(owner: Weak<()>) -> Self {
+            Self(Some(owner))
+        }
+
+        fn valid(&self) -> bool {
+            self.0.as_ref().map_or(true, |owner| owner.strong_count() != 0)
+        }
+    }
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    #[derive(Default)]
+    struct State {
+        running: bool,
+        active: Option<(Slot, Ticket)>,
+        pending: VecDeque<(Slot, Ticket, Job)>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Writer {
+        state: Mutex<State>,
+        wake: Condvar,
+    }
+
+    impl Writer {
+        // Keep the latest batch per slot, moving replacements behind older
+        // operations from other slots. Never wait for decoding or OS writes.
+        pub(super) fn submit(&'static self, slot: Slot, job: impl FnOnce() + Send + 'static) {
+            self.submit_checked(slot, Ticket::default(), job);
+        }
+
+        pub(super) fn submit_checked(
+            &'static self,
+            slot: Slot,
+            ticket: Ticket,
+            job: impl FnOnce() + Send + 'static,
+        ) {
+            let mut state = self.state.lock().unwrap();
+            if !ticket.valid() {
+                return;
+            }
+            if !state.running {
+                std::thread::spawn(move || self.run());
+                state.running = true;
+            }
+            if state.active.as_ref().is_some_and(|(key, _)| *key == slot) {
+                state.active = None;
+            }
+            let old = state
+                .pending
+                .iter()
+                .position(|(key, ..)| *key == slot)
+                .and_then(|i| state.pending.remove(i));
+            state.pending.push_back((slot, ticket, Box::new(job)));
+            self.wake.notify_one();
+            drop(state);
+            drop(old);
+        }
+
+        // Only the worker calls this, after taking the clipboard lock.
+        pub(super) fn is_current(&self) -> bool {
+            self.state
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .is_some_and(|(_, ticket)| ticket.valid())
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn cancel(&self, matches: impl Fn(Slot) -> bool) {
+            let mut state = self.state.lock().unwrap();
+            if state.active.as_ref().is_some_and(|(slot, _)| matches(*slot)) {
+                state.active = None;
+            }
+            state.pending.retain(|(slot, ..)| !matches(*slot));
+        }
+
+        fn run(&self) {
+            loop {
+                let mut state = self.state.lock().unwrap();
+                state.active = None;
+                while state.pending.is_empty() {
+                    let (guard, timeout) = self
+                        .wake
+                        .wait_timeout(state, Duration::from_secs(2))
+                        .unwrap();
+                    state = guard;
+                    if timeout.timed_out() && state.pending.is_empty() {
+                        // Retire under the same lock as submit so no job is stranded.
+                        state.running = false;
+                        #[cfg(test)]
+                        self.wake.notify_all();
+                        return;
+                    }
+                }
+                let (slot, ticket, job) = state.pending.pop_front().unwrap();
+                if !ticket.valid() {
+                    drop(state);
+                    continue;
+                }
+                state.active = Some((slot, ticket));
+                drop(state);
+                job();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{ClipboardSide::*, Slot::*, *};
+        use std::sync::{mpsc::channel, OnceLock};
+
+        const LIMIT: Duration = Duration::from_secs(6);
+
+        #[test]
+        fn revocation_during_decode_is_scoped_to_the_session_and_round() {
+            static QUEUE: OnceLock<Writer> = OnceLock::new();
+            let writer = QUEUE.get_or_init(Writer::default);
+            let mut client = ClipboardWrites::default();
+            let mut host = ClipboardWrites::default();
+            let (started, decoding) = channel();
+            let (release, blocked) = channel();
+            let (write, written) = channel();
+            let first = write.clone();
+            writer.submit_checked(Content(Client), Ticket::remote(client.ticket()), move || {
+                started.send(()).unwrap();
+                blocked.recv_timeout(LIMIT).unwrap();
+                if writer.is_current() {
+                    first.send(1).unwrap();
+                }
+            });
+            decoding.recv_timeout(LIMIT).unwrap();
+            let old = client.ticket();
+            client.revoke();
+            let current = client.ticket();
+            let host_write = write.clone();
+            writer.submit_checked(Content(Host), Ticket::remote(host.ticket()), move || {
+                host_write.send(2).unwrap();
+            });
+            release.send(()).unwrap();
+            assert_eq!(written.recv_timeout(LIMIT).unwrap(), 2);
+            // A late callback from the previous round must not replace the
+            // current client's work or a local screenshot in the same slot.
+            let next = write.clone();
+            writer.submit_checked(Content(Client), Ticket::remote(current), move || {
+                next.send(3).unwrap();
+            });
+            assert_eq!(written.recv_timeout(LIMIT).unwrap(), 3);
+            let local = write.clone();
+            writer.submit(Content(Client), move || local.send(4).unwrap());
+            client.revoke();
+            writer.submit_checked(Content(Client), Ticket::remote(old), move || {
+                write.send(5).unwrap();
+            });
+            assert_eq!(written.recv_timeout(LIMIT).unwrap(), 4);
+            assert!(written.recv_timeout(LIMIT).is_err());
+        }
+
+        #[test]
+        fn slow_decode_does_not_block_or_overwrite_a_later_batch() {
+            static QUEUE: OnceLock<Writer> = OnceLock::new();
+            let writer = QUEUE.get_or_init(Writer::default);
+            let (started, decoding) = channel();
+            let (release, blocked) = channel();
+            let (write, written) = channel();
+            let first = write.clone();
+            writer.submit(Content(Client), move || {
+                started.send(std::thread::current().id()).unwrap();
+                blocked.recv_timeout(LIMIT).unwrap();
+                if writer.is_current() {
+                    first.send((0, std::thread::current().id())).unwrap();
+                }
+            });
+            let worker = decoding.recv_timeout(LIMIT).unwrap();
+            for n in 1..=100 {
+                let write = write.clone();
+                let side = if n % 2 == 0 { Client } else { Host };
+                writer.submit(Content(side), move || {
+                    write.send((n, std::thread::current().id())).unwrap();
+                });
+            }
+            assert_eq!(writer.state.lock().unwrap().pending.len(), 2);
+            release.send(()).unwrap();
+            assert_eq!(written.recv_timeout(LIMIT).unwrap(), (99, worker));
+            assert_eq!(written.recv_timeout(LIMIT).unwrap(), (100, worker));
+
+            let (state, _) = writer.wake
+                .wait_timeout_while(writer.state.lock().unwrap(), LIMIT, |s| s.running)
+                .unwrap();
+            assert!(!state.running);
+            drop(state);
+            writer.submit(Content(Client), move || {
+                write.send((101, std::thread::current().id())).unwrap();
+            });
+            assert_eq!(written.recv_timeout(LIMIT).unwrap().0, 101);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn synchronous_paste_retires_decoding_and_pending_content() {
+            static QUEUE: OnceLock<Writer> = OnceLock::new();
+            let writer = QUEUE.get_or_init(Writer::default);
+            let (started, decoding) = channel();
+            let (release, blocked) = channel();
+            let (write, written) = channel();
+            let first = write.clone();
+            writer.submit(Content(Client), move || {
+                started.send(()).unwrap();
+                blocked.recv_timeout(LIMIT).unwrap();
+                if writer.is_current() {
+                    first.send(1).unwrap();
+                }
+            });
+            decoding.recv_timeout(LIMIT).unwrap();
+            let second = write.clone();
+            writer.submit(Content(Host), move || second.send(2).unwrap());
+            writer.cancel(|key| matches!(key, Content(_)));
+            writer.submit(Content(Client), move || write.send(3).unwrap());
+            release.send(()).unwrap();
+            assert_eq!(written.recv_timeout(LIMIT).unwrap(), 3);
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+use writes::Slot;
+#[cfg(not(target_os = "android"))]
+pub(crate) use writes::ClipboardWrites;
+#[cfg(not(target_os = "android"))]
+lazy_static::lazy_static! {
+    static ref WRITER: writes::Writer = Default::default();
+}
+
+#[cfg(not(target_os = "android"))]
 fn valid_rgba_dimensions(width: i32, height: i32, data_len: usize) -> Option<(usize, usize)> {
     let width = usize::try_from(width).ok()?;
     let height = usize::try_from(height).ok()?;
@@ -160,26 +431,58 @@ pub fn check_clipboard_files(
 }
 
 #[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
-pub fn update_clipboard_files(files: Vec<String>, side: ClipboardSide) {
-    if !files.is_empty() {
-        std::thread::spawn(move || {
-            do_update_clipboard_(vec![ClipboardData::FileUrl(files)], side);
-        });
+static FILE_UPDATES: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+
+#[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
+pub fn update_clipboard_files(format_data: Vec<u8>, side: ClipboardSide, conn_id: i32) {
+    use clipboard::platform::unix::fuse;
+    // Serialize FUSE selection and queue changes per side, never OS calls.
+    let _selection = FILE_UPDATES[side as usize].lock().unwrap();
+    match fuse::format_data_response_to_urls(side == ClipboardSide::Client, format_data, conn_id) {
+        Ok(files) => {
+            WRITER.cancel(|key| key == Slot::Clear(side) || key == Slot::Files(side));
+            if !files.is_empty() {
+                WRITER.submit(Slot::Files(side), move || {
+                    do_update_clipboard_(vec![ClipboardData::FileUrl(files)], side);
+                });
+            }
+        }
+        Err(e) => log::error!("failed to parse file descriptors: {:?}", e),
     }
 }
 
 #[cfg(feature = "unix-file-copy-paste")]
-pub fn try_empty_clipboard_files(_side: ClipboardSide, _conn_id: i32) {
-    std::thread::spawn(move || {
-        if let Err(e) = try_empty_clipboard_files_sync(_side, _conn_id) {
+pub fn try_empty_clipboard_files(side: ClipboardSide, conn_id: i32) {
+    #[cfg(target_os = "linux")]
+    let _selection = FILE_UPDATES[side as usize].lock().unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        // FUSE checks the connection ID against its own file table. Clear
+        // before unmounting, but leave OS reads and writes to the worker.
+        let cleared = clipboard::platform::unix::fuse::empty_local_files(
+            side == ClipboardSide::Client,
+            conn_id,
+        );
+        if cleared || conn_id == 0 {
+            WRITER.cancel(|key| key == Slot::Files(side));
+        }
+        if !cleared {
+            return;
+        }
+    }
+    WRITER.submit(Slot::Clear(side), move || {
+        if let Err(e) = empty_clipboard_files(side, conn_id) {
             log::error!("Failed to empty clipboard files: {}", e);
         }
     });
 }
 
 #[cfg(feature = "unix-file-copy-paste")]
-pub fn try_empty_clipboard_files_sync(_side: ClipboardSide, _conn_id: i32) -> ResultType<()> {
+fn empty_clipboard_files(side: ClipboardSide, _conn_id: i32) -> ResultType<()> {
     let mut ctx = CLIPBOARD_CTX.lock().unwrap();
+    if !WRITER.is_current() {
+        return Ok(());
+    }
     if ctx.is_none() {
         match ClipboardContext::new() {
             Ok(x) => {
@@ -191,18 +494,10 @@ pub fn try_empty_clipboard_files_sync(_side: ClipboardSide, _conn_id: i32) -> Re
             }
         }
     }
-    #[allow(unused_mut)]
-    if let Some(mut ctx) = ctx.as_mut() {
-        #[cfg(target_os = "linux")]
-        {
-            use clipboard::platform::unix;
-            if unix::fuse::empty_local_files(_side == ClipboardSide::Client, _conn_id) {
-                ctx.try_empty_clipboard_files(_side);
-            }
-        }
+    if let Some(ctx) = ctx.as_mut() {
+        ctx.try_empty_clipboard_files(side);
         #[cfg(target_os = "macos")]
         {
-            ctx.try_empty_clipboard_files(_side);
             // No need to make sure the context is enabled.
             clipboard::ContextSend::proc(|context| -> ResultType<()> {
                 if !context.empty_clipboard(_conn_id)? {
@@ -258,6 +553,9 @@ fn update_clipboard_(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
 #[cfg(not(target_os = "android"))]
 fn do_update_clipboard_(mut to_update_data: Vec<ClipboardData>, side: ClipboardSide) {
     let mut ctx = CLIPBOARD_CTX.lock().unwrap();
+    if !WRITER.is_current() {
+        return;
+    }
     if ctx.is_none() {
         match ClipboardContext::new() {
             Ok(x) => {
@@ -271,7 +569,13 @@ fn do_update_clipboard_(mut to_update_data: Vec<ClipboardData>, side: ClipboardS
     }
     if let Some(ctx) = ctx.as_mut() {
         to_update_data = append_owner_marker(to_update_data, side);
-        if let Err(e) = ctx.set(&to_update_data) {
+        // Opening the clipboard and waiting for a local read can both take
+        // time. Check the ticket again immediately before the OS write.
+        let _lock = ARBOARD_MTX.lock().unwrap();
+        if !WRITER.is_current() {
+            return;
+        }
+        if let Err(e) = ctx.inner.set_formats(&to_update_data) {
             log::debug!("Failed to set clipboard: {}", e);
         } else {
             log::debug!("{} updated on {}", CLIPBOARD_NAME, side);
@@ -305,12 +609,39 @@ pub fn set_text_clipboard_with_owner_sync(text: &str, side: ClipboardSide) -> Re
         None => bail!("Failed to create clipboard context"),
     };
     let data = append_owner_marker(vec![ClipboardData::Text(text.to_owned())], side);
-    clipboard_ctx.set_with_owner_marker_for_linux(&data)
+    clipboard_ctx.set_with_owner_marker_for_linux(&data)?;
+    // A paste bypasses the asynchronous queue. Retire earlier writes while
+    // holding the clipboard lock, including a large batch still decoding.
+    WRITER.cancel(|key| match key {
+        Slot::Content(_) => true,
+        #[cfg(feature = "unix-file-copy-paste")]
+        Slot::Files(_) => true,
+        #[cfg(feature = "unix-file-copy-paste")]
+        Slot::Clear(_) => false,
+    });
+    Ok(())
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn update_clipboard(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
-    std::thread::spawn(move || {
+    if multi_clipboards.is_empty() {
+        return;
+    }
+    WRITER.submit(Slot::Content(side), move || {
+        update_clipboard_(multi_clipboards, side);
+    });
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn update_session_clipboard(
+    multi_clipboards: Vec<Clipboard>,
+    side: ClipboardSide,
+    ticket: std::sync::Weak<()>,
+) {
+    if multi_clipboards.is_empty() {
+        return;
+    }
+    WRITER.submit_checked(Slot::Content(side), writes::Ticket::remote(ticket), move || {
         update_clipboard_(multi_clipboards, side);
     });
 }
@@ -453,12 +784,6 @@ impl ClipboardContext {
         }))
     }
 
-    fn set(&mut self, data: &[ClipboardData]) -> ResultType<()> {
-        let _lock = ARBOARD_MTX.lock().unwrap();
-        self.inner.set_formats(data)?;
-        Ok(())
-    }
-
     #[cfg(target_os = "linux")]
     fn set_with_owner_marker_for_linux(&mut self, data: &[ClipboardData]) -> ResultType<()> {
         let _lock = ARBOARD_MTX.lock().unwrap();
@@ -514,7 +839,7 @@ impl ClipboardContext {
         let _lock = ARBOARD_MTX.lock().unwrap();
         if let Ok(data) = self.get_formats(&[ClipboardFormat::FileUrl]) {
             let urls = Self::get_file_urls_set_by_rustdesk(data, side);
-            if !urls.is_empty() {
+            if !urls.is_empty() && WRITER.is_current() {
                 // FIXME:
                 // The host-side clear file clipboard `let _ = self.inner.clear();`,
                 // does not work on KDE Plasma for the installed version.
@@ -585,19 +910,9 @@ pub fn get_current_clipboard_msg(
         return None;
     }
 
-    if is_support_multi_clipboard(peer_version, peer_platform) {
-        Some(msg)
-    } else {
-        // Find the first text clipboard and send it.
-        multi_clipboards
-            .clipboards
-            .iter()
-            .find(|c| c.format.enum_value() == Ok(base::message_proto::ClipboardFormat::Text))
-            .map(|c| {
-                let mut msg = Message::new();
-                msg.set_clipboard(c.clone());
-                msg
-            })
+    match clipboard_delivery(peer_version, peer_platform, &multi_clipboards) {
+        ClipboardDelivery::Original => Some(msg),
+        ClipboardDelivery::Legacy(text) => text,
     }
 }
 
@@ -634,7 +949,7 @@ impl std::fmt::Display for ClipboardSide {
     }
 }
 
-pub use proto::get_msg_if_not_support_multi_clip;
+pub(crate) use proto::{clipboard_delivery, ClipboardDelivery};
 mod proto {
     #[cfg(not(target_os = "android"))]
     use arboard::ClipboardData;
@@ -785,17 +1100,23 @@ mod proto {
             .collect()
     }
 
-    pub fn get_msg_if_not_support_multi_clip(
+    // An older peer without a text representation must receive nothing.
+    // Never fall back to the original image batch in that case.
+    pub(crate) enum ClipboardDelivery {
+        Original,
+        Legacy(Option<Message>),
+    }
+
+    pub(crate) fn clipboard_delivery(
         version: &str,
         platform: &str,
         multi_clipboards: &MultiClipboards,
-    ) -> Option<Message> {
+    ) -> ClipboardDelivery {
         if crate::clipboard::is_support_multi_clipboard(version, platform) {
-            return None;
+            return ClipboardDelivery::Original;
         }
 
-        // Find the first text clipboard and send it.
-        multi_clipboards
+        let text = multi_clipboards
             .clipboards
             .iter()
             .find(|c| c.format.enum_value() == Ok(ClipboardFormat::Text))
@@ -803,7 +1124,30 @@ mod proto {
                 let mut msg = Message::new();
                 msg.set_clipboard(c.clone());
                 msg
-            })
+            });
+        ClipboardDelivery::Legacy(text)
+    }
+
+    #[test]
+    fn legacy_clipboard_delivery_never_sends_an_image_only_batch() {
+        use base::message_proto::message;
+        use ClipboardDelivery::*;
+        let mut batch = MultiClipboards::new();
+        batch.clipboards.push(Clipboard {
+            format: ClipboardFormat::ImagePng.into(),
+            ..Default::default()
+        });
+        assert!(matches!(clipboard_delivery("1.2.9", "Windows", &batch), Legacy(None)));
+        assert!(matches!(clipboard_delivery("1.3.0", "Windows", &batch), Original));
+        assert!(matches!(clipboard_delivery("1.3.2", "Android", &batch), Legacy(None)));
+        assert!(matches!(clipboard_delivery("1.3.3", "Android", &batch), Original));
+        let text = plain_to_proto("first".to_owned(), ClipboardFormat::Text);
+        batch.clipboards.push(text.clone());
+        batch.clipboards.push(plain_to_proto("last".to_owned(), ClipboardFormat::Text));
+        let Legacy(Some(msg)) = clipboard_delivery("1.2.9", "Linux", &batch) else {
+            panic!("expected a legacy text clipboard");
+        };
+        assert!(matches!(msg.union, Some(message::Union::Clipboard(c)) if c == text));
     }
 
     #[cfg(all(test, not(target_os = "android")))]
@@ -996,20 +1340,12 @@ pub mod clipboard_listener {
         }
 
         fn on_clipboard_error(&mut self, error: io::Error) -> CallbackResult {
-            let msg = format!("Clipboard listener error: {}", error);
-            let sub_lock = self.subscribers.lock().unwrap();
-            for tx in sub_lock.values() {
-                tx.send(ClipboardEvent::StopWithError(io::Error::new(
-                    io::ErrorKind::Other,
-                    msg.clone(),
-                )))
-                .ok();
-            }
             #[cfg(target_os = "linux")]
             if self.ready.is_some() {
-                // Subscribers must receive the error before a failed startup stops.
                 return CallbackResult::StopWithError(error);
             }
+            // The backend keeps listening after a transient read error.
+            log::warn!("Clipboard event failed: {error}");
             CallbackResult::Next
         }
     }
@@ -1025,13 +1361,12 @@ pub mod clipboard_listener {
     pub fn subscribe(name: String, tx: Sender<ClipboardEvent>) -> ResultType<()> {
         log::info!("Subscribe clipboard listener: {}", &name);
         let mut listener_lock = CLIPBOARD_LISTENER.lock().unwrap();
+        cleanup_stale_listener(&mut listener_lock);
         listener_lock
             .subscribers
             .lock()
             .unwrap()
             .insert(name.clone(), tx);
-
-        cleanup_stale_listener(&mut listener_lock);
         if listener_lock.handle.is_none() {
             log::info!("Start clipboard listener thread");
             #[cfg(target_os = "linux")]
@@ -1041,16 +1376,13 @@ pub mod clipboard_listener {
                 #[cfg(target_os = "linux")]
                 ready: Some(tx_ready),
             };
-            let (tx_start_res, rx_start_res) = channel();
-            let h = start_clipboard_master_thread(handler, tx_start_res);
-            let shutdown = match rx_start_res.recv() {
-                Ok((Some(s), _)) => s,
-                Ok((None, err)) => {
-                    bail!(err);
-                }
-
-                Err(e) => {
-                    bail!("Failed to create clipboard listener: {}", e);
+            let (tx, rx) = channel();
+            let h = start_clipboard_master_thread(handler, tx);
+            let shutdown = match rx.recv().unwrap_or_else(|e| Err(e.to_string())) {
+                Ok(shutdown) => shutdown,
+                Err(error) => {
+                    listener_lock.subscribers.lock().unwrap().remove(&name);
+                    bail!("Failed to create clipboard listener: {}", error);
                 }
             };
             listener_lock.handle = Some((shutdown, h));
@@ -1106,31 +1438,49 @@ pub mod clipboard_listener {
     }
 
     fn start_clipboard_master_thread(
-        handler: impl ClipboardHandler + Send + 'static,
-        tx_start_res: Sender<(Option<Shutdown>, String)>,
+        handler: Handler,
+        started: Sender<Result<Shutdown, String>>,
     ) -> JoinHandle<()> {
-        // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getmessage#:~:text=The%20window%20must%20belong%20to%20the%20current%20thread.
-        let h = std::thread::spawn(move || match Master::new(handler) {
-            Ok(mut master) => {
-                tx_start_res
-                    .send((Some(master.shutdown_channel()), "".to_owned()))
-                    .ok();
-                log::debug!("Clipboard listener started");
-                if let Err(err) = master.run() {
-                    log::error!("Failed to run clipboard listener: {}", err);
-                } else {
-                    log::debug!("Clipboard listener stopped");
+        // Windows requires the message loop on the thread that created its window.
+        let subscribers = handler.subscribers.clone();
+        std::thread::spawn(move || {
+            let mut master = match Master::new(handler) {
+                Ok(master) => master,
+                Err(error) => {
+                    let _ = started.send(Err(error.to_string()));
+                    return;
                 }
+            };
+            if started.send(Ok(master.shutdown_channel())).is_err() {
+                return;
             }
-            Err(err) => {
-                tx_start_res
-                    .send((
-                        None,
-                        format!("Failed to create clipboard listener: {}", err),
-                    ))
-                    .ok();
+            let result = master.run();
+            for (_, tx) in subscribers.lock().unwrap().drain() {
+                let event = match &result {
+                    Ok(_) => ClipboardEvent::Stop,
+                    Err(error) => ClipboardEvent::StopWithError(io::Error::new(
+                        io::ErrorKind::Other,
+                        error.to_string(),
+                    )),
+                };
+                let _ = tx.send(event);
             }
-        });
-        h
+        })
+    }
+
+    #[test]
+    fn recoverable_read_error_keeps_the_change_subscription() {
+        let (tx, rx) = channel();
+        let mut handler = Handler {
+            subscribers: Arc::new(Mutex::new(HashMap::from([("view".into(), tx)]))),
+            #[cfg(target_os = "linux")]
+            ready: None,
+        };
+        assert!(matches!(
+            handler.on_clipboard_error(io::ErrorKind::Interrupted.into()),
+            CallbackResult::Next
+        ));
+        handler.on_clipboard_change();
+        assert!(matches!(rx.try_recv(), Ok(ClipboardEvent::Changed)));
     }
 }

@@ -1,0 +1,17 @@
+name: geodomlink
+description: GeodomLink independent desktop companion.
+publish_to: none
+version: 0.3.1+4
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  ffi: 2.1.3
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true

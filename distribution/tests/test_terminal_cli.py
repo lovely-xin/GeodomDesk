@@ -34,15 +34,21 @@ fn main() {
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
     #[cfg(windows)]
+    if args == ["child"] {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        return;
+    }
+    #[cfg(windows)]
     if args == ["--terminal-cli", "lifetime"] {
         use std::os::windows::process::CommandExt;
-        let child = std::process::Command::new(r"C:\\Windows\\System32\\ping.exe")
-            .args(["-t", "127.0.0.1"]).creation_flags(0x08000000)
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("child").creation_flags(0x08000000)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()).spawn().unwrap();
         println!("{}:{}", std::process::id(), child.id());
         std::io::stdout().flush().unwrap();
-        loop { std::thread::sleep(std::time::Duration::from_secs(1)); }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        return;
     }
     assert_eq!(args, ["--terminal-cli", "exec", "--script", "脚本 with spaces.ps1"]);
     let mut input = String::new();
@@ -90,8 +96,6 @@ fn main() {
     @unittest.skipUnless(os.name == "nt", "Windows process job")
     def test_killed_launcher_closes_the_owned_process_tree(self):
         import ctypes
-        process = subprocess.Popen([str(self.cli), "lifetime"], stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
         kernel.OpenProcess.restype = ctypes.c_void_p
@@ -99,23 +103,26 @@ fn main() {
         kernel.WaitForSingleObject.restype = ctypes.c_uint32
         kernel.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-        handles = []
-        try:
-            pids = [int(value) for value in process.stdout.readline().decode().strip().split(":")]
-            self.assertEqual(len(pids), 2)
-            handles = [kernel.OpenProcess(0x100001, False, pid) for pid in pids]
-            self.assertTrue(all(handles))
-            process.kill()
-            process.wait(timeout=8)
-            self.assertTrue(all(kernel.WaitForSingleObject(handle, 2500) == 0 for handle in handles))
-        finally:
-            if process.poll() is None:
+        with subprocess.Popen(
+            [str(self.cli), "lifetime"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
+        ) as process:
+            handles = []
+            try:
+                pids = [int(value) for value in process.stdout.readline().decode().strip().split(":")]
+                self.assertEqual(len(pids), 2)
+                handles = [kernel.OpenProcess(0x100001, False, pid) for pid in pids]
+                self.assertTrue(all(handles))
                 process.kill()
-            for handle in handles:
-                if handle:
-                    if kernel.WaitForSingleObject(handle, 0) != 0:
-                        kernel.TerminateProcess(handle, 1)
-                    kernel.CloseHandle(handle)
+                process.wait(timeout=8)
+                self.assertTrue(all(kernel.WaitForSingleObject(handle, 2500) == 0 for handle in handles))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                for handle in handles:
+                    if handle:
+                        if kernel.WaitForSingleObject(handle, 0) != 0:
+                            kernel.TerminateProcess(handle, 1)
+                        kernel.CloseHandle(handle)
 
     @unittest.skipIf(os.name == "nt", "Unix package symlink")
     def test_package_symlink_locates_bundled_main(self):
@@ -221,6 +228,30 @@ fn main() {
             self.assertLessEqual(len(chunk), 3072)
         self.assertEqual(base64.b64decode("".join(o_lines)), b"B" * (20 * 1024))
 
+        # Old terminals may expose neither GNU -w nor BSD -b. The final
+        # folded line can lack a newline, including for small responses.
+        legacy = (SOURCE / "terminal_exec/legacy_bootstrap.sh").read_text(encoding="utf-8")
+        for count in (2, 2304, 2305):
+            script = f"head -c {count} /dev/zero; exit 7"
+            payload = base64.b64encode(script.encode()).decode("ascii")
+            bootstrap = (
+                legacy.replace("__MARKER__", "GDFOLD")
+                .replace("__LINES__", "1")
+                .replace("__BATCH__", "16")
+                .replace("__DIGEST__", hashlib.sha256(payload.encode()).hexdigest())
+            )
+            proc = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-c", bootstrap],
+                input=payload + "\n", text=True, capture_output=True, timeout=10, env=bsd_env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("GDFOLD:END:7", proc.stdout)
+            data = b"".join(
+                base64.b64decode(line.split(":DATA:", 1)[1])
+                for line in proc.stdout.splitlines() if line.startswith("GDFOLD:DATA:")
+            )
+            self.assertEqual(data, bytes(count))
+
         empty_out = run_case("true\n", 5)
         self.assertIn("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4:START\n", empty_out)
         self.assertIn("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4:END:0:0\n", empty_out)
@@ -239,7 +270,8 @@ fn main() {
         )
         self.assertIn("timeout -s TERM -k 2", worker)
         self.assertIn("trap 'rm -rf -- \"$gd_dir\"; exit 143' HUP INT TERM", worker)
-        self.assertIn("sh -c ", worker)
+        self.assertIn(":END:124:2\n", run_case("sleep 5 & printf ok\n", 1))
+        self.assertIn(":END:124:0\n", run_case("exit 124\n", 2))
         legacy_ps1 = (
             SOURCE / "terminal_exec/legacy_bootstrap.ps1"
         ).read_text(encoding="utf-8")

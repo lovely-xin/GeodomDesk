@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:bot_toast/bot_toast.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/material.dart' hide TabBarTheme;
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -98,9 +99,11 @@ class DesktopTabController {
 
   /// index, key
   Function(int, String)? onRemoved;
-  Timer? _pageJump;
+  Timer? _tabScroll;
   Function(String)? onSelected;
   Future<void> Function()? onCloseWindow;
+  // A native close can arrive while the last tab is still releasing its session.
+  Future<void>? pendingWindowClose;
 
   DesktopTabController(
       {required this.tabType, this.onRemoved, this.onSelected});
@@ -148,26 +151,33 @@ class DesktopTabController {
   /// For addTab, tabPage has not been initialized, set [callOnSelected] to false,
   /// and call [onSelected] at the end of initState
   bool jumpTo(int index, {bool callOnSelected = true}) {
-    if (!isDesktop || index < 0) {
-      return false;
+    if (!isDesktop || index < 0 || index >= max(1, length)) return false;
+    final tabs = state.value;
+    state.update((val) => val!.selected = index);
+    _tabScroll?.cancel();
+    if (tabs.tabs.isEmpty) return true;
+
+    final target = tabs.tabs[index];
+    bool current() => tabs.selected == index &&
+        index < tabs.tabs.length &&
+        identical(tabs.tabs[index], target);
+    void showPage() {
+      if (current() && tabs.pageController.hasClients) {
+        tabs.pageController.jumpToPage(index);
+      }
     }
-    state.update((val) {
-      if (val != null) {
-        val.selected = index;
-        // Only the final selection in a burst should move the viewport.
-        _pageJump?.cancel();
-        _pageJump = Timer(const Duration(milliseconds: 100), () {
-          final selected = val.selected;
-          val.scrollController.itemCount = val.tabs.length;
-          if (selected < 0 || selected >= val.tabs.length) return;
-          if (val.pageController.hasClients) {
-            val.pageController.jumpToPage(selected);
-          }
-          if (val.scrollController.hasClients) {
-            val.scrollController
-                .scrollToItem(selected, center: false, animate: true);
-          }
-        });
+
+    // Keep the input target and visible page together. Defer only until the
+    // controller is attached or the current build is complete.
+    if (tabs.pageController.hasClients &&
+        SchedulerBinding.instance.schedulerPhase != SchedulerPhase.persistentCallbacks) {
+      showPage();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) => showPage());
+    }
+    _tabScroll = Timer(const Duration(milliseconds: 100), () {
+      if (current() && tabs.scrollController.hasClients) {
+        tabs.scrollController.scrollToItem(index, center: false, animate: true);
       }
     });
     if ((isDesktop && (bind.isIncomingOnly() || bind.isOutgoingOnly())) ||
@@ -188,10 +198,17 @@ class DesktopTabController {
     for (int i = 0; i < state.value.tabs.length; i++) {
       final tab = state.value.tabs[i];
       if (tab.key == key) {
-        final ffi = isCamera
-            ? (tab.page as ViewCameraPage).ffi
-            : (tab.page as RemotePage).ffi;
-        if (ffi.ffiModel.pi.currentDisplay == display) {
+        final page = tab.page;
+        final (ffi, requestedDisplay) = isCamera
+            ? ((page as ViewCameraPage).mountedFfi, page.display)
+            : ((page as RemotePage).mountedFfi, page.display);
+        // While the view is starting, match only its requested monitor.
+        // PeerInfo defaults to display 0 before it receives the real selection.
+        final pi = ffi?.ffiModel.pi;
+        final selected = pi != null && pi.isSet.isTrue
+            ? pi.currentDisplay
+            : requestedDisplay;
+        if (selected == display) {
           return jumpTo(i, callOnSelected: true);
         }
       }
@@ -213,7 +230,7 @@ class DesktopTabController {
   }
 
   void clear() {
-    _pageJump?.cancel();
+    _tabScroll?.cancel();
     state.value.tabs.clear();
     state.value.selected = 0;
     state.value.scrollController.itemCount = 0;
@@ -297,8 +314,9 @@ class DesktopTab extends StatefulWidget {
 // ignore: must_be_immutable
 class _DesktopTabState extends State<DesktopTab>
     with MultiWindowListener, WindowListener {
-  Timer? _macOSCheckRestoreTimer;
-  int _macOSCheckRestoreCounter = 0;
+  bool _handlingWindowClose = false;
+  bool _checkingClose = false;
+  late final Timer _initialMaximizeCheck;
 
   bool get showLogo => widget.showLogo;
   bool get showTitle => widget.showTitle;
@@ -309,8 +327,6 @@ class _DesktopTabState extends State<DesktopTab>
       widget.pageViewBuilder;
   TabMenuBuilder? get tabMenuBuilder => widget.tabMenuBuilder;
   Widget? get tail => widget.tail;
-  Future<bool> Function()? get onWindowCloseButton =>
-      widget.onWindowCloseButton;
   TabBuilder? get tabBuilder => widget.tabBuilder;
   LabelGetter? get labelGetter => widget.labelGetter;
   double? get maxLabelWidth => widget.maxLabelWidth;
@@ -336,32 +352,22 @@ class _DesktopTabState extends State<DesktopTab>
     DesktopMultiWindow.addListener(this);
     windowManager.addListener(this);
 
-    Future.delayed(Duration(milliseconds: 500), () {
-      if (isMainWindow) {
-        windowManager.isMaximized().then((maximized) {
-          if (stateGlobal.isMaximized.value != maximized) {
-            WidgetsBinding.instance.addPostFrameCallback(
-                (_) => setState(() => stateGlobal.setMaximized(maximized)));
-          }
-        });
-      } else {
-        final wc = WindowController.fromWindowId(kWindowId!);
-        wc.isMaximized().then((maximized) {
-          debugPrint("isMaximized $maximized");
-          if (stateGlobal.isMaximized.value != maximized) {
-            WidgetsBinding.instance.addPostFrameCallback(
-                (_) => setState(() => stateGlobal.setMaximized(maximized)));
-          }
-        });
-      }
+    _initialMaximizeCheck = Timer(const Duration(milliseconds: 500), () async {
+      final maximized = isMainWindow
+          ? await windowManager.isMaximized()
+          : await WindowController.fromWindowId(kWindowId!).isMaximized();
+      if (!mounted || stateGlobal.isMaximized.value == maximized) return;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() => stateGlobal.setMaximized(maximized));
+      });
     });
   }
 
   @override
   void dispose() {
+    _initialMaximizeCheck.cancel();
     DesktopMultiWindow.removeListener(this);
     windowManager.removeListener(this);
-    _macOSCheckRestoreTimer?.cancel();
     super.dispose();
   }
 
@@ -437,21 +443,39 @@ class _DesktopTabState extends State<DesktopTab>
     super.onWindowResized();
   }
 
+  Future<bool> _requestClose({bool native = false}) async {
+    if (_checkingClose || (!native && _handlingWindowClose)) return false;
+    _checkingClose = true;
+    try {
+      return await widget.onWindowCloseButton?.call() ?? true;
+    } finally {
+      _checkingClose = false;
+    }
+  }
+
   @override
   void onWindowClose() async {
+    // The connection manager may still be waiting for confirmation.
+    if (tabType == DesktopTabType.cm || _handlingWindowClose || _checkingClose) {
+      return;
+    }
+    _handlingWindowClose = true;
+    try {
+      await _handleWindowClose();
+    } finally {
+      _handlingWindowClose = false;
+    }
+    super.onWindowClose();
+  }
+
+  Future<void> _handleWindowClose() async {
+    final requested = controller.state.value.tabs.toSet();
     mainWindowClose() async => await windowManager.hide();
-    notMainWindowClose(WindowController windowController) async {
-      if (controller.length != 0) {
-        debugPrint("close not empty multiwindow from taskbar");
-        if (isWindows) {
-          await windowController.show();
-          await windowController.focus();
-          final res = await onWindowCloseButton?.call() ?? true;
-          if (!res) return;
-        }
-        controller.clear();
-      }
+    hideSubWindow(WindowController windowController) async {
+      // A new tab may arrive while macOS is leaving full screen.
+      if (!mounted || controller.length != 0) return;
       await windowController.hide();
+      if (!mounted || controller.length != 0) return;
       await rustDeskWinManager
           .call(WindowType.Main, kWindowEventHide, {"id": kWindowId!});
     }
@@ -460,21 +484,20 @@ class _DesktopTabState extends State<DesktopTab>
       Future<bool> Function() checkFullscreen,
       Future<void> Function() closeFunc,
     ) async {
-      _macOSCheckRestoreCounter = 0;
-      _macOSCheckRestoreTimer =
-          Timer.periodic(Duration(milliseconds: 30), (timer) async {
-        _macOSCheckRestoreCounter++;
-        if (!await checkFullscreen() || _macOSCheckRestoreCounter >= 30) {
-          _macOSCheckRestoreTimer?.cancel();
-          _macOSCheckRestoreTimer = null;
-          Timer(Duration(milliseconds: 700), () async => await closeFunc());
-        }
-      });
+      // Keep one close in flight throughout the native transition.
+      for (var i = 0; i < 30; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        if (!mounted) return;
+        if (!await checkFullscreen()) break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      if (mounted) await closeFunc();
     }
 
-    if (await _isLinuxWindowClosed()) return;
+    if (await _isLinuxWindowClosed() || !mounted) return;
 
     await _saveFrame(flush: true);
+    if (!mounted) return;
 
     // hide window on close
     if (isMainWindow) {
@@ -493,29 +516,32 @@ class _DesktopTabState extends State<DesktopTab>
         await mainWindowClose();
       }
     } else {
-      // it's safe to hide the subwindow
-      final controller = WindowController.fromWindowId(kWindowId!);
-      if (isMacOS) {
-        // onWindowClose() maybe called multiple times because of loopCloseWindow() in remote_tab_page.dart.
-        // use ??=  to make sure the value is set on first call.
-
-        if (await onWindowCloseButton?.call() ?? true) {
-          if (await controller.isFullScreen()) {
-            await controller.setFullscreen(false);
-            stateGlobal.setFullscreen(false, procWnd: false);
-            await macOSWindowClose(
-              () async => await controller.isFullScreen(),
-              () async => await notMainWindowClose(controller),
-            );
-          } else {
-            await notMainWindowClose(controller);
-          }
+      final window = WindowController.fromWindowId(kWindowId!);
+      if (controller.length != 0) {
+        if (isWindows) {
+          await window.show();
+          await window.focus();
         }
+        // Native close (including Linux) must run the same confirmation and
+        // session cleanup as the title-bar button. That button clears first.
+        if (!mounted || !controller.state.value.tabs.every(requested.contains)) {
+          return;
+        }
+        final confirmed = await _requestClose(native: true);
+        if (!confirmed || !mounted) return;
+        if (widget.onWindowCloseButton == null) controller.clear();
+      }
+      final pending = controller.pendingWindowClose;
+      if (pending != null) await pending;
+      if (!mounted || controller.length != 0) return;
+      if (isMacOS && await window.isFullScreen()) {
+        await window.setFullscreen(false);
+        stateGlobal.setFullscreen(false, procWnd: false);
+        await macOSWindowClose(window.isFullScreen, () => hideSubWindow(window));
       } else {
-        await notMainWindowClose(controller);
+        await hideSubWindow(window);
       }
     }
-    super.onWindowClose();
   }
 
   @override
@@ -552,39 +578,13 @@ class _DesktopTabState extends State<DesktopTab>
     ]);
   }
 
-  List<Widget> _tabWidgets = [];
   Widget _buildPageView() {
-    final child = Container(
-        child: Obx(() => PageView(
-            controller: state.value.pageController,
-            physics: NeverScrollableScrollPhysics(),
-            children: () {
-              if (DesktopTabType.cm == tabType) {
-                // Fix when adding a new tab still showing closed tabs with the same peer id, which would happen after the DesktopTab was stateful.
-                return state.value.tabs.map((tab) {
-                  return tab.page;
-                }).toList();
-              }
-
-              /// to-do refactor, separate connection state and UI state for remote session.
-              /// [workaround] PageView children need an immutable list, after it has been passed into PageView
-              final tabLen = state.value.tabs.length;
-              if (tabLen == _tabWidgets.length) {
-                return _tabWidgets;
-              } else if (_tabWidgets.isNotEmpty &&
-                  tabLen == _tabWidgets.length + 1) {
-                /// On add. Use the previous list(pointer) to prevent item's state init twice.
-                /// *[_tabWidgets.isNotEmpty] means TabsWindow(remote_tab_page or file_manager_tab_page) opened before, but was hidden. In this case, we have to reload, otherwise the child can't be built.
-                _tabWidgets.add(state.value.tabs.last.page);
-                return _tabWidgets;
-              } else {
-                /// On remove or change. Use new list(pointer) to reload list children so that items loading order is normal.
-                /// the Widgets in list must enable [AutomaticKeepAliveClientMixin]
-                final newList = state.value.tabs.map((v) => v.page).toList();
-                _tabWidgets = newList;
-                return newList;
-              }
-            }())));
+    final child = Obx(() => PageView(
+        controller: state.value.pageController,
+        physics: const NeverScrollableScrollPhysics(),
+        // PageView needs an immutable snapshot. Equal lengths can mask a
+        // close and reopen within one frame, including for the same peer.
+        children: state.value.tabs.map((tab) => tab.page).toList(growable: false)));
     if (tabType == DesktopTabType.remoteScreen) {
       return Container(color: kColorCanvas, child: child);
     } else {
@@ -701,7 +701,7 @@ class _DesktopTabState extends State<DesktopTab>
           showMinimize: showMinimize,
           showMaximize: showMaximize,
           showClose: showClose,
-          onClose: onWindowCloseButton,
+          onClose: _requestClose,
           labelGetter: labelGetter,
         ).paddingOnly(left: 10)
       ],
@@ -917,7 +917,11 @@ Future<bool> closeConfirmDialog() async {
           ]),
       // confirm checkbox
       actions: [
-        dialogButton("Cancel", onPressed: close, isOutline: true),
+        OutlinedButton(
+          autofocus: desktopType == DesktopType.cm,
+          onPressed: close,
+          child: Text(translate("Cancel")),
+        ),
         dialogButton("OK", onPressed: submit),
       ],
       onSubmit: submit,

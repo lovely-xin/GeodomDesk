@@ -10,6 +10,7 @@ import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/common/widgets/peer_tab_page.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/mobile/pages/connection_page.dart';
+import 'package:flutter_hbb/mobile/remote_session.dart' show MobileSessionBar;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart' show QualityMonitorModel;
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -225,6 +226,61 @@ void main() {
     expect(find.text('AV1'), findsNothing);
     await tester.tapAt(tester.getCenter(find.text('35 ms')));
     expect(events, ['down', 'up']);
+    expect(tester.takeException(), isNull);
+  }, variant: android);
+
+  testWidgets('narrow desktop and camera toolbars keep disconnect and collapse visible',
+      (tester) async {
+    await preparePreviews(tester, binding);
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final tapped = <int>[];
+    final toolbar = MobileSessionBar(
+      onDisconnect: () => tapped.add(0),
+      actions: [
+        for (final item in [
+          (1, Icons.tv),
+          (2, Icons.keyboard),
+          (3, Icons.touch_app),
+          (4, Icons.message),
+          (5, Icons.more_vert),
+        ])
+          IconButton(
+            onPressed: () => tapped.add(item.$1),
+            icon: Icon(item.$2),
+            color: Colors.white,
+          ),
+      ],
+      collapse: IconButton(
+          onPressed: () => tapped.add(6),
+          icon: const Icon(Icons.expand_more),
+          color: Colors.white),
+    );
+    await renderFixture(tester, toolbar, const Size(320, 90), MyTheme.darkTheme,
+        scale: 1.35);
+    final close = find.byIcon(Icons.clear);
+    final pinned = tester.getCenter(close);
+    expect(tester.getSize(find.byType(IconButton).first).width, greaterThanOrEqualTo(48));
+    await captureFixture(tester, 'android-session-bar');
+    await tester.drag(find.byType(SingleChildScrollView), const Offset(-100, 0));
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(close), pinned);
+    await tester.tap(find.byIcon(Icons.more_vert));
+    await tester.tap(find.byIcon(Icons.expand_more));
+    await tester.tap(close);
+    expect(tapped, [5, 6, 0]);
+
+    final camera = MobileSessionBar(
+      onDisconnect: toolbar.onDisconnect,
+      actions: [toolbar.actions[0], ...toolbar.actions.skip(3)],
+      collapse: toolbar.collapse,
+    );
+    await renderFixture(tester, camera, const Size(200, 90), MyTheme.lightTheme);
+    await tester.drag(find.byType(SingleChildScrollView), const Offset(-80, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.more_vert));
+    await tester.tap(find.byIcon(Icons.expand_more));
+    await tester.tap(close);
+    expect(tapped.skip(3), [5, 6, 0]);
     expect(tester.takeException(), isNull);
   }, variant: android);
 

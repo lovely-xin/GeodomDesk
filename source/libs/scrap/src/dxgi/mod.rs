@@ -64,12 +64,28 @@ pub struct Capturer {
     rotated: Vec<u8>,
     gdi_capturer: Option<CapturerGDI>,
     gdi_buffer: Vec<u8>,
-    saved_raw_data: Vec<u8>, // for faster compare and copy
+    saved_raw_data: Vec<u8>,
     output_texture: bool,
     adapter_desc1: DXGI_ADAPTER_DESC1,
     rotate: Rotate,
     frame_state: FrameState,
     hdr: Option<hdr::HdrToSdr>,
+}
+
+fn check_frame_size(
+    width: usize,
+    height: usize,
+    rotation: DXGI_MODE_ROTATION,
+    raw: (u32, u32),
+) -> io::Result<()> {
+    let expected = match rotation {
+        DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => (height, width),
+        _ => (width, height),
+    };
+    if width == 0 || height == 0 || (raw.0 as usize, raw.1 as usize) != expected {
+        return Err(io::ErrorKind::ConnectionReset.into());
+    }
+    Ok(())
 }
 
 impl Capturer {
@@ -415,7 +431,7 @@ impl Capturer {
             video_device,
             video_processor_enum,
             video_processor,
-            texture: (rotated_texture, false),
+            texture: rotated_texture,
         }
     }
 
@@ -436,6 +452,7 @@ impl Capturer {
 
     pub fn cancel_gdi(&mut self) {
         self.gdi_buffer = Vec::new();
+        self.saved_raw_data = Vec::new();
         self.gdi_capturer.take();
     }
 
@@ -481,14 +498,13 @@ impl Capturer {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
 
+        // Enumeration may predate a mode change. Check the acquired surface before mapping.
+        let (texture, mut desc) = self.frame_texture(frame.0)?;
         let rect = if self.fastlane {
             let mut rect = mem::MaybeUninit::uninit();
             wrap_hresult((*self.duplication.0).MapDesktopSurface(rect.as_mut_ptr()))?;
             rect.assume_init()
         } else {
-            let texture = Self::frame_texture(frame.0)?;
-            let mut desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
-            (*texture.0).GetDesc(&mut desc);
             let mut source = texture.0;
             if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
                 source = self.tonemap(source, &desc)?;
@@ -498,17 +514,17 @@ impl Capturer {
                 .map(self.device.0, self.context.0, source, desc)?
         };
         self.frame_state = FrameState::Mapped;
-        let row_width = match self.display.rotation() {
-            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => self.height,
-            _ => self.width,
-        };
+        let row_width = desc.Width as usize;
         if rect.pBits.is_null() || rect.Pitch <= 0 || (rect.Pitch as usize) < row_width * 4 {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok((rect.pBits, rect.Pitch))
     }
 
-    unsafe fn frame_texture(frame: *mut IDXGIResource) -> io::Result<ComPtr<ID3D11Texture2D>> {
+    unsafe fn frame_texture(
+        &self,
+        frame: *mut IDXGIResource,
+    ) -> io::Result<(ComPtr<ID3D11Texture2D>, D3D11_TEXTURE2D_DESC)> {
         if frame.is_null() {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -517,7 +533,19 @@ impl Capturer {
             &IID_ID3D11Texture2D,
             &mut texture as *mut *mut _ as *mut *mut _,
         ))?;
-        Ok(ComPtr(texture))
+        let texture = ComPtr(texture);
+        if texture.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
+        (*texture.0).GetDesc(&mut desc);
+        check_frame_size(
+            self.width,
+            self.height,
+            self.display.rotation(),
+            (desc.Width, desc.Height),
+        )?;
+        Ok((texture, desc))
     }
 
     pub fn frame<'a>(&'a mut self, timeout: UINT) -> io::Result<Frame<'a>> {
@@ -541,11 +569,12 @@ impl Capturer {
                 if let Some(gdi_capturer) = &self.gdi_capturer {
                     match gdi_capturer.frame(&mut self.gdi_buffer) {
                         Ok(_) => {
-                            crate::would_block_if_equal(
-                                &mut self.saved_raw_data,
-                                &self.gdi_buffer,
-                            )?;
-                            &self.gdi_buffer
+                            if self.saved_raw_data == self.gdi_buffer {
+                                return Err(io::ErrorKind::WouldBlock.into());
+                            }
+                            // The next capture can reuse the previous allocation.
+                            mem::swap(&mut self.saved_raw_data, &mut self.gdi_buffer);
+                            &self.saved_raw_data
                         }
                         Err(err) => {
                             return Err(io::Error::new(io::ErrorKind::Other, err.to_string()));
@@ -570,7 +599,7 @@ impl Capturer {
                         slice::from_raw_parts(r.0, r.1 as usize * self.height)
                     } else {
                         self.rotated.resize(self.width * self.height * 4, 0);
-                        crate::common::ARGBRotate(
+                        let rc = crate::common::ARGBRotate(
                             r.0,
                             r.1,
                             self.rotated.as_mut_ptr(),
@@ -587,6 +616,9 @@ impl Capturer {
                             } as _,
                             rotate,
                         );
+                        if rc != 0 {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
                         &self.rotated[..]
                     }
                 }
@@ -616,12 +648,11 @@ impl Capturer {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
 
-            self.texture = Self::frame_texture(frame.0)?;
-
-            let mut frame_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
-            (*self.texture.0).GetDesc(&mut frame_desc);
-            if frame_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                let converted = self.tonemap(self.texture.0, &frame_desc)?;
+            let (texture, mut desc) = self.frame_texture(frame.0)?;
+            self.texture = texture;
+            if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                let converted = self.tonemap(self.texture.0, &desc)?;
+                (*converted).GetDesc(&mut desc);
                 (*converted).AddRef();
                 self.texture = ComPtr(converted);
             }
@@ -640,24 +671,19 @@ impl Capturer {
                 && !self.rotate.video_processor_enum.is_null()
                 && !self.rotate.video_processor.is_null()
             {
-                let mut desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
-                (*self.texture.0).GetDesc(&mut desc);
-                if rotation == 90 || rotation == 270 {
-                    let tmp = desc.Width;
-                    desc.Width = desc.Height;
-                    desc.Height = tmp;
-                }
-                if !self.rotate.texture.1 {
-                    self.rotate.texture.1 = true;
-                    let mut rotated_texture: *mut ID3D11Texture2D = ptr::null_mut();
+                desc.Width = self.width as u32;
+                desc.Height = self.height as u32;
+                if self.rotate.texture.is_null() {
+                    let mut rotated_texture = ComPtr(ptr::null_mut());
                     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-                    (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut rotated_texture);
-                    self.rotate.texture.0 = ComPtr(rotated_texture);
+                    wrap_hresult((*self.device.0).CreateTexture2D(
+                        &desc,
+                        ptr::null(),
+                        &mut rotated_texture.0,
+                    ))?;
+                    self.rotate.texture = rotated_texture;
                 }
-                if !self.rotate.texture.0.is_null()
-                    && desc.Width == self.width as u32
-                    && desc.Height == self.height as u32
-                {
+                if !self.rotate.texture.is_null() {
                     let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                         FourCC: 0,
                         ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -666,39 +692,39 @@ impl Capturer {
                             MipSlice: 0,
                         },
                     };
-                    let mut input_view = ptr::null_mut();
-                    (*self.rotate.video_device.0).CreateVideoProcessorInputView(
+                    let mut input_view = ComPtr(ptr::null_mut());
+                    wrap_hresult((*self.rotate.video_device.0).CreateVideoProcessorInputView(
                         self.texture.0 as *mut _,
                         self.rotate.video_processor_enum.0 as *mut _,
                         &input_view_desc,
-                        &mut input_view,
-                    );
+                        &mut input_view.0,
+                    ))?;
                     if !input_view.is_null() {
-                        let input_view = ComPtr(input_view);
                         let mut output_view_desc: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC =
                             mem::zeroed();
                         output_view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
                         output_view_desc.u.Texture2D_mut().MipSlice = 0;
-                        let mut output_view = ptr::null_mut();
-                        (*self.rotate.video_device.0).CreateVideoProcessorOutputView(
-                            self.rotate.texture.0 .0 as *mut _,
-                            self.rotate.video_processor_enum.0 as *mut _,
-                            &output_view_desc,
-                            &mut output_view,
-                        );
+                        let mut output_view = ComPtr(ptr::null_mut());
+                        wrap_hresult(
+                            (*self.rotate.video_device.0).CreateVideoProcessorOutputView(
+                                self.rotate.texture.0 as *mut _,
+                                self.rotate.video_processor_enum.0 as *mut _,
+                                &output_view_desc,
+                                &mut output_view.0,
+                            ),
+                        )?;
                         if !output_view.is_null() {
-                            let output_view = ComPtr(output_view);
                             let mut stream_data: D3D11_VIDEO_PROCESSOR_STREAM = mem::zeroed();
                             stream_data.Enable = TRUE;
                             stream_data.pInputSurface = input_view.0;
-                            (*self.rotate.video_context.0).VideoProcessorBlt(
+                            wrap_hresult((*self.rotate.video_context.0).VideoProcessorBlt(
                                 self.rotate.video_processor.0,
                                 output_view.0,
                                 0,
                                 1,
                                 &stream_data,
-                            );
-                            final_texture = self.rotate.texture.0 .0 as *mut c_void;
+                            ))?;
+                            final_texture = self.rotate.texture.0 as *mut c_void;
                             rotation = 0;
                         }
                     }
@@ -902,11 +928,12 @@ impl Displays {
 impl Iterator for Displays {
     type Item = Display;
     fn next(&mut self) -> Option<Display> {
-        if let Some(res) = self.read_and_invalidate() {
-            res
-        } else {
-            // We need to replace the adapter.
+        loop {
+            if let Some(display) = self.read_and_invalidate() {
+                return display;
+            }
 
+            // An adapter without outputs can precede another one driving a display.
             self.ndisplay = 0;
             self.nadapter += 1;
 
@@ -915,13 +942,6 @@ impl Iterator for Displays {
                 (*self.factory.0).EnumAdapters1(self.nadapter, &mut adapter);
                 ComPtr(adapter)
             };
-
-            if let Some(res) = self.read_and_invalidate() {
-                res
-            } else {
-                // All subsequent adapters will also be empty.
-                None
-            }
         }
     }
 }
@@ -1044,5 +1064,5 @@ struct Rotate {
     video_device: ComPtr<ID3D11VideoDevice>,
     video_processor_enum: ComPtr<ID3D11VideoProcessorEnumerator>,
     video_processor: ComPtr<ID3D11VideoProcessor>,
-    texture: (ComPtr<ID3D11Texture2D>, bool),
+    texture: ComPtr<ID3D11Texture2D>,
 }

@@ -1,4 +1,7 @@
-use super::{server::EVENT_PROXY, Cursor, CustomEvent, Ripple};
+use super::{
+    server::{serve, FRAME_INTERVAL},
+    Cursor, CustomEvent, Ripple,
+};
 use core_graphics::context::CGContextRef;
 use foreign_types::ForeignTypeRef;
 use hbb_common::{bail, log, ResultType};
@@ -28,6 +31,21 @@ struct WindowState {
     outer_position: PhysicalPosition<i32>,
     // A simple workaround to the (logical) cursor position.
     display_origin: (f64, f64),
+}
+
+impl WindowState {
+    fn invalidate(&self) {
+        // Ask AppKit for a drawRect callback with the correct graphics context.
+        // Invalidating from drawRect itself would redraw idle screens forever.
+        if let Ok(handle) = self.window.window_handle() {
+            if let RawWindowHandle::AppKit(view) = handle.as_raw() {
+                let ns_view = view.ns_view.as_ptr() as *mut Object;
+                unsafe {
+                    let _: () = msg_send![ns_view, setNeedsDisplay: true];
+                }
+            }
+        }
+    }
 }
 
 struct CursorInfo {
@@ -122,9 +140,8 @@ fn draw_cursors(
         }
 
         if let Ok(handle) = window.window.window_handle() {
-            if let RawWindowHandle::AppKit(appkit_handle) = handle.as_raw() {
+            if let RawWindowHandle::AppKit(_) = handle.as_raw() {
                 unsafe {
-                    let ns_view = appkit_handle.ns_view.as_ptr() as *mut Object;
                     let current_context: *mut Object =
                         msg_send![class!(NSGraphicsContext), currentContext];
                     if !current_context.is_null() {
@@ -209,7 +226,6 @@ fn draw_cursors(
                             log::warn!("CGContext is null");
                         }
                     }
-                    let _: () = msg_send![ns_view, setNeedsDisplay:true];
                 }
             }
         }
@@ -222,27 +238,19 @@ pub(super) fn create_event_loop() -> ResultType<()> {
 
     let windows = create_windows(&event_loop)?;
 
-    let proxy = event_loop.create_proxy();
-    EVENT_PROXY.write().unwrap().replace(proxy);
-    let _call_on_ret = crate::common::SimpleCallOnReturn {
-        b: true,
-        f: Box::new(move || {
-            let _ = EVENT_PROXY.write().unwrap().take();
-        }),
-    };
+    let _ipc = serve(event_loop.create_proxy());
 
     let mut window_ripples: HashMap<WindowId, Vec<Ripple>> = HashMap::new();
     let mut last_cursors: HashMap<String, CursorInfo> = HashMap::new();
     let mut map_cursor_text: HashMap<(String, u32), CoreGraphicsTextLayout> = HashMap::new();
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Poll;
-
         match event {
             Event::NewEvents(StartCause::Init) => {
+                *control_flow = ControlFlow::Wait;
                 for window in windows.iter() {
                     window.window.set_outer_position(window.outer_position);
-                    window.window.request_redraw();
+                    window.invalidate();
                 }
                 crate::platform::hide_dock();
             }
@@ -261,13 +269,25 @@ pub(super) fn create_event_loop() -> ResultType<()> {
                     &mut map_cursor_text,
                 );
             }
-            Event::MainEventsCleared => {
-                for window in windows.iter() {
-                    window.window.request_redraw();
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                *control_flow = ControlFlow::Wait;
+                for window in &windows {
+                    if let Some(ripples) = window_ripples.get_mut(&window.window.id()) {
+                        if !ripples.is_empty() {
+                            Ripple::retain_active(ripples);
+                            window.invalidate();
+                            if !ripples.is_empty() {
+                                *control_flow =
+                                    ControlFlow::WaitUntil(Instant::now() + FRAME_INTERVAL);
+                            }
+                        }
+                    }
                 }
             }
             Event::UserEvent((k, evt)) => match evt {
                 CustomEvent::Cursor(cursor) => {
+                    let previous = last_cursors.remove(&k);
+                    let mut target = None;
                     for window in windows.iter() {
                         let (l, t, r, b) = (
                             window.display_origin.0,
@@ -275,27 +295,28 @@ pub(super) fn create_event_loop() -> ResultType<()> {
                             window.display_origin.0 + window.logical_size.width,
                             window.display_origin.1 + window.logical_size.height,
                         );
+                        // An edge shared by two logical displays belongs only
+                        // to the one that starts there, in either enumeration order.
                         if (cursor.x as f64) < l
-                            || (cursor.x as f64) > r
+                            || (cursor.x as f64) >= r
                             || (cursor.y as f64) < t
-                            || (cursor.y as f64) > b
+                            || (cursor.y as f64) >= b
                         {
                             continue;
                         }
 
                         if cursor.btns != 0 {
-                            let window_id = window.window.id();
-                            let ripple = Ripple {
-                                x: (cursor.x as f64 - window.display_origin.0),
-                                y: (cursor.y as f64 - window.display_origin.1),
-                                start_time: Instant::now(),
-                            };
-                            if let Some(ripples) = window_ripples.get_mut(&window_id) {
-                                ripples.push(ripple);
-                            } else {
-                                window_ripples.insert(window_id, vec![ripple]);
-                            }
+                            window_ripples
+                                .entry(window.window.id())
+                                .or_default()
+                                .push(Ripple {
+                                    x: cursor.x as f64 - l,
+                                    y: cursor.y as f64 - t,
+                                    start_time: Instant::now(),
+                                });
+                            *control_flow = ControlFlow::WaitUntil(Instant::now() + FRAME_INTERVAL);
                         }
+
                         last_cursors.insert(
                             k,
                             CursorInfo {
@@ -308,14 +329,39 @@ pub(super) fn create_event_loop() -> ResultType<()> {
                                 },
                             },
                         );
-                        window.window.request_redraw();
+                        target = Some(window.window.id());
+                        window.invalidate();
                         break;
+                    }
+                    if let Some(old) = previous {
+                        if target != Some(old.window_id) {
+                            if let Some(screen) =
+                                windows.iter().find(|w| w.window.id() == old.window_id)
+                            {
+                                screen.invalidate();
+                            }
+                        }
+                        if !last_cursors.values().any(|c| c.text_key == old.text_key) {
+                            map_cursor_text.remove(&old.text_key);
+                        }
+                    }
+                }
+                CustomEvent::Clear => {
+                    if let Some(old) = last_cursors.remove(&k) {
+                        // Two connections can share a name and color.
+                        if !last_cursors.values().any(|c| c.text_key == old.text_key) {
+                            map_cursor_text.remove(&old.text_key);
+                        }
+                        if let Some(screen) =
+                            windows.iter().find(|w| w.window.id() == old.window_id)
+                        {
+                            screen.invalidate();
+                        }
                     }
                 }
                 CustomEvent::Exit => {
                     *control_flow = ControlFlow::Exit;
                 }
-                _ => {}
             },
             _ => (),
         }

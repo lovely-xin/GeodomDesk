@@ -50,7 +50,27 @@ void main() {
     expect(pageDelta(10, 10, 19, false), -9);
   });
 
-  testWidgets('Enter does not reach type-to-search', (tester) async {
+  test('Select All is restricted to visible files and never selects drives',
+      () {
+    final folder = FileDirectory()
+      ..entries = [
+        Entry()..name = '第一份.PDF',
+        Entry()..name = '说明.txt',
+        Entry()..name = '第二份.pdf',
+        Entry()
+          ..name = 'pdf'
+          ..entryType = 3,
+      ];
+    final selection = SelectedItems(isLocal: false)..add(folder.entries[1]);
+    selection.selectAll(folder.matchingEntries('pDf'));
+    expect(selection.items, [folder.entries[0], folder.entries[2]]);
+    selection.selectAll(folder.matchingEntries('无结果'));
+    expect(selection.items, isEmpty);
+    expect(folder.matchingEntries(''), hasLength(4));
+  });
+
+  testWidgets('Enter and shortcuts do not reach type-to-search',
+      (tester) async {
     final node = FocusNode();
     addTearDown(node.dispose);
     final searched = <String>[];
@@ -66,6 +86,11 @@ void main() {
     node.requestFocus();
     await tester.pump();
     await tester.sendKeyEvent(LogicalKeyboardKey.enter, character: '\r');
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA, character: 'a');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     expect(searched, isEmpty);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyB, character: 'b');
+    expect(searched, ['b']);
   });
 }

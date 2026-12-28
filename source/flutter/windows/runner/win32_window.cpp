@@ -3,6 +3,7 @@
 #include <flutter_windows.h>
 #include <shobjidl_core.h>
 
+#include "flutter_runner.h"
 #include "resource.h"
 
 #include <cstdlib> // for getenv and _putenv
@@ -26,7 +27,8 @@ HICON LoadCustomIcon() {
     return g_custom_icon_;
   }
   wchar_t exe_path[MAX_PATH];
-  if (!GetModuleFileNameW(nullptr, exe_path, MAX_PATH)) {
+  const DWORD length = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  if (length == 0 || length >= MAX_PATH) {
     return nullptr;
   }
 
@@ -53,30 +55,6 @@ HICON LoadCustomIcon() {
   return g_custom_icon_;
 }
 
-using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
-
-// Scale helper to convert logical scaler values to physical using passed in
-// scale factor
-int Scale(int source, double scale_factor) {
-  return static_cast<int>(source * scale_factor);
-}
-
-// Dynamically loads the |EnableNonClientDpiScaling| from the User32 module.
-// This API is only needed for PerMonitor V1 awareness mode.
-void EnableFullDpiSupportIfAvailable(HWND hwnd) {
-  HMODULE user32_module = LoadLibraryA("User32.dll");
-  if (!user32_module) {
-    return;
-  }
-  auto enable_non_client_dpi_scaling =
-      reinterpret_cast<EnableNonClientDpiScaling*>(
-          GetProcAddress(user32_module, "EnableNonClientDpiScaling"));
-  if (enable_non_client_dpi_scaling != nullptr) {
-    enable_non_client_dpi_scaling(hwnd);
-    FreeLibrary(user32_module);
-  }
-}
-
 }  // namespace
 
 // Manages the Win32Window's window class registration.
@@ -86,10 +64,8 @@ class WindowClassRegistrar {
 
   // Returns the singleton registrar instance.
   static WindowClassRegistrar* GetInstance() {
-    if (!instance_) {
-      instance_ = new WindowClassRegistrar();
-    }
-    return instance_;
+    static WindowClassRegistrar registrar;
+    return &registrar;
   }
 
   // Returns the name of the window class, registering the class if it hasn't
@@ -103,12 +79,8 @@ class WindowClassRegistrar {
  private:
   WindowClassRegistrar() = default;
 
-  static WindowClassRegistrar* instance_;
-
   bool class_registered_ = false;
 };
-
-WindowClassRegistrar* WindowClassRegistrar::instance_ = nullptr;
 
 const wchar_t* WindowClassRegistrar::GetWindowClass() {
   if (!class_registered_) {
@@ -119,7 +91,7 @@ const wchar_t* WindowClassRegistrar::GetWindowClass() {
     window_class.cbClsExtra = 0;
     window_class.cbWndExtra = 0;
     window_class.hInstance = GetModuleHandle(nullptr);
-    
+
     // Try to load icon from data\flutter_assets\assets\icon.ico if it exists
     HICON custom_icon = LoadCustomIcon();
     if (custom_icon != nullptr) {
@@ -128,20 +100,23 @@ const wchar_t* WindowClassRegistrar::GetWindowClass() {
       window_class.hIcon =
           LoadIcon(window_class.hInstance, MAKEINTRESOURCE(IDI_APP_ICON));
     }
-    
+
     window_class.hbrBackground = 0;
     window_class.lpszMenuName = nullptr;
     window_class.lpfnWndProc = Win32Window::WndProc;
-    RegisterClass(&window_class);
+    if (!RegisterClass(&window_class)) return nullptr;
     class_registered_ = true;
   }
   return kWindowClassName;
 }
 
 void WindowClassRegistrar::UnregisterWindowClass() {
-  UnregisterClass(kWindowClassName, nullptr);
+  if (class_registered_ &&
+      !UnregisterClass(kWindowClassName, GetModuleHandle(nullptr))) {
+    return;
+  }
   class_registered_ = false;
-  
+
   // Clean up the custom icon if it was loaded
   if (g_custom_icon_ != nullptr) {
     DestroyIcon(g_custom_icon_);
@@ -166,18 +141,19 @@ bool Win32Window::CreateAndShow(const std::wstring& title,
   const wchar_t* window_class =
       WindowClassRegistrar::GetInstance()->GetWindowClass();
 
-  const POINT target_point = {static_cast<LONG>(origin.x),
-                              static_cast<LONG>(origin.y)};
-  HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
-  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
-  double scale_factor = dpi / 96.0;
-
+  if (!window_class) return false;
+  const POINT target{static_cast<LONG>(origin.x), static_cast<LONG>(origin.y)};
+  HMONITOR monitor = MonitorFromPoint(target, MONITOR_DEFAULTTONEAREST);
+  const UINT dpi = flutter_runner::MonitorDpi(monitor);
+  const LONG x = MulDiv(origin.x, dpi, 96);
+  const LONG y = MulDiv(origin.y, dpi, 96);
+  const RECT bounds = flutter_runner::FitToWorkArea(
+      monitor, {x, y, x + MulDiv(size.width, dpi, 96),
+                y + MulDiv(size.height, dpi, 96)});
   HWND window = CreateWindow(
       window_class, title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-      Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
-      Scale(size.width, scale_factor), Scale(size.height, scale_factor),
-      nullptr, nullptr, GetModuleHandle(nullptr), this);
-
+      bounds.left, bounds.top, bounds.right - bounds.left,
+      bounds.bottom - bounds.top, nullptr, nullptr, GetModuleHandle(nullptr), this);
   if (!window) {
     return false;
   }
@@ -185,38 +161,27 @@ bool Win32Window::CreateAndShow(const std::wstring& title,
   icons_.Update(window, dpi);
 
   if (!showOnTaskBar) {
-    // hide from taskbar
-    HRESULT hr;
-    ITaskbarList* pTaskbarList;
-    hr = CoCreateInstance(CLSID_TaskbarList, NULL, CLSCTX_INPROC_SERVER,IID_ITaskbarList,(void**)&pTaskbarList);
-    if (FAILED(hr)) {
-        return false;
+    // An approval window must still open when Explorer is unavailable.
+    ITaskbarList* taskbar = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&taskbar)))) {
+      if (SUCCEEDED(taskbar->HrInit())) taskbar->DeleteTab(window);
+      taskbar->Release();
     }
-    hr = pTaskbarList->HrInit();
-    hr = pTaskbarList->DeleteTab(window);
-    hr = pTaskbarList->Release();
   }
-
   return OnCreate();
 }
 
 static void trySetWindowForeground(HWND window) {
     char* value = nullptr;
     size_t size = 0;
-    // Use _dupenv_s to safely get the environment variable
-    _dupenv_s(&value, &size, "SET_FOREGROUND_WINDOW");
-
-    if (value != nullptr) {
-        // Correctly compare the value with "1"
-        if (strcmp(value, "1") == 0) {
-            // Clear the environment variable
-            _putenv("SET_FOREGROUND_WINDOW=");
-            // Set the window to foreground
-            SetForegroundWindow(window);
-        }
-        // Free the duplicated string
-        free(value);
+    if (_dupenv_s(&value, &size, "SET_FOREGROUND_WINDOW") == 0 && value) {
+    if (strcmp(value, "1") == 0) {
+      _putenv_s("SET_FOREGROUND_WINDOW", "");
+      SetForegroundWindow(window);
     }
+    free(value);
+  }
 }
 
 // static
@@ -230,7 +195,7 @@ LRESULT CALLBACK Win32Window::WndProc(HWND const window,
                      reinterpret_cast<LONG_PTR>(window_struct->lpCreateParams));
 
     auto that = static_cast<Win32Window*>(window_struct->lpCreateParams);
-    EnableFullDpiSupportIfAvailable(window);
+    flutter_runner::EnableNonClientScaling(window);
     that->window_handle_ = window;
     trySetWindowForeground(window);
   } else if (Win32Window* that = GetThisFromHandle(window)) {
@@ -248,7 +213,8 @@ Win32Window::MessageHandler(HWND hwnd,
   switch (message) {
     case WM_DESTROY:
       window_handle_ = nullptr;
-      Destroy();
+      child_content_ = nullptr;
+      OnDestroy();
       if (quit_on_close_) {
         PostQuitMessage(0);
       }
@@ -256,21 +222,20 @@ Win32Window::MessageHandler(HWND hwnd,
 
     case WM_DPICHANGED: {
       icons_.Update(hwnd, HIWORD(wparam));
-      auto newRectSize = reinterpret_cast<RECT*>(lparam);
-      LONG newWidth = newRectSize->right - newRectSize->left;
-      LONG newHeight = newRectSize->bottom - newRectSize->top;
-
-      SetWindowPos(hwnd, nullptr, newRectSize->left, newRectSize->top, newWidth,
-                   newHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-
+      RECT next = *reinterpret_cast<const RECT*>(lparam);
+      if (!IsZoomed(hwnd) && !IsIconic(hwnd)) {
+        next = flutter_runner::FitToWorkArea(
+            MonitorFromRect(&next, MONITOR_DEFAULTTONEAREST), next);
+      }
+      SetWindowPos(hwnd, nullptr, next.left, next.top, next.right - next.left,
+                   next.bottom - next.top, SWP_NOZORDER | SWP_NOACTIVATE);
       return 0;
     }
     case WM_SIZE: {
-      // Preserve the last non-empty child bounds while minimized.
-      if (wparam == SIZE_MINIMIZED) return 0;
+      // Preserve the last usable surface until the next non-empty resize.
+      if (wparam == SIZE_MINIMIZED || !child_content_) return 0;
       RECT rect = GetClientArea();
-      if (child_content_ != nullptr) {
-        // Size and position the child window.
+      if (!IsRectEmpty(&rect)) {
         MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
                    rect.bottom - rect.top, TRUE);
       }
@@ -285,16 +250,11 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
   }
 
-  return DefWindowProc(window_handle_, message, wparam, lparam);
+  return DefWindowProc(hwnd, message, wparam, lparam);
 }
 
 void Win32Window::Destroy() {
-  OnDestroy();
-
-  if (window_handle_) {
-    DestroyWindow(window_handle_);
-    window_handle_ = nullptr;
-  }
+  if (window_handle_) DestroyWindow(window_handle_);
   if (g_active_window_count == 0) {
     WindowClassRegistrar::GetInstance()->UnregisterWindowClass();
   }
@@ -322,7 +282,7 @@ void Win32Window::SetChildContent(HWND content) {
 }
 
 RECT Win32Window::GetClientArea() {
-  RECT frame;
+  RECT frame{};
   GetClientRect(window_handle_, &frame);
   return frame;
 }

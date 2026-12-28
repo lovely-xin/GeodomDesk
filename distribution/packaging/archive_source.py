@@ -12,6 +12,7 @@ GENERATED = (
     "src/bridge_generated.io.rs",
     "flutter/lib/generated_bridge.dart",
     "flutter/lib/generated_bridge.freezed.dart",
+    "flutter/macos/Runner/bridge_generated.h",
     "geodomdesk-build-config.json",
 )
 
@@ -20,7 +21,7 @@ def archive(source, output):
     source = source.resolve()
     root = source.parent
     tracked = subprocess.check_output(
-        ["git", "ls-files", "-z", "--", source.name, "distribution",
+        ["git", "ls-files", "-z", "--", source.name, "shared", "distribution",
          ".github/workflows", ".gitattributes", "README.md", "LICENSE",
          "CHANGELOG.md", "USER_GUIDE.md", "docs", "skills"],
         cwd=root,

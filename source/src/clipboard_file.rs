@@ -224,6 +224,17 @@ pub fn msg_2_clip(msg: Cliprdr) -> Option<ClipboardFile> {
     }
 }
 
+/// In one-way mode the host may still request and acknowledge files from the
+/// controller. Files is a local audit event, never sent as file content.
+pub(crate) fn can_send_from_host(clip: &ClipboardFile, one_way: bool) -> bool {
+    !one_way || !matches!(
+        clip,
+        ClipboardFile::FormatList { .. }
+            | ClipboardFile::FormatDataResponse { .. }
+            | ClipboardFile::FileContentsResponse { .. }
+    )
+}
+
 pub fn is_file_data_request(msg: &Cliprdr) -> bool {
     matches!(
         msg.union,
@@ -291,12 +302,7 @@ pub mod unix_file_clip {
                 log::debug!("client is ready for clipboard");
             }
             ClipboardFile::FormatList { format_list } => {
-                if !format_list
-                    .iter()
-                    .find(|(_, name)| name == FILECONTENTS_FORMAT_NAME)
-                    .map(|(id, _)| *id)
-                    .is_some()
-                {
+                if !format_list.iter().any(|(_, name)| name == FILECONTENTS_FORMAT_NAME) {
                     log::error!("no file contents format found");
                     return vec![];
                 };
@@ -348,18 +354,7 @@ pub mod unix_file_clip {
 
                 log::debug!("parsing file descriptors");
                 match fuse::init_fuse_context(side == ClipboardSide::Client) {
-                    Ok(()) => match fuse::format_data_response_to_urls(
-                        side == ClipboardSide::Client,
-                        format_data,
-                        conn_id,
-                    ) {
-                        Ok(files) => {
-                            update_clipboard_files(files, side);
-                        }
-                        Err(e) => {
-                            log::error!("failed to parse file descriptors: {:?}", e);
-                        }
-                    },
+                    Ok(()) => update_clipboard_files(format_data, side, conn_id),
                     Err(e) => {
                         log::error!("failed to initialize clipboard FUSE context: {:?}", e);
                     }
@@ -451,6 +446,27 @@ pub mod unix_file_clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_way_file_copy_keeps_the_controller_to_host_handshake() {
+        for (clip, allowed) in [
+            (ClipboardFile::FormatList { format_list: vec![] }, false),
+            (ClipboardFile::FormatDataRequest { requested_format_id: 1 }, true),
+            (ClipboardFile::FileContentsRequest {
+                stream_id: 1, list_index: 0, dw_flags: 2, n_position_low: 0,
+                n_position_high: 0, cb_requested: 3, have_clip_data_id: false, clip_data_id: 0,
+            }, true),
+            (ClipboardFile::FormatDataResponse { msg_flags: 1, format_data: vec![1] }, false),
+            (ClipboardFile::FileContentsResponse {
+                msg_flags: 1, stream_id: 1, requested_data: vec![1],
+            }, false),
+            (ClipboardFile::TryEmpty, true),
+            (ClipboardFile::Files { files: vec![] }, true),
+        ] {
+            assert_eq!(can_send_from_host(&clip, true), allowed, "{clip:?}");
+            assert!(can_send_from_host(&clip, false));
+        }
+    }
 
     fn is_request(clip: ClipboardFile) -> bool {
         match clip_2_msg(clip).union {

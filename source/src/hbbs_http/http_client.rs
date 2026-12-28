@@ -31,20 +31,48 @@ fn configured_proxy() -> ResultType<Option<reqwest::Proxy>> {
     Ok(Some(client_proxy))
 }
 
-macro_rules! build_http_client {
-    ($builder:expr, $tls_type:expr) => {{
-        let mut builder = $builder.no_proxy().connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error("Too many redirects");
-                }
-                if attempt.previous().last().is_some_and(|url| url.scheme() == "https")
-                    && attempt.url().scheme() != "https"
-                {
-                    return attempt.error("HTTPS cannot redirect to an unencrypted URL");
-                }
+#[derive(Clone, Copy)]
+enum Redirects {
+    Manual,
+    SameOrigin,
+    Download,
+}
+
+impl Redirects {
+    fn allows(self, from: &url::Url, to: &url::Url) -> bool {
+        if !to.username().is_empty() || to.password().is_some() {
+            return false;
+        }
+        match self {
+            Self::Manual => false,
+            Self::SameOrigin => from.origin() == to.origin(),
+            Self::Download => to.scheme() == "https",
+        }
+    }
+
+    fn policy(self) -> reqwest::redirect::Policy {
+        if matches!(self, Self::Manual) {
+            return reqwest::redirect::Policy::none();
+        }
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("Too many redirects");
+            }
+            if attempt.previous().first().is_some_and(|url| self.allows(url, attempt.url())) {
                 attempt.follow()
-            }));
+            } else {
+                attempt.error("Redirect outside the permitted origin")
+            }
+        })
+    }
+}
+
+macro_rules! build_http_client {
+    ($builder:expr, $tls_type:expr, $redirects:expr) => {{
+        let mut builder = $builder
+            .no_proxy()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .redirect($redirects.policy());
         builder = match $tls_type {
             TlsType::Plain => builder,
             TlsType::NativeTls => builder.use_native_tls(),
@@ -65,14 +93,20 @@ macro_rules! build_http_client {
     }};
 }
 
-fn create_http_client(tls_type: TlsType) -> ResultType<SyncClient> {
-    // The blocking client uses this timeout for each network wait, including
-    // reads from the response, so long downloads can keep making progress.
-    build_http_client!(SyncClient::builder().timeout(HTTP_READ_TIMEOUT), tls_type)
+fn create_http_client(tls_type: TlsType, redirects: Redirects) -> ResultType<SyncClient> {
+    build_http_client!(SyncClient::builder().timeout(HTTP_READ_TIMEOUT), tls_type, redirects)
 }
 
 pub fn create_http_client_async(tls_type: TlsType) -> ResultType<AsyncClient> {
-    build_http_client!(AsyncClient::builder().read_timeout(HTTP_READ_TIMEOUT), tls_type)
+    async_client(tls_type, Redirects::SameOrigin)
+}
+
+pub(crate) fn create_download_client(tls_type: TlsType) -> ResultType<AsyncClient> {
+    async_client(tls_type, Redirects::Download)
+}
+
+fn async_client(tls_type: TlsType, redirects: Redirects) -> ResultType<AsyncClient> {
+    build_http_client!(AsyncClient::builder().read_timeout(HTTP_READ_TIMEOUT), tls_type, redirects)
 }
 
 pub fn get_url_for_tls<'a>(url: &'a str, proxy_conf: &'a Option<Socks5Server>) -> &'a str {
@@ -118,43 +152,65 @@ pub(crate) fn tls_backend_retry(error: &reqwest::Error) -> bool {
     error.is_connect() && !error.is_timeout()
 }
 
+pub(crate) fn needs_api_proxy(url: &url::Url) -> bool {
+    url.scheme() == "http" && !is_local_http(url)
+}
+
 pub(crate) async fn send_verified_http(
     url: &str,
-    request: impl Fn(AsyncClient) -> reqwest::RequestBuilder,
+    method: reqwest::Method,
+    prepare: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
 ) -> ResultType<reqwest::Response> {
     let url_parts = url::Url::parse(url)?;
-    if url_parts.scheme() != "https" && !is_local_http(&url_parts) {
+    if !matches!(url_parts.scheme(), "http" | "https") || needs_api_proxy(&url_parts) {
         bail!("The account API requires HTTPS or encrypted rendezvous");
     }
     let proxy = Config::get_socks();
     let tls_url = get_url_for_tls(url, &proxy);
     let backend = verified_backend(tls_url).unwrap_or(TlsType::Rustls);
-    let (backend, response) = match request(create_http_client_async(backend)?).send().await {
+    // A 302 can mask a failed write and a 307/308 can replay it.
+    let redirects = if method == reqwest::Method::GET {
+        Redirects::SameOrigin
+    } else {
+        Redirects::Manual
+    };
+    let request = |tls| -> ResultType<_> {
+        let client = async_client(tls, redirects)?;
+        Ok(prepare(client.request(method.clone(), url)))
+    };
+    let (backend, response) = match request(backend)?.send().await {
         Ok(response) => (backend, response),
         Err(error) if tls_backend_retry(&error) => match alternate_tls_backend(backend) {
             Some(fallback) => {
-                let response = request(create_http_client_async(fallback)?).send().await?;
+                let response = request(fallback)?
+                    .send()
+                    .await
+                    .map_err(reqwest::Error::without_url)?;
                 (fallback, response)
             }
-            None => return Err(error.into()),
+            None => return Err(error.without_url().into()),
         },
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error.without_url().into()),
     };
     upsert_tls_cache(tls_url, backend, false);
     Ok(response)
 }
 
 pub fn create_http_client_with_url(url: &str) -> ResultType<SyncClient> {
+    blocking_client_for(url, Redirects::SameOrigin)
+}
+
+fn blocking_client_for(url: &str, redirects: Redirects) -> ResultType<SyncClient> {
     let proxy = Config::get_socks();
     let tls_url = get_url_for_tls(url, &proxy);
     if let Some(backend) = verified_backend(tls_url) {
-        return create_http_client(backend);
+        return create_http_client(backend, redirects);
     }
-    let client = create_http_client(TlsType::Rustls)?;
+    let client = create_http_client(TlsType::Rustls, redirects)?;
     match client.head(url).send() {
         Ok(_) => upsert_tls_cache(tls_url, TlsType::Rustls, false),
         Err(error) if tls_backend_retry(&error) => {
-            let alternative = create_http_client(TlsType::NativeTls)?;
+            let alternative = create_http_client(TlsType::NativeTls, redirects)?;
             if alternative.head(url).send().is_ok() {
                 upsert_tls_cache(tls_url, TlsType::NativeTls, false);
                 return Ok(alternative);
@@ -174,7 +230,7 @@ fn require_https(url: &str) -> ResultType<()> {
 
 pub fn create_http_client_with_url_strict(url: &str) -> ResultType<SyncClient> {
     require_https(url)?;
-    create_http_client_with_url(url)
+    blocking_client_for(url, Redirects::Download)
 }
 
 pub async fn create_http_client_async_with_url_strict(url: &str) -> ResultType<AsyncClient> {
@@ -182,13 +238,13 @@ pub async fn create_http_client_async_with_url_strict(url: &str) -> ResultType<A
     let proxy = Config::get_socks();
     let tls_url = get_url_for_tls(url, &proxy);
     if let Some(backend) = verified_backend(tls_url) {
-        return create_http_client_async(backend);
+        return create_download_client(backend);
     }
-    let client = create_http_client_async(TlsType::Rustls)?;
+    let client = create_download_client(TlsType::Rustls)?;
     match client.head(url).send().await {
         Ok(_) => upsert_tls_cache(tls_url, TlsType::Rustls, false),
         Err(error) if tls_backend_retry(&error) => {
-            let alternative = create_http_client_async(TlsType::NativeTls)?;
+            let alternative = create_download_client(TlsType::NativeTls)?;
             if alternative.head(url).send().await.is_ok() {
                 upsert_tls_cache(tls_url, TlsType::NativeTls, false);
                 return Ok(alternative);
@@ -202,6 +258,23 @@ pub async fn create_http_client_async_with_url_strict(url: &str) -> ResultType<A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_downloads_may_follow_a_redirect_to_another_origin() {
+        let source = url::Url::parse("https://service.invalid/api/login").unwrap();
+        let same = source.join("/v2/login").unwrap();
+        let cdn = url::Url::parse("https://cdn.invalid/package").unwrap();
+        assert!(Redirects::SameOrigin.allows(&source, &same));
+        assert!(!Redirects::SameOrigin.allows(&source, &cdn));
+        assert!(Redirects::Download.allows(&source, &cdn));
+        for endpoint in ["http://service.invalid/api", "https://user@service.invalid/"] {
+            let target = url::Url::parse(endpoint).unwrap();
+            assert!(!Redirects::SameOrigin.allows(&source, &target));
+            assert!(!Redirects::Download.allows(&source, &target));
+        }
+        let port = url::Url::parse("https://service.invalid:1234/api/login").unwrap();
+        assert!(!Redirects::SameOrigin.allows(&source, &port));
+    }
 
     #[test]
     fn alternate_tls_backend_flips_verified_backends_only() {

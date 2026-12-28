@@ -502,10 +502,18 @@ impl DTLSConn {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            // Discard error from notify() to return non-error on the first user call of Close()
-            // even if the underlying connection is already closed.
-            self.notify(AlertLevel::Warning, AlertDescription::CloseNotify)
-                .await?;
+            // The transport may already be gone. A failed or stalled final
+            // alert must not skip permanent local cleanup after the latch.
+            match tokio::time::timeout(
+                Duration::from_secs(1),
+                self.notify(AlertLevel::Warning, AlertDescription::CloseNotify),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => debug!("DTLS close notification failed: {err}"),
+                Err(_) => debug!("DTLS close notification timed out"),
+            }
 
             {
                 let mut reader_close_tx = self.reader_close_tx.lock().await;

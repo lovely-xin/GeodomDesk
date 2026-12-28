@@ -4,11 +4,13 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_breadcrumb/flutter_breadcrumb.dart';
 import 'package:flutter_hbb/models/file_model.dart';
+import 'package:flutter_hbb/models/model.dart' show FFI;
 import 'package:get/get.dart';
 import 'package:toggle_switch/toggle_switch.dart';
 
 import '../../common.dart';
-import '../../common/widgets/dialog.dart';
+import '../../common/widgets/dialog.dart' show clientClose;
+import '../../utils/download_paths.dart';
 import '../../consts.dart';
 import '../../utils/android_documents.dart';
 
@@ -66,62 +68,68 @@ extension SelectModeExt on Rx<SelectMode> {
   }
 }
 
-class _FileManagerPageState extends State<FileManagerPage> {
-  final model = gFFI.fileModel;
-  final selectMode = SelectMode.none.obs;
+// The mobile page and both file controllers can outlive a particular session.
+// A picker or copy already handed to Android may return after a replacement.
+class MobileFileActions {
+  MobileFileActions(this._ffi, this._mounted) : _epoch = _ffi.sessionEpoch;
 
-  var showLocal = true;
+  final FFI _ffi;
+  final bool Function() _mounted;
+  final int _epoch;
+  bool get ownsSession => _epoch == _ffi.sessionEpoch;
+  bool get active => _mounted() && ownsSession && !_ffi.closed;
+  FileModel get model => _ffi.fileModel;
 
-  FileController get currentFileController =>
-      showLocal ? model.localController : model.remoteController;
-  FileDirectory get currentDir => currentFileController.directory.value;
-  DirectoryOptions get currentOptions => currentFileController.options.value;
-  final _uniqueKey = UniqueKey();
-
-  Future<T> _runAndroidDocumentPicker<T>(Future<T> Function() action) async {
-    gFFI.ffiModel.beginAndroidDocumentPicker();
+  Future<T?> _runAndroidDocumentPicker<T>(Future<T> Function() action) async {
+    if (!active) return null;
+    _ffi.ffiModel.beginAndroidDocumentPicker();
     try {
-      return await action();
+      final result = await action();
+      return active ? result : null;
     } finally {
-      gFFI.ffiModel.endAndroidDocumentPicker();
+      if (ownsSession) _ffi.ffiModel.endAndroidDocumentPicker();
     }
   }
 
-  Future<void> _importFiles() async {
+  Future<void> importFiles() async {
+    if (!active) return;
     var imported = 0;
     var failed = false;
-    final importController = currentFileController;
-    final importDirectory = currentDir.path;
-    final importIsWindows = currentOptions.isWindows;
+    final importController = model.localController;
+    final importDirectory = importController.directory.value.path;
+    final importIsWindows = importController.options.value.isWindows;
     try {
       final selectedFiles = await _runAndroidDocumentPicker(() =>
-          gFFI.invokeMethodWithResult<List<dynamic>>(
+          _ffi.invokeMethodWithResult<List<dynamic>>(
               AndroidChannel.kPickImportFiles));
-      if (selectedFiles == null || selectedFiles.isEmpty) return;
+      if (!active || selectedFiles == null || selectedFiles.isEmpty) return;
 
       for (final selected in selectedFiles) {
+        if (!active) return;
         final uri = (selected as Map<dynamic, dynamic>)['uri'] as String?;
         final selectedName = selected['name'] as String?;
         final name = selectedName?.replaceAll('\\', '/').split('/').last;
         if (uri == null ||
             name == null ||
-            !PathUtil.validName(name, importIsWindows)) {
+            !DownloadPaths.validName(name, windows: importIsWindows)) {
           failed = true;
           continue;
         }
         final destination =
-          PathUtil.join(importDirectory, name, importIsWindows);
+            PathUtil.join(importDirectory, name, importIsWindows);
         var overwrite = false;
-        if (await File(destination).exists()) {
+        final exists = await File(destination).exists();
+        if (!active) return;
+        if (exists) {
           final overwriteResult = await model.showFileConfirmDialog(
               translate('Overwrite'), destination, false, false);
-          if (overwriteResult == false) break;
-          if (overwriteResult != true) continue;
+          if (!active) return;
+          if (overwriteResult == null) break;
+          if (!overwriteResult.overwrite) continue;
           overwrite = true;
         }
         try {
-          final success = await gFFI.invokeMethod(
-              AndroidChannel.kImportFile,
+          final success = await _ffi.invokeMethod(AndroidChannel.kImportFile,
               {'uri': uri, 'path': destination, 'overwrite': overwrite});
           if (success == true) {
             imported++;
@@ -137,7 +145,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
       failed = true;
       debugPrint('Failed to select files for import: $e');
     }
+    if (!active) return;
     await importController.refresh();
+    if (!active) return;
     if (failed) {
       showToast(translate('Failed'));
     } else if (imported > 0) {
@@ -145,98 +155,107 @@ class _FileManagerPageState extends State<FileManagerPage> {
     }
   }
 
-  Future<void> _changeLocalStorage({required bool workspace}) async {
+  Future<void> changeLocalStorage({required bool workspace}) async {
+    if (!active) return;
     try {
       final path = workspace
           ? await AndroidDocuments.workspace()
           : (await AndroidDocuments.selectFolder())?['path'] as String?;
-      if (path == null || !mounted) return;
+      if (path == null || !active) return;
       final previousHome = model.localController.homePath;
       model.localController.homePath = path;
       try {
-        if (await model.localController.openDirectory(path, isBack: true)) {
+        final opened =
+            await model.localController.openDirectory(path, isBack: true);
+        if (!active) return;
+        if (opened) {
           model.localController.history.clear();
         } else {
           model.localController.homePath = previousHome;
         }
       } catch (_) {
-        model.localController.homePath = previousHome;
+        if (active) model.localController.homePath = previousHome;
         rethrow;
       }
     } catch (error) {
-      showToast(error.toString());
+      if (active) showToast(error.toString());
     }
   }
 
-  Future<void> _exportFile(Entry entry) async {
+  Future<void> exportFile(Entry entry) async {
     try {
-      final exported = await _runAndroidDocumentPicker(() => gFFI
-          .invokeMethod(AndroidChannel.kExportFile, {'path': entry.path}));
-      if (exported == true) {
+      final exported = await _runAndroidDocumentPicker(() =>
+          _ffi.invokeMethod(AndroidChannel.kExportFile, {'path': entry.path}));
+      if (active && exported == true) {
         showToast(translate('Successful'));
       }
     } catch (e) {
+      if (!active) return;
       debugPrint('Failed to export ${entry.name}: $e');
       showToast(translate('Failed'));
     }
   }
 
-  Future<void> _importFolder() async {
-    final importController = currentFileController;
-    final importDirectory = currentDir.path;
-    final importIsWindows = currentOptions.isWindows;
+  Future<void> importFolder() async {
+    if (!active) return;
+    final importController = model.localController;
+    final importDirectory = importController.directory.value.path;
+    final importIsWindows = importController.options.value.isWindows;
     try {
       final picked = await _runAndroidDocumentPicker(() =>
-          gFFI.invokeMethodWithResult<Map<dynamic, dynamic>>(
+          _ffi.invokeMethodWithResult<Map<dynamic, dynamic>>(
               AndroidChannel.kPickImportDirectory));
-      if (picked == null || picked.isEmpty) return;
+      if (!active || picked == null || picked.isEmpty) return;
       final uri = picked['uri'] as String?;
       final name =
           (picked['name'] as String?)?.replaceAll('\\', '/').split('/').last;
       if (uri == null ||
           name == null ||
-          name == '.' ||
-          name == '..' ||
-          !PathUtil.validName(name, importIsWindows)) {
+          !DownloadPaths.validName(name, windows: importIsWindows)) {
         showToast(translate('Failed'));
         return;
       }
       final destination = PathUtil.join(importDirectory, name, importIsWindows);
       final destinationType = await FileSystemEntity.type(destination);
+      if (!active) return;
       var overwrite = false;
       if (destinationType == FileSystemEntityType.directory) {
         final overwriteResult = await model.showFileConfirmDialog(
             translate('Overwrite'), destination, false, false);
-        if (overwriteResult != true) return;
+        if (!active || overwriteResult?.overwrite != true) return;
         overwrite = true;
       } else if (destinationType != FileSystemEntityType.notFound) {
         showToast(translate('Failed'));
         return;
       }
-      final success = await gFFI.invokeMethod(AndroidChannel.kImportDirectory,
+      final success = await _ffi.invokeMethod(AndroidChannel.kImportDirectory,
           {'uri': uri, 'path': destination, 'overwrite': overwrite});
+      if (!active) return;
       if (success == true) {
         showToast(translate('Successful'));
       } else {
         showToast(translate('Failed'));
       }
     } catch (e) {
+      if (!active) return;
       debugPrint('Failed to import folder: $e');
       showToast(translate('Failed'));
     }
     await importController.refresh();
   }
 
-  Future<void> _exportItems(SelectedItems items) async {
+  Future<void> exportItems(SelectedItems items) async {
     await _exportPaths(items.items.map((e) => e.path));
   }
 
-  Future<void> _exportLogs() async {
+  Future<void> exportLogs() async {
+    if (!active) return;
     final String home;
     try {
       home = await AndroidDocuments.workspace();
+      if (!active) return;
     } catch (error) {
-      showToast(error.toString());
+      if (active) showToast(error.toString());
       return;
     }
     final appDir = PathUtil.join(home, appName, false);
@@ -250,13 +269,13 @@ class _FileManagerPageState extends State<FileManagerPage> {
   Future<void> _exportPaths(Iterable<String> paths,
       {bool includeDocumentLogs = false}) async {
     try {
-      final result = await _runAndroidDocumentPicker(() => gFFI
+      final result = await _runAndroidDocumentPicker(() => _ffi
               .invokeMethodWithResult<Map<dynamic, dynamic>>(
                   AndroidChannel.kExportFiles, {
             'paths': paths.toList(),
             if (includeDocumentLogs) 'documentLogs': true,
           }));
-      if (result == null) return;
+      if (!active || result == null) return;
       final exported = result['exported'] as int? ?? 0;
       final failed = result['failed'] as int? ?? 0;
       if (includeDocumentLogs && exported > 0 && failed > 0) {
@@ -268,10 +287,26 @@ class _FileManagerPageState extends State<FileManagerPage> {
         showToast(translate('Successful'));
       }
     } catch (e) {
+      if (!active) return;
       debugPrint('Failed to export paths: $e');
       showToast(translate('Failed'));
     }
   }
+}
+
+class _FileManagerPageState extends State<FileManagerPage> {
+  final model = gFFI.fileModel;
+  final selectMode = SelectMode.none.obs;
+
+  var showLocal = true;
+
+  FileController get currentFileController =>
+      showLocal ? model.localController : model.remoteController;
+  FileDirectory get currentDir => currentFileController.directory.value;
+  DirectoryOptions get currentOptions => currentFileController.options.value;
+  final _uniqueKey = UniqueKey();
+  late final MobileFileActions _actions;
+  late final StreamSubscription<FileDirectory> _remoteChanges;
 
   @override
   void initState() {
@@ -282,9 +317,16 @@ class _FileManagerPageState extends State<FileManagerPage> {
         password: widget.password,
         isSharedPassword: widget.isSharedPassword,
         forceRelay: widget.forceRelay);
+    _actions = MobileFileActions(gFFI, () => mounted);
+    _remoteChanges = model.remoteController.directory.listen((directory) {
+      if (directory.path.isEmpty && selectMode.value == SelectMode.remote) {
+        selectMode.value = SelectMode.none;
+      }
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      gFFI.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      if (!_actions.active) return;
+      gFFI.dialogManager.showLoading(translate('Connecting...'),
+          onCancel: gFFI.dialogManager.sessionCancel());
     });
     gFFI.ffiModel.updateEventListener(gFFI.sessionId, widget.id);
     WakelockManager.enable(_uniqueKey);
@@ -292,12 +334,12 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
   @override
   void dispose() {
-    model.close().whenComplete(() {
-      gFFI.close();
+    _remoteChanges.cancel();
+    WakelockManager.disable(_uniqueKey);
+    if (_actions.ownsSession) {
+      unawaited(gFFI.close());
       gFFI.dialogManager.dismissAll();
-      WakelockManager.disable(_uniqueKey);
-    });
-    model.jobController.clear();
+    }
     super.dispose();
   }
 
@@ -425,7 +467,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
                         ),
                       ),
                     PopupMenuItem(
-                      enabled: currentDir.path != "/",
+                      enabled:
+                          currentDir.path.isNotEmpty && currentDir.path != "/",
                       child: Row(
                         children: [
                           Icon(Icons.check,
@@ -437,7 +480,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
                       value: "select",
                     ),
                     PopupMenuItem(
-                      enabled: currentDir.path != "/",
+                      enabled:
+                          currentDir.path.isNotEmpty && currentDir.path != "/",
                       child: Row(
                         children: [
                           Icon(Icons.folder_outlined,
@@ -449,7 +493,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
                       value: "folder",
                     ),
                     PopupMenuItem(
-                      enabled: currentDir.path != "/",
+                      enabled:
+                          currentDir.path.isNotEmpty && currentDir.path != "/",
                       child: Row(
                         children: [
                           Icon(
@@ -466,71 +511,24 @@ class _FileManagerPageState extends State<FileManagerPage> {
                   ];
                 },
                 onSelected: (v) {
+                  if (!_actions.active) return;
                   if (v == 'workspace' || v == 'choose_folder') {
-                    _changeLocalStorage(workspace: v == 'workspace');
+                    _actions.changeLocalStorage(workspace: v == 'workspace');
                   } else if (v == "refresh") {
-                    currentFileController.refresh();
+                    currentFileController.refresh(reportErrors: true);
                   } else if (v == "import") {
-                    _importFiles();
+                    _actions.importFiles();
                   } else if (v == "import_folder") {
-                    _importFolder();
+                    _actions.importFolder();
                   } else if (v == "export_logs") {
-                    _exportLogs();
+                    _actions.exportLogs();
                   } else if (v == "select") {
                     model.localController.selectedItems.clear();
                     model.remoteController.selectedItems.clear();
                     selectMode.toggle(showLocal);
                     setState(() {});
                   } else if (v == "folder") {
-                    final name = TextEditingController();
-                    String? errorText;
-                    gFFI.dialogManager.show((setState, close, context) {
-                      name.addListener(() {
-                        if (errorText != null) {
-                          setState(() {
-                            errorText = null;
-                          });
-                        }
-                      });
-                      return CustomAlertDialog(
-                          title: Text(translate("Create Folder")),
-                          content: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              TextFormField(
-                                decoration: InputDecoration(
-                                  labelText:
-                                      translate("Please enter the folder name"),
-                                  errorText: errorText,
-                                ),
-                                controller: name,
-                              ).workaroundFreezeLinuxMint(),
-                            ],
-                          ),
-                          actions: [
-                            dialogButton("Cancel",
-                                onPressed: () => close(false), isOutline: true),
-                            dialogButton("OK", onPressed: () {
-                              if (name.value.text.isNotEmpty) {
-                                if (!PathUtil.validName(
-                                    name.value.text,
-                                    currentFileController
-                                        .options.value.isWindows)) {
-                                  setState(() {
-                                    errorText =
-                                        translate("Invalid folder name");
-                                  });
-                                  return;
-                                }
-                                currentFileController.createDir(PathUtil.join(
-                                    currentDir.path,
-                                    name.value.text,
-                                    currentOptions.isWindows));
-                                close();
-                              }
-                            })
-                          ]);
-                    });
+                    currentFileController.showNameDialog();
                   } else if (v == "hidden") {
                     currentFileController.toggleShowHidden();
                   }
@@ -582,14 +580,13 @@ class _FileManagerPageState extends State<FileManagerPage> {
                     IconButton(
                       tooltip: translate("Save as"),
                       icon: Icon(Icons.save_alt),
-                      onPressed: () =>
-                          _exportFile(selectedItems.items.single),
+                      onPressed: () => _actions.exportFile(selectedItems.items.single),
                     )
                   else
                     IconButton(
                       tooltip: translate("Export"),
                       icon: Icon(Icons.drive_folder_upload),
-                      onPressed: () => _exportItems(selectedItems),
+                      onPressed: () => _actions.exportItems(selectedItems),
                     ),
                 ],
                 IconButton(
@@ -600,9 +597,11 @@ class _FileManagerPageState extends State<FileManagerPage> {
                   icon: Icon(Icons.delete_forever),
                   onPressed: selectedItems != null
                       ? () async {
-                          if (selectedItems.items.isNotEmpty) {
+                          if (_actions.active && selectedItems.items.isNotEmpty) {
+                            final current = model.fileFetcher.sessionGuard();
                             await currentFileController
                                 .removeAction(selectedItems);
+                            if (!_actions.active || !current()) return;
                             selectedItems.items.clear();
                             selectMode.value = SelectMode.none;
                           }
@@ -627,17 +626,18 @@ class _FileManagerPageState extends State<FileManagerPage> {
                 ),
                 IconButton(
                   icon: Icon(Icons.paste),
-                  onPressed: () {
-                    selectMode.value = SelectMode.none;
-                    final otherSide = showLocal
-                        ? model.remoteController
-                        : model.localController;
-                    final thisSideData =
-                        DirectoryData(currentDir, currentOptions);
-                    otherSide.sendFiles(selectedItems, thisSideData);
-                    selectedItems.items.clear();
-                    selectMode.value = SelectMode.none;
-                  },
+                  onPressed:
+                      currentFileController.directoryData().canReceiveFiles
+                          ? () {
+                              final otherSide = showLocal
+                                  ? model.remoteController
+                                  : model.localController;
+                              otherSide.sendFiles(selectedItems,
+                                  currentFileController.directoryData());
+                              selectedItems.clear();
+                              selectMode.value = SelectMode.none;
+                            }
+                          : null,
                 )
               ]);
         }
@@ -647,42 +647,54 @@ class _FileManagerPageState extends State<FileManagerPage> {
         return Offstage();
       }
 
-      // Find the first job that is in progress (the one actually transferring data)
-      // Rust backend processes jobs sequentially, so the first inProgress job is the active one
       final activeJob = jobTable
               .firstWhereOrNull((job) => job.state == JobState.inProgress) ??
+          jobTable.firstWhereOrNull((job) => job.state == JobState.paused) ??
+          jobTable.firstWhereOrNull((job) => job.state == JobState.error) ??
           jobTable.last;
+      void dismiss() => model.jobController.dismissJob(activeJob);
 
       switch (activeJob.state) {
         case JobState.inProgress:
           return BottomSheetBody(
             leading: CircularProgressIndicator(),
-            title: translate("Waiting"),
-            text: "${readableFileSize(activeJob.speed)}/s",
-            onCanceled: () {
-              model.jobController.cancelJob(activeJob.id);
-              jobTable.clear();
-            },
+            title: activeJob.fileName.isEmpty
+                ? translate("Transfer file")
+                : activeJob.fileName,
+            text:
+                "${activeJob.percentText} · ${readableFileSize(activeJob.speed)}/s",
+            onCanceled: dismiss,
           );
         case JobState.done:
           return BottomSheetBody(
-            leading: Icon(Icons.check),
-            title: "${translate("Successful")}!",
-            text: activeJob.display(),
-            onCanceled: () => jobTable.clear(),
+            leading: const Icon(Icons.check),
+            title: activeJob.display(),
+            text: activeJob.fileName,
+            onCanceled: dismiss,
           );
         case JobState.error:
           return BottomSheetBody(
-            leading: Icon(Icons.error),
-            title: "${translate("Error")}!",
-            text: "",
-            onCanceled: () => jobTable.clear(),
+            leading: const Icon(Icons.error_outline),
+            title: translate("Error"),
+            text: activeJob.err.isEmpty ? activeJob.fileName : activeJob.err,
+            onCanceled: dismiss,
           );
         case JobState.none:
           break;
         case JobState.paused:
-          // TODO: Handle this case.
-          break;
+          return BottomSheetBody(
+            leading: const Icon(Icons.pause_circle_outline),
+            title: translate("Waiting"),
+            text: activeJob.fileName,
+            onCanceled: dismiss,
+            actions: [
+              IconButton(
+                tooltip: translate("Resume"),
+                icon: const Icon(Icons.play_arrow),
+                onPressed: () => model.jobController.resumeJob(activeJob.id),
+              ),
+            ],
+          );
       }
       return Offstage();
     });
@@ -725,16 +737,17 @@ class FileManagerView extends StatefulWidget {
 class _FileManagerViewState extends State<FileManagerView> {
   final _listScrollController = ScrollController();
   final _breadCrumbScroller = ScrollController();
-  late final ascending = Rx<bool>(controller.sortAscending);
+  (FileController, String)? _breadcrumbTarget;
 
   bool get isLocal => widget.controller.isLocal;
   FileController get controller => widget.controller;
   SelectedItems get _selectedItems => widget.controller.selectedItems;
 
   @override
-  void initState() {
-    super.initState();
-    controller.directory.listen((e) => breadCrumbScrollToEnd());
+  void dispose() {
+    _listScrollController.dispose();
+    _breadCrumbScroller.dispose();
+    super.dispose();
   }
 
   @override
@@ -742,7 +755,11 @@ class _FileManagerViewState extends State<FileManagerView> {
     return Column(children: [
       headTools(),
       Expanded(child: Obx(() {
-        final entries = controller.directory.value.entries;
+        if (controller.loadingDirectory.value) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        final directory = controller.directory.value;
+        final entries = directory.entries;
         return ListView.builder(
           controller: _listScrollController,
           itemCount: entries.length + 1,
@@ -831,6 +848,11 @@ class _FileManagerViewState extends State<FileManagerView> {
                               ];
                             },
                             onSelected: (v) {
+                              if (!mounted ||
+                                  !identical(
+                                      directory, controller.directory.value)) {
+                                return;
+                              }
                               if (v == "delete") {
                                 final items = SelectedItems(isLocal: isLocal);
                                 items.add(entries[index]);
@@ -840,8 +862,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                                 widget.selectMode.toggle(isLocal);
                                 setState(() {});
                               } else if (v == "rename") {
-                                controller.renameAction(
-                                    entries[index], isLocal);
+                                controller.showNameDialog(item: entries[index]);
                               }
                             }),
                 onTap: () {
@@ -878,14 +899,22 @@ class _FileManagerViewState extends State<FileManagerView> {
     ]);
   }
 
-  void breadCrumbScrollToEnd() {
-    Future.delayed(Duration(milliseconds: 200), () {
-      if (_breadCrumbScroller.hasClients) {
-        _breadCrumbScroller.animateTo(
-            _breadCrumbScroller.position.maxScrollExtent,
-            duration: Duration(milliseconds: 200),
-            curve: Curves.fastLinearToSlowEaseIn);
+  void _revealDirectory() {
+    // The same view is reused when switching between local and remote files.
+    final target = (controller, controller.directory.value.path);
+    if (_breadcrumbTarget == target) return;
+    _breadcrumbTarget = target;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _breadcrumbTarget != target ||
+          !_breadCrumbScroller.hasClients) {
+        return;
       }
+      final position = _breadCrumbScroller.position;
+      if (position.pixels == position.maxScrollExtent) return;
+      position.animateTo(position.maxScrollExtent,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.fastLinearToSlowEaseIn);
     });
   }
 
@@ -893,23 +922,14 @@ class _FileManagerViewState extends State<FileManagerView> {
           child: Row(
         children: [
           Expanded(child: Obx(() {
+            _revealDirectory();
             final home = controller.options.value.home;
             final isWindows = controller.options.value.isWindows;
             return BreadCrumb(
               items: getPathBreadCrumbItems(controller.shortPath, isWindows,
                   () => controller.goToHomeDirectory(), (list) {
-                var path = "";
-                if (home.startsWith(list[0])) {
-                  // absolute path
-                  for (var item in list) {
-                    path = PathUtil.join(path, item, isWindows);
-                  }
-                } else {
-                  path += home;
-                  for (var item in list) {
-                    path = PathUtil.join(path, item, isWindows);
-                  }
-                }
+                final path = list.fold(
+                    home, (base, part) => PathUtil.join(base, part, isWindows));
                 controller.openDirectory(path);
               }),
               divider: Icon(Icons.chevron_right),
@@ -937,17 +957,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                             ))
                         .toList();
                   },
-                  onSelected: (sortBy) {
-                    // If selecting the same sort option, flip the order
-                    // If selecting a different sort option, use ascending order
-                    if (controller.sortBy.value == sortBy) {
-                      ascending.value = !controller.sortAscending;
-                    } else {
-                      ascending.value = true;
-                    }
-                    controller.changeSortStyle(sortBy,
-                        ascending: ascending.value);
-                  }),
+                  onSelected: controller.toggleSort),
             ],
           )
         ],
@@ -1031,9 +1041,8 @@ class BottomSheetBody extends StatelessWidget {
               top: false,
               minimum: EdgeInsets.only(bottom: bottomInset),
               child: Container(
-                height: 65,
-                alignment: Alignment.centerLeft,
-                padding: EdgeInsets.symmetric(horizontal: 15),
+                constraints: const BoxConstraints(minHeight: 65),
+                padding: const EdgeInsets.symmetric(horizontal: 15),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
@@ -1044,7 +1053,7 @@ class BottomSheetBody extends StatelessWidget {
                           SizedBox(width: 16),
                           Expanded(
                             child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
+                              mainAxisSize: MainAxisSize.min,
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(title,
@@ -1054,7 +1063,7 @@ class BottomSheetBody extends StatelessWidget {
                                 Text(text,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: 14)) // TODO color
+                                    style: const TextStyle(fontSize: 14))
                               ],
                             ),
                           )
@@ -1066,7 +1075,9 @@ class BottomSheetBody extends StatelessWidget {
                       children: [
                         ..._actions,
                         IconButton(
-                          icon: Icon(Icons.cancel_outlined),
+                          tooltip: MaterialLocalizations.of(context)
+                              .cancelButtonLabel,
+                          icon: const Icon(Icons.cancel_outlined),
                           onPressed: onCanceled,
                         ),
                       ],

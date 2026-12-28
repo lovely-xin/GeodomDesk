@@ -1,13 +1,13 @@
 mod file;
 
 use super::{
-    get_custom_client_staging_dir, get_reg_of_hkcr, handle_custom_client_staging_dir_before_update,
+    get_reg_of_hkcr,
     installer_files::ProtectedInstallFile,
     installer_handoff::{run_cmds, InstallCommands},
     installer_shell::path_for_cmd_environment,
-    remove_custom_client_staging_dir, ResultType, REG_NAME_INSTALL_PRINTER,
+    ResultType, REG_NAME_INSTALL_PRINTER,
 };
-use hbb_common::{allow_err, anyhow::anyhow, bail, log};
+use hbb_common::{anyhow::anyhow, bail, log};
 use std::path::Path;
 
 pub use file::{copy_and_verify_update_file_sha256, VerifiedUpdateFile};
@@ -36,20 +36,7 @@ pub fn update_to_verified(file: &str, expected_sha256: &str, expected_size: u64)
             return Err(err);
         }
     };
-    let custom_client_staging_dir = get_custom_client_staging_dir();
-    if crate::is_custom_client() {
-        if let Err(err) = handle_custom_client_staging_dir_before_update(&custom_client_staging_dir)
-        {
-            update_file.cleanup();
-            return Err(err);
-        }
-    } else {
-        // Clean up any residual staging directory from previous custom client.
-        allow_err!(remove_custom_client_staging_dir(&custom_client_staging_dir));
-    }
-
     let result = launch_verified_update(&extension, &update_path, expected_sha256);
-    clear_custom_client_staging_after_launch_failure(&custom_client_staging_dir, &result);
     update_file.cleanup();
     result
 }
@@ -147,22 +134,6 @@ pub(super) fn install_verified_msi(
         false,
         "update-msi",
     )
-}
-
-fn clear_custom_client_staging_after_launch_failure(
-    staging_dir: &Path,
-    launch_result: &ResultType<()>,
-) {
-    if launch_result.is_ok() {
-        return;
-    }
-    if let Err(err) = remove_custom_client_staging_dir(staging_dir) {
-        log::warn!(
-            "Failed to clear custom client staging directory {:?}: {}",
-            staging_dir,
-            err
-        );
-    }
 }
 
 pub fn schedule_current_verified_update_file_cleanup() -> ResultType<()> {

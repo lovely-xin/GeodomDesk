@@ -19,7 +19,6 @@ use tokio::{
 
 #[derive(Clone)]
 pub(super) struct Options {
-    pub allow_fallback: bool,
     pub host: String,
     pub username: Option<String>,
     pub port: u16,
@@ -166,7 +165,7 @@ pub(super) struct MissingProgram;
 
 impl std::fmt::Display for MissingProgram {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("OpenSSH Client is unavailable; install it or use --transport terminal")
+        formatter.write_str("OpenSSH Client is unavailable. Check the local installation and the authorized TCP route")
     }
 }
 impl std::error::Error for MissingProgram {}
@@ -699,6 +698,12 @@ mod tests {
         assert_eq!(value.3, 2);
         assert!(!String::from_utf8_lossy(&value.0).contains("LATE"));
         assert!(start.elapsed() < Duration::from_secs(4));
+        let start = Instant::now();
+        let value = invoke(&mut input, &mut out, "sleep 6 & printf ok", 1).await;
+        assert_eq!((value.2, value.3), (124, 2));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let value = invoke(&mut input, &mut out, "exit 124", 2).await;
+        assert_eq!((value.2, value.3), (124, 0));
         let value = invoke(&mut input, &mut out, "printf AFTER_TIMEOUT", 2).await;
         assert_eq!(value, (b"AFTER_TIMEOUT".to_vec(), vec![], 0, 0));
         drop(input);

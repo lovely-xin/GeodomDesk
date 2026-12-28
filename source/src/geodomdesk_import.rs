@@ -21,10 +21,15 @@ pub(crate) struct ImportReport {
 }
 
 pub(crate) fn import() -> ResultType<ImportReport> {
+    let scope = PeerConfig::scope();
     let project = ProjectDirs::from("", "", "RustDesk")
         .ok_or_else(|| hbb_common::anyhow::anyhow!("RustDesk user directory is unavailable"))?;
     let key = Config::get_option("key");
     let data = data::read(project.config_dir(), &key)?;
+    import_devices(data, &key, scope)
+}
+
+fn import_devices(data: data::UserData, key: &str, scope: Option<String>) -> ResultType<ImportReport> {
     let mut report = ImportReport {
         skipped: data.skipped,
         ..Default::default()
@@ -32,15 +37,23 @@ pub(crate) fn import() -> ResultType<ImportReport> {
     let mut known = HashSet::new();
     for device in data.devices {
         known.insert(device.id.clone());
-        if PeerConfig::exists(&device.id) {
-            let mut peer = PeerConfig::load(&device.id);
+        let mut peer = PeerConfig::load(&device.id);
+        if peer.loaded_scope != scope {
+            hbb_common::bail!("Account changed during device import");
+        }
+        let path = peer.loaded_path(&device.id);
+        if path.try_exists()? {
             if peer.password.is_empty() && !device.password.is_empty() {
-                if let Some(password) = saved_password(&device.password) {
-                    let path = PeerConfig::path(&device.id);
+                // Do not revive a locally forgotten credential from a backup,
+                // even if the imported file was touched more recently.
+                if peer.options.contains_key(hbb_common::config::RECENT_CREDENTIAL_AT) {
+                    report.passwords_skipped += 1;
+                } else if let Some(password) = saved_password(&device.password) {
                     let modified = path.metadata().and_then(|m| m.modified()).ok();
                     peer.password = password;
+                    crate::geodomdesk_recent::mark_imported_credential(&mut peer, device.modified);
                     peer.store(&device.id);
-                    if PeerConfig::load(&device.id).password != peer.password {
+                    if !peer.is_current_scope() || PeerConfig::load(&device.id).password != peer.password {
                         hbb_common::bail!("Could not store imported device password");
                     }
                     preserve_modified(&path, modified);
@@ -52,10 +65,11 @@ pub(crate) fn import() -> ResultType<ImportReport> {
             report.existing += 1;
             continue;
         }
-        let mut peer = PeerConfig::default();
+        crate::geodomdesk_recent::mark_new_peer(&mut peer);
         if !device.password.is_empty() {
             if let Some(password) = saved_password(&device.password) {
                 peer.password = password;
+                crate::geodomdesk_recent::mark_imported_credential(&mut peer, device.modified);
                 report.passwords_added += 1;
             } else {
                 report.passwords_skipped += 1;
@@ -72,11 +86,10 @@ pub(crate) fn import() -> ResultType<ImportReport> {
         if device.other_server {
             // Cross-server IDs need the same verified key when reconnecting.
             peer.options
-                .insert("other-server-key".to_owned(), key.clone());
+                .insert("other-server-key".to_owned(), key.to_owned());
         }
         peer.store(&device.id);
-        let path = PeerConfig::path(&device.id);
-        if !PeerConfig::exists(&device.id) {
+        if !peer.is_current_scope() || !path.try_exists()? {
             hbb_common::bail!("Could not store imported device records");
         }
         if !peer.password.is_empty() && PeerConfig::load(&device.id).password != peer.password {
@@ -85,15 +98,8 @@ pub(crate) fn import() -> ResultType<ImportReport> {
         preserve_modified(&path, device.modified);
         report.added += 1;
     }
-    let mut favorites = LocalConfig::get_fav();
-    let mut existing: HashSet<_> = favorites.iter().cloned().collect();
-    for id in data.favorites {
-        if known.contains(&id) && existing.insert(id.clone()) {
-            favorites.push(id);
-            report.favorites_added += 1;
-        }
-    }
-    LocalConfig::set_fav(favorites);
+    let favorites = data.favorites.into_iter().filter(|id| known.contains(id)).collect();
+    report.favorites_added = LocalConfig::import_favorites(&scope, favorites)?;
     if matches!(LocalConfig::get_option(INITIAL_IMPORT).as_str(), "pending" | "failed") {
         LocalConfig::set_option(INITIAL_IMPORT.to_owned(), "Y".to_owned());
     }

@@ -1,4 +1,5 @@
-import 'package:bot_toast/bot_toast.dart';
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -418,17 +419,43 @@ abstract class BasePeerCard extends StatelessWidget {
     );
   }
 
+  bool Function() _menuGuard() {
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    final account = gFFI.userModel.accountKey;
+    final book = tab == PeerTabIndex.ab ? gFFI.abModel.current : null;
+    return () =>
+        token == bind.mainGetLocalOption(key: 'access_token') &&
+        account == gFFI.userModel.accountKey &&
+        (book == null || gFFI.abModel.isCurrentBook(book));
+  }
+
   Future<List<mod_menu.PopupMenuEntry<String>>> _buildPopupMenuEntry(
-          BuildContext context) async =>
-      (await _buildMenuItems(context))
-          .map((e) => e.build(
-              context,
-              const MenuConfig(
-                  commonColor: CustomPopupMenuTheme.commonColor,
-                  height: CustomPopupMenuTheme.height,
-                  dividerHeight: CustomPopupMenuTheme.dividerHeight)))
-          .expand((i) => i)
-          .toList();
+      BuildContext context) async {
+    // A popup route can outlive the card or the account that opened it.
+    final current = _menuGuard();
+    final items = await _buildMenuItems(context);
+    if (!context.mounted || !current()) return [];
+
+    void guard(MenuEntryBase<String> item) {
+      if (item is MenuEntryButton<String>) {
+        final action = item.proc;
+        item.proc = () {
+          if (context.mounted && current()) return action();
+        };
+      } else if (item is MenuEntrySubMenu<String>) {
+        item.entries.forEach(guard);
+      }
+    }
+
+    // Keep dismissal independent of the originating list row's lifetime.
+    final overlay = Navigator.of(context).overlay!.context;
+    const config = MenuConfig(
+        commonColor: CustomPopupMenuTheme.commonColor,
+        height: CustomPopupMenuTheme.height,
+        dividerHeight: CustomPopupMenuTheme.dividerHeight);
+    items.forEach(guard);
+    return items.expand((item) => item.build(overlay, config)).toList();
+  }
 
   @protected
   Future<List<MenuEntryBase<String>>> _buildMenuItems(BuildContext context);
@@ -603,6 +630,7 @@ abstract class BasePeerCard extends StatelessWidget {
 
   @protected
   MenuEntryBase<String> _rdpAction(BuildContext context, String id) {
+    final current = _menuGuard();
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Container(
           alignment: AlignmentDirectional.center,
@@ -626,6 +654,7 @@ abstract class BasePeerCard extends StatelessWidget {
                         minHeight: kMinInteractiveDimension,
                       ),
                       onPressed: () {
+                        if (!context.mounted || !current()) return;
                         if (Navigator.canPop(context)) {
                           Navigator.pop(context);
                         }
@@ -683,13 +712,15 @@ abstract class BasePeerCard extends StatelessWidget {
 
   @protected
   Future<MenuEntryBase<String>> _forceAlwaysRelayAction(String id) async {
+    final current = _menuGuard();
     return MenuEntrySwitch<String>(
       switchType: SwitchType.scheckbox,
       text: translate('Always connect via relay'),
       getter: () async {
-        return await _isForceAlwaysRelay(id);
+        return current() && await _isForceAlwaysRelay(id);
       },
       setter: (bool v) async {
+        if (!current()) return;
         await bind.mainSetPeerOption(
             id: id,
             key: kOptionForceAlwaysRelay,
@@ -709,13 +740,20 @@ abstract class BasePeerCard extends StatelessWidget {
         style: style,
       ),
       proc: () async {
-        String oldName = await _getAlias(id);
+        final token = bind.mainGetLocalOption(key: 'access_token');
+        final book = tab == PeerTabIndex.ab ? gFFI.abModel.current : null;
+        bool current() =>
+            token == bind.mainGetLocalOption(key: 'access_token') &&
+            (book == null || identical(book, gFFI.abModel.current));
+        final oldName = await _getAlias(id);
+        if (!current()) return;
         renameDialog(
             oldName: oldName,
             onSubmit: (String newName) async {
-              if (newName != oldName) {
+              if (newName != oldName && current()) {
                 if (tab == PeerTabIndex.ab) {
-                  await gFFI.abModel.changeAlias(id: id, alias: newName);
+                  if (!await gFFI.abModel.changeAlias(id: id, alias: newName) ||
+                      !current()) return;
                   await bind.mainSetPeerAlias(id: id, alias: newName);
                 } else {
                   await bind.mainSetPeerAlias(id: id, alias: newName);
@@ -750,7 +788,11 @@ abstract class BasePeerCard extends StatelessWidget {
         ],
       ),
       proc: () {
+        final token = bind.mainGetLocalOption(key: 'access_token');
+        final book = tab == PeerTabIndex.ab ? gFFI.abModel.current : null;
         onSubmit() async {
+          if (token != bind.mainGetLocalOption(key: 'access_token') ||
+              (book != null && !identical(book, gFFI.abModel.current))) return;
           switch (tab) {
             case PeerTabIndex.recent:
               if (!await gFFI.abModel.recentDevices.deleteDevices([id])) {
@@ -759,11 +801,11 @@ abstract class BasePeerCard extends StatelessWidget {
               }
               break;
             case PeerTabIndex.fav:
-              final favs = (await bind.mainGetFav()).toList();
-              if (favs.remove(id)) {
-                await bind.mainStoreFav(favs: favs);
-                bind.mainLoadFavPeers();
+              if (!await gFFI.abModel.recentDevices.editFavorites([id], add: false)) {
+                showToast(translate('Failed'));
+                return;
               }
+              bind.mainLoadFavPeers();
               break;
             case PeerTabIndex.lan:
               await bind.mainRemoveDiscovered(id: id);
@@ -796,22 +838,14 @@ abstract class BasePeerCard extends StatelessWidget {
         style: style,
       ),
       proc: () async {
-        final recent = gFFI.abModel.recentDevices;
-        final dedicated = recent.supported.value;
-        final useAddressBook = !dedicated || tab == PeerTabIndex.ab;
-        final succ = !useAddressBook ||
-            await gFFI.abModel.changePersonalHashPassword(id, '');
-        await bind.mainForgetPassword(id: id);
-        if (dedicated && !useAddressBook && recent.enabled) {
-          await recent.forgetCredential(id);
-        }
-        if (succ) {
-          showToast(translate('Successful'));
+        final current = _menuGuard();
+        final result = await gFFI.abModel.forgetPeerPassword(id,
+            fromBook: tab == PeerTabIndex.ab);
+        if (!current()) return;
+        if (!result.book) {
+          showToast(translate('push_ab_failed_tip'));
         } else {
-          if (tab.index == PeerTabIndex.ab.index) {
-            BotToast.showText(
-                contentColor: Colors.red, text: translate("Failed"));
-          }
+          showToast(translate(result.local ? 'Successful' : 'Failed'));
         }
       },
       padding: menuPadding,
@@ -840,12 +874,8 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () {
         () async {
-          final favs = (await bind.mainGetFav()).toList();
-          if (!favs.contains(id)) {
-            favs.add(id);
-            await bind.mainStoreFav(favs: favs);
-          }
-          showToast(translate('Successful'));
+          final ok = await gFFI.abModel.recentDevices.editFavorites([id], add: true);
+          showToast(translate(ok ? 'Successful' : 'Failed'));
         }();
       },
       padding: menuPadding,
@@ -875,12 +905,9 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () {
         () async {
-          final favs = (await bind.mainGetFav()).toList();
-          if (favs.remove(id)) {
-            await bind.mainStoreFav(favs: favs);
-            await reloadFunc();
-          }
-          showToast(translate('Successful'));
+          final ok = await gFFI.abModel.recentDevices.editFavorites([id], add: false);
+          if (ok) await reloadFunc();
+          showToast(translate(ok ? 'Successful' : 'Failed'));
         }();
       },
       padding: menuPadding,
@@ -934,7 +961,8 @@ class RecentPeerCard extends BasePeerCard {
     if (isMobile || isDesktop || isWebDesktop) {
       menuItems.add(_renameAction(peer.id));
     }
-    if (await bind.mainPeerHasPassword(id: peer.id)) {
+    if (gFFI.abModel.hasRecentBookPassword(peer.id) ||
+        await bind.mainPeerHasPassword(id: peer.id)) {
       menuItems.add(_unrememberPasswordAction(peer.id));
     }
 
@@ -977,7 +1005,8 @@ class FavoritePeerCard extends BasePeerCard {
     if (isMobile || isDesktop || isWebDesktop) {
       menuItems.add(_renameAction(peer.id));
     }
-    if (await bind.mainPeerHasPassword(id: peer.id)) {
+    if (gFFI.abModel.hasRecentBookPassword(peer.id) ||
+        await bind.mainPeerHasPassword(id: peer.id)) {
       menuItems.add(_unrememberPasswordAction(peer.id));
     }
     menuItems.add(_rmFavAction(peer.id, () async {
@@ -1049,25 +1078,29 @@ class AddressBookPeerCard extends BasePeerCard {
   @override
   Future<List<MenuEntryBase<String>>> _buildMenuItems(
       BuildContext context) async {
+    final book = gFFI.abModel.current;
     final menuItems = await _buildConnectionMenuItems(context);
     menuItems.add(MenuEntryDivider());
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
-    if (gFFI.abModel.current.canWrite()) {
-      if (isMobile || isDesktop || isWebDesktop) {
-        menuItems.add(_renameAction(peer.id));
-      }
-      if (gFFI.abModel.current.isPersonal() && peer.hash.isNotEmpty) {
-        menuItems.add(_unrememberPasswordAction(peer.id));
-      }
-      if (!gFFI.abModel.current.isPersonal()) {
+    if (book.canWrite() && (isMobile || isDesktop || isWebDesktop)) {
+      menuItems.add(_renameAction(peer.id));
+    }
+    if (peer.hash.isNotEmpty && gFFI.abModel.canForgetBookPassword(book)) {
+      menuItems.add(_unrememberPasswordAction(peer.id));
+    }
+    if (book.canWrite()) {
+      if (!book.isPersonal()) {
         menuItems.add(_changeSharedAbPassword());
       }
-      if (gFFI.abModel.currentAbTags.isNotEmpty) {
+      if (gFFI.abModel.currentAbTags.isNotEmpty &&
+          gFFI.abModel.isCurrentBook(book)) {
         menuItems.add(_editTagAction(peer.id));
       }
-      menuItems.add(_editNoteAction(peer.id));
+      if (!book.isLegacy() && gFFI.abModel.isCurrentBook(book)) {
+        menuItems.add(_editNoteAction(peer.id));
+      }
     }
     final addressbooks = gFFI.abModel.addressBooksCanWrite();
     if (gFFI.peerTabModel.currentTab == PeerTabIndex.ab.index) {
@@ -1092,14 +1125,20 @@ class AddressBookPeerCard extends BasePeerCard {
 
   @protected
   MenuEntryBase<String> _editTagAction(String id) {
+    final model = gFFI.abModel;
+    final book = model.current;
+    bool current() => model.isCurrentBook(book) &&
+        book.canWrite() && model.find(id) != null;
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Text(
         translate('Edit Tag'),
         style: style,
       ),
       proc: () {
-        editAbTagDialog(gFFI.abModel.getPeerTags(id), (selectedTag) async {
-          await gFFI.abModel.changeTagForPeers([id], selectedTag);
+        if (!current()) return;
+        editAbTagDialog(model.getPeerTags(id), (selectedTag) async {
+          if (!current()) return false;
+          return model.changeTagForPeers([id], selectedTag);
         });
       },
       padding: super.menuPadding,
@@ -1109,13 +1148,14 @@ class AddressBookPeerCard extends BasePeerCard {
 
   @protected
   MenuEntryBase<String> _editNoteAction(String id) {
+    final book = gFFI.abModel.current;
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Text(
         translate('Edit note'),
         style: style,
       ),
       proc: () {
-        editAbPeerNoteDialog(id);
+        if (gFFI.abModel.isCurrentBook(book)) editAbPeerNoteDialog(id);
       },
       padding: super.menuPadding,
       dismissOnClicked: true,
@@ -1144,7 +1184,7 @@ class AddressBookPeerCard extends BasePeerCard {
 
   MenuEntryBase<String> _existIn() {
     final names = gFFI.abModel.idExistIn(peer.id);
-    final text = names.join(', ');
+    final text = names.map(gFFI.abModel.translatedName).join(', ');
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Text(
         translate('Exist in'),
@@ -1210,109 +1250,56 @@ class MyGroupPeerCard extends BasePeerCard {
 }
 
 void _rdpDialog(String id) async {
-  final maxLength = bind.mainMaxEncryptLen();
+  final account = gFFI.userModel.accountKey;
   final port = await bind.mainGetPeerOption(id: id, key: 'rdp_port');
-  final username = await bind.mainGetPeerOption(id: id, key: 'rdp_username');
-  final portController = TextEditingController(text: port);
-  final userController = TextEditingController(text: username);
-  final passwordController = TextEditingController(
-      text: await bind.mainGetPeerOption(id: id, key: 'rdp_password'));
-  RxBool secure = true.obs;
-
+  if (account != gFFI.userModel.accountKey) return;
+  var value = port;
+  var saving = false;
   gFFI.dialogManager.show((setState, close, context) {
     submit() async {
-      String port = portController.text.trim();
-      String username = userController.text;
-      String password = passwordController.text;
-      await bind.mainSetPeerOption(id: id, key: 'rdp_port', value: port);
-      await bind.mainSetPeerOption(
-          id: id, key: 'rdp_username', value: username);
-      await bind.mainSetPeerOption(
-          id: id, key: 'rdp_password', value: password);
-      showToast(translate('Successful'));
-      close();
+      if (saving) return;
+      final edited = value.trim();
+      final number = int.tryParse(edited);
+      if (edited.isNotEmpty &&
+          (number == null || number < 1 || number > 65535)) {
+        showToast(translate('Invalid port'));
+        return;
+      }
+      saving = true;
+      try {
+        if (edited != port) {
+          await bind.mainSetCommon(
+              key: 'geodom-rdp-port',
+              value: jsonEncode({'id': id, 'account': account, 'port': edited}));
+        }
+        close();
+        showToast(translate('Successful'));
+      } catch (_) {
+        showToast(translate('Failed'));
+      } finally {
+        saving = false;
+      }
     }
 
     return CustomAlertDialog(
       title: Text(translate('RDP Settings')),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(minWidth: 500),
+      content: SizedBox(
+        width: 450,
         child: Column(
+          mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                isDesktop
-                    ? ConstrainedBox(
-                        constraints: const BoxConstraints(minWidth: 140),
-                        child: Text(
-                          "${translate('Port')}:",
-                          textAlign: TextAlign.right,
-                        ).marginOnly(right: 10))
-                    : SizedBox.shrink(),
-                Expanded(
-                  child: TextField(
-                    inputFormatters: [
-                      FilteringTextInputFormatter.allow(RegExp(
-                          r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$'))
-                    ],
-                    decoration: InputDecoration(
-                        labelText: isDesktop ? null : translate('Port'),
-                        hintText: '3389'),
-                    controller: portController,
-                    autofocus: true,
-                  ).workaroundFreezeLinuxMint(),
-                ),
-              ],
-            ).marginOnly(bottom: isDesktop ? 8 : 0),
-            Obx(() => Row(
-                  children: [
-                    stateGlobal.isPortrait.isFalse
-                        ? ConstrainedBox(
-                            constraints: const BoxConstraints(minWidth: 140),
-                            child: Text(
-                              "${translate('Username')}:",
-                              textAlign: TextAlign.right,
-                            ).marginOnly(right: 10))
-                        : SizedBox.shrink(),
-                    Expanded(
-                      child: TextField(
-                        decoration: InputDecoration(
-                            labelText:
-                                isDesktop ? null : translate('Username')),
-                        controller: userController,
-                      ).workaroundFreezeLinuxMint(),
-                    ),
-                  ],
-                ).marginOnly(bottom: stateGlobal.isPortrait.isFalse ? 8 : 0)),
-            Obx(() => Row(
-                  children: [
-                    stateGlobal.isPortrait.isFalse
-                        ? ConstrainedBox(
-                            constraints: const BoxConstraints(minWidth: 140),
-                            child: Text(
-                              "${translate('Password')}:",
-                              textAlign: TextAlign.right,
-                            ).marginOnly(right: 10))
-                        : SizedBox.shrink(),
-                    Expanded(
-                      child: Obx(() => TextField(
-                            obscureText: secure.value,
-                            maxLength: maxLength,
-                            decoration: InputDecoration(
-                                labelText:
-                                    isDesktop ? null : translate('Password'),
-                                suffixIcon: IconButton(
-                                    onPressed: () =>
-                                        secure.value = !secure.value,
-                                    icon: Icon(secure.value
-                                        ? Icons.visibility_off
-                                        : Icons.visibility))),
-                            controller: passwordController,
-                          ).workaroundFreezeLinuxMint()),
-                    ),
-                  ],
-                ))
+            TextFormField(
+              initialValue: port,
+              onChanged: (text) => value = text,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              decoration: InputDecoration(
+                  labelText: translate('Port'), hintText: '3389'),
+              autofocus: true,
+            ),
+            const SizedBox(height: 12),
+            Text(translate(
+                'Windows will ask you to sign in when you open an RDP connection.')),
           ],
         ),
       ),
@@ -1424,12 +1411,15 @@ Future<void> connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
   bool isSharedPassword = false;
   if (tab == PeerTabIndex.ab) {
     final book = gFFI.abModel.current;
-    if (peer.alias.isNotEmpty &&
-        (await bind.mainGetPeerOption(id: peer.id, key: "alias")).isEmpty) {
-      await bind.mainSetPeerAlias(
-        id: peer.id,
-        alias: peer.alias,
-      );
+    if (peer.alias.isNotEmpty) {
+      if (!isWeb) {
+        // Opening an address-book entry is not a request to rename a device.
+        await bind.mainSetPeerOption(
+            id: peer.id, key: 'geodom-default-alias', value: peer.alias);
+      } else if ((await bind.mainGetPeerOption(id: peer.id, key: 'alias')).isEmpty &&
+          identical(book, gFFI.abModel.current)) {
+        await bind.mainSetPeerAlias(id: peer.id, alias: peer.alias);
+      }
     }
     if (!context.mounted || !identical(book, gFFI.abModel.current)) return;
     if (!book.isPersonal()) {

@@ -111,6 +111,7 @@ class RustdeskImpl {
     js.context.callMethod('getCursorShape', [
       id,
       (int hotx, int hoty, int width, int height, Uint8List? colors) {
+        if (completer.isCompleted) return;
         completer.complete(colors == null
             ? null
             : CursorShape(
@@ -432,14 +433,21 @@ class RustdeskImpl {
 
   Future<Int32List?> sessionGetCustomImageQuality(
       {required UuidValue sessionId, dynamic hint}) {
-    try {
-      return Future(() => Int32List.fromList([
-            int.parse(js.context.callMethod(
-                'getByName', ['option:session', 'custom_image_quality']))
-          ]));
-    } catch (e) {
-      return Future.value(null);
-    }
+    return Future(() {
+      try {
+        final value = js.context.callMethod(
+            'getByName', ['option:session', 'custom_image_quality']);
+        final quality = value is String ? int.tryParse(value) : null;
+        if (quality == null ||
+            quality < kMinQuality ||
+            quality > kMaxMoreQuality) {
+          return null;
+        }
+        return Int32List.fromList([quality]);
+      } catch (_) {
+        return null;
+      }
+    });
   }
 
   bool sessionIsKeyboardModeSupported(
@@ -1247,7 +1255,10 @@ class RustdeskImpl {
   }
 
   Future<void> cmHandleIncomingVoiceCall(
-      {required int id, required bool accept, dynamic hint}) {
+      {required int id,
+      required String requestId,
+      required bool accept,
+      dynamic hint}) {
     throw UnimplementedError("cmHandleIncomingVoiceCall");
   }
 
@@ -1355,21 +1366,43 @@ class RustdeskImpl {
     return Future(() => js.context.callMethod('setByName', ['clear_ab']));
   }
 
-  Future<String> mainLoadAb({dynamic hint}) {
-    Completer<String> completer = Completer();
-    Future<String> timeoutFuture = completer.future.timeout(
-      Duration(seconds: 2),
-      onTimeout: () {
-        completer.completeError(TimeoutException('Load ab timed out'));
-        return 'Timeout';
-      },
-    );
-    js.context["onLoadAbFinished"] = (String s) {
-      completer.complete(s);
-    };
-    js.context.callMethod('setByName', ['load_ab']);
-    return timeoutFuture;
+  // Each cache has one global JS callback and no request ID. Serialize reads
+  // of the same cache without sharing results across account changes.
+  static final _cacheLoads = <String, Future<void>>{};
+
+  static void _ignoreLateCacheResult(dynamic _) {}
+
+  Future<String> _loadCache(String command, String callback) async {
+    final previous = _cacheLoads[command];
+    final done = Completer<void>();
+    _cacheLoads[command] = done.future;
+    if (previous != null) await previous;
+
+    final result = Completer<String>();
+    void finish(dynamic value) {
+      if (value is String && !result.isCompleted) result.complete(value);
+    }
+
+    final timer = Timer(const Duration(seconds: 2), () => finish('Timeout'));
+    try {
+      js.context[callback] = finish;
+      js.context.callMethod('setByName', [command]);
+      return await result.future;
+    } finally {
+      timer.cancel();
+      if (identical(_cacheLoads[command], done.future)) {
+        _cacheLoads.remove(command);
+      }
+      done.complete();
+      // Legacy JS can still call window[callback] after the timeout.
+      if (identical(js.context[callback], finish)) {
+        js.context[callback] = _ignoreLateCacheResult;
+      }
+    }
   }
+
+  Future<String> mainLoadAb({dynamic hint}) =>
+      _loadCache('load_ab', 'onLoadAbFinished');
 
   Future<void> mainSaveGroup({required String json, dynamic hint}) {
     return Future(
@@ -1380,25 +1413,14 @@ class RustdeskImpl {
     return Future(() => js.context.callMethod('setByName', ['clear_group']));
   }
 
-  Future<String> mainLoadGroup({dynamic hint}) {
-    Completer<String> completer = Completer();
-    Future<String> timeoutFuture = completer.future.timeout(
-      Duration(seconds: 2),
-      onTimeout: () {
-        completer.completeError(TimeoutException('Load group timed out'));
-        return 'Timeout';
-      },
-    );
-    js.context["onLoadGroupFinished"] = (String s) {
-      completer.complete(s);
-    };
-    js.context.callMethod('setByName', ['load_group']);
-    return timeoutFuture;
-  }
+  Future<String> mainLoadGroup({dynamic hint}) =>
+      _loadCache('load_group', 'onLoadGroupFinished');
 
   Future<void> sessionSendPointer(
       {required UuidValue sessionId, required String msg, dynamic hint}) {
-    throw UnimplementedError("sessionSendPointer");
+    // The JS client only exposes send_mouse. Do not translate a touch or
+    // pinch packet into a synthetic mouse click.
+    return Future<void>.value();
   }
 
   void sessionEnqueueMouse(

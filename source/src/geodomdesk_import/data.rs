@@ -116,14 +116,8 @@ fn device(path: &Path, source_key: &str, expected: &[u8]) -> ResultType<Device> 
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    let id = if let Some(encoded) = stem.strip_prefix("base64_") {
-        String::from_utf8(
-            base64::decode(encoded, base64::Variant::Original)
-                .map_err(|_| hbb_common::anyhow::anyhow!("Invalid device ID"))?,
-        )?
-    } else {
-        stem.to_owned()
-    };
+    let id = hbb_common::config::peer_file::id_from_file_stem(stem)
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("Invalid device ID"))?;
     if !valid_id(&id) {
         bail!("Invalid device ID");
     }
@@ -221,6 +215,36 @@ mod tests {
         assert!(fs::read_to_string(root.join("peers/123456.toml"))
             .unwrap()
             .contains("rdp_password"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn import_preserves_literal_ids_that_resemble_encoded_filenames() {
+        let root =
+            std::env::temp_dir().join(format!("geodomdesk-import-stems-{}", std::process::id()));
+        fs::create_dir_all(root.join("peers")).unwrap();
+        fs::write(
+            root.join("RustDesk2.toml"),
+            format!("[options]\nkey = '{KEY}'\n"),
+        )
+        .unwrap();
+        let escaped = |id: &str| format!("id~{}", hbb_common::sodiumoxide::hex::encode(id));
+        for stem in [
+            "base64_lab".to_owned(),
+            escaped("base64_bGFiOjIxMTE2"),
+            escaped("id~1234"),
+        ] {
+            let path = root.join("peers").join(format!("{stem}.toml"));
+            fs::write(path, "[info]\nhostname = 'Desk'\n").unwrap();
+        }
+        let data = read(&root, KEY).unwrap();
+        let mut ids: Vec<_> = data
+            .devices
+            .iter()
+            .map(|device| device.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["base64_bGFiOjIxMTE2", "base64_lab", "id~1234"]);
         fs::remove_dir_all(root).unwrap();
     }
 

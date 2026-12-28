@@ -12,7 +12,7 @@ use std::{
 const MAX_WINDOW: u32 = 3;
 // One indivisible packet may cross this watermark. Never split a reference frame.
 const BYTE_WATERMARK: u64 = 4 * 1024 * 1024;
-const ACK_TIMEOUT: Duration = Duration::from_millis(1400);
+pub(super) const ACK_TIMEOUT: Duration = Duration::from_millis(1400);
 
 #[derive(Default)]
 pub(in crate::server) struct VideoReceipts {
@@ -124,13 +124,15 @@ impl VideoReceipts {
     pub(in crate::server) fn prepare(
         &mut self,
         mut msg: Arc<Message>,
-        receipt: Option<FrameReceipt>,
+        receipt: &mut Option<FrameReceipt>,
         now: Instant,
     ) -> Arc<Message> {
         if !self.required {
             return msg;
         }
-        let Some(receipt) = receipt else { return msg };
+        let Some(receipt) = receipt.take() else {
+            return msg;
+        };
         let Some(message::Union::VideoFrame(frame)) = &msg.union else {
             return msg;
         };
@@ -140,13 +142,13 @@ impl VideoReceipts {
             return msg;
         }
 
-        // A restart, a wrapped counter or the capture service's hard timeout
-        // starts a fresh epoch. Never let a late reply release a newer packet.
+        // A slow acknowledgement may shrink the window after the next frame
+        // was admitted. Only a held receipt signals a capture timeout here.
         let slot = self.windows.entry(display);
         let window = match slot {
             std::collections::hash_map::Entry::Occupied(e)
                 if e.get().stream == receipt.stream
-                    && !e.get().full()
+                    && e.get().held.is_none()
                     && e.get().sequence < u32::MAX =>
             {
                 e.into_mut()
@@ -200,7 +202,14 @@ impl VideoReceipts {
                 .front()
                 .is_some_and(|p| now.saturating_duration_since(p.sent) >= ACK_TIMEOUT)
             {
-                overdue.push(*display as usize);
+                // A paused viewer already has an in-stream recovery path.
+                if !window
+                    .held
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.retry_paused(now))
+                {
+                    overdue.push(*display as usize);
+                }
                 return false;
             }
             true
@@ -237,7 +246,7 @@ mod tests {
             ..Default::default()
         });
         let receipt = c.receipt(c.begin([5].into_iter()), 5);
-        let result = v.prepare(Arc::new(msg), Some(receipt), now);
+        let result = v.prepare(Arc::new(msg), &mut Some(receipt), now);
         let packet = result.write_to_bytes().unwrap();
         let saved = Message::parse_from_bytes(&packet).unwrap();
         saved.video_frame().receipt.as_ref().cloned()
@@ -292,6 +301,60 @@ mod tests {
     }
 
     #[test]
+    fn expired_numbered_reply_rejoins_on_the_next_repair_without_stalling_other_viewers() {
+        use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames};
+        let controller = Arc::new(VideoFrameController::default());
+        let mut slow = VideoReceipts::negotiate(true, 1);
+        let expired = Instant::now();
+        let start = expired - ACK_TIMEOUT;
+        let mut delta = Message::new();
+        delta.set_video_frame(VideoFrame::new());
+        let (generation, _) = controller.begin_frame([1, 2].into_iter(), &delta);
+        let sent = slow.prepare(
+            Arc::new(delta.clone()),
+            &mut Some(controller.receipt(generation, 2)),
+            start,
+        );
+        let stale = sent.video_frame().receipt.as_ref().unwrap().clone();
+        drop(controller.receipt(generation, 1));
+        assert!(controller.pause_late(start, expired));
+        assert!(!controller.reserve_repair(expired));
+        let (generation, skipped) = controller.begin_frame([1, 2].into_iter(), &delta);
+        assert_eq!(skipped, [2]);
+        drop(controller.receipt(generation, 1));
+        assert!(controller.wait(Duration::ZERO));
+
+        // The socket has drained. There is no matching window for a later ACK.
+        assert!(slow.expire(expired).is_empty());
+        assert!(controller.reserve_repair(expired));
+        assert!(!controller.reserve_repair(expired + Duration::from_millis(50)));
+        let mut key = Message::new();
+        key.mut_video_frame().set_vp9s(EncodedVideoFrames {
+            frames: vec![EncodedVideoFrame {
+                key: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (generation, skipped) = controller.begin_frame([1, 2].into_iter(), &key);
+        assert!(skipped.is_empty());
+        let repair = slow.prepare(
+            Arc::new(key),
+            &mut Some(controller.receipt(generation, 2)),
+            expired,
+        );
+        drop(controller.receipt(generation, 1));
+        assert!(controller.wait(Duration::ZERO));
+        slow.ack(stale, expired);
+        assert!(controller.pending.lock().unwrap().paused.contains_key(&2));
+        slow.ack(
+            repair.video_frame().receipt.as_ref().unwrap().clone(),
+            expired,
+        );
+        assert!(controller.pending.lock().unwrap().paused.is_empty());
+    }
+
+    #[test]
     fn legacy_and_native_do_not_pay_for_or_require_numbered_receipts() {
         for (required, requested) in [(false, 3), (true, 0), (true, 4)] {
             let mut v = VideoReceipts::negotiate(required, requested);
@@ -304,8 +367,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn window_bounds_bytes_handles_reordering_and_backs_off_on_slow_processing() {
+    fn open_three_packet_window() -> (VideoReceipts, Arc<VideoFrameController>, Instant) {
         let mut v = VideoReceipts::negotiate(true, 3);
         let c = Arc::new(VideoFrameController::default());
         let now = Instant::now();
@@ -316,6 +378,34 @@ mod tests {
             v.ack(r, later);
         }
         assert_eq!(v.windows[&0].limit, 3);
+        (v, c, later)
+    }
+
+    #[test]
+    fn a_slow_reply_does_not_reset_an_already_admitted_frame() {
+        for reordered in [false, true] {
+            let (mut v, c, now) = open_three_packet_window();
+            let a = send(&mut v, &c, 0, now).unwrap();
+            let b = send(&mut v, &c, 0, now).unwrap();
+            assert!(c.wait(Duration::ZERO));
+            let (slow, other) = if reordered { (b, a) } else { (a, b) };
+            v.ack(VideoReceipt { slow: true, ..slow }, now);
+            assert_eq!(v.windows[&0].limit, 1);
+
+            let next = send(&mut v, &c, 0, now).unwrap();
+            assert_eq!(next.epoch, other.epoch);
+            assert_eq!(v.windows[&0].packets.len(), if reordered { 3 } else { 2 });
+            v.ack(other, now);
+            assert!(!c.wait(Duration::ZERO));
+            v.ack(next, now);
+            assert!(c.wait(Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn window_bounds_bytes_handles_reordering_and_backs_off_on_slow_processing() {
+        let (mut v, c, now) = open_three_packet_window();
+        let later = now + Duration::from_millis(70);
         let a = send(&mut v, &c, 0, now).unwrap();
         let b = send(&mut v, &c, 0, now).unwrap();
         assert!(c.wait(Duration::ZERO));

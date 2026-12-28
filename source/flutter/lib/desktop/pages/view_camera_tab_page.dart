@@ -20,6 +20,7 @@ import 'package:get/get.dart';
 import 'package:bot_toast/bot_toast.dart';
 
 import '../../models/platform_model.dart';
+import 'remote_tab_page.dart' show RemoteTabCleanup;
 
 class _MenuTheme {
   static const Color blueColor = MyTheme.button;
@@ -44,7 +45,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
   static const IconData selectedIcon = Icons.desktop_windows_sharp;
   static const IconData unselectedIcon = Icons.desktop_windows_outlined;
 
-  String? peerId;
   bool _isScreenRectSet = false;
   int? _display;
 
@@ -52,7 +52,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
 
   _ViewCameraTabPageState(Map<String, dynamic> params) {
     RemoteCountState.init();
-    peerId = params['id'];
+    final peerId = params['id'] as String?;
     final sessionId = params['session_id'];
     final tabWindowId = params['tab_window_id'];
     final display = params['display'];
@@ -62,26 +62,27 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
     _display = display as int?;
     tryMoveToScreenAndSetFullscreen(screenRect);
     if (peerId != null) {
-      ConnectionTypeState.init(peerId!);
+      ConnectionTypeState.init(peerId);
       tabController.onSelected = (id) {
-        final viewCameraPage = tabController.widget(id);
-        if (viewCameraPage is ViewCameraPage) {
-          final ffi = viewCameraPage.ffi;
-          bind.setCurSessionId(sessionId: ffi.sessionId);
-        }
+        final page = tabController.widget(id);
+        if (page is! ViewCameraPage) return;
+        final ffi = page.mountedFfi;
+        // A newly selected page calls onSelected again after mounting.
+        if (ffi == null || ffi.closed) return;
+        bind.setCurSessionId(sessionId: ffi.sessionId);
         WindowController.fromWindowId(params['windowId'])
             .setTitle(getWindowNameWithId(id));
         UnreadChatCountState.find(id).value = 0;
       };
       tabController.add(TabInfo(
-        key: peerId!,
-        label: peerId!,
+        key: peerId,
+        label: peerId,
         selectedIcon: selectedIcon,
         unselectedIcon: unselectedIcon,
-        onTabCloseButton: () => tabController.closeBy(peerId!),
+        onTabCloseButton: () => tabController.closeBy(peerId),
         page: ViewCameraPage(
-          key: ValueKey(peerId),
-          id: peerId!,
+          key: UniqueKey(),
+          id: peerId,
           sessionId: sessionId == null ? null : SessionID(sessionId),
           tabWindowId: tabWindowId,
           display: display,
@@ -95,8 +96,8 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
           isSharedPassword: params['isSharedPassword'],
         ),
       ));
-      _update_remote_count();
     }
+    _update_remote_count();
     tabController.onRemoved = (_, id) => onRemoveId(id);
     rustDeskWinManager.setMethodHandler(_remoteMethodHandler);
   }
@@ -107,6 +108,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
 
     if (!_isScreenRectSet) {
       Future.delayed(Duration.zero, () {
+        if (!mounted) return;
         restoreWindowPosition(
           WindowType.ViewCamera,
           windowId: windowId(),
@@ -183,14 +185,13 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
                 if (e.kind != ui.PointerDeviceKind.mouse) {
                   return;
                 }
-                final viewCameraPage = tabController.state.value.tabs
-                    .firstWhere((tab) => tab.key == key)
-                    .page as ViewCameraPage;
-                if (viewCameraPage.ffi.ffiModel.pi.isSet.isTrue &&
-                    e.buttons == 2) {
+                final page = tabController.widget(key);
+                if (e.buttons == 2 &&
+                    page is ViewCameraPage &&
+                    page.mountedFfi?.ffiModel.pi.isSet.isTrue == true) {
                   showRightMenu(
                     (CancelFunc cancelFunc) {
-                      return _tabMenuBuilder(key, cancelFunc);
+                      return _tabMenuBuilder(page, cancelFunc);
                     },
                     target: e.position,
                   );
@@ -228,13 +229,16 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
   }
 
   // Note: Some dup code to ../widgets/remote_toolbar
-  Widget _tabMenuBuilder(String key, CancelFunc cancelFunc) {
+  Widget _tabMenuBuilder(ViewCameraPage viewCameraPage, CancelFunc cancelFunc) {
+    final key = viewCameraPage.id;
+    final ffi = viewCameraPage.mountedFfi;
+    if (ffi == null ||
+        ffi.closed ||
+        !identical(tabController.widget(key), viewCameraPage)) {
+      return const SizedBox.shrink();
+    }
     final List<MenuEntryBase<String>> menu = [];
     const EdgeInsets padding = EdgeInsets.only(left: 8.0, right: 5.0);
-    final viewCameraPage = tabController.state.value.tabs
-        .firstWhere((tab) => tab.key == key)
-        .page as ViewCameraPage;
-    final ffi = viewCameraPage.ffi;
     final sessionId = ffi.sessionId;
     final toolbarState = viewCameraPage.toolbarState;
     menu.addAll([
@@ -319,9 +323,11 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
       Future<void> loopCloseWindow() async {
         int c = 0;
         final windowController = WindowController.fromWindowId(windowId());
-        while (c < 20 &&
-            tabController.state.value.tabs.isEmpty &&
-            (!await windowController.isHidden())) {
+        while (c < 20 && mounted && tabController.length == 0) {
+          // Another request may have reused this window during isHidden.
+          if (await windowController.isHidden() ||
+              !mounted ||
+              tabController.length != 0) return;
           await windowController.close();
           await Future.delayed(Duration(milliseconds: 100));
           c++;
@@ -330,7 +336,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
 
       loopCloseWindow();
     }
-    ConnectionTypeState.delete(id);
+    tabController.releasePeerState(id);
     _update_remote_count();
   }
 
@@ -338,25 +344,8 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
     return widget.params["windowId"];
   }
 
-  Future<bool> handleWindowCloseButton() async {
-    final connLength = tabController.length;
-    if (connLength <= 1) {
-      tabController.clear();
-      return true;
-    } else {
-      final bool res;
-      if (!option2bool(kOptionEnableConfirmClosingTabs,
-          bind.mainGetLocalOption(key: kOptionEnableConfirmClosingTabs))) {
-        res = true;
-      } else {
-        res = await closeConfirmDialog();
-      }
-      if (res) {
-        tabController.clear();
-      }
-      return res;
-    }
-  }
+  Future<bool> handleWindowCloseButton() =>
+      tabController.closeRemoteTabs(context);
 
   _update_remote_count() =>
       RemoteCountState.find().value = tabController.length;
@@ -372,16 +361,35 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
       final display = args['display'];
       final displays = args['displays'];
       final screenRect = parseParamScreenRect(args);
+      // Page construction resets shared peer state. Resolve ordinary reopens
+      // first. A moved tab or a new monitor has a separate destination.
+      if (sessionId == null &&
+          tabWindowId == null &&
+          display == null &&
+          displays == null &&
+          screenRect == null &&
+          tabController.jumpToByKey(id)) {
+        windowOnTop(windowId());
+        return null;
+      }
       final prePeerCount = tabController.length;
+      final pageKey = UniqueKey();
+      bool current() =>
+          mounted &&
+          tabController.length > 0 &&
+          tabController.state.value.selectedTabInfo.page.key == pageKey;
       Future.delayed(Duration.zero, () async {
+        if (!current()) return;
         if (stateGlobal.fullscreen.isTrue) {
           await WindowController.fromWindowId(windowId()).setFullscreen(false);
+          if (!mounted) return;
           stateGlobal.setFullscreen(false, procWnd: false);
+          if (!current()) return;
         }
         await setNewConnectWindowFrame(windowId(), id!, prePeerCount,
             WindowType.ViewCamera, display, screenRect);
         Future.delayed(Duration(milliseconds: isWindows ? 100 : 0), () async {
-          await windowOnTop(windowId());
+          if (current()) await windowOnTop(windowId());
         });
       });
       ConnectionTypeState.init(id);
@@ -392,7 +400,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
         unselectedIcon: unselectedIcon,
         onTabCloseButton: () => tabController.closeBy(id),
         page: ViewCameraPage(
-          key: ValueKey(id),
+          key: pageKey,
           id: id,
           sessionId: sessionId == null ? null : SessionID(sessionId),
           tabWindowId: tabWindowId,
@@ -410,7 +418,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
     } else if (call.method == kWindowDisableGrabKeyboard) {
       // ???
     } else if (call.method == "onDestroy") {
-      tabController.clear();
+      tabController.clearRemoteTabs();
     } else if (call.method == kWindowActionRebuild) {
       reloadCurrentWindow();
     } else if (call.method == kWindowEventActiveSession) {
@@ -436,8 +444,13 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
           .join(',');
     } else if (call.method == kWindowEventGetSessionIdList) {
       return tabController.state.value.tabs
-          .map((e) => '${e.key},${(e.page as ViewCameraPage).ffi.sessionId}')
-          .toList()
+          .map((tab) {
+            final ffi = (tab.page as ViewCameraPage).mountedFfi;
+            return ffi == null || ffi.closed
+                ? null
+                : '${tab.key},${ffi.sessionId}';
+          })
+          .whereType<String>()
           .join(';');
     } else if (call.method == kWindowEventGetCachedSessionData) {
       // Ready to show new window and close old tab.
@@ -448,7 +461,8 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
         final viewCameraPage = tabController.state.value.tabs
             .firstWhere((tab) => tab.key == id)
             .page as ViewCameraPage;
-        returnValue = viewCameraPage.ffi.ffiModel.cachedPeerData.toString();
+        returnValue =
+            viewCameraPage.mountedFfi?.ffiModel.getWindowData(close: close);
       } catch (e) {
         debugPrint('Failed to get cached session data: $e');
       }

@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{mpsc::Sender, Arc},
+    sync::Arc,
     time::Duration,
 };
 
@@ -70,7 +70,7 @@ pub fn init_fuse_context(is_client: bool) -> Result<(), CliprdrError> {
         FUSE_CONTEXT_SERVER.lock()
     };
     if let Some(ctx) = fuse_context_lock.as_ref() {
-        match inspect_mount_point_state(&ctx.mount_point) {
+        match FuseServer::probe_mount(&ctx.server, || inspect_mount_point_state(&ctx.mount_point)) {
             MountPointState::HealthyMount => return Ok(()),
             MountPointState::StaleMount | MountPointState::NotMounted => {
                 log::warn!(
@@ -120,8 +120,7 @@ pub fn init_fuse_context(is_client: bool) -> Result<(), CliprdrError> {
         MountPointState::Unknown => return Err(CliprdrError::CliprdrInit),
         MountPointState::NotMounted => {}
     }
-    let (server, tx) = FuseServer::new(FUSE_TIMEOUT);
-    let server = Arc::new(Mutex::new(server));
+    let server = Arc::new(Mutex::new(FuseServer::new(FUSE_TIMEOUT)));
 
     prepare_fuse_mount_point(&mount_point)?;
     let mnt_opts = [
@@ -145,7 +144,6 @@ pub fn init_fuse_context(is_client: bool) -> Result<(), CliprdrError> {
 
     let ctx = FuseContext {
         server,
-        tx,
         mount_point,
         session,
         conn_id: 0,
@@ -177,7 +175,6 @@ pub fn handle_file_content_response(
     is_client: bool,
     clip: ClipboardFile,
 ) -> Result<(), CliprdrError> {
-    // we don't know its corresponding request, no resend can be performed
     let ctx = if is_client {
         FUSE_CONTEXT_CLIENT.lock()
     } else {
@@ -185,12 +182,9 @@ pub fn handle_file_content_response(
     };
     ctx.as_ref()
         .ok_or(CliprdrError::CliprdrInit)?
-        .tx
-        .send(clip)
-        .map_err(|e| {
-            log::error!("failed to send file contents response to fuse: {:?}", e);
-            CliprdrError::ClipboardInternalError
-        })?;
+        .server
+        .lock()
+        .receive_reply(clip);
     Ok(())
 }
 
@@ -207,7 +201,6 @@ pub fn empty_local_files(is_client: bool, conn_id: i32) -> bool {
 
 struct FuseContext {
     server: Arc<Mutex<FuseServer>>,
-    tx: Sender<ClipboardFile>,
     mount_point: PathBuf,
     // stores fuse background session handle
     session: Mutex<Option<fuser::BackgroundSession>>,
@@ -451,6 +444,8 @@ fn uninit_fuse_context_(is_client: bool) {
 
 impl Drop for FuseContext {
     fn drop(&mut self) {
+        // No more replies can reach this mount. Wake its reader before joining.
+        let _ = self.server.lock().load_file_list(Vec::new());
         self.session.lock().take().map(|s| s.join());
         log::info!(
             "unmounting clipboard FUSE from {}",

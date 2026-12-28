@@ -1,5 +1,7 @@
 use hbb_common::log;
-use base::{fs, message_proto::*};
+#[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
+use base::fs;
+use base::message_proto::*;
 
 use super::{Data, Interface};
 
@@ -103,11 +105,7 @@ pub trait FileManager: Interface {
     }
 
     fn remove_dir(&self, id: i32, path: String, is_remote: bool) {
-        if is_remote {
-            self.send(Data::RemoveDir((id, path)));
-        } else {
-            fs::remove_all_empty_dir(&fs::get_path(&path)).ok();
-        }
+        self.send(Data::RemoveDir((id, path, is_remote)));
     }
 
     fn create_dir(&self, id: i32, path: String, is_remote: bool) {

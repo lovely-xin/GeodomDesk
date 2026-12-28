@@ -22,6 +22,7 @@ import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
+import 'package:flutter_hbb/models/session_registration.dart';
 import 'package:flutter_hbb/models/shortcut_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -64,6 +65,7 @@ class CachedPeerData {
   // for the one in use.
   Map<String, dynamic> lastCursorId = {};
   Map<String, bool> permissions = {};
+  int? selectedDisplay;
 
   bool secure = false;
   bool direct = false;
@@ -78,6 +80,7 @@ class CachedPeerData {
       'peerInfo': peerInfo,
       'lastCursorId': lastCursorId,
       'permissions': permissions,
+      'selectedDisplay': selectedDisplay,
       'secure': secure,
       'direct': direct,
       'streamType': streamType,
@@ -90,6 +93,7 @@ class CachedPeerData {
       final data = CachedPeerData();
       data.updatePrivacyMode = map['updatePrivacyMode'];
       data.peerInfo = map['peerInfo'];
+      data.selectedDisplay = map['selectedDisplay'];
       data.lastCursorId = map['lastCursorId'];
       map['permissions'].forEach((key, value) {
         data.permissions[key] = value;
@@ -137,6 +141,15 @@ class SessionRetry {
   }
 }
 
+// Compatibility fallbacks use the same setters as the menus. Only an
+// explicit choice may replace a protected preference on another device.
+Future<void> markRecentChoice(SessionID id, String field, String value) async {
+  if (isWeb) return;
+  final now = DateTime.now().millisecondsSinceEpoch;
+  await bind.sessionSetFlutterOption(
+      sessionId: id, k: 'geodom-recent-edit-$field', v: '$now $value');
+}
+
 class FfiModel with ChangeNotifier {
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
@@ -169,6 +182,7 @@ class FfiModel with ChangeNotifier {
 
   Timer? timerScreenshot;
 
+  int get connectionAttempt => _attempt;
   Rect? get rect => _rect;
   bool get isOriginalResolutionSet =>
       _pi.tryGetDisplayIfNotAllDisplay()?.isOriginalResolutionSet ?? false;
@@ -250,6 +264,22 @@ class FfiModel with ChangeNotifier {
     }
   }
 
+  void _syncKeyboardEnabled(String id) {
+    final owner = parent.target;
+    if (owner == null ||
+        owner.closed ||
+        owner.connType != ConnType.defaultConn) {
+      return;
+    }
+    if (!Get.isRegistered<RxBool>(tag: KeyboardEnabledState.tag(id))) return;
+    // A new page can already own the same peer ID while this one closes.
+    if (Get.isRegistered<FFI>(tag: id) &&
+        !identical(Get.find<FFI>(tag: id), owner)) {
+      return;
+    }
+    KeyboardEnabledState.find(id).value = keyboard;
+  }
+
   updatePermission(Map<String, dynamic> evt, String id) {
     // Track previous keyboard permission to detect revocation.
     final hadKeyboardPerm = _permissions['keyboard'] != false;
@@ -258,21 +288,16 @@ class FfiModel with ChangeNotifier {
       if (k == 'name' || k.isEmpty) return;
       _permissions[k] = v == 'true';
     });
-    // Only inited at remote page
-    if (parent.target?.connType == ConnType.defaultConn) {
-      KeyboardEnabledState.find(id).value = _permissions['keyboard'] != false;
-    }
+    _syncKeyboardEnabled(id);
 
     // If keyboard permission was revoked while relative mouse mode is active,
     // forcefully disable relative mouse mode to prevent the user from being trapped.
     final hasKeyboardPerm = _permissions['keyboard'] != false;
     if (hadKeyboardPerm != hasKeyboardPerm) {
       final inputModel = parent.target?.inputModel;
-      inputModel?.onMousePermissionChanged(hasKeyboardPerm);
-      if (!hasKeyboardPerm &&
-          inputModel != null &&
-          inputModel.relativeMouseMode.value) {
-        inputModel.setRelativeMouseMode(false);
+      final wasRelative = inputModel?.relativeMouseMode.value == true;
+      inputModel?.onMousePermissionChanged(hasKeyboardPerm && !_viewOnly);
+      if (!hasKeyboardPerm && wasRelative) {
         showToast(translate('rel-mouse-permission-lost-tip'));
       }
     }
@@ -285,6 +310,7 @@ class FfiModel with ChangeNotifier {
 
   clear() {
     _pi = PeerInfo();
+    _viewOnly = false;
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
     _secure = null;
@@ -344,7 +370,15 @@ class FfiModel with ChangeNotifier {
     _permissions.clear();
   }
 
-  handleCachedPeerData(CachedPeerData data, String peerId) async {
+  String getWindowData({required bool close}) {
+    // The original peer_info can predate a display switch.
+    cachedPeerData.selectedDisplay = _pi.currentDisplay;
+    final data = cachedPeerData.toString();
+    if (close) parent.target?.textureModel.beginWindowTransfer();
+    return data;
+  }
+
+  handleCachedPeerData(CachedPeerData data, String peerId, int? display) async {
     final attempt = _attempt;
     handleMsgBox({
       'type': 'success',
@@ -354,7 +388,8 @@ class FfiModel with ChangeNotifier {
     }, sessionId, peerId);
     updatePrivacyMode(data.updatePrivacyMode, sessionId, peerId);
     setConnectionType(peerId, data.secure, data.direct, data.streamType);
-    await handlePeerInfo(data.peerInfo, peerId, true);
+    await handlePeerInfo(data.peerInfo, peerId, true,
+        selectedDisplay: display ?? data.selectedDisplay);
     if (_isCurrent(attempt) && data.lastCursorId.isNotEmpty) {
       updateLastCursorId(data.lastCursorId);
       handleCursorId(data.lastCursorId);
@@ -482,7 +517,7 @@ class FfiModel with ChangeNotifier {
           final account = evt['account'];
           if (account is String &&
               account.isNotEmpty &&
-              account == gFFI.userModel.userName.value &&
+              account == gFFI.userModel.accountKey &&
               id != null &&
               hash != null) {
             gFFI.abModel
@@ -840,7 +875,8 @@ class FfiModel with ChangeNotifier {
     if (newRect == null) {
       return;
     }
-    if (newRect != _rect) {
+    final boundsChanged = newRect != _rect;
+    if (boundsChanged) {
       parent.target?.inputModel.invalidateMouseTarget();
       if (newRect.left != _rect?.left || newRect.top != _rect?.top) {
         parent.target?.cursorModel.updateDisplayOrigin(
@@ -848,12 +884,15 @@ class FfiModel with ChangeNotifier {
             updateCursorPos: updateCursorPos);
       }
       _rect = newRect;
+    }
+    // A tile can change resolution without changing the desktop bounds.
+    // Publish its pixel size before any asynchronous canvas work.
+    _updateSessionWidthHeight(sessionId);
+    if (boundsChanged) {
       // Await updateViewStyle to ensure view geometry is fully updated before
       // updating pointer lock center. This prevents stale center calculations.
       await parent.target?.canvasModel
           .updateViewStyle(refreshMousePos: updateCursorPos);
-      _updateSessionWidthHeight(sessionId);
-
       // Keep pointer lock center in sync when using relative mouse mode.
       // Note: updatePointerLockCenter is async-safe (handles errors internally),
       // so we fire-and-forget here.
@@ -903,7 +942,9 @@ class FfiModel with ChangeNotifier {
     newDisplay._scale = _pi.scaleOfDisplay(display);
     _pi.displays[display] = newDisplay;
 
-    if (!_pi.isSupportMultiUiSession || _pi.currentDisplay == display) {
+    if (_pi.currentDisplay == kAllDisplayValue ||
+        !_pi.isSupportMultiUiSession ||
+        _pi.currentDisplay == display) {
       updateCurDisplay(sessionId);
     }
 
@@ -953,6 +994,7 @@ class FfiModel with ChangeNotifier {
     // (including approval or password entry) supersedes that retry.
     if (type != 'restarting') _cancelReconnect();
     if (title == 'Connection Error' || type == 'account-login-required') {
+      _disconnectFileTransfer();
       _privacyFailure?.cancel();
       _privacyFailure = null;
     }
@@ -1215,8 +1257,17 @@ class FfiModel with ChangeNotifier {
     _pendingRestoreTimer = null;
   }
 
+  void _disconnectFileTransfer() {
+    final owner = parent.target;
+    if (owner != null && owner.connType == ConnType.fileTransfer) {
+      owner.fileModel.onDisconnected();
+    }
+  }
+
   void _startReconnect(bool forceRelay) {
     _resetAttempt();
+    _disconnectFileTransfer();
+    parent.target?.chatModel.onVoiceCallClosed('');
     final input = parent.target?.inputModel;
     input?.endPointerInput();
     input?.setRelativeMouseMode(false);
@@ -1360,9 +1411,9 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache) async {
+  handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache,
+      {int? selectedDisplay}) async {
     final attempt = _attempt;
-    parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
     _cancelReconnect(resetBackoff: true);
 
     // Map clone is required here, otherwise "evt" may be changed by other threads through the reference.
@@ -1398,7 +1449,9 @@ class FfiModel with ChangeNotifier {
       _pi.primaryDisplay = currentDisplay;
     }
 
-    if (bind.peerGetSessionsCount(
+    if (isCache && selectedDisplay != null) {
+      _pi.currentDisplay = selectedDisplay;
+    } else if (bind.peerGetSessionsCount(
             id: peerId, connType: parent.target!.connType.index) <=
         1) {
       _pi.currentDisplay = currentDisplay;
@@ -1411,6 +1464,7 @@ class FfiModel with ChangeNotifier {
     }
 
     final connType = parent.target?.connType;
+    Future<String?>? pendingTouchMode;
     if (isPeerAndroid) {
       _touchMode = true;
     } else {
@@ -1424,10 +1478,8 @@ class FfiModel with ChangeNotifier {
       if (optLocal != '') {
         _touchMode = optLocal == 'Y';
       } else {
-        final optSession = await bind.sessionGetOption(
+        pendingTouchMode = bind.sessionGetOption(
             sessionId: sessionId, arg: kOptionTouchMode);
-        if (!_isCurrent(attempt)) return;
-        _touchMode = optSession != '';
       }
     }
     if (isMobile) {
@@ -1491,6 +1543,9 @@ class FfiModel with ChangeNotifier {
               sessionId: sessionId, arg: kOptionToggleViewOnly));
       setShowMyCursor(bind.sessionGetToggleOptionSync(
           sessionId: sessionId, arg: kOptionToggleShowMyCursor));
+      // Peers may send only denials. Publish the new round's default only
+      // once live peer info arrives, preserving any earlier permission event.
+      if (!isCache) _syncKeyboardEnabled(peerId);
     }
     if (connType == ConnType.defaultConn || connType == ConnType.viewCamera) {
       final platformAdditions = evt['platform_additions'];
@@ -1505,6 +1560,14 @@ class FfiModel with ChangeNotifier {
 
     _pi.isSet.value = true;
     stateGlobal.resetLastResolutionGroupValues(peerId);
+
+    // Video events can run at the first await. Install the display geometry
+    // and arm the first-image wait before a static peer sends its only frame.
+    if (pendingTouchMode != null) {
+      final value = await pendingTouchMode;
+      if (!_isCurrent(attempt)) return;
+      _touchMode = value != '';
+    }
 
     if (isDesktop || isWebDesktop) {
       // checkDesktopKeyboardMode may change the keyboard mode if the current
@@ -1856,18 +1919,11 @@ class FfiModel with ChangeNotifier {
 
   void setViewOnly(String id, bool value) {
     if (versionCmp(_pi.version, '1.2.0') < 0) return;
-    // tmp fix for https://github.com/rustdesk/rustdesk/pull/3706#issuecomment-1481242389
-    // because below rx not used in mobile version, so not initialized, below code will cause crash
-    // current our flutter code quality is fucking shit now. !!!!!!!!!!!!!!!!
-    try {
-      if (value) {
-        ShowRemoteCursorState.find(id).value = value;
-      } else {
-        ShowRemoteCursorState.find(id).value = bind.sessionGetToggleOptionSync(
-            sessionId: sessionId, arg: 'show-remote-cursor');
-      }
-    } catch (e) {
-      //
+    // The cursor toggle may be absent before the view mounts or after it closes.
+    if (Get.isRegistered<RxBool>(tag: ShowRemoteCursorState.tag(id))) {
+      ShowRemoteCursorState.find(id).value = value ||
+          bind.sessionGetToggleOptionSync(
+              sessionId: sessionId, arg: 'show-remote-cursor');
     }
     if (_viewOnly != value) {
       _viewOnly = value;
@@ -2328,6 +2384,8 @@ class EdgeScrollFallbackState {
   void stop() {
     _ticker.stop();
   }
+
+  void dispose() => _ticker.dispose();
 }
 
 class CanvasModel with ChangeNotifier {
@@ -2359,10 +2417,12 @@ class CanvasModel with ChangeNotifier {
   // scrolling when the cursor enters the view from outside
   EdgeScrollState _edgeScrollState = EdgeScrollState.inactive;
   // fallback strategy for when Bump Mouse isn't available
-  late EdgeScrollFallbackState _edgeScrollFallbackState;
+  EdgeScrollFallbackState? _edgeScrollFallbackState;
+  int _edgeScrollEpoch = 0;
   // to avoid hammering a non-functional Bump Mouse
   bool _bumpMouseIsWorking = true;
   ViewStyle _lastViewStyle = ViewStyle.defaultViewStyle();
+  double? _lastCustomScale;
 
   Timer? _timerMobileFocusCanvasCursor;
   Timer? _timerMobileRestoreCanvasOffset;
@@ -2510,6 +2570,10 @@ class CanvasModel with ChangeNotifier {
     }
 
     if (ffi.closed || ffi.sessionEpoch != session) return;
+    if (userInitiated) {
+      await markRecentChoice(sessionId, 'view_style', style);
+      if (ffi.closed || ffi.sessionEpoch != session) return;
+    }
     applyViewStyle(style,
         customScale: customScale,
         refreshMousePos: refreshMousePos,
@@ -2547,6 +2611,7 @@ class CanvasModel with ChangeNotifier {
       _resetScroll();
     }
     _lastViewStyle = viewStyle;
+    _lastCustomScale = customScale;
     _devicePixelRatio = devicePixelRatio;
     _scale = viewStyle.scaleForDevicePixelRatio(devicePixelRatio,
         customScale: customScale);
@@ -2598,6 +2663,7 @@ class CanvasModel with ChangeNotifier {
 
     _scrollStyle =
         style != null ? ScrollStyle.fromString(style) : ScrollStyle.scrollauto;
+    if (_scrollStyle != ScrollStyle.scrolledge) cancelEdgeScroll();
 
     if (_scrollStyle != ScrollStyle.scrollauto) {
       // Scrollbar and Scroll Edge share controllers and retain their positions.
@@ -2707,7 +2773,15 @@ class CanvasModel with ChangeNotifier {
   }
 
   void initializeEdgeScrollFallback(TickerProvider tickerProvider) {
+    disposeEdgeScrollFallback();
+    _bumpMouseIsWorking = true;
     _edgeScrollFallbackState = EdgeScrollFallbackState(this, tickerProvider);
+  }
+
+  void disposeEdgeScrollFallback() {
+    disableEdgeScroll();
+    _edgeScrollFallbackState?.dispose();
+    _edgeScrollFallbackState = null;
   }
 
   void disableEdgeScroll() {
@@ -2716,11 +2790,13 @@ class CanvasModel with ChangeNotifier {
   }
 
   void rearmEdgeScroll() {
+    cancelEdgeScroll();
     _edgeScrollState = EdgeScrollState.armed;
   }
 
   void cancelEdgeScroll() {
-    _edgeScrollFallbackState.stop();
+    _edgeScrollEpoch++;
+    _edgeScrollFallbackState?.stop();
   }
 
   (Vector2, Vector2) getScrollInfo() {
@@ -2736,7 +2812,9 @@ class CanvasModel with ChangeNotifier {
   }
 
   void edgeScrollMouse(double x, double y) async {
-    if ((_edgeScrollState == EdgeScrollState.inactive) ||
+    final fallback = _edgeScrollFallbackState;
+    if (fallback == null ||
+        _edgeScrollState == EdgeScrollState.inactive ||
         (size.width == 0 || size.height == 0) ||
         !(_horizontal.hasClients || _vertical.hasClients)) {
       return;
@@ -2782,7 +2860,7 @@ class CanvasModel with ChangeNotifier {
     encroachment.clamp(-scrollPixel, max - scrollPixel);
 
     if (encroachment.length2 == 0) {
-      _edgeScrollFallbackState.stop();
+      cancelEdgeScroll();
     } else {
       var bumpAmount = -encroachment;
 
@@ -2791,10 +2869,22 @@ class CanvasModel with ChangeNotifier {
       bumpAmount.x += bumpAmount.x.sign * 0.5;
       bumpAmount.y += bumpAmount.y.sign * 0.5;
 
-      var bumpMouseSucceeded = _bumpMouseIsWorking &&
-          (await rustDeskWinManager.call(WindowType.Main, kWindowBumpMouse,
-                  {"dx": bumpAmount.x.round(), "dy": bumpAmount.y.round()}))
-              .result;
+      var bumpMouseSucceeded = false;
+      if (_bumpMouseIsWorking) {
+        final epoch = _edgeScrollEpoch;
+        try {
+          final reply = await rustDeskWinManager.call(
+              WindowType.Main, kWindowBumpMouse, {
+            'dx': bumpAmount.x.round(),
+            'dy': bumpAmount.y.round(),
+          });
+          bumpMouseSucceeded = reply.result == true;
+        } catch (e) {
+          debugPrint('Mouse bump unavailable (${e.runtimeType})');
+        }
+        // The pointer may have left and re-entered, or the page closed.
+        if (epoch != _edgeScrollEpoch) return;
+      }
 
       if (bumpMouseSucceeded) {
         performEdgeScroll(encroachment);
@@ -2805,27 +2895,23 @@ class CanvasModel with ChangeNotifier {
         _bumpMouseIsWorking = false;
 
         // Keep scrolling as long as the user is overtop of an edge.
-        _edgeScrollFallbackState.setEncroachment(encroachment);
-        _edgeScrollFallbackState.start();
+        fallback.setEncroachment(encroachment);
+        fallback.start();
       }
     }
   }
 
   void performEdgeScroll(Vector2 delta) {
-    var (scrollPixel, max) = getScrollInfo();
+    final (current, max) = getScrollInfo();
+    final next = (current + delta)..clamp(Vector2.zero(), max);
+    if (next == current) {
+      if (delta.length2 > 0) _edgeScrollFallbackState?.stop();
+      return;
+    }
 
-    scrollPixel += delta;
-
-    scrollPixel.clamp(Vector2.zero(), max);
-
-    var scrollPixelPercent = scrollPixel.clone();
-
-    scrollPixelPercent.divide(max);
-    scrollPixelPercent.scale(100.0);
-
-    setScrollPercent(scrollPixelPercent.x, scrollPixelPercent.y);
-    pushScrollPositionToUI(scrollPixel.x, scrollPixel.y);
-
+    pushScrollPositionToUI(next.x, next.y);
+    // Pointer mapping uses the fraction of the full image, including the viewport.
+    updateScrollPercent();
     notifyListeners();
   }
 
@@ -2878,8 +2964,10 @@ class CanvasModel with ChangeNotifier {
 
   // For reset canvas to the last view style
   reset() {
+    _cancelKeyboardRestore();
     _devicePixelRatio = _viewportDevicePixelRatio;
-    _scale = _lastViewStyle.scaleForDevicePixelRatio(_devicePixelRatio);
+    _scale = _lastViewStyle.scaleForDevicePixelRatio(_devicePixelRatio,
+        customScale: _lastCustomScale);
     _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
     bind.sessionSetViewStyle(sessionId: sessionId, value: _lastViewStyle.style);
     notifyListeners();
@@ -2890,7 +2978,9 @@ class CanvasModel with ChangeNotifier {
     _y = 0;
     _scale = 1.0;
     _locked = false;
+    isMobileCanvasChanged = false;
     _lastViewStyle = ViewStyle.defaultViewStyle();
+    _lastCustomScale = null;
     _timerMobileFocusCanvasCursor?.cancel();
     _cancelKeyboardRestore();
   }
@@ -3344,13 +3434,26 @@ class CursorModel with ChangeNotifier {
   Set<String> get cachedKeys => _cacheKeys;
   addKey(String key) => _cacheKeys.add(key);
 
+  Offset get _imageOrigin {
+    final canvas = parent.target?.canvasModel;
+    if (canvas == null) return Offset.zero;
+    if (isDesktop || isWebDesktop) {
+      final rect = parent.target?.ffiModel.rect;
+      if (rect != null && canvas.scrollStyle != ScrollStyle.scrollauto) {
+        return CanvasCoords.fromCanvasModel(canvas).imageOrigin(rect);
+      }
+    }
+    return Offset(canvas.x, canvas.y);
+  }
+
   // remote physical display coordinate
   // For update pan (mobile), onOneFingerPanStart, onOneFingerPanUpdate, onHoldDragUpdate
   Rect getVisibleRect() {
     final size = parent.target?.canvasModel.getSize() ??
         MediaQueryData.fromView(ui.window).size;
-    final xoffset = parent.target?.canvasModel.x ?? 0;
-    final yoffset = parent.target?.canvasModel.y ?? 0;
+    final origin = _imageOrigin;
+    final xoffset = origin.dx;
+    final yoffset = origin.dy;
     final scale = parent.target?.canvasModel.scale ?? 1;
     final x0 = _displayOriginX - xoffset / scale;
     final y0 = _displayOriginY - yoffset / scale;
@@ -3434,8 +3537,9 @@ class CursorModel with ChangeNotifier {
   }
 
   Offset _getNewPos(double x, double y, double adjust) {
-    final xoffset = parent.target?.canvasModel.x ?? 0;
-    final yoffset = parent.target?.canvasModel.y ?? 0;
+    final origin = _imageOrigin;
+    final xoffset = origin.dx;
+    final yoffset = origin.dy;
     final newX = (x - xoffset) / scale + _displayOriginX;
     final newY = (y - yoffset - adjust) / scale + _displayOriginY;
     return Offset(newX, newY);
@@ -3569,7 +3673,8 @@ class CursorModel with ChangeNotifier {
     final coords = _dragWindows.at(point.dx, point.dy, ratio);
     if (coords != null) {
       final local = coords.canvasPoint(point, ratio, inset);
-      final remote = coords.toRemote(local);
+      final remote = coords.visibleRemotePoint(local);
+      if (remote == null) return;
       await parent.target?.inputModel.moveMouse(remote.dx, remote.dy);
     } else {
       final rect = parent.target?.ffiModel.rect;
@@ -3945,6 +4050,8 @@ class CursorModel with ChangeNotifier {
     _y = -10000;
     _image = null;
     _firstUpdateMouseTime = null;
+    _keyHelpToolsRect = null;
+    _lastKeyboardIsVisible = false;
     gotMouseControl = true;
     disposeImages();
 
@@ -4008,18 +4115,25 @@ class QualityMonitorModel with ChangeNotifier {
   String? relayReason;
   int? firstFrameMs;
 
+  void _resetDiagnostics() {
+    _connectionRound = -1;
+    transport = null;
+    direct = false;
+    egressInterface = null;
+    relayReason = null;
+    firstFrameMs = null;
+    _data = QualityMonitorData();
+    _frameSizes.clear();
+    _frameTimes.clear();
+    hasFrameTimes = false;
+    autoFps = null;
+    autoLimit = null;
+  }
+
   void setConnectionDiagnostics(Map<String, dynamic> event) {
     final round = int.tryParse(event['round'] as String? ?? '');
     if (round == null || round < _connectionRound) return;
-    if (round != _connectionRound) {
-      firstFrameMs = null;
-      _data = QualityMonitorData();
-      _frameSizes.clear();
-      _frameTimes.clear();
-      hasFrameTimes = false;
-      autoFps = null;
-      autoLimit = null;
-    }
+    if (round != _connectionRound) _resetDiagnostics();
     _connectionRound = round;
     final label = event['transport'] as String? ?? '';
     transport = label.isEmpty ? null : label;
@@ -4209,11 +4323,13 @@ class FFI {
   var closed = false;
 
   // Mobile reuses one FFI and session ID, even for a reconnect to the same peer.
-  int _sessionEpoch = 0;
+  late final _registration = SessionRegistration(_closeNative);
+  int get _sessionEpoch => _registration.epoch;
   int get sessionEpoch => _sessionEpoch;
+  bool get sessionReady => _registration.ready && !closed;
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
-  late final dialogManager = OverlayDialogManager();
+  late final dialogManager = OverlayDialogManager(this);
 
   late final SessionID sessionId;
   late final ImageModel imageModel; // session
@@ -4289,8 +4405,23 @@ class FFI {
 
   /// Mobile reuse FFI
   void mobileReset() {
+    // Native connection rounds restart when a new session reuses this FFI.
+    qualityMonitorModel._resetDiagnostics();
     ffiModel.waitForFirstImage.value = true;
     ffiModel.waitForImageDialogShow.value = true;
+  }
+
+  Future<void> _closeNative() async {
+    if (isMobile && connType == ConnType.fileTransfer) {
+      // Save directory settings against the old peer before reusing its ID.
+      fileModel.jobController.clear();
+      try {
+        await fileModel.close(dismissDialogs: false);
+      } catch (_) {
+        debugPrint('Could not save the previous file session.');
+      }
+    }
+    await bind.sessionClose(sessionId: sessionId);
   }
 
   /// Start with the given [id]. Only transfer file if [isFileTransfer], only view camera if [isViewCamera], only port forward if [isPortForward].
@@ -4311,8 +4442,23 @@ class FFI {
     List<int>? displays,
     String loginMethod = '',
   }) {
-    final epoch = ++_sessionEpoch;
+    if (isMobile && _sessionEpoch != 0) {
+      // A replacement can mount while the old page is still animating out.
+      // Capture its connection type before this start changes the models.
+      if (_registration.ready) unawaited(_registration.close(_sessionEpoch));
+      if (!closed) dialogManager.dismissAll();
+      _clearTerminalModels();
+      inputModel.endSessionInput();
+      canvasModel.clear();
+      imageModel.disposeImage();
+      imageModel.callbacksOnFirstImage.clear();
+      cursorModel.clear();
+      shortcutModel.clear();
+      ffiModel.clear();
+      inputModel.resetModifiers();
+    }
     ffiModel._resetAttempt(resetBackoff: true);
+    chatModel.onVoiceCallClosed('');
     closed = false;
     if (isMobile) mobileReset();
     assert(
@@ -4339,50 +4485,66 @@ class FFI {
       cursorModel.peerId = id;
     }
 
-    final isNewPeer = tabWindowId == null;
-    // If tabWindowId != null, this session is a "tab -> window" one.
-    // Else this session is a new one.
-    if (isNewPeer) {
-      // ignore: unused_local_variable
-      final addRes = bind.sessionAddSync(
-        sessionId: sessionId,
-        id: id,
-        isFileTransfer: isFileTransfer,
-        isViewCamera: isViewCamera,
-        isPortForward: isPortForward,
-        isRdp: isRdp,
-        isTerminal: isTerminal,
-        switchUuid: switchUuid ?? '',
-        forceRelay: forceRelay ?? false,
-        password: password ?? '',
-        isSharedPassword: isSharedPassword ?? false,
-        connToken: connToken,
-        loginMethod: loginMethod,
-      );
-    } else if (display != null) {
-      if (displays == null) {
-        debugPrint(
-            'Unreachable, failed to add existed session to $id, the displays is null while display is $display');
-        return;
-      }
-      final addRes = bind.sessionAddExistedSync(
+    this.id = id;
+    _registration.start(
+      register: () {
+        if (tabWindowId == null) {
+          return bind.sessionAddSync(
+            sessionId: sessionId,
+            id: id,
+            isFileTransfer: isFileTransfer,
+            isViewCamera: isViewCamera,
+            isPortForward: isPortForward,
+            isRdp: isRdp,
+            isTerminal: isTerminal,
+            switchUuid: switchUuid ?? '',
+            forceRelay: forceRelay ?? false,
+            password: password ?? '',
+            isSharedPassword: isSharedPassword ?? false,
+            connToken: connToken,
+            loginMethod: loginMethod,
+          );
+        }
+        // Moving a whole tab keeps the existing native view.
+        if (display == null) return '';
+        if (displays == null) return 'Missing display selection';
+        return bind.sessionAddExistedSync(
           id: id,
           sessionId: sessionId,
           displays: Int32List.fromList(displays),
-          isViewCamera: isViewCamera);
-      if (addRes != '') {
-        debugPrint(
-            'Unreachable, failed to add existed session to $id, $addRes');
-        return;
-      }
+          isViewCamera: isViewCamera,
+        );
+      },
+      onReady: (epoch) =>
+          _startEvents(epoch, id, tabWindowId, display, displays),
+      onFailure: _showStartFailure,
+    );
+  }
+
+  void _showStartFailure(int epoch) {
+    // The page mounts its loading overlay in a post-frame callback. Do not
+    // display native error strings, which can contain connection parameters.
+    Future<void>.delayed(Duration.zero, () {
+      if (closed || !_registration.current(epoch)) return;
+      dialogManager.dismissAll();
+      ffiModel.showMsgBox(sessionId, 'error', 'Connection Error',
+          'Could not start this session. Close the previous window and try again.',
+          '', false, dialogManager);
+    });
+  }
+
+  void _startEvents(int epoch, String id, int? tabWindowId, int? display,
+      List<int>? displays) {
+    final isNewPeer = tabWindowId == null;
+    if (!isNewPeer && display != null) {
       ffiModel.pi.currentDisplay = display;
     }
-    if (isDesktop && connType == ConnType.defaultConn) {
-      textureModel.updateCurrentDisplay(display ?? 0);
-    }
-    // FIXME: separate cameras displays or shift all indices.
-    if (isDesktop && connType == ConnType.viewCamera) {
-      // FIXME: currently the default 0 is not used.
+    final desktopVideo = isDesktop &&
+        (connType == ConnType.defaultConn || connType == ConnType.viewCamera);
+    final movingTab = desktopVideo && !isNewPeer && display == null;
+    if (movingTab) {
+      textureModel.beginWindowTransfer();
+    } else if (desktopVideo) {
       textureModel.updateCurrentDisplay(display ?? 0);
     }
 
@@ -4422,7 +4584,6 @@ class FFI {
           await onEvent2UIRgba();
         }
       });
-      this.id = id;
       return;
     }
 
@@ -4431,34 +4592,50 @@ class FFI {
     imageModel.updateUserTextureRender();
     final hasGpuTextureRender = bind.mainHasGpuTextureRender();
     var handoffStarted = false;
-    bool active() => !closed && epoch == _sessionEpoch;
+    bool active() => sessionReady && epoch == _sessionEpoch;
     Future<void> restoreWindow(int source) async {
       if (!active()) return;
       try {
         final args = jsonEncode({'id': id, 'close': display == null});
         final cached = await DesktopMultiWindow.invokeMethod(
             source, kWindowEventGetCachedSessionData, args);
-        if (!active() || cached is! String) return;
-        final data = CachedPeerData.fromString(cached);
-        if (data == null) return;
+        if (!active()) return;
+        final data = cached is String ? CachedPeerData.fromString(cached) : null;
+        if (data == null) {
+          _showStartFailure(epoch);
+          return;
+        }
         final attempt = ffiModel._attempt;
+        // The source has detached. Do not wait on option lookups to admit
+        // textures, since a reconnect can supersede this restoration.
+        if (movingTab) {
+          textureModel.finishWindowTransfer(
+              data.selectedDisplay ?? ffiModel.pi.currentDisplay);
+        }
         ffiModel.setPermissions(data.permissions);
-        await ffiModel.handleCachedPeerData(data, id);
+        await ffiModel.handleCachedPeerData(data, id, display);
         if (!active() || !ffiModel._isCurrent(attempt)) return;
         await sessionRefreshVideo(sessionId, ffiModel.pi);
         if (!active() || !ffiModel._isCurrent(attempt)) return;
         await bind.sessionRequestNewDisplayInitMsgs(
             sessionId: sessionId, display: ffiModel.pi.currentDisplay);
       } catch (_) {
-        if (active()) debugPrint('Could not restore the source window state.');
+        if (!active()) return;
+        if (!ffiModel.pi.isSet.value) {
+          _showStartFailure(epoch);
+        } else {
+          debugPrint('Could not restore the source window state.');
+        }
       }
     }
 
     stream.listen((message) {
       if (!active()) return;
       if (message is EventToUI_Event && message.field0 == "close") {
+        _registration.detach(epoch);
         closed = true;
         ffiModel._resetAttempt(resetBackoff: true);
+        chatModel.onVoiceCallClosed('');
         inputModel.endPointerInput();
         return;
       }
@@ -4524,9 +4701,13 @@ class FFI {
           onEvent2UIRgba();
         }
       }();
+    }, onError: (Object _) {
+      if (!active()) return;
+      if (!isNewPeer && display == null && !handoffStarted) {
+        _registration.rejectHandoff(epoch);
+      }
+      _showStartFailure(epoch);
     });
-    // every instance will bind a stream
-    this.id = id;
   }
 
   Future<void> onEvent2UIRgba() async {
@@ -4587,20 +4768,22 @@ class FFI {
   }
 
   /// Close the remote session.
-  Future<void> close({bool closeSession = true}) async {
+  Future<void> close(
+      {bool closeSession = true, bool requireNativeClose = false}) async {
     final epoch = _sessionEpoch;
     closed = true;
+    // Start the mobile close before awaiting canvas or platform cleanup.
+    final mobileClose =
+        isMobile && closeSession ? _registration.close(epoch) : null;
+    if (!closeSession) _registration.detach(epoch);
     ffiModel._resetAttempt(resetBackoff: true);
-    inputModel.endPointerInput();
+    inputModel.endSessionInput();
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }
+    chatModel.onVoiceCallClosed('');
     chatModel.close();
-    // Close all terminal models
-    for (final model in _terminalModels.values) {
-      model.dispose();
-    }
-    _terminalModels.clear();
+    _clearTerminalModels();
     if (imageModel.image != null && !isWebDesktop) {
       await setCanvasConfig(
           sessionId,
@@ -4620,11 +4803,15 @@ class FFI {
     ffiModel.clear();
     canvasModel.clear();
     inputModel.resetModifiers();
-    // Dispose relative mouse mode resources to ensure cursor is restored
-    inputModel.disposeRelativeMouseMode();
+    // The mobile FFI keeps the input model for the next page.
+    if (!isMobile) inputModel.disposeRelativeMouseMode();
     inputModel.disposeSideButtonTracking();
     if (closeSession) {
-      await bind.sessionClose(sessionId: sessionId);
+      final didClose = await (mobileClose ?? _registration.close(epoch));
+      if (!didClose && requireNativeClose) {
+        throw StateError('Native session close failed.');
+      }
+      if (!didClose) debugPrint('Native session close failed.');
       if (epoch != _sessionEpoch) return;
     }
     debugPrint('model $id closed');
@@ -4644,7 +4831,13 @@ class FFI {
     return await platformFFI.invokeMethodWithResult<T>(method, arguments);
   }
 
-  // Terminal model management
+  void _clearTerminalModels() {
+    for (final model in _terminalModels.values) {
+      model.dispose();
+    }
+    _terminalModels.clear();
+  }
+
   void registerTerminalModel(int terminalId, TerminalModel model) {
     debugPrint('[FFI] Registering terminal model for terminal $terminalId');
     _terminalModels[terminalId] = model;

@@ -51,6 +51,15 @@ impl CapturerGDI {
             if name.is_empty() {
                 return Err("Empty display name".into());
             }
+            if width <= 0
+                || height <= 0
+                || width
+                    .checked_mul(height)
+                    .and_then(|pixels| pixels.checked_mul(PIXEL_WIDTH))
+                    .is_none()
+            {
+                return Err("Invalid GDI capture dimensions".into());
+            }
             let screen_dc = CreateDCW(&name[0], 0 as _, 0 as _, 0 as _);
             if screen_dc.is_null() {
                 return Err("Failed to create dc from monitor name".into());
@@ -70,13 +79,6 @@ impl CapturerGDI {
                 return Err("Can't create a Windows buffer".into());
             }
 
-            let res = SelectObject(dc, bmp as _);
-            if res.is_null() || res == HGDI_ERROR {
-                DeleteDC(screen_dc);
-                DeleteDC(dc);
-                DeleteObject(bmp as _);
-                return Err("Can't select Windows buffer".into());
-            }
             Ok(Self {
                 screen_dc,
                 dc,
@@ -89,6 +91,10 @@ impl CapturerGDI {
 
     pub fn frame(&self, data: &mut Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
         unsafe {
+            let previous = SelectObject(self.dc, self.bmp as _);
+            if previous.is_null() || previous == HGDI_ERROR {
+                return Err("Can't select Windows buffer".into());
+            }
             let res = BitBlt(
                 self.dc,
                 0,
@@ -100,25 +106,28 @@ impl CapturerGDI {
                 0,
                 SRCCOPY | CAPTUREBLT, // CAPTUREBLT enable layered window but also make cursor blinking
             );
+            // GetDIBits requires the bitmap to be detached from the DC.
+            let restored = SelectObject(self.dc, previous);
+            if restored.is_null() || restored == HGDI_ERROR {
+                return Err("Can't restore Windows buffer".into());
+            }
             if res == 0 {
                 return Err("Failed to copy screen to Windows buffer".into());
             }
 
             let stride = self.width * PIXEL_WIDTH;
             let size: usize = (stride * self.height) as usize;
-            let mut data1: Vec<u8> = Vec::with_capacity(size);
-            data1.set_len(size);
             data.resize(size, 0);
 
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as _,
                     biWidth: self.width as _,
-                    biHeight: self.height as _,
+                    biHeight: -self.height,
                     biPlanes: 1,
                     biBitCount: (8 * PIXEL_WIDTH) as _,
                     biCompression: BI_RGB,
-                    biSizeImage: (self.width * self.height * PIXEL_WIDTH) as _,
+                    biSizeImage: size as _,
                     biXPelsPerMeter: 0,
                     biYPelsPerMeter: 0,
                     biClrUsed: 0,
@@ -132,36 +141,31 @@ impl CapturerGDI {
                 }],
             };
 
-            // copy bits into Vec
-            let res = GetDIBits(
-                self.dc,
-                self.bmp,
-                0,
-                self.height as _,
-                &mut data[0] as *mut u8 as _,
-                &mut bmi as _,
-                DIB_RGB_COLORS,
-            );
-            if res == 0 {
-                return Err("GetDIBits failed".into());
+            let mut read = |info: &mut BITMAPINFO| {
+                GetDIBits(
+                    self.dc,
+                    self.bmp,
+                    0,
+                    self.height as _,
+                    data.as_mut_ptr() as _,
+                    info,
+                    DIB_RGB_COLORS,
+                )
+            };
+            let lines = read(&mut bmi);
+            if lines == 0 {
+                // Keep a bottom-up path for drivers that reject top-down DIBs.
+                bmi.bmiHeader.biHeight = self.height;
+                if read(&mut bmi) != self.height {
+                    return Err("GetDIBits failed".into());
+                }
+                let mut rows = data.chunks_exact_mut(stride as usize);
+                while let (Some(top), Some(bottom)) = (rows.next(), rows.next_back()) {
+                    top.swap_with_slice(bottom);
+                }
+            } else if lines != self.height {
+                return Err("GetDIBits returned a partial frame".into());
             }
-            crate::common::ARGBMirror(
-                data.as_ptr(),
-                stride,
-                data1.as_mut_ptr(),
-                stride,
-                self.width,
-                self.height,
-            );
-            crate::common::ARGBRotate(
-                data1.as_ptr(),
-                stride,
-                data.as_mut_ptr(),
-                stride,
-                self.width,
-                self.height,
-                crate::RotationMode::kRotate180,
-            );
             Ok(())
         }
     }

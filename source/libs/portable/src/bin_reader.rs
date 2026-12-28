@@ -1,13 +1,15 @@
 use std::{
     collections::HashSet,
-    fs::{self},
-    io::{Cursor, Read},
+    fs,
+    io::{self, Cursor, Read, Write},
     path::Path,
 };
 
 // The generic payload, shared by every customer and compiled in once per release.
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 const BIN_DATA: &[u8] = include_bytes!("../data.bin");
+#[cfg(all(windows, test))]
+const BIN_DATA: &[u8] = &[];
 
 // The per-customer payload, injected into the RCDATA resource after the template
 // has been built, so that customizing a client needs no recompilation.
@@ -23,7 +25,7 @@ const BUF_SIZE: usize = 4096;
 
 pub(crate) struct BinaryData {
     pub md5_code: &'static [u8],
-    // compressed gzip data
+    // Brotli payload
     pub raw: &'static [u8],
     pub path: String,
 }
@@ -31,10 +33,7 @@ pub(crate) struct BinaryData {
 pub(crate) struct BinaryReader {
     pub files: Vec<BinaryData>,
     pub exe: String,
-    // Paths supplied by the per-customer package. Recorded so that a file dropped
-    // from a later package -- a logo the customer removed, say -- can be deleted
-    // from an existing extraction, which the timestamp wipe no longer covers now
-    // that the packer is built once per release rather than once per customer.
+    // A different set of per-customer assets also invalidates a cached build.
     pub package_paths: Vec<String>,
 }
 
@@ -201,60 +200,73 @@ fn read_resource(name: &str) -> Option<&'static [u8]> {
 }
 
 impl BinaryData {
-    fn decompress(&self) -> Vec<u8> {
+    // Read executable-sized files in chunks both on extraction and cache
+    // checks. The checksum is part of the existing package format.
+    fn copy_verified(&self, mut source: impl Read, mut dest: impl Write) -> io::Result<()> {
+        let mut hash = md5::Context::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = match source.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            dest.write_all(&buffer[..count])?;
+            hash.consume(&buffer[..count]);
+        }
+        if format!("{:x}", hash.compute()).as_bytes() != self.md5_code {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Package file checksum mismatch",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn installed(&self, dir: &Path) -> bool {
+        super::resolve_within(dir, &self.path)
+            .filter(|path| path.is_file() && !path.is_symlink())
+            .and_then(|path| fs::File::open(path).ok())
+            .is_some_and(|file| self.copy_verified(file, io::sink()).is_ok())
+    }
+
+    pub fn write_to_file(&self, prefix: &Path) -> io::Result<()> {
+        let path = super::resolve_within(prefix, &self.path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid package path"))?;
         let cursor = Cursor::new(self.raw);
-        let mut decoder = brotli::Decompressor::new(cursor, BUF_SIZE);
-        let mut buf = Vec::new();
-        decoder.read_to_end(&mut buf).ok();
-        buf
-    }
-
-    pub fn write_to_file(&self, prefix: &Path) {
-        let p = prefix.join(&self.path);
-        if let Some(parent) = p.parent() {
-            if !parent.exists() {
-                let _ = fs::create_dir_all(parent);
-            }
+        let decoder = brotli::Decompressor::new(cursor, BUF_SIZE);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
-        if p.exists() {
-            // check md5
-            let f = fs::read(p.clone()).unwrap_or_default();
-            let digest = format!("{:x}", md5::compute(&f));
-            let md5_record = String::from_utf8_lossy(self.md5_code);
-            if digest == md5_record {
-                // same, skip this file
-                println!("skip {}", &self.path);
-                return;
-            } else {
-                println!("writing {}", p.display());
-                println!("{} -> {}", md5_record, digest)
-            }
-        }
-        let _ = fs::write(p, self.decompress());
-    }
-}
-
-impl BinaryReader {
-    #[cfg(linux)]
-    pub fn configure_permission(&self, prefix: &Path) {
-        use std::os::unix::prelude::PermissionsExt;
-
-        let exe_path = prefix.join(&self.exe);
-        if exe_path.exists() {
-            if let Ok(f) = File::open(exe_path) {
-                if let Ok(meta) = f.metadata() {
-                    let mut permissions = meta.permissions();
-                    permissions.set_mode(0o755);
-                    f.set_permissions(permissions).ok();
-                }
-            }
-        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        self.copy_verified(decoder, &mut file)?;
+        file.sync_all()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extraction_rejects_short_writes_and_bad_checksums() {
+        let file = BinaryData {
+            path: "asset".into(),
+            raw: &[],
+            md5_code: b"00000000000000000000000000000000",
+        };
+        let mut too_small = [0; 2];
+        let error = file
+            .copy_verified(&b"data"[..], &mut too_small[..])
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        let error = file.copy_verified(&b"data"[..], io::sink()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     // Builds a blob in the same layout generate.py writes, so these tests pin the
     // cross-language format contract as well as the merge rules.

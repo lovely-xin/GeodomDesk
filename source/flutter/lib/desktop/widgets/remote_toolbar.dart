@@ -23,6 +23,7 @@ import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
+import './tabbar_widget.dart' show DesktopTabController;
 import 'package:flutter_hbb/utils/scale.dart';
 import 'package:flutter_hbb/common/widgets/custom_scale_base.dart';
 
@@ -207,41 +208,26 @@ class _ToolbarDockingOptions {
     required this.multiEdgeEnabled,
   });
 
-  _ToolbarEdge edge;
-  double fraction;
-  bool multiEdgeEnabled;
-}
-
-final _toolbarDockingOptionsBySession = <String, _ToolbarDockingOptions>{};
-
-String _toolbarDockingCacheKey(SessionID sessionId) => sessionId.toString();
-
-_ToolbarDockingOptions? _cachedToolbarDockingOptions(SessionID sessionId) =>
-    _toolbarDockingOptionsBySession[_toolbarDockingCacheKey(sessionId)];
-
-void _cacheToolbarDockingOptions({
-  required SessionID sessionId,
-  required _ToolbarEdge edge,
-  required double fraction,
-  required bool multiEdgeEnabled,
-}) {
-  final key = _toolbarDockingCacheKey(sessionId);
-  final cached = _toolbarDockingOptionsBySession[key];
-  if (cached == null) {
-    _toolbarDockingOptionsBySession[key] = _ToolbarDockingOptions(
-      edge: edge,
-      fraction: fraction,
-      multiEdgeEnabled: multiEdgeEnabled,
-    );
-    return;
-  }
-  cached.edge = edge;
-  cached.fraction = fraction;
-  cached.multiEdgeEnabled = multiEdgeEnabled;
+  final _ToolbarEdge edge;
+  final double fraction;
+  final bool multiEdgeEnabled;
 }
 
 class ToolbarState {
   late RxBool _pin;
+  // The page survives temporary toolbar removal in relative mouse mode.
+  _ToolbarDockingOptions? _dockingOptions;
+  ScreenAdjustor? _screenAdjustor;
+
+  ScreenAdjustor _adjustorFor(String id, FFI ffi) {
+    final cached = _screenAdjustor;
+    if (cached != null && identical(cached.ffi, ffi)) return cached;
+    return _screenAdjustor = ScreenAdjustor(
+      id: id,
+      ffi: ffi,
+      cbExitFullscreen: () => stateGlobal.setFullscreen(false),
+    );
+  }
 
   RxBool collapse = false.obs;
   RxBool hide = false.obs;
@@ -504,7 +490,14 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       await WindowController.fromWindowId(windowId).minimize();
 
   Future<void> _syncDockingOptions({required bool force}) async {
+    if (!mounted || widget.ffi.closed) return;
+    final session = widget.ffi;
     final syncSerial = ++_dockingOptionSyncSerial;
+    bool current() =>
+        mounted &&
+        !session.closed &&
+        identical(widget.ffi, session) &&
+        syncSerial == _dockingOptionSyncSerial;
     if (_dragging.isTrue) {
       _deferDockingOptionsSync();
       return;
@@ -516,7 +509,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     // diverge from how _OptionCheckBox displays the same key.
     final multiEdgeEnabled =
         mainGetLocalBoolOptionSync(kOptionAllowMultiEdgeToolbarDock);
-    final cached = _cachedToolbarDockingOptions(widget.ffi.sessionId);
+    final cached = widget.state._dockingOptions;
     if (cached == null && pi.isSet.isFalse) {
       return;
     }
@@ -531,11 +524,12 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     }
 
     final savedFraction = await bind.sessionGetOption(
-        sessionId: widget.ffi.sessionId, arg: kOptionRemoteMenubarFraction);
+        sessionId: session.sessionId, arg: kOptionRemoteMenubarFraction);
+    if (!current()) return;
     // Backward compat: legacy horizontal-only position.
     final legacyFraction = await bind.sessionGetOption(
-        sessionId: widget.ffi.sessionId, arg: _legacyRemoteMenubarDragX);
-    if (!mounted || syncSerial != _dockingOptionSyncSerial) return;
+        sessionId: session.sessionId, arg: _legacyRemoteMenubarDragX);
+    if (!current()) return;
 
     var nextEdge = _edge.value;
     var savedFractionForNextEdge = savedFraction;
@@ -544,8 +538,8 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       nextEdge = _ToolbarEdge.top;
     } else if (force || wasMultiEdgeEnabled || cached == null) {
       final edgeStr = await bind.sessionGetOption(
-          sessionId: widget.ffi.sessionId, arg: kOptionRemoteMenubarEdge);
-      if (!mounted || syncSerial != _dockingOptionSyncSerial) return;
+          sessionId: session.sessionId, arg: kOptionRemoteMenubarEdge);
+      if (!current()) return;
       nextEdge = _parseToolbarEdge(edgeStr);
     } else {
       // The setting changed from top-only to multi-edge while this toolbar is
@@ -575,7 +569,6 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     final nextFraction = (double.tryParse(rawFraction) ?? 0.5)
         .clamp(fractionBounds.left, fractionBounds.right)
         .toDouble();
-    if (!mounted || syncSerial != _dockingOptionSyncSerial) return;
     if (_dragging.isTrue || dragEpoch != _dragEpoch) {
       _deferDockingOptionsSync();
       return;
@@ -584,8 +577,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     _fraction.value = nextFraction;
     _multiEdgeEnabled.value = multiEdgeEnabled;
     _dockingOptionsInitialized.value = true;
-    _cacheToolbarDockingOptions(
-      sessionId: widget.ffi.sessionId,
+    widget.state._dockingOptions = _ToolbarDockingOptions(
       edge: nextEdge,
       fraction: nextFraction,
       multiEdgeEnabled: multiEdgeEnabled,
@@ -627,7 +619,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   initState() {
     super.initState();
 
-    final cached = _cachedToolbarDockingOptions(widget.ffi.sessionId);
+    final cached = widget.state._dockingOptions;
     final multiEdgeEnabled =
         mainGetLocalBoolOptionSync(kOptionAllowMultiEdgeToolbarDock);
     final shouldResetToTop =
@@ -641,6 +633,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await _syncDockingOptions(force: cached == null || shouldResetToTop);
+      if (!mounted || widget.ffi.closed) return;
       // Initialize toolbar states (collapse, hide) from session options
       widget.state.init(widget.ffi.sessionId);
     });
@@ -652,6 +645,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     );
 
     widget.onEnterOrLeaveImageSetter(identityHashCode(this), (enter) {
+      if (!mounted) return;
       if (enter) {
         triggerAutoHide();
         _isCursorOverImage = true;
@@ -670,6 +664,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   }
 
   _debouncerHideProc(int v) {
+    if (!mounted) return;
     if (!pin && collapse.isFalse && _isCursorOverImage && _dragging.isFalse) {
       collapse.value = true;
     }
@@ -678,6 +673,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   @override
   dispose() {
     ++_dockingOptionSyncSerial;
+    _debouncerHide.cancel();
     widget.onEnterOrLeaveImageCleaner(identityHashCode(this));
     super.dispose();
   }
@@ -700,7 +696,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       // Measure the live toolbar after every layout so the preview ghost can
       // match its actual footprint (collapsed handle vs expanded toolbar).
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_dragging.isTrue) return;
+        if (!mounted || _dragging.isTrue) return;
         final ro = _toolbarKey.currentContext?.findRenderObject();
         if (ro is RenderBox && ro.hasSize) {
           final s = ro.size;
@@ -841,8 +837,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       toolbarItems.add(_DisplayMenu(
         id: widget.id,
         ffi: widget.ffi,
-        state: widget.state,
-        setFullscreen: _setFullscreen,
+        screenAdjustor: widget.state._adjustorFor(widget.id, widget.ffi),
       ));
     }
     // Do not show keyboard for camera connection type.
@@ -1365,6 +1360,7 @@ class ScreenAdjustor {
   final String id;
   final FFI ffi;
   final VoidCallback cbExitFullscreen;
+  int _resolutionSerial = 0;
   window_size.Screen? _screen;
   Size? _waylandMaximizedWorkAreaSize;
   Rect? _waylandWorkAreaScreenFrame;
@@ -1382,6 +1378,64 @@ class ScreenAdjustor {
   bool get isFullscreen => stateGlobal.fullscreen.isTrue;
   int get windowId => stateGlobal.windowId;
 
+  // An ID alone cannot distinguish a reopened tab or a reconnect in place.
+  bool Function() _windowTarget() {
+    final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
+    final window = windowId;
+    final display = ffi.ffiModel.pi.currentDisplay;
+    final tabs = Get.isRegistered<DesktopTabController>()
+        ? Get.find<DesktopTabController>()
+        : null;
+    final page = tabs?.widget(id);
+    return () =>
+        active() &&
+        windowId == window &&
+        ffi.ffiModel.pi.currentDisplay == display &&
+        Get.isRegistered<FFI>(tag: id) &&
+        identical(Get.find<FFI>(tag: id), ffi) &&
+        (isWeb ||
+            (tabs != null &&
+                page != null &&
+                Get.isRegistered<DesktopTabController>() &&
+                identical(Get.find<DesktopTabController>(), tabs) &&
+                tabs.length > 0 &&
+                identical(tabs.state.value.selectedTabInfo.page, page)));
+  }
+
+  Future<void> changeResolution(int width, int height) async {
+    final display = ffi.ffiModel.pi.currentDisplay;
+    final current = _windowTarget();
+    if (display == kAllDisplayValue || !current() || !ffi.ffiModel.keyboard) {
+      return;
+    }
+    final request = ++_resolutionSerial;
+    await bind.sessionChangeResolution(
+      sessionId: ffi.sessionId,
+      display: display,
+      width: width,
+      height: height,
+    );
+    if (isWeb || !current() || request != _resolutionSerial) return;
+
+    // The menu normally closes as soon as an option is selected. Keep the
+    // delayed resize with this page's session and never restore a maximized
+    // or fullscreen window for an automatic adjustment.
+    await Future<void>.delayed(const Duration(seconds: 3));
+    bool canResize() {
+      if (!current() || request != _resolutionSerial || isFullscreen) {
+        return false;
+      }
+      final rect = ffi.ffiModel.rect;
+      return rect != null &&
+          rect.width.toInt() == width &&
+          rect.height.toInt() == height;
+    }
+
+    if (canResize() && await isWindowCanBeAdjusted()) {
+      await _adjustWindow(null, canResize, automatic: true);
+    }
+  }
+
   Future<bool?> isWindowMaximized() async {
     try {
       return await WindowController.fromWindowId(windowId).isMaximized();
@@ -1390,6 +1444,8 @@ class ScreenAdjustor {
       return null;
     }
   }
+
+  Widget resolutionsMenu() => _ResolutionsMenu(screenAdjustor: this);
 
   adjustWindow(BuildContext context) {
     return futureBuilder(
@@ -1622,7 +1678,13 @@ class ScreenAdjustor {
     return null;
   }
 
-  doAdjustWindow([BuildContext? context]) async {
+  Future<void> doAdjustWindow([BuildContext? context]) =>
+      _adjustWindow(context, _windowTarget());
+
+  Future<void> _adjustWindow(BuildContext? context, bool Function() target,
+      {bool automatic = false}) async {
+    bool current() => target() && RemoteCountState.find().value == 1;
+    if (!current() || (context != null && !context.mounted)) return;
     // A resolution change is adjusted after a delay, when the menu context may
     // already be disposed. Each desktop_multi_window window has its own engine,
     // so that engine's first view is the current window.
@@ -1632,18 +1694,19 @@ class ScreenAdjustor {
     }
     final view = context != null ? View.of(context) : views.first;
     await updateScreen();
-    if (_screen != null) {
+    if (_screen != null && current()) {
       final wc = WindowController.fromWindowId(windowId);
-      final wasFullscreen = isFullscreen;
-      cbExitFullscreen();
-      if (wasFullscreen) {
+      if (isFullscreen) {
+        cbExitFullscreen();
         // Wait for the native fullscreen exit to update the window frame.
         await Future.delayed(Duration(milliseconds: 700));
+        if (!current()) return;
         await updateScreen();
+        if (!current()) return;
       }
-      if (isLinux) {
+      if (isLinux && !automatic) {
         final isMaximized = await isWindowMaximized();
-        if (isMaximized == null) {
+        if (isMaximized == null || !current()) {
           return;
         }
         if (isMaximized == true) {
@@ -1653,16 +1716,20 @@ class ScreenAdjustor {
           } catch (_) {
             return;
           }
+          if (!current()) return;
           stateGlobal.setMaximized(false);
           // Wait for the window manager and Flutter view metrics to reflect
           // the restored window before calculating and setting its frame.
           await Future.delayed(Duration(milliseconds: 300));
+          if (!current()) return;
           await updateScreen();
+          if (!current()) return;
         }
       }
       final mediaSize = MediaQueryData.fromView(view).size;
       final frame = await _getAdjustedWindowFrame(mediaSize);
-      if (frame == null) {
+      if (frame == null || !current() || isFullscreen) return;
+      if (automatic && (await isWindowMaximized() != false || !current())) {
         return;
       }
       try {
@@ -1670,7 +1737,7 @@ class ScreenAdjustor {
       } catch (_) {
         return;
       }
-      stateGlobal.setMaximized(false);
+      if (current()) stateGlobal.setMaximized(false);
     }
   }
 
@@ -1688,9 +1755,11 @@ class ScreenAdjustor {
   }
 
   Future<bool> isWindowCanBeAdjusted([BuildContext? context]) async {
-    if (isWeb) {
+    if (isWeb || (context != null && !context.mounted)) {
       return false;
     }
+    final current = _windowTarget();
+    if (!current()) return false;
     // Capture the view before awaiting because the menu context may be disposed.
     final views = WidgetsBinding.instance.platformDispatcher.views;
     if (context == null && views.isEmpty) {
@@ -1700,7 +1769,7 @@ class ScreenAdjustor {
     final mediaSize = MediaQueryData.fromView(view).size;
     final viewStyle =
         await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '';
-    if (viewStyle != kRemoteViewStyleOriginal) {
+    if (!current() || viewStyle != kRemoteViewStyleOriginal) {
       return false;
     }
     final remoteCount = RemoteCountState.find().value;
@@ -1708,23 +1777,20 @@ class ScreenAdjustor {
       return false;
     }
     await updateScreen();
-    if (_screen == null) {
+    if (!current() || _screen == null) {
       return false;
     }
-    return await _getAdjustedWindowFrame(mediaSize, forMenu: true) != null;
+    return await _getAdjustedWindowFrame(mediaSize, forMenu: true) != null &&
+        current();
   }
 }
 
 class _DisplayMenu extends StatefulWidget {
   final String id;
   final FFI ffi;
-  final ToolbarState state;
-  final Function(bool) setFullscreen;
+  final ScreenAdjustor screenAdjustor;
   const _DisplayMenu(
-      {required this.id,
-      required this.ffi,
-      required this.state,
-      required this.setFullscreen});
+      {required this.id, required this.ffi, required this.screenAdjustor});
 
   @override
   State<_DisplayMenu> createState() => _DisplayMenuState();
@@ -1732,11 +1798,6 @@ class _DisplayMenu extends StatefulWidget {
 
 class _DisplayMenuState extends State<_DisplayMenu> {
   final RxInt _customPercent = 100.obs;
-  late final ScreenAdjustor _screenAdjustor = ScreenAdjustor(
-    id: widget.id,
-    ffi: widget.ffi,
-    cbExitFullscreen: () => widget.setFullscreen(false),
-  );
 
   int get windowId => stateGlobal.windowId;
   Map<String, bool> get perms => widget.ffi.ffiModel.permissions;
@@ -1750,9 +1811,10 @@ class _DisplayMenuState extends State<_DisplayMenu> {
     super.initState();
     // Initialize custom percent from stored option once
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
       try {
         final v = await getSessionCustomScalePercent(widget.ffi.sessionId);
-        if (_customPercent.value != v) {
+        if (mounted && _customPercent.value != v) {
           _customPercent.value = v;
         }
       } catch (_) {}
@@ -1764,17 +1826,13 @@ class _DisplayMenuState extends State<_DisplayMenu> {
     final colorScheme = Theme.of(context).colorScheme;
     menuChildrenGetter(_IconSubmenuButtonState state) {
       final menuChildren = <Widget>[
-        _screenAdjustor.adjustWindow(context),
+        widget.screenAdjustor.adjustWindow(context),
         viewStyle(customPercent: _customPercent),
         scrollStyle(state, colorScheme),
         imageQuality(),
         codec(),
         if (ffi.connType == ConnType.defaultConn)
-          _ResolutionsMenu(
-            id: widget.id,
-            ffi: widget.ffi,
-            screenAdjustor: _screenAdjustor,
-          ),
+          widget.screenAdjustor.resolutionsMenu(),
         if (showVirtualDisplayMenu(ffi) && ffi.connType == ConnType.defaultConn)
           _SubmenuButton(
             ffi: widget.ffi,
@@ -1888,15 +1946,18 @@ class _DisplayMenuState extends State<_DisplayMenu> {
   }
 
   scrollStyle(_IconSubmenuButtonState state, ColorScheme colorScheme) {
+    final session = ffi;
+    final active = session.dialogManager.sessionGuard(sameAttempt: true);
+    final sessionId = session.sessionId;
     return futureBuilder(future: () async {
       final viewStyle =
-          await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '';
+          await bind.sessionGetViewStyle(sessionId: sessionId) ?? '';
       final visible = viewStyle == kRemoteViewStyleOriginal ||
           viewStyle == kRemoteViewStyleCustom;
       final scrollStyle =
-          await bind.sessionGetScrollStyle(sessionId: ffi.sessionId) ?? '';
-      final edgeScrollEdgeThickness = await bind
-          .sessionGetEdgeScrollEdgeThickness(sessionId: ffi.sessionId);
+          await bind.sessionGetScrollStyle(sessionId: sessionId) ?? '';
+      final edgeScrollEdgeThickness =
+          await bind.sessionGetEdgeScrollEdgeThickness(sessionId: sessionId);
       return {
         'visible': visible,
         'scrollStyle': scrollStyle,
@@ -1909,20 +1970,21 @@ class _DisplayMenuState extends State<_DisplayMenu> {
       final edgeScrollEdgeThickness = data['edgeScrollEdgeThickness'] as int;
 
       onChangeScrollStyle(String? value) async {
-        if (value == null) return;
-        await bind.sessionSetScrollStyle(
-            sessionId: ffi.sessionId, value: value);
-        widget.ffi.canvasModel.updateScrollStyle();
-        state.setState(() {});
+        if (value == null || !active()) return;
+        await bind.sessionSetScrollStyle(sessionId: sessionId, value: value);
+        if (!active()) return;
+        session.canvasModel.updateScrollStyle();
+        if (state.mounted) state.setState(() {});
       }
 
       onChangeEdgeScrollEdgeThickness(double? value) async {
-        if (value == null) return;
+        if (value == null || !active()) return;
         final newThickness = value.round();
         await bind.sessionSetEdgeScrollEdgeThickness(
-            sessionId: ffi.sessionId, value: newThickness);
-        widget.ffi.canvasModel.updateEdgeScrollEdgeThickness(newThickness);
-        state.setState(() {});
+            sessionId: sessionId, value: newThickness);
+        if (!active()) return;
+        session.canvasModel.updateEdgeScrollEdgeThickness(newThickness);
+        if (state.mounted) state.setState(() {});
       }
 
       return Obx(() => Column(children: [
@@ -2227,16 +2289,11 @@ class _RectValueThumbShape extends SliderComponentShape {
 }
 
 class _ResolutionsMenu extends StatefulWidget {
-  final String id;
-  final FFI ffi;
   final ScreenAdjustor screenAdjustor;
 
-  _ResolutionsMenu({
-    Key? key,
-    required this.id,
-    required this.ffi,
-    required this.screenAdjustor,
-  }) : super(key: key);
+  const _ResolutionsMenu({required this.screenAdjustor});
+  String get id => screenAdjustor.id;
+  FFI get ffi => screenAdjustor.ffi;
 
   @override
   State<_ResolutionsMenu> createState() => _ResolutionsMenuState();
@@ -2249,10 +2306,8 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   String _groupValue = '';
   Resolution? _localResolution;
 
-  late final TextEditingController _customWidth =
-      TextEditingController(text: rect?.width.toInt().toString() ?? '');
-  late final TextEditingController _customHeight =
-      TextEditingController(text: rect?.height.toInt().toString() ?? '');
+  late final TextEditingController _customWidth;
+  late final TextEditingController _customHeight;
 
   FFI get ffi => widget.ffi;
   PeerInfo get pi => widget.ffi.ffiModel.pi;
@@ -2264,9 +2319,23 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    final size = rect;
+    _customWidth =
+        TextEditingController(text: size?.width.toInt().toString() ?? '');
+    _customHeight =
+        TextEditingController(text: size?.height.toInt().toString() ?? '');
+    if (isWayland) {
       _getLocalResolutionWayland();
-    });
+    } else {
+      _getLocalResolution();
+    }
+  }
+
+  @override
+  void dispose() {
+    _customWidth.dispose();
+    _customHeight.dispose();
+    super.dispose();
   }
 
   Rect? scaledRect() {
@@ -2330,11 +2399,10 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   }
 
   Future<void> _getLocalResolutionWayland() async {
-    if (!isWayland) return _getLocalResolution();
     try {
       final window = await window_size.getWindowInfo();
       final screen = window.screen;
-      if (screen != null) {
+      if (mounted && screen != null) {
         setState(() {
           _localResolution = Resolution(
             screen.frame.width.toInt(),
@@ -2370,9 +2438,8 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     }
   }
 
-  // This widget has been unmounted, so the State no longer has a context
-  _onChanged(String? value) async {
-    if (pi.currentDisplay == kAllDisplayValue) {
+  void _onChanged(String? value) {
+    if (!mounted || pi.currentDisplay == kAllDisplayValue) {
       return;
     }
     stateGlobal.setLastResolutionGroupValue(
@@ -2394,40 +2461,9 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
 
     if (w != null && h != null) {
       if (w != rect?.width.toInt() || h != rect?.height.toInt()) {
-        await _changeResolution(w, h);
+        widget.screenAdjustor.changeResolution(w, h);
       }
     }
-  }
-
-  _changeResolution(int w, int h) async {
-    if (pi.currentDisplay == kAllDisplayValue) {
-      return;
-    }
-    await bind.sessionChangeResolution(
-      sessionId: ffi.sessionId,
-      display: pi.currentDisplay,
-      width: w,
-      height: h,
-    );
-    Future.delayed(Duration(seconds: 3), () async {
-      final rect = ffiModel.rect;
-      if (rect == null) {
-        return;
-      }
-      if (w == rect.width.toInt() && h == rect.height.toInt()) {
-        if (!await widget.screenAdjustor.isWindowCanBeAdjusted()) {
-          return;
-        }
-        if (widget.screenAdjustor.isFullscreen) {
-          return;
-        }
-        if ((await widget.screenAdjustor.isWindowMaximized()) == false) {
-          // This delayed callback can outlive the menu State, so its context
-          // is unsafe.
-          widget.screenAdjustor.doAdjustWindow();
-        }
-      }
-    });
   }
 
   Widget _OriginalResolutionMenuButton(
@@ -2444,8 +2480,8 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     return Offstage(
       offstage: !showOriginalBtn,
       child: MenuButton(
-        onPressed: () =>
-            _changeResolution(display.originalWidth, display.originalHeight),
+        onPressed: () => widget.screenAdjustor
+            .changeResolution(display.originalWidth, display.originalHeight),
         ffi: widget.ffi,
         child: Text(
             '${translate('resolution_original_tip')} ${display.originalWidth}x${display.originalHeight}'),
@@ -2461,7 +2497,8 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
         onPressed: () {
           final resolution = _getBestFitResolution();
           if (resolution != null) {
-            _changeResolution(resolution.width, resolution.height);
+            widget.screenAdjustor
+                .changeResolution(resolution.width, resolution.height);
           }
         },
         ffi: widget.ffi,
@@ -2640,6 +2677,7 @@ class _KeyboardMenu extends StatelessWidget {
         if (value == null) return;
         await bind.sessionSetKeyboardMode(
             sessionId: ffi.sessionId, value: value);
+        await markRecentChoice(ffi.sessionId, 'keyboard_mode', value);
         await ffi.inputModel.updateKeyboardMode();
       }
 
@@ -3498,8 +3536,7 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
     if (newEdge == null || frac == null) return;
     widget.edge.value = newEdge;
     widget.fraction.value = frac;
-    _cacheToolbarDockingOptions(
-      sessionId: widget.sessionId,
+    widget.toolbarState._dockingOptions = _ToolbarDockingOptions(
       edge: newEdge,
       fraction: frac,
       multiEdgeEnabled: widget.multiEdgeEnabled,

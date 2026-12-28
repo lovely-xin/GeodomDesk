@@ -60,7 +60,7 @@ void main() {
     expect(controller.text, 'lab');
     expect(controller.selection, const TextSelection.collapsed(offset: 3));
     final peers = List.generate(
-        1000,
+        1001,
         (i) => {
               'id': (100000001 + i).toString(),
               'platform': ['Windows', 'Linux', 'Mac OS', 'Android'][i % 4],
@@ -80,6 +80,27 @@ void main() {
     expect(controller.text, 'lab');
     expect(controller.selection, const TextSelection.collapsed(offset: 3));
     expect(find.byType(AutocompletePeerTile), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await captureFixture(tester, 'devices-keyboard');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(controller.text.replaceAll(' ', ''), '100000001');
+    await tester.enterText(field, 'Studio');
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(controller.text.replaceAll(' ', ''), '100000004');
+    await tester.enterText(field, 'lab');
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(controller.text, 'lab');
+    expect(find.byType(AutocompletePeerTile), findsNothing);
+    await tester.enterText(field, 'Lab');
+    await tester.pumpAndSettle();
     await tester.tap(find.byType(AutocompletePeerTile));
     await tester.pumpAndSettle();
     expect(controller.text.replaceAll(' ', ''), '100000001');
@@ -97,7 +118,7 @@ void main() {
     expect(gFFI.peerTabModel.currentTabCachedPeers.single.id, '100000003');
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
-    expect(gFFI.peerTabModel.currentTabCachedPeers, hasLength(1000));
+    expect(gFFI.peerTabModel.currentTabCachedPeers, hasLength(1001));
     expect(controller.text.replaceAll(' ', ''), '100000001');
 
     peerCardUiType.value = PeerUiType.tile;
@@ -118,7 +139,7 @@ void main() {
     expect(list.offset, greaterThan(0));
     peerSearchText.value = 'Studio';
     await tester.pumpAndSettle();
-    expect(gFFI.peerTabModel.currentTabCachedPeers, hasLength(998));
+    expect(gFFI.peerTabModel.currentTabCachedPeers, hasLength(999));
     expect(list.offset, 0);
     clearPeerSearch();
     await tester.pumpAndSettle();

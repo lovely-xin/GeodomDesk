@@ -658,12 +658,17 @@ def stage_libdrmtap_into_deb(so_path):
     system2(f'ln -sf "{so_basename}" tmpdeb/usr/lib/geodomdesk/libdrmtap.so.0')
 
 
+def build_linux_bundle():
+    system2('flutter pub get --enforce-lockfile')
+    system2('flutter build linux --release --no-pub')
+
+
 def build_flutter_deb(version, features):
     if not skip_cargo:
         system2(f'cargo build --locked --features {features} --lib --release')
         ffi_bindgen_function_refactor()
     os.chdir('flutter')
-    system2('flutter build linux --release')
+    build_linux_bundle()
     system2('mkdir -p tmpdeb/usr/bin/')
     system2('mkdir -p tmpdeb/usr/share/rustdesk')
     system2('mkdir -p tmpdeb/usr/share/rustdesk/files/systemd/')
@@ -852,18 +857,30 @@ def build_flutter_dmg(version, features):
     os.chdir("..")
 
 
-def build_flutter_arch_manjaro(version, features):
-    if not skip_cargo:
-        system2(f'cargo build --locked --features {features} --lib --release')
-    ffi_bindgen_function_refactor()
-    os.chdir('flutter')
-    system2('flutter build linux --release')
-    system2(f'strip {flutter_build_dir}/lib/librustdesk.so')
-    # PKGBUILD installs the library from third_party/libdrmtap/build-pkg.
-    if 'drm' in features.split(','):
-        build_libdrmtap_so()
-    os.chdir('../res')
-    system2('HBB=`pwd`/.. FLUTTER=1 makepkg -f')
+def build_arch_manjaro(version, features, flutter):
+    drmtap = ''
+    if flutter:
+        if not skip_cargo:
+            system2(f'cargo build --locked --features {features} --lib --release')
+        ffi_bindgen_function_refactor()
+        os.chdir('flutter')
+        build_linux_bundle()
+        system2(f'strip {flutter_build_dir}/lib/librustdesk.so')
+        if 'drm' in features.split(','):
+            drmtap = os.path.abspath(build_libdrmtap_so())
+            assert_so_satisfies_the_runtime_abi_gate(drmtap)
+        os.chdir('..')
+    else:
+        system2('cargo build --locked --release --features ' + features)
+        system2('strip target/release/rustdesk')
+
+    # Use the checked-in recipe without rewriting it or restoring local UI edits.
+    env = dict(os.environ, HBB=REPO_ROOT, HBB_VERSION=version,
+               FLUTTER='1' if flutter else '', HBB_DRMTAP_SO=drmtap)
+    subprocess.run(['makepkg', '-f'], cwd='res', env=env, check=True)
+    output = Path('res') if flutter else Path('.')
+    os.replace(f'res/rustdesk-{version}-0-x86_64.pkg.tar.zst',
+               output / f'rustdesk-{version}-manjaro-arch.pkg.tar.zst')
 
 
 def build_flutter_windows(version, features, skip_portable_pack):
@@ -874,7 +891,8 @@ def build_flutter_windows(version, features, skip_portable_pack):
             exit(-1)
     os.chdir('flutter')
     build_number = os.environ.get('GEODOMDESK_BUILD_NUMBER')
-    command = 'flutter build windows --release'
+    system2('flutter pub get --enforce-lockfile')
+    command = 'flutter build windows --release --no-pub'
     if build_number:
         if not re.fullmatch(r'[1-9][0-9]*', build_number):
             raise ValueError('GEODOMDESK_BUILD_NUMBER must be a positive integer')
@@ -923,8 +941,6 @@ def main():
 
     if os.path.exists(exe_path):
         os.unlink(exe_path)
-    if os.path.isfile('/usr/bin/pacman'):
-        system2('git checkout src/ui/common.tis')
     version = get_version()
     features = ','.join(get_features(args))
     flutter = args.flutter
@@ -969,19 +985,7 @@ def main():
             f'python3 ./generate.py -f ../../{res_dir} -o . -e ../../{res_dir}/rustdesk-{version}-win7-install.exe')
         system2(f'mv ../../{res_dir}/rustdesk-{version}-win7-install.exe ../..')
     elif os.path.isfile('/usr/bin/pacman'):
-        # pacman -S -needed base-devel
-        system2("sed -i 's/pkgver=.*/pkgver=%s/g' res/PKGBUILD" % version)
-        if flutter:
-            build_flutter_arch_manjaro(version, features)
-        else:
-            system2('cargo build --locked --release --features ' + features)
-            system2('git checkout src/ui/common.tis')
-            system2('strip target/release/rustdesk')
-            system2('ln -s res/pacman_install && ln -s res/PKGBUILD')
-            system2('HBB=`pwd` makepkg -f')
-        system2('mv rustdesk-%s-0-x86_64.pkg.tar.zst rustdesk-%s-manjaro-arch.pkg.tar.zst' % (
-            version, version))
-        # pacman -U ./rustdesk.pkg.tar.zst
+        build_arch_manjaro(version, features, flutter)
     elif os.path.isfile('/usr/bin/yum'):
         system2('cargo build --locked --release --features ' + features)
         system2('strip target/release/rustdesk')

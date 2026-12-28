@@ -150,6 +150,7 @@ pub fn add_printer(name: &PCWSTR, driver: &PCWSTR, port: &PCWSTR) -> ResultType<
                 io::Error::last_os_error()
             ))
         }
+        ClosePrinter(h_printer);
     }
     Ok(())
 }
@@ -178,19 +179,15 @@ pub fn delete_printer(name: &PCWSTR) -> ResultType<()> {
         }
 
         if FALSE == SetPrinterW(h_printer, 0, null_mut(), PRINTER_CONTROL_PURGE) {
+            let error = io::Error::last_os_error();
             ClosePrinter(h_printer);
-            bail!(format!(
-                "Failed to purge printer queue. Error: {}",
-                io::Error::last_os_error()
-            ))
+            bail!("Failed to purge printer queue. Error: {error}")
         }
 
         if FALSE == DeletePrinter(h_printer) {
+            let error = io::Error::last_os_error();
             ClosePrinter(h_printer);
-            bail!(format!(
-                "Failed to delete printer. Error: {}",
-                io::Error::last_os_error()
-            ))
+            bail!("Failed to delete printer. Error: {error}")
         }
 
         ClosePrinter(h_printer);

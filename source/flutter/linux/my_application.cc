@@ -121,14 +121,24 @@ static void input_focus_init(GtkWindow* window, FlEngine* engine) {
 }
 
 static void on_subwindow_created(FlPluginRegistry* registry) {
+  if (!FL_IS_VIEW(registry)) return;
 #if defined(GDK_WINDOWING_WAYLAND) && defined(HAS_KEYBOARD_SHORTCUTS_INHIBIT)
   wayland_shortcuts_inhibit_init_for_subwindow(registry);
 #endif
-  // Set up side button forwarding for sub-windows.
-  if (registry == NULL || !FL_IS_VIEW(registry)) return;
   FlView* view = FL_VIEW(registry);
   GtkWidget* toplevel = gtk_widget_get_toplevel(GTK_WIDGET(view));
   if (toplevel != NULL && GTK_IS_WINDOW(toplevel)) {
+#ifdef GDK_WINDOWING_X11
+    // Without an X11 compositor the window is opaque. Blending the entire
+    // remote desktop at each paint is especially costly on software GL.
+    auto* screen = gtk_window_get_screen(GTK_WINDOW(toplevel));
+    if (GDK_IS_X11_SCREEN(screen) && !gdk_screen_is_composited(screen)) {
+      auto* area = find_gl_area(GTK_WIDGET(view));
+      if (area && !gtk_widget_get_realized(area)) {
+        gtk_gl_area_set_has_alpha(GTK_GL_AREA(area), FALSE);
+      }
+    }
+#endif
     input_focus_init(GTK_WINDOW(toplevel), fl_view_get_engine(view));
     FlMethodChannel* channel = side_buttons_create_channel(fl_view_get_engine(view));
     if (channel == NULL) return;
@@ -137,8 +147,6 @@ static void on_subwindow_created(FlPluginRegistry* registry) {
   }
 }
 
-GtkWidget *find_gl_area(GtkWidget *widget);
-
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
@@ -146,15 +154,8 @@ static void my_application_activate(GApplication* application) {
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
   gtk_window_set_decorated(window, FALSE);
-  // try setting icon for rustdesk, which uses the system cache
-  GtkIconTheme* theme = gtk_icon_theme_get_default();
-  gint icons[4] = {256, 128, 64, 32};
-  for (int i = 0; i < 4; i++) {
-    GdkPixbuf* icon = gtk_icon_theme_load_icon(theme, "rustdesk", icons[i], GTK_ICON_LOOKUP_NO_SVG, NULL);
-    if (icon != nullptr) {
-      gtk_window_set_icon(window, icon);
-    }
-  }
+  gtk_window_set_icon_name(window, "geodomdesk");
+
   // Use a header bar when running in GNOME as this is the common style used
   // by applications and is the setup most users will be using (e.g. Ubuntu
   // desktop).
@@ -176,23 +177,20 @@ static void my_application_activate(GApplication* application) {
   if (use_header_bar) {
     GtkHeaderBar* header_bar = GTK_HEADER_BAR(gtk_header_bar_new());
     gtk_widget_show(GTK_WIDGET(header_bar));
-    gtk_header_bar_set_title(header_bar, "rustdesk");
+    gtk_header_bar_set_title(header_bar, "GeodomDesk");
     gtk_header_bar_set_show_close_button(header_bar, TRUE);
     gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
   } else {
-    gtk_window_set_title(window, "rustdesk");
+    gtk_window_set_title(window, "GeodomDesk");
   }
 
-  // auto bdw = bitsdojo_window_from(window); // <--- add this line
-  // bdw->setCustomFrame(true);               // <-- add this line
   int width = 800, height = 600;
   if (gIsConnectionManager) {
     gtk_window_set_focus_on_map(window, FALSE);
     width = 300;
     height = 490;
   }
-  gtk_window_set_default_size(window, width, height);   // <-- comment this line
-  // gtk_widget_show(GTK_WIDGET(window));
+  gtk_window_set_default_size(window, width, height);
   gtk_widget_set_opacity(GTK_WIDGET(window), 0);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
@@ -343,19 +341,11 @@ void host_channel_call_handler(FlMethodChannel* channel, FlMethodCall* method_ca
       dy = fl_value_get_int(dyValue);
     }
 
-    bool result = bump_mouse(dx, dy);
-
-    FlValue *result_value = fl_value_new_bool(result);
-
-    GError *error = nullptr;
-
-    if (!fl_method_call_respond_success(method_call, result_value, &error)) {
-      g_warning("Failed to send Flutter Platform Channel response: %s", error->message);
-      g_error_free(error);
-    }
-
-    fl_value_unref(result_value);
+    g_autoptr(FlValue) result = fl_value_new_bool(bump_mouse(dx, dy));
+    fl_method_call_respond_success(method_call, result, nullptr);
+    return;
   }
+  fl_method_call_respond_not_implemented(method_call, nullptr);
 }
 
 GtkWidget *find_gl_area(GtkWidget *widget)
@@ -386,7 +376,6 @@ void try_set_transparent(GtkWindow* window, GdkScreen* screen, FlView* view)
 {
   GtkWidget *gl_area = NULL;
 
-  printf("Try setting transparent\n");
 
   gl_area = find_gl_area(GTK_WIDGET(view));
   if (gl_area != NULL) {

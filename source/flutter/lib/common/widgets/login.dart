@@ -73,16 +73,15 @@ class _IconOP extends StatelessWidget {
   Widget build(BuildContext context) {
     final svgFile =
         kOpSvgList.contains(op.toLowerCase()) ? op.toLowerCase() : 'default';
+    final fallback = SvgPicture.asset('assets/auth-$svgFile.svg', width: 20);
     return Container(
       margin: margin,
       child: icon == null
-          ? SvgPicture.asset(
-              'assets/auth-$svgFile.svg',
-              width: 20,
-            )
+          ? fallback
           : SvgPicture.string(
               icon!,
               width: 20,
+              errorBuilder: (_, __, ___) => fallback,
             ),
     );
   }
@@ -143,12 +142,6 @@ class ButtonOP extends StatelessWidget {
           ))),
     );
   }
-}
-
-class ConfigOP {
-  final String op;
-  final String? icon;
-  ConfigOP({required this.op, required this.icon});
 }
 
 class _OidcAuthController {
@@ -226,7 +219,8 @@ class _OidcAuthController {
     try {
       await bind.mainAccountAuthCancel();
     } catch (error, stackTrace) {
-      debugPrint('Failed to cancel account authentication $error');
+      debugPrint(
+          'Failed to cancel account authentication (${error.runtimeType})');
       debugPrintStack(stackTrace: stackTrace);
     }
   }
@@ -251,7 +245,7 @@ class _OidcAuthController {
 }
 
 class WidgetOP extends StatefulWidget {
-  final ConfigOP config;
+  final OidcProvider config;
   final RxString curOP;
   final Function(Map<String, dynamic>) cbLogin;
   final Future<bool> Function(String) startAuth;
@@ -421,7 +415,8 @@ class _WidgetOPState extends State<WidgetOP> {
         _updateTimer?.cancel();
         _invalidateAuthAttempt();
         widget.curOP.value = '';
-        widget.cbLogin(authBody as Map<String, dynamic>);
+        widget.cbLogin(authBody is Map<String, dynamic>
+            ? authBody : const <String, dynamic>{});
         return;
       }
       final stateChanged = _stateMsg != stateMsg || _failedMsg != failedMsg;
@@ -579,7 +574,7 @@ class _WidgetOPState extends State<WidgetOP> {
 }
 
 class LoginWidgetOP extends StatelessWidget {
-  final List<ConfigOP> ops;
+  final List<OidcProvider> ops;
   final RxString curOP;
   final Function(Map<String, dynamic>) cbLogin;
   final Future<bool> Function(String) startAuth;
@@ -663,6 +658,7 @@ class LoginWidgetUserPass extends StatelessWidget {
             DialogTextField(
                 title: translate(DialogTextField.kUsernameTitle),
                 controller: username,
+                textInputAction: isMobile ? TextInputAction.next : null,
                 focusNode: userFocusNode,
                 prefixIcon: DialogTextField.kUsernameIcon,
                 errorText: usernameMsg),
@@ -701,7 +697,8 @@ const kAuthReqTypeOidc = 'oidc/';
 
 Future<bool?>? _activeLoginDialog;
 
-// call this directly
+String get _currentLoginToken => bind.mainGetLocalOption(key: 'access_token');
+
 Future<bool?> loginDialog() {
   final activeDialog = _activeLoginDialog;
   if (activeDialog != null) {
@@ -728,6 +725,8 @@ Future<bool?> _openLoginDialog() async {
   var password = TextEditingController();
   final userFocusNode = FocusNode();
   var active = true;
+  final initialToken = _currentLoginToken;
+  bool sessionChanged() => _currentLoginToken != initialToken;
   Timer? focusTimer;
   if (!hideAccountPasswordLogin) {
     userFocusNode.requestFocus();
@@ -740,14 +739,16 @@ Future<bool?> _openLoginDialog() async {
 
   String? usernameMsg;
   String? passwordMsg;
+  String? providerError;
+  Future<bool?>? webVerification;
   var isInProgress = false;
   final oidcAuth = _OidcAuthController();
   final curOP = oidcAuth.curOP;
   // Track hover state for the close icon
   bool isCloseHovered = false;
 
-  final loginOptions = [].obs;
-  final loginOptionsError = Rxn<Object>();
+  final loginOptions = <OidcProvider>[].obs;
+  final loginOptionsError = RxnString();
   final loginOptionsInProgress = hideAccountPasswordLogin.obs;
   fetchLoginOptions() async {
     if (!active) return;
@@ -760,7 +761,9 @@ Future<bool?> _openLoginDialog() async {
     } catch (e) {
       if (!active) return;
       debugPrint('Could not load login options: ${e.runtimeType}');
-      loginOptionsError.value = e;
+      loginOptionsError.value = e is RequestException
+          ? "${translate('Invalid login response')} (HTTP ${e.statusCode})"
+          : _loginError(e);
     } finally {
       if (active) loginOptionsInProgress.value = false;
     }
@@ -784,18 +787,12 @@ Future<bool?> _openLoginDialog() async {
       close(false);
     }
 
-    handleLoginResponse(LoginResponse resp, bool storeIfAccessToken,
+    handleLoginResponse(LoginResponse resp,
         void Function([dynamic])? close) async {
       if (!active) return;
       switch (resp.type) {
         case HttpType.kAuthResTypeToken:
           if (resp.access_token?.isNotEmpty ?? false) {
-            if (storeIfAccessToken) {
-              await bind.mainSetLocalOption(
-                  key: 'access_token', value: resp.access_token!);
-              await bind.mainSetLocalOption(
-                  key: 'user_info', value: jsonEncode(resp.user ?? {}));
-            }
             if (active) close?.call(true);
             return;
           }
@@ -812,26 +809,24 @@ Future<bool?> _openLoginDialog() async {
             passwordMsg = translate('Invalid login response');
           }
           if (isEmailVerification != null) {
-            if (isMobile) {
-              setState(() => isInProgress = false);
-              FocusManager.instance.primaryFocus?.unfocus();
-              final res = await verificationCodeDialog(
+            setState(() => isInProgress = false);
+            focusTimer?.cancel();
+            FocusManager.instance.primaryFocus?.unfocus();
+            if (isWeb) {
+              // The first overlay steals selection from web verification
+              // fields. Close it, but keep the original login Future alive.
+              close?.call(null);
+              webVerification = verificationCodeDialog(
                   resp.user, resp.secret, isEmailVerification);
-              if (res == true) {
-                if (close != null) close(true);
-                return;
-              }
-            } else {
-              setState(() => isInProgress = false);
-              // Workaround for web, close the dialog first, then show the verification code dialog.
-              // Otherwise, the text field will keep selecting the text and we can't input the code.
-              // Not sure why this happens.
-              if (isWeb && close != null) close(null);
-              final res = await verificationCodeDialog(
-                  resp.user, resp.secret, isEmailVerification);
-              if (res == true) {
-                if (!isWeb && close != null) close(true);
-                return;
+              return;
+            }
+            final verified = await verificationCodeDialog(
+                resp.user, resp.secret, isEmailVerification);
+            if (active) {
+              if (verified == true) {
+                close?.call(true);
+              } else if (sessionChanged()) {
+                onDialogCancel();
               }
             }
           }
@@ -857,7 +852,7 @@ Future<bool?> _openLoginDialog() async {
       }
       curOP.value = 'rustdesk';
       setState(() {
-        usernameMsg = passwordMsg = null;
+        providerError = usernameMsg = passwordMsg = null;
         isInProgress = true;
       });
       try {
@@ -869,12 +864,19 @@ Future<bool?> _openLoginDialog() async {
                 uuid: await bind.mainGetUuid(),
                 autoLogin: true,
                 type: HttpType.kAuthReqTypeAccount),
-            isCurrent: () => active);
-        if (active && resp != null) {
-          await handleLoginResponse(resp, true, close);
+            isCurrent: () => active && !sessionChanged());
+        if (!active) return;
+        if (resp == null) {
+          onDialogCancel();
+          return;
         }
+        await handleLoginResponse(resp, close);
       } catch (err) {
-        passwordMsg = _loginError(err);
+        if (active && sessionChanged()) {
+          onDialogCancel();
+        } else {
+          passwordMsg = _loginError(err);
+        }
       } finally {
         if (active) {
           curOP.value = '';
@@ -889,28 +891,25 @@ Future<bool?> _openLoginDialog() async {
           if (error != null) {
             return Column(
               children: [
-                const SizedBox(height: 8.0),
-                // NOT use Offstage to wrap LinearProgressIndicator
-                if (inProgress) const LinearProgressIndicator(),
-                if (!inProgress && error is! RequestException)
-                  Text(
-                    translate('network_error_tip'),
-                    style: const TextStyle(fontSize: 12),
-                    textAlign: TextAlign.center,
+                const SizedBox(height: 8),
+                if (inProgress)
+                  const LinearProgressIndicator()
+                else
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      error,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
                   ),
                 TextButton(
-                  style: TextButton.styleFrom(
-                    foregroundColor: Theme.of(context).colorScheme.primary,
-                  ),
                   onPressed: inProgress ? null : fetchLoginOptions,
                   child: Text(translate('Retry')),
                 ),
-                if (!inProgress)
-                  SelectableText(
-                    error.toString(),
-                    style: const TextStyle(fontSize: 11, color: Colors.red),
-                    textAlign: TextAlign.center,
-                  ),
               ],
             );
           }
@@ -939,30 +938,45 @@ Future<bool?> _openLoginDialog() async {
                   height: 8.0,
                 ),
                 LoginWidgetOP(
-                  ops: loginOptions
-                      .map((e) => ConfigOP(op: e['name'], icon: e['icon']))
-                      .toList(),
+                  ops: loginOptions,
                   curOP: curOP,
-                  startAuth: oidcAuth.start,
+                  startAuth: (op) {
+                    if (active) setState(() => providerError = passwordMsg = null);
+                    return oidcAuth.start(op);
+                  },
                   cancelAuth: oidcAuth.cancelCurrent,
                   canStartAuth: oidcAuth.canStart,
                   cbLogin: (Map<String, dynamic> authBody) async {
                     if (!active) return;
                     final LoginResponse resp;
                     try {
-                      // access_token is already stored in the rust side.
+                      // Rust has already committed this session. Ignore a
+                      // queued result from an earlier, replaced session.
+                      if (!isWeb &&
+                          authBody['type'] == HttpType.kAuthResTypeToken &&
+                          authBody['access_token'] is String &&
+                          (authBody['access_token'] as String).isNotEmpty &&
+                          authBody['access_token'] !=
+                              bind.mainGetLocalOption(key: 'access_token')) {
+                        return;
+                      }
                       resp =
                           gFFI.userModel.getLoginResponseFromAuthBody(authBody);
                     } catch (e) {
                       debugPrint('Invalid OIDC response (${e.runtimeType})');
                       if (active) {
                         curOP.value = '';
-                        setState(() => passwordMsg = _loginError(e));
+                        setState(() => providerError = _loginError(e));
                       }
                       return;
                     }
-                    await handleLoginResponse(resp, false, close);
-                    if (active && passwordMsg != null) setState(() {});
+                    await handleLoginResponse(resp, close);
+                    if (active && passwordMsg != null) {
+                      setState(() {
+                        providerError = passwordMsg;
+                        passwordMsg = null;
+                      });
+                    }
                   },
                 ),
               ],
@@ -1027,6 +1041,12 @@ Future<bool?> _openLoginDialog() async {
               showLoginButton: !android,
             ),
           thirdAuthWidget(),
+          if (providerError != null)
+            Semantics(
+              liveRegion: true,
+              child: Text(providerError!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error)),
+            ),
         ],
       ),
       actions: android
@@ -1058,7 +1078,8 @@ Future<bool?> _openLoginDialog() async {
     return oidcAuth.close();
   });
 
-  if (res == true && (!isDesktop || desktopType == DesktopType.main)) {
+  final result = webVerification == null ? res : await webVerification;
+  if (result == true && (!isDesktop || desktopType == DesktopType.main)) {
     try {
       await UserModel.updateOtherModels();
     } catch (_) {
@@ -1067,7 +1088,7 @@ Future<bool?> _openLoginDialog() async {
     }
   }
 
-  return res;
+  return result;
 }
 
 String _loginError(Object error) {
@@ -1088,6 +1109,11 @@ Future<bool?> verificationCodeDialog(
   String? errorText;
 
   final code = TextEditingController();
+  final email = isEmailVerification && user?.email != null
+      ? TextEditingController(text: user!.email)
+      : null;
+  final initialToken = _currentLoginToken;
+  bool sessionChanged() => _currentLoginToken != initialToken;
 
   final res = await gFFI.dialogManager.show<bool>((setState, close, context) {
     void cancel() {
@@ -1112,20 +1138,27 @@ Future<bool?> verificationCodeDialog(
                 uuid: await bind.mainGetUuid(),
                 autoLogin: true,
                 type: HttpType.kAuthReqTypeEmailCode),
-            isCurrent: () => active);
-        if (!active || resp == null) return;
+            isCurrent: () => active && !sessionChanged());
+        if (!active) return;
+        if (resp == null) {
+          cancel();
+          return;
+        }
         if (resp.type == HttpType.kAuthResTypeToken &&
             (resp.access_token?.isNotEmpty ?? false)) {
-          await bind.mainSetLocalOption(
-              key: 'access_token', value: resp.access_token!);
-          if (active) close(true);
+          close(true);
           return;
         }
         errorText = translate('Invalid login response');
       } catch (err) {
+        if (!active) return;
+        if (sessionChanged()) {
+          cancel();
+          return;
+        }
         errorText = _loginError(err);
       }
-      if (active) setState(() => isInProgress = false);
+      setState(() => isInProgress = false);
     }
 
     void clearError() {
@@ -1153,32 +1186,16 @@ Future<bool?> verificationCodeDialog(
         contentBoxConstraints: BoxConstraints(maxWidth: 300),
         content: Column(
           children: [
-            Offstage(
-                offstage: !isEmailVerification || user?.email == null,
-                child: TextField(
-                  decoration: InputDecoration(
-                      labelText: "Email", prefixIcon: Icon(Icons.email)),
-                  readOnly: true,
-                  controller: TextEditingController(text: user?.email),
-                ).workaroundFreezeLinuxMint()),
-            isEmailVerification ? const SizedBox(height: 8) : const Offstage(),
+            if (email != null) ...[
+              TextField(
+                decoration: const InputDecoration(
+                    labelText: "Email", prefixIcon: Icon(Icons.email)),
+                readOnly: true,
+                controller: email,
+              ).workaroundFreezeLinuxMint(),
+              const SizedBox(height: 8),
+            ],
             codeField,
-            /*
-            CheckboxListTile(
-              contentPadding: const EdgeInsets.all(0),
-              dense: true,
-              controlAffinity: ListTileControlAffinity.leading,
-              title: Row(children: [
-                Expanded(child: Text(translate("Trust this device")))
-              ]),
-              value: trustThisDevice,
-              onChanged: (v) {
-                if (v == null) return;
-                setState(() => trustThisDevice = !trustThisDevice);
-              },
-            ),
-            */
-            // NOT use Offstage to wrap LinearProgressIndicator
             if (isInProgress) const LinearProgressIndicator(),
           ],
         ),
@@ -1190,10 +1207,11 @@ Future<bool?> verificationCodeDialog(
         ]);
   }).whenComplete(() {
     active = false;
-    WidgetsBinding.instance.addPostFrameCallback((_) => code.dispose());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      code.dispose();
+      email?.dispose();
+    });
   });
-  // For verification code, desktop update other models in login dialog, mobile need to close login dialog first,
-  // otherwise the soft keyboard will jump out on each key press, so mobile update in verification code dialog.
   return res;
 }
 

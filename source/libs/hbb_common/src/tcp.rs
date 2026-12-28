@@ -376,6 +376,23 @@ impl FramedStream {
         local_addr: Option<SocketAddr>,
         ms_timeout: u64,
     ) -> ResultType<Self> {
+        let (stream, addr) = Self::dial_socket(remote_addr, local_addr, ms_timeout).await?;
+        configure_tcp_keepalive(&stream);
+        Ok(Self(
+            Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+            addr,
+            None,
+            0,
+        ))
+    }
+
+    // The same address selection and local binding apply to a proxy endpoint.
+    // In that case only the proxy authority is resolved here.
+    pub(crate) async fn dial_socket<T: ToSocketAddrs + std::fmt::Display>(
+        remote_addr: T,
+        local_addr: Option<SocketAddr>,
+        ms_timeout: u64,
+    ) -> ResultType<(tokio::net::TcpStream, SocketAddr)> {
         let started = tokio::time::Instant::now();
         let total_budget = std::time::Duration::from_millis(ms_timeout.max(1));
         let deadline = started + total_budget;
@@ -388,39 +405,32 @@ impl FramedStream {
             .map_err(|_| with_destination(ErrorKind::TimedOut.into()))?
             .map_err(&with_destination)?
             .collect();
-        if resolved.is_empty() {
-            return Err(with_destination(ErrorKind::AddrNotAvailable.into()));
+        let (stream, addr) = Self::dial_resolved(resolved, local_addr, deadline)
+            .await
+            .map_err(with_destination)?;
+        stream.set_nodelay(true).ok();
+        Ok((stream, addr))
+    }
+
+    async fn dial_resolved(
+        mut resolved: Vec<SocketAddr>,
+        local_addr: Option<SocketAddr>,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
+        if let Some(local) = local_addr {
+            resolved.retain(|addr| addr.is_ipv4() == local.is_ipv4());
         }
-        let filtered: Vec<SocketAddr> = match local_addr {
-            Some(local) => {
-                let matching: Vec<SocketAddr> = resolved
-                    .iter()
-                    .copied()
-                    .filter(|addr| addr.is_ipv4() == local.is_ipv4())
-                    .collect();
-                if matching.is_empty() {
-                    resolved
-                } else {
-                    matching
-                }
-            }
-            None => resolved,
-        };
-        let ordered = order_happy_eyeballs(filtered);
+        if resolved.is_empty() {
+            return Err(ErrorKind::AddrNotAvailable.into());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        let ordered = order_happy_eyeballs(resolved);
         if ordered.len() == 1 {
-            let (stream, addr) =
-                tokio::time::timeout_at(deadline, dial_tcp_candidate(ordered[0], local_addr))
-                    .await
-                    .map_err(|_| with_destination(ErrorKind::TimedOut.into()))?
-                    .map_err(&with_destination)?;
-            stream.set_nodelay(true).ok();
-            configure_tcp_keepalive(&stream);
-            return Ok(Self(
-                Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-                addr,
-                None,
-                0,
-            ));
+            return tokio::time::timeout_at(deadline, dial_tcp_candidate(ordered[0], local_addr))
+                .await
+                .map_err(|_| Error::from(ErrorKind::TimedOut))?;
         }
         // DNS uses the same deadline. Leave time for the other address family
         // even when resolution consumed most of a short connection budget.
@@ -455,22 +465,13 @@ impl FramedStream {
                 }
                 res = inflight.next(), if !inflight.is_empty() => {
                     match res {
-                        Some(Ok((stream, addr))) => {
-                            stream.set_nodelay(true).ok();
-                            configure_tcp_keepalive(&stream);
-                            return Ok(Self(
-                                Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-                                addr,
-                                None,
-                                0,
-                            ));
-                        }
+                        Some(Ok(pair)) => return Ok(pair),
                         Some(Err(error)) => {
                             if let Some(next_addr) = iter.next() {
                                 inflight.push(dial_tcp_candidate(next_addr, local_addr));
                                 next_dial_at = (iter.len() > 0).then(|| tokio::time::Instant::now() + stagger);
                             } else if inflight.is_empty() {
-                                return Err(with_destination(error));
+                                return Err(error);
                             }
                         }
                         None => {
@@ -482,7 +483,7 @@ impl FramedStream {
                 }
             }
         }
-        Err(with_destination(ErrorKind::TimedOut.into()))
+        Err(ErrorKind::TimedOut.into())
     }
 
     pub async fn connect<'t, T>(
@@ -559,10 +560,20 @@ impl FramedStream {
 
     /// None = drained. Only the flush is resumed after an input or a timer;
     /// Framed retains all partially read and written bytes across cancellation.
-    pub async fn next_during_flush(&mut self) -> io::Result<Option<BytesMut>> {
+    pub async fn next_during_flush(
+        &mut self,
+        read_permit: impl std::future::Future<Output = ()>,
+    ) -> io::Result<Option<BytesMut>> {
+        let mut permit = std::pin::pin!(read_permit);
+        let mut can_read = false;
         std::future::poll_fn(|cx| {
             if let Poll::Ready(done) = Pin::new(&mut self.0).poll_flush(cx) {
                 return Poll::Ready(done.map(|()| None));
+            }
+            // Receiving backpressure must not prevent a partial write from draining.
+            if !can_read {
+                std::task::ready!(permit.as_mut().poll(cx));
+                can_read = true;
             }
             match self.0.poll_next_unpin(cx) {
                 Poll::Pending => Poll::Pending,
@@ -832,6 +843,29 @@ impl Encrypt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn endpoint_dial_skips_refused_address_and_preserves_local_binding() {
+        let refused = TcpSocket::new_v4().unwrap();
+        refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let ready = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addresses = vec![refused.local_addr().unwrap(), ready.local_addr().unwrap()];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let (stream, addr) = FramedStream::dial_resolved(
+            addresses.clone(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), ready.local_addr().unwrap());
+        assert_eq!(addr, stream.local_addr().unwrap());
+        let error =
+            FramedStream::dial_resolved(addresses, Some("[::1]:0".parse().unwrap()), deadline)
+                .await
+                .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AddrNotAvailable);
+    }
 
     #[test]
     fn dial_candidates_interleave_families_without_repeating_records() {

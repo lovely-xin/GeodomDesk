@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
+import 'package:flutter_hbb/models/ab_model.dart' show RecentLocalWrites;
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -23,6 +24,15 @@ class GroupModel {
   var _cacheLoadOnceFlag = false;
   var _statusCode = 200;
   String? _pullToken;
+  String? _activeToken;
+  final _cacheWrites = RecentLocalWrites();
+
+  String _useToken() {
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    if (_activeToken != null && _activeToken != token) _clearMemory();
+    _activeToken = token;
+    return token;
+  }
 
   bool _current(String token) =>
       _pullToken == token &&
@@ -44,7 +54,7 @@ class GroupModel {
   Future<void> pull({force = true, quiet = false}) async {
     if (bind.isDisableGroupPanel()) return;
     if (!gFFI.userModel.isLogin) return;
-    final token = bind.mainGetLocalOption(key: 'access_token');
+    final token = _useToken();
     if (token.isEmpty || token == _pullToken) return;
     if (gFFI.userModel.networkError.isNotEmpty) return;
     if (!force && initialized && groupLoadError.value.isEmpty) return;
@@ -62,7 +72,8 @@ class GroupModel {
       }
       if (loaded) {
         initialized = true;
-        _saveCache();
+        await _saveCache(token);
+        if (!_current(token)) return;
       }
       platformFFI.tryHandle({'name': LoadEvent.group});
     } catch (e) {
@@ -300,56 +311,58 @@ class GroupModel {
     }
   }
 
-  void _saveCache() {
+  Future<void> _saveCache(String token) => _cacheWrites.run(() async {
+    if (!_current(token)) return;
     try {
       final map = (<String, dynamic>{
-        "access_token": bind.mainGetLocalOption(key: 'access_token'),
+        "access_token": token,
         "device_groups": deviceGroups.map((e) => e.toGroupCacheJson()).toList(),
         "users": users.map((e) => e.toGroupCacheJson()).toList(),
         'peers': peers.map((e) => e.toGroupCacheJson()).toList()
       });
-      bind.mainSaveGroup(json: jsonEncode(map));
+      await bind.mainSaveGroup(json: jsonEncode(map));
     } catch (e) {
-      debugPrint('group save:$e');
+      debugPrint('Could not save group cache (${e.runtimeType})');
     }
-  }
+  });
 
   Future<void> loadCache() async {
     try {
-      if (_cacheLoadOnceFlag || groupLoading.value || initialized) return;
+      final access_token = _useToken();
+      if (access_token.isEmpty || _cacheLoadOnceFlag || groupLoading.value || initialized) return;
       _cacheLoadOnceFlag = true;
-      final access_token = bind.mainGetLocalOption(key: 'access_token');
-      if (access_token.isEmpty) return;
       final cache = await bind.mainLoadGroup();
-      if (_pullToken != null || initialized ||
+      if (_pullToken != null || initialized || _activeToken != access_token ||
           bind.mainGetLocalOption(key: 'access_token') != access_token) return;
       final data = jsonDecode(cache);
-      if (data == null || data['access_token'] != access_token) return;
-      deviceGroups.clear();
-      users.clear();
-      peers.clear();
-      if (data['device_groups'] is List) {
-        for (var u in data['device_groups']) {
-          deviceGroups.add(DeviceGroupPayload.fromJson(u));
-        }
-      }
-      if (data['users'] is List) {
-        for (var u in data['users']) {
-          users.add(UserPayload.fromJson(u));
-        }
-      }
-      if (data['peers'] is List) {
-        for (final peer in data['peers']) {
-          peers.add(Peer.fromJson(peer));
-        }
-        _callbackPeerUpdate();
-      }
+      if (data is! Map || data['access_token'] != access_token) return;
+      final groups = (data['device_groups'] as List? ?? [])
+          .map((item) => DeviceGroupPayload.fromJson(item)).toList();
+      final accounts = (data['users'] as List? ?? [])
+          .map((item) => UserPayload.fromJson(item)).toList();
+      final devices = (data['peers'] as List? ?? [])
+          .map((item) => Peer.fromJson(item)).toList();
+      deviceGroups.value = groups;
+      users.value = accounts;
+      peers.value = devices;
+      _callbackPeerUpdate();
     } catch (e) {
-      debugPrint("load group cache: $e");
+      debugPrint('Could not load group cache (${e.runtimeType})');
     }
   }
 
-  reset() async {
+  Future<void> reset() async {
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    _clearMemory();
+    await _cacheWrites.run(() async {
+      if (token == bind.mainGetLocalOption(key: 'access_token')) {
+        await bind.mainClearGroup();
+      }
+    });
+  }
+
+  void _clearMemory() {
+    _activeToken = null;
     _pullToken = null;
     _cacheLoadOnceFlag = false;
     groupLoading.value = false;
@@ -359,7 +372,7 @@ class GroupModel {
     users.clear();
     peers.clear();
     selectedAccessibleItemName.value = '';
-    await bind.mainClearGroup();
+    searchAccessibleItemNameText.value = '';
   }
 
   void _callbackPeerUpdate() {

@@ -10,6 +10,7 @@ pub trait Service: Send + Sync {
     fn on_subscribe(&self, sub: ConnInner);
     fn on_unsubscribe(&self, id: i32);
     fn is_subed(&self, id: i32) -> bool;
+    fn request_screenshot(&self, id: i32, sid: &str, tx: &Sender) -> bool;
     fn join(&self);
     fn get_option(&self, opt: &str) -> Option<String>;
     fn set_option(&self, opt: &str, val: &str) -> Option<String>;
@@ -39,7 +40,6 @@ pub trait Reset {
 }
 
 pub struct ServiceTmpl<T: Subscriber + From<ConnInner>>(Arc<RwLock<ServiceInner<T>>>);
-pub struct ServiceSwap<T: Subscriber + From<ConnInner>>(ServiceTmpl<T>);
 pub type GenericService = ServiceTmpl<ConnInner>;
 pub const HIBERNATE_TIMEOUT: u64 = 30;
 pub const MAX_ERROR_TIMEOUT: u64 = 1_000;
@@ -74,9 +74,10 @@ impl EmptyExtraFieldService {
 }
 
 impl<T: Subscriber + From<ConnInner>> ServiceInner<T> {
-    fn send_new_subscribes(&mut self, msg: Arc<Message>) {
-        for s in self.new_subscribes.values_mut() {
-            s.send(msg.clone());
+    fn deliver_snapshot(&mut self, msg: Arc<Message>) {
+        for (id, mut subscriber) in self.new_subscribes.drain() {
+            subscriber.send(msg.clone());
+            self.subscribes.insert(id, subscriber);
         }
     }
 
@@ -104,6 +105,15 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
         lock.subscribes.contains_key(&id) || lock.new_subscribes.contains_key(&id)
     }
 
+    fn request_screenshot(&self, id: i32, sid: &str, tx: &Sender) -> bool {
+        let lock = self.0.read().unwrap();
+        (lock.subscribes.contains_key(&id) || lock.new_subscribes.contains_key(&id))
+            && lock
+                .video
+                .get()
+                .is_some_and(|source| source.request_screenshot(id, sid, tx))
+    }
+
     fn on_subscribe(&self, sub: ConnInner) {
         let mut lock = self.0.write().unwrap();
         if lock.subscribes.contains_key(&sub.id()) {
@@ -129,6 +139,7 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
         }
         if let Some(controller) = lock.video.get() {
             controller.acknowledge(id, None);
+            controller.cancel_screenshot(id);
             super::video_service::VIDEO_QOS
                 .lock()
                 .unwrap()
@@ -172,6 +183,21 @@ impl<T: Subscriber + From<ConnInner>> Clone for ServiceTmpl<T> {
 }
 
 impl ServiceTmpl<ConnInner> {
+    // Publish a capture format and admit the corresponding subscribers in one
+    // critical section. A concurrent join must still get its format first.
+    pub(super) fn send_format(&self, format: &Arc<Message>, restart: bool) {
+        if !restart && self.0.read().unwrap().new_subscribes.is_empty() {
+            return;
+        }
+        let mut state = self.0.write().unwrap();
+        if restart {
+            for subscriber in state.subscribes.values_mut() {
+                subscriber.send(format.clone());
+            }
+        }
+        state.deliver_snapshot(format.clone());
+    }
+
     pub(super) fn frame_controller(&self) -> Arc<super::video_service::VideoFrameController> {
         self.0
             .read()
@@ -205,18 +231,21 @@ impl ServiceTmpl<ConnInner> {
         switched
     }
 
-    pub(super) fn send_video_frame(&self, msg: Message) -> bool {
+    pub(super) fn send_video_frame(&self, msg: impl Into<Arc<Message>>) -> bool {
         let lock = self.0.read().unwrap();
         if lock.subscribes.is_empty() {
             return false;
         }
         let controller = lock.video.get_or_init(Default::default);
-        let generation = controller.begin(lock.subscribes.keys().copied());
-        let msg = Arc::new(msg);
+        let msg: Arc<Message> = msg.into();
+        let (generation, paused) = controller.begin_frame(lock.subscribes.keys().copied(), &msg);
         for (&id, subscriber) in &lock.subscribes {
+            if paused.contains(&id) {
+                continue;
+            }
             subscriber.send_video(msg.clone(), Some(controller.receipt(generation, id)));
         }
-        true
+        paused.len() < lock.subscribes.len()
     }
 }
 
@@ -250,16 +279,24 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         self.0.read().unwrap().has_subscribes()
     }
 
-    pub fn snapshot<F>(&self, callback: F) -> ResultType<()>
-    where
-        F: FnMut(ServiceSwap<T>) -> ResultType<()>,
-    {
-        if self.0.read().unwrap().new_subscribes.len() > 0 {
-            log::info!("Call snapshot of {} service", self.name());
-            let mut callback = callback;
-            callback(ServiceSwap::<T>(self.clone()))?;
+    // Sending and admitting viewers must be atomic. A join after delivery
+    // waits for its own initial cursor, even on an entirely static screen.
+    pub(super) fn send_snapshot(&self, make: impl FnOnce() -> Arc<Message>) {
+        if self.0.read().unwrap().new_subscribes.is_empty() {
+            return;
         }
-        Ok(())
+        let snapshot = make();
+        self.0.write().unwrap().deliver_snapshot(snapshot);
+    }
+
+    pub(super) fn admit_display_viewers(&self) -> bool {
+        if self.0.read().unwrap().new_subscribes.is_empty() {
+            return false;
+        }
+        let mut state = self.0.write().unwrap();
+        let resend = !state.subscribes.is_empty() && !state.new_subscribes.is_empty();
+        state.swap_new_subscribes();
+        resend
     }
 
     #[inline]
@@ -382,25 +419,23 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
     }
 }
 
-impl<T: Subscriber + From<ConnInner>> ServiceSwap<T> {
-    #[inline]
-    pub fn send(&self, msg: Message) {
-        self.send_shared(Arc::new(msg));
-    }
-
-    #[inline]
-    pub fn send_shared(&self, msg: Arc<Message>) {
-        (self.0).0.write().unwrap().send_new_subscribes(msg);
-    }
-
-    #[inline]
-    pub fn has_subscribes(&self) -> bool {
-        (self.0).0.read().unwrap().subscribes.len() > 0
-    }
-}
-
-impl<T: Subscriber + From<ConnInner>> Drop for ServiceSwap<T> {
-    fn drop(&mut self) {
-        (self.0).0.write().unwrap().swap_new_subscribes();
-    }
+#[cfg(test)]
+#[test]
+fn pending_viewers_receive_their_snapshot_before_live_updates() {
+    let service = GenericService::new("snapshot".into(), true);
+    let (tx1, mut first) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+    let (tx2, mut second) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+    let snapshot = Arc::new(Message::new());
+    service.on_subscribe(ConnInner::new(1, Some(tx1), None));
+    service.send_snapshot(|| snapshot.clone());
+    service.on_subscribe(ConnInner::new(2, Some(tx2), None));
+    service.send(Message::new());
+    assert!(second.try_recv().is_err());
+    service.send_snapshot(|| snapshot.clone());
+    service.send_snapshot(|| panic!("no pending viewers"));
+    assert!(Arc::ptr_eq(&first.try_recv().unwrap().1, &snapshot));
+    assert!(Arc::ptr_eq(&second.try_recv().unwrap().1, &snapshot));
+    assert!(!Arc::ptr_eq(&first.try_recv().unwrap().1, &snapshot));
+    assert!(first.try_recv().is_err());
+    assert!(second.try_recv().is_err());
 }

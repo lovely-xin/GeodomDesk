@@ -44,6 +44,44 @@ void main() {
     await initGlobalFFI();
   });
 
+  testWidgets('moving the dialog actions preserves the reconnect countdown',
+      (tester) async {
+    final mobile = isMobile;
+    isMobile = true;
+    final manager = gFFI.dialogManager;
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(851, 393);
+    addTearDown(() {
+      manager.dismissAll();
+      isMobile = mobile;
+      tester.view.reset();
+    });
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      home: const Scaffold(),
+    ));
+    var requests = 0;
+    msgBox(gFFI.sessionId, 'error', 'Connection Error', 'Disconnected', '',
+        manager,
+        reconnect: () => requests++, reconnectTimeout: 5);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('Reconnect (3s)'), findsOneWidget);
+
+    tester.view.viewInsets = const FakeViewPadding(bottom: 249);
+    await tester.pumpAndSettle();
+    expect(find.text('Reconnect (3s)'), findsOneWidget);
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Reconnect (2s)'), findsOneWidget);
+    expect(requests, 0);
+
+    manager.dismissAll();
+    await tester.pump(const Duration(seconds: 5));
+    expect(requests, 0);
+  });
+
   testWidgets('manual reconnect stays available without starting a countdown',
       (tester) async {
     await tester.pumpWidget(MaterialApp(

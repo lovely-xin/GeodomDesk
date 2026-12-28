@@ -1,13 +1,17 @@
-use super::connection::{Connection, Sender};
+use super::connection::Connection;
 use crate::port_forward_mux::{
-    charge, close_msg, effective_window, opened_msg, run_channel, while_tunnel_open, FrameSink,
-    Inbound, RecvWindow, SendCredit, CHANNEL_WINDOW, INITIAL_WINDOW, MAX_CHANNELS,
+    charge, close_msg, effective_window, opened_msg, run_channel, while_tunnel_open, ChannelLease,
+    FrameSink, Inbound, RecvWindow, SendCredit, CHANNEL_WINDOW, INITIAL_WINDOW, MAX_CHANNELS,
 };
 use hbb_common::{
     bytes::Bytes,
     log,
     timeout,
-    tokio::{self, net::TcpStream, sync::{mpsc, watch}},
+    tokio::{
+        self,
+        net::TcpStream,
+        sync::{mpsc, oneshot, watch, Semaphore},
+    },
 };
 use base::message_proto::*;
 use std::{
@@ -24,6 +28,7 @@ fn pending_fits(charged: usize, add_len: usize) -> bool {
 }
 
 struct Entry {
+    _keep: oneshot::Sender<()>,
     inbound: mpsc::UnboundedSender<Inbound>,
     credit: Arc<SendCredit>,
     window: Arc<Mutex<RecvWindow>>,
@@ -33,6 +38,7 @@ struct Entry {
 /// forwards every `PortForwardChannel` frame here; each channel is a task.
 pub struct PortForwardMux {
     channels: HashMap<i32, Entry>,
+    slots: Arc<Semaphore>,
     sink: FrameSink,
     login_target: String,
     /// Raised once, by `close_all`, for the channels its `clear` cannot reach:
@@ -45,17 +51,14 @@ impl PortForwardMux {
         self.sink.send_control(message)
     }
 
-    pub fn with_sink(sink: FrameSink, login_target: String) -> Self {
+    pub fn new(sink: FrameSink, login_target: String) -> Self {
         Self {
             channels: HashMap::new(),
+            slots: Arc::new(Semaphore::new(MAX_CHANNELS)),
             sink,
             login_target,
             teardown: watch::channel(false).0,
         }
-    }
-
-    pub fn new(tx: Sender, login_target: String) -> Self {
-        Self::with_sink(FrameSink::Direct(tx), login_target)
     }
 
     /// `tunnel_permitted` is consulted for `open` alone, so the lookup is not
@@ -117,10 +120,10 @@ impl PortForwardMux {
             self.reply(opened_msg(id, false, "No permission of IP tunneling", 0));
             return;
         }
-        if self.channels.len() >= MAX_CHANNELS {
+        let Some((keep, lease)) = ChannelLease::reserve(&self.slots) else {
             self.reply(opened_msg(id, false, "Too many port forward channels", 0));
             return;
-        }
+        };
         if self.channels.contains_key(&id) {
             log::debug!("ignoring open for live channel {}", id);
             return;
@@ -149,6 +152,7 @@ impl PortForwardMux {
         self.channels.insert(
             id,
             Entry {
+                _keep: keep,
                 inbound: inbound_tx,
                 credit: credit.clone(),
                 window: window.clone(),
@@ -156,6 +160,7 @@ impl PortForwardMux {
         );
         tokio::spawn(while_tunnel_open(
             self.teardown.subscribe(),
+            lease,
             run_controlled_channel(
                 id,
                 addr,
@@ -280,7 +285,6 @@ mod tests {
             io::{AsyncReadExt, AsyncWriteExt},
             net::TcpListener,
             sync::mpsc,
-            time::Instant,
         },
     };
     use base::message_proto::{message, port_forward_channel};
@@ -341,10 +345,21 @@ mod tests {
         ch
     }
 
-    async fn next_frame(rx: &mut mpsc::UnboundedReceiver<(Instant, Arc<Message>)>) -> PortForwardChannel {
-        let (_, m) = rx.recv().await.unwrap();
-        match &m.union {
-            Some(message::Union::PortForwardChannel(ch)) => ch.clone(),
+    type Frames = (mpsc::Receiver<Message>, mpsc::UnboundedReceiver<Message>);
+
+    fn test_mux(port: u16) -> (PortForwardMux, Frames) {
+        let (sink, data, control) = FrameSink::queues(crate::port_forward_mux::DATA_QUEUE_FRAMES);
+        (PortForwardMux::new(sink, format!("127.0.0.1:{port}")), (data, control))
+    }
+
+    async fn next_frame((data, control): &mut Frames) -> PortForwardChannel {
+        let frame = tokio::select! {
+            biased;
+            frame = control.recv() => frame,
+            frame = data.recv() => frame,
+        }.unwrap();
+        match frame.union {
+            Some(message::Union::PortForwardChannel(ch)) => ch,
             other => panic!("unexpected {:?}", other),
         }
     }
@@ -367,8 +382,7 @@ mod tests {
     fn open_connects_and_echoes_pipelined_data() {
         rt().block_on(async {
             let port = echo_target().await;
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let mut mux = PortForwardMux::new(tx, format!("127.0.0.1:{}", port));
+            let (mut mux, mut rx) = test_mux(port);
             mux.handle(open(1, port), || true);
             mux.handle(data(1, b"ping"), || true);
             assert_eq!(opened(&next_frame(&mut rx).await), (1, true));
@@ -383,12 +397,11 @@ mod tests {
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = l.local_addr().unwrap().port();
             drop(l);
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let mut mux = PortForwardMux::new(tx, format!("127.0.0.1:{}", port));
+            let (mut mux, mut rx) = test_mux(port);
             mux.handle(open(1, port), || true);
             mux.handle(data(1, b"lost"), || true);
             assert_eq!(opened(&next_frame(&mut rx).await), (1, false));
-            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await.is_err());
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), next_frame(&mut rx)).await.is_err());
         });
     }
 
@@ -396,8 +409,7 @@ mod tests {
     fn a_revoked_permission_refuses_new_channels_and_keeps_live_ones() {
         rt().block_on(async {
             let port = echo_target().await;
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let mut mux = PortForwardMux::new(tx, format!("127.0.0.1:{}", port));
+            let (mut mux, mut rx) = test_mux(port);
             mux.handle(open(1, port), || true);
             assert_eq!(opened(&next_frame(&mut rx).await), (1, true));
             // `enable-tunnel` is consulted per `open`, so turning it off
@@ -414,8 +426,7 @@ mod tests {
     fn over_window_data_closes_only_that_channel() {
         rt().block_on(async {
             let port = echo_target().await;
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let mut mux = PortForwardMux::new(tx, format!("127.0.0.1:{}", port));
+            let (mut mux, mut rx) = test_mux(port);
             mux.handle(open(1, port), || true);
             mux.handle(open(2, port), || true);
             let mut seen = 0;
@@ -439,8 +450,7 @@ mod tests {
     fn an_over_window_frame_drops_the_channel_at_once() {
         rt().block_on(async {
             let port = echo_target().await;
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let mut mux = PortForwardMux::new(tx, format!("127.0.0.1:{}", port));
+            let (mut mux, mut rx) = test_mux(port);
             mux.handle(open(1, port), || true);
             opened(&next_frame(&mut rx).await);
             let too_much = vec![0u8; CHANNEL_WINDOW as usize + 1];
@@ -463,8 +473,7 @@ mod tests {
         rt().block_on(async {
             let a = echo_target().await;
             let b = echo_target().await;
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let mut mux = PortForwardMux::new(tx, format!("127.0.0.1:{}", a));
+            let (mut mux, mut rx) = test_mux(a);
             mux.handle(open(1, a), || true);
             assert_eq!(opened(&next_frame(&mut rx).await), (1, true));
             // Approval was for target a; b needs a login of its own.
@@ -499,8 +508,7 @@ mod tests {
     fn open_frees_dead_entries_so_the_cap_counts_live_channels() {
         rt().block_on(async {
             let port = drop_target().await;
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let mut mux = PortForwardMux::new(tx, format!("127.0.0.1:{}", port));
+            let (mut mux, mut rx) = test_mux(port);
             for id in 1..=(MAX_CHANNELS as i32 * 2) {
                 mux.handle(open(id, port), || true);
                 assert_eq!(opened(&next_frame(&mut rx).await), (id, true));

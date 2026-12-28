@@ -3,7 +3,7 @@ use crate::{Frame, Pixfmt};
 use lazy_static::lazy_static;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::{io, time::Duration};
 
 lazy_static! {
@@ -12,16 +12,14 @@ lazy_static! {
 
 pub struct Capturer {
     display: Display,
-    rgba: Vec<u8>,
-    saved_raw_data: Vec<u8>, // for faster compare and copy
+    rgba: Arc<Vec<u8>>,
 }
 
 impl Capturer {
     pub fn new(display: Display) -> io::Result<Capturer> {
         Ok(Capturer {
             display,
-            rgba: Vec::new(),
-            saved_raw_data: Vec::new(),
+            rgba: Arc::default(),
         })
     }
 
@@ -36,15 +34,11 @@ impl Capturer {
 
 impl crate::TraitCapturer for Capturer {
     fn frame<'a>(&'a mut self, _timeout: Duration) -> io::Result<Frame<'a>> {
-        if get_video_raw(&mut self.rgba, &mut self.saved_raw_data).is_some() {
-            Ok(Frame::PixelBuffer(PixelBuffer::new(
-                &self.rgba,
-                self.width(),
-                self.height(),
-            )))
-        } else {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
+        let (width, height) = (self.width(), self.height());
+        get_video_raw(&mut self.rgba, width, height).ok_or(io::ErrorKind::WouldBlock)?;
+        Ok(Frame::PixelBuffer(PixelBuffer::new(
+            &self.rgba, width, height,
+        )))
     }
 }
 
@@ -57,14 +51,11 @@ pub struct PixelBuffer<'a> {
 
 impl<'a> PixelBuffer<'a> {
     pub fn new(data: &'a [u8], width: usize, height: usize) -> Self {
-        let stride0 = data.len() / height;
-        let mut stride = Vec::new();
-        stride.push(stride0);
         PixelBuffer {
             data,
             width,
             height,
-            stride,
+            stride: vec![width * 4],
         }
     }
 }

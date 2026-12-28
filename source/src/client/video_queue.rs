@@ -18,6 +18,7 @@ const MAX_DECODE_BATCH: usize = 3;
 
 pub(super) struct FrameStamp {
     bytes: usize,
+    key: bool,
     pub(super) arrived: Instant,
     generation: usize,
 }
@@ -42,6 +43,11 @@ struct State {
     bytes: usize,
     sample: QueueSample,
     refresh: Option<Instant>,
+    // A recorder can need a fresh key while the decoder still has every reference.
+    decoder_needs_key: bool,
+    // Earlier generations may drain to a recorder across a display reset,
+    // but never across a privacy change or a non-recording switch.
+    record_from: usize,
     closed: bool,
 }
 
@@ -104,6 +110,11 @@ impl State {
     }
 
     fn request_key(&mut self) -> bool {
+        self.decoder_needs_key = true;
+        self.request_refresh()
+    }
+
+    fn request_refresh(&mut self) -> bool {
         if self
             .refresh
             .is_some_and(|last| last.elapsed() < REFRESH_INTERVAL)
@@ -178,7 +189,7 @@ impl VideoQueue {
         if state.closed {
             return false;
         }
-        if !key && state.refresh.is_some() {
+        if !key && state.decoder_needs_key {
             return state.request_key();
         }
         // Never evict just one reference frame. The latest key can start a
@@ -189,29 +200,56 @@ impl VideoQueue {
                 return state.request_key();
             }
         }
-        state.refresh = None;
+        if key {
+            state.decoder_needs_key = false;
+            state.refresh = None;
+        }
+        let refresh = state.refresh.is_some() && state.request_refresh();
         state.bytes += bytes;
         state.pending.push_back(VideoData::Frame(
             frame,
             FrameStamp {
                 bytes,
+                key,
                 arrived: Instant::now(),
                 generation: self.generation.load(Ordering::Acquire),
             },
         ));
         drop(state);
         self.ready.notify_one();
-        false
+        refresh
     }
 
     pub(super) fn is_current(&self, stamp: &FrameStamp) -> bool {
         stamp.generation == self.generation.load(Ordering::Acquire)
     }
 
+    pub(super) fn can_record(&self, stamp: &FrameStamp) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.closed && stamp.generation >= state.record_from
+    }
+
+    pub(super) fn request_record_key(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed
+            || state.refresh.is_some()
+            || state.pending.iter().any(|item| {
+                matches!(item, VideoData::Frame(_, s) if s.key && s.generation >= state.record_from)
+            })
+        {
+            return false;
+        }
+        state.request_refresh()
+    }
+
     // A privacy transition can reuse the codec. Decode queued references
     // in order, but never publish or merge them with the next visible frame.
     pub(super) fn invalidate_output(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut state = self.state.lock().unwrap();
+        state.record_from = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
     }
 
     // A rotation may not change the byte count. Do not present old pixels
@@ -222,8 +260,9 @@ impl VideoQueue {
         if state.closed {
             return;
         }
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let previous = self.generation.fetch_add(1, Ordering::AcqRel);
         if !recording {
+            state.record_from = previous.wrapping_add(1);
             state.discard_frames();
         }
         state.sample = QueueSample::default();
@@ -263,6 +302,34 @@ impl VideoQueue {
         state.request_key()
     }
 
+    // A decode can finish after the next display has already queued its key.
+    // Check ownership under the same lock as switch_display and push_frame.
+    pub(super) fn recover_after_error(&self, failed: &FrameStamp) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || !self.is_current(failed) {
+            return false;
+        }
+        let mut found = false;
+        let mut discarded = 0;
+        state.pending.retain(|item| {
+            if let VideoData::Frame(_, stamp) = item {
+                found |= stamp.key;
+                if !found {
+                    discarded += stamp.bytes;
+                    return false;
+                }
+            }
+            true
+        });
+        state.bytes -= discarded;
+        !found && state.request_key()
+    }
+
+    pub(super) fn waiting_for_key(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.closed && state.refresh.is_some()
+    }
+
     // The UI paints one picture per result, while feedback measures the
     // number of original frames drained from the queue.
     pub(super) fn recv(&self, batch_codec: Option<CodecFormat>) -> Option<(VideoData, usize)> {
@@ -273,6 +340,9 @@ impl VideoQueue {
             .unwrap();
         let before = state.pending.len();
         let mut data = state.pending.pop_front()?;
+        if matches!(data, VideoData::RecordScreen(false)) && !state.decoder_needs_key {
+            state.refresh = None;
+        }
         if let VideoData::Frame(frame, stamp) = &mut data {
             state.bytes -= stamp.bytes;
             state.sample.peak_wait = state.sample.peak_wait.max(stamp.arrived.elapsed());
@@ -358,11 +428,54 @@ mod tests {
             panic!()
         };
         assert!(!q.is_current(&before));
+        assert!(!q.can_record(&before));
         let Some((VideoData::Frame(_, after), 1)) = q.recv(Some(CodecFormat::VP9)) else {
             panic!()
         };
         assert!(q.is_current(&after));
+        assert!(q.can_record(&after));
         assert!(q.is_idle());
+        q.switch_display(true);
+        assert!(!q.can_record(&before));
+        assert!(q.can_record(&after));
+        q.invalidate_output();
+        assert!(!q.can_record(&after));
+    }
+
+    #[test]
+    fn privacy_recording_refresh_keeps_live_deltas_and_respects_queued_keys() {
+        let q = VideoQueue::default();
+        q.push_frame(frame(true, 0));
+        q.invalidate_output();
+        assert!(q.request_record_key()); // The queued key predates the privacy change.
+        assert!(!q.request_record_key());
+        assert!(!q.push_frame(frame(false, 0)));
+        assert_eq!(q.frame_count(), 2);
+        q.state.lock().unwrap().refresh = Some(Instant::now() - REFRESH_INTERVAL);
+        assert!(q.push_frame(frame(false, 0)));
+        assert_eq!(q.frame_count(), 3);
+        assert!(!q.push_frame(frame(true, 0)));
+        assert!(!q.waiting_for_key());
+        assert!(!q.request_record_key());
+    }
+
+    #[test]
+    fn stopping_recording_only_cancels_its_own_refresh() {
+        for decoder_lost_reference in [false, true] {
+            let q = VideoQueue::default();
+            assert!(q.request_record_key());
+            if decoder_lost_reference {
+                assert!(!q.expect_key());
+            }
+            q.control(VideoData::RecordScreen(false));
+            assert!(matches!(
+                q.recv(None),
+                Some((VideoData::RecordScreen(false), _))
+            ));
+            assert_eq!(q.waiting_for_key(), decoder_lost_reference);
+            q.push_frame(frame(false, 0));
+            assert_eq!(q.is_idle(), decoder_lost_reference);
+        }
     }
 
     #[test]
@@ -377,6 +490,7 @@ mod tests {
             queue.push_frame(frame(false, 0));
             queue.switch_display(recording);
             assert!(!queue.is_current(&stamp));
+            assert_eq!(queue.can_record(&stamp), recording);
             assert_eq!(queue.frame_count(), usize::from(recording));
             if recording {
                 assert!(matches!(queue.recv(None), Some((VideoData::Frame(..), 1))));
@@ -389,7 +503,60 @@ mod tests {
             assert!(queue.is_current(&stamp));
             queue.close();
             assert!(!queue.is_current(&stamp));
+            assert!(!queue.can_record(&stamp));
         }
+    }
+
+    #[test]
+    fn stale_decode_errors_cannot_erase_a_new_stream_or_its_recording() {
+        for recording in [false, true] {
+            let q = VideoQueue::default();
+            q.push_frame(frame(true, 0));
+            let Some((VideoData::Frame(_, old), _)) = q.recv(None) else {
+                panic!()
+            };
+            q.push_frame(frame(false, 0));
+            q.switch_display(recording);
+            q.push_frame(frame(true, 1));
+            assert!(!q.recover_after_error(&old));
+            assert!(!q.waiting_for_key());
+            if recording {
+                assert!(matches!(q.recv(None), Some((VideoData::Frame(..), 1))));
+            }
+            assert!(matches!(q.recv(None), Some((VideoData::Reset, 1))));
+            let Some((VideoData::Frame(f, current), _)) = q.recv(None) else {
+                panic!()
+            };
+            assert_eq!(f.display, 1);
+            assert!(q.recover_after_error(&current));
+            assert!(q.waiting_for_key());
+            q.push_frame(frame(true, 1));
+            assert!(!q.waiting_for_key());
+            assert_eq!(q.frame_count(), 1);
+        }
+    }
+
+    #[test]
+    fn queued_key_repairs_failed_reference_without_another_refresh() {
+        let q = VideoQueue::default();
+        q.push_frame(frame(true, 0));
+        let Some((VideoData::Frame(_, failed), _)) = q.recv(None) else {
+            panic!()
+        };
+        let mut delta = frame(false, 0);
+        delta.mut_vp9s().frames[0].data = vec![1, 2, 3].into();
+        q.push_frame(delta.clone());
+        q.control(VideoData::RecordScreen(true));
+        q.push_frame(frame(true, 0));
+        q.push_frame(delta);
+        assert!(!q.recover_after_error(&failed));
+        assert_eq!(q.state.lock().unwrap().bytes, 3);
+        assert!(matches!(
+            q.recv(None),
+            Some((VideoData::RecordScreen(true), _))
+        ));
+        assert!(matches!(q.recv(None), Some((VideoData::Frame(_, stamp), _)) if stamp.key));
+        assert_eq!(q.frame_count(), 1);
     }
 
     #[test]

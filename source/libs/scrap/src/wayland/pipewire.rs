@@ -109,6 +109,7 @@ pub struct RdpSessionInfo {
 #[derive(Debug, Clone, Copy)]
 pub struct PwStreamInfo {
     pub path: u64,
+    serial: Option<u64>,
     source_type: u64,
     position: (i32, i32),
     size: (usize, usize),
@@ -154,6 +155,7 @@ pub struct PipeWireCapturable {
     dbus_conn: Arc<SyncConnection>,
     fd: OwnedFd,
     path: u64,
+    serial: Option<u64>,
     source_type: u64,
     pub primary: bool,
     pub position: (i32, i32),
@@ -177,6 +179,7 @@ impl PipeWireCapturable {
             dbus_conn: conn.clone(),
             fd: fd.clone(),
             path: stream.path,
+            serial: stream.serial,
             source_type: stream.source_type,
             primary: false,
             position: stream.position,
@@ -191,6 +194,7 @@ impl PipeWireCapturable {
             dbus_conn: conn,
             fd,
             path: stream.path,
+            serial: stream.serial,
             source_type: stream.source_type,
             primary: false,
             position: stream.position,
@@ -260,17 +264,22 @@ fn get_res(capturable: PipeWireCapturable) -> Result<(usize, usize), Box<dyn Err
     }
 }
 
-pub struct PipeWireRecorder {
-    buffer: Option<gst::MappedBuffer<gst::buffer::Readable>>,
-    buffer_cropped: Vec<u8>,
-    pix_fmt: String,
-    is_cropped: bool,
-    pipeline: gst::Pipeline,
-    appsink: AppSink,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrameLayout {
     width: usize,
     height: usize,
-    saved_raw_data: Vec<u8>, // for faster compare and copy
-    dmabuf_frame: Vec<u8>,   // last frame read from a linear DMA-BUF, rows packed to width * 4
+    crop: Option<(u32, u32, u32, u32)>,
+    bgr: bool,
+}
+
+pub struct PipeWireRecorder {
+    pipeline: gst::Pipeline,
+    appsink: AppSink,
+    layout: Option<FrameLayout>,
+    buffer: Option<gst::MappedBuffer<gst::buffer::Readable>>,
+    buffer_cropped: Vec<u8>,
+    dmabuf_frame: Vec<u8>,
+    previous_dma: Vec<u8>,
 }
 
 // Compositors such as niri offer screencast buffers only as DMA-BUF, so the system-memory
@@ -289,16 +298,30 @@ fn gst_element(name: &str) -> ResultType<gst::Element> {
     })
 }
 
+// ScreenCast v6 reports a stable serial. A node ID can be reused after
+// hotplug, so only fall back to it on older portals or GStreamer plugins.
+fn pipewire_source(stream: &PipeWireCapturable) -> ResultType<gst::Element> {
+    let src = gst_element("pipewiresrc")?;
+    src.set_property("fd", &stream.fd.as_raw_fd())?;
+    if let Some(serial) = stream
+        .serial
+        .filter(|_| src.find_property("target-object").is_some())
+    {
+        src.set_property("target-object", &serial.to_string())?;
+    } else {
+        src.set_property("path", &stream.path.to_string())?;
+    }
+    src.set_property("keepalive_time", &1_000i32)?;
+    Ok(src)
+}
+
 impl PipeWireRecorder {
     pub fn new(capturable: PipeWireCapturable) -> ResultType<Self> {
         let pipeline = gst::Pipeline::new(None);
         // Clock waits on stale capture timestamps can exhaust the compositor's buffers.
         pipeline.use_clock(None::<&gst::Clock>);
 
-        let src = gst_element("pipewiresrc")?;
-        src.set_property("fd", &capturable.fd.as_raw_fd())?;
-        src.set_property("path", &format!("{}", capturable.path))?;
-        src.set_property("keepalive_time", &1_000.as_raw_fd())?;
+        let src = pipewire_source(&capturable)?;
 
         // For some reason pipewire blocks on destruction of AppSink if this is not set to true,
         // see: https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/982
@@ -382,18 +405,19 @@ impl PipeWireRecorder {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
 
-        Ok(Self {
+        Ok(Self::from_pipeline(pipeline, appsink))
+    }
+
+    fn from_pipeline(pipeline: gst::Pipeline, appsink: AppSink) -> Self {
+        Self {
             pipeline,
             appsink,
+            layout: None,
             buffer: None,
-            pix_fmt: "".into(),
-            width: 0,
-            height: 0,
-            buffer_cropped: vec![],
-            is_cropped: false,
-            saved_raw_data: Vec::new(),
+            buffer_cropped: Vec::new(),
             dmabuf_frame: Vec::new(),
-        })
+            previous_dma: Vec::new(),
+        }
     }
 }
 
@@ -405,10 +429,7 @@ fn build_dmabuf_pipeline(capturable: &PipeWireCapturable) -> ResultType<(gst::Pi
     // Clock waits on stale capture timestamps can exhaust the compositor's buffers.
     pipeline.use_clock(None::<&gst::Clock>);
 
-    let src = gst_element("pipewiresrc")?;
-    src.set_property("fd", &capturable.fd.as_raw_fd())?;
-    src.set_property("path", &format!("{}", capturable.path))?;
-    src.set_property("keepalive_time", &1_000.as_raw_fd())?;
+    let src = pipewire_source(capturable)?;
 
     let sink = gst_element("appsink")?;
     sink.set_property("drop", &true)?;
@@ -515,7 +536,7 @@ fn read_linear_dmabuf(
     };
     let copied = sync(DMA_BUF_SYNC_READ).and_then(|_| {
         let src = unsafe { std::slice::from_raw_parts(map as *const u8, len) };
-        let start = mem.get_offset() + plane_offset;
+        let start = mem.get_offset().saturating_add(plane_offset);
         let packed = pack_rows(src, start, stride, w * 4, h, out);
         if !packed {
             // Caps can carry a new size while the buffer is still from the old allocation,
@@ -573,7 +594,9 @@ fn pack_rows(
 
 /// Whether a `VideoCropMeta` rectangle `(x, y, width, height)` lies inside a `w` x `h` frame.
 fn crop_fits((x, y, crop_w, crop_h): (u32, u32, u32, u32), w: usize, h: usize) -> bool {
-    x.checked_add(crop_w).map_or(false, |r| r as usize <= w)
+    crop_w > 0
+        && crop_h > 0
+        && x.checked_add(crop_w).map_or(false, |r| r as usize <= w)
         && y.checked_add(crop_h).map_or(false, |b| b as usize <= h)
 }
 
@@ -593,176 +616,109 @@ fn is_dmabuf_sample(sample: &gst::Sample) -> bool {
         .map_or(false, |f| f.contains("memory:DMABuf"))
 }
 
-impl PipeWireRecorder {
-    // Same steps as `capture` for system memory, with the frame read through the dmabuf fd.
-    fn capture_dmabuf(&mut self, sample: gst::Sample) -> Result<PixelProvider<'_>, Box<dyn Error>> {
+impl Recorder for PipeWireRecorder {
+    fn reset_frame_comparison(&mut self) {
+        self.layout = None;
+        self.buffer = None;
+    }
+
+    fn capture(&mut self, timeout_ms: u64) -> Result<PixelProvider<'_>, Box<dyn Error>> {
+        let Some(sample) = self
+            .appsink
+            .try_pull_sample(gst::ClockTime::from_mseconds(timeout_ms))
+        else {
+            return Ok(PixelProvider::NONE);
+        };
         let cap = sample
             .get_caps()
-            .ok_or("Failed get caps")?
+            .ok_or("Failed to get caps")?
             .get_structure(0)
             .ok_or("Failed to get structure")?;
         let w: i32 = cap.get_value("width")?.get_some()?;
         let h: i32 = cap.get_value("height")?.get_some()?;
-        let w = w as usize;
-        let h = h as usize;
-        let drm_format = cap.get::<&str>("drm-format")?;
-        let pix_fmt = drm_format_pix_fmt(drm_format).ok_or_else(|| {
-            GStreamerError(format!("Unsupported DMA-BUF format {:?}", drm_format))
-        })?;
-
+        if w <= 0 || h <= 0 {
+            return Ok(PixelProvider::NONE);
+        }
+        let (w, h) = (w as usize, h as usize);
+        let Some(size) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+            return Ok(PixelProvider::NONE);
+        };
+        let dma = is_dmabuf_sample(&sample);
+        let format = if dma {
+            drm_format_pix_fmt(cap.get::<&str>("drm-format")?)
+        } else {
+            cap.get::<&str>("format")?
+        };
+        let bgr = match format {
+            Some("BGRx") => true,
+            Some("RGBx") => false,
+            _ => return Err(GStreamerError(format!("Unsupported pixel format {format:?}")).into()),
+        };
         let buf = sample
             .get_buffer_owned()
             .ok_or_else(|| GStreamerError("Failed to get owned buffer.".into()))?;
-        let mut crop = buf
+        let crop = buf
             .get_meta::<gstreamer_video::VideoCropMeta>()
-            .map(|m| m.get_rect());
-        // only crop if necessary
-        if Some((0, 0, w as u32, h as u32)) == crop {
-            crop = None;
-        }
-        // The compositor sets the crop; one left from an old allocation must not slice past the frame.
-        if let Some(c) = crop.filter(|&c| !crop_fits(c, w, h)) {
-            trace!(
-                "DMA-BUF crop {:?} does not fit {}x{}, dropping it!",
-                c,
-                w,
-                h
-            );
+            .map(|m| m.get_rect())
+            .filter(|&c| c != (0, 0, w as u32, h as u32));
+        if crop.is_some_and(|c| !crop_fits(c, w, h)) {
             return Ok(PixelProvider::NONE);
         }
-        if !read_linear_dmabuf(&buf, w, h, &mut self.dmabuf_frame)? {
-            return Ok(PixelProvider::NONE);
-        }
-        if let Err(..) = crate::would_block_if_equal(&mut self.saved_raw_data, &self.dmabuf_frame) {
-            return Ok(PixelProvider::NONE);
-        }
-        let (width, height, data) = if let Some((x_off, y_off, w_crop, h_crop)) = crop {
-            let x_off = x_off as usize;
-            let y_off = y_off as usize;
-            let w_crop = w_crop as usize;
-            let h_crop = h_crop as usize;
-            self.buffer_cropped.clear();
-            // BGRx is 4 bytes per pixel
-            self.buffer_cropped.reserve(w_crop * h_crop * 4);
-            for y in y_off..(y_off + h_crop) {
-                let i = 4 * (w * y + x_off);
-                self.buffer_cropped
-                    .extend(&self.dmabuf_frame[i..i + 4 * w_crop]);
-            }
-            (w_crop, h_crop, self.buffer_cropped.as_slice())
-        } else {
-            (w, h, self.dmabuf_frame.as_slice())
+
+        // Size, crop and channel order can change before the pixels do.
+        let layout = FrameLayout {
+            width: w,
+            height: h,
+            crop,
+            bgr,
         };
-        match pix_fmt {
-            "BGRx" => Ok(PixelProvider::BGR0(width, height, data)),
-            "RGBx" => Ok(PixelProvider::RGB0(width, height, data)),
-            _ => Err(Box::new(GStreamerError(format!(
-                "Unreachable! Unknown pix_fmt, {}",
-                pix_fmt
-            )))),
-        }
-    }
-}
-
-impl Recorder for PipeWireRecorder {
-    fn capture(&mut self, timeout_ms: u64) -> Result<PixelProvider<'_>, Box<dyn Error>> {
-        if let Some(sample) = self
-            .appsink
-            .try_pull_sample(gst::ClockTime::from_mseconds(timeout_ms))
-        {
-            if is_dmabuf_sample(&sample) {
-                return self.capture_dmabuf(sample);
-            }
-            let cap = sample
-                .get_caps()
-                .ok_or("Failed get caps")?
-                .get_structure(0)
-                .ok_or("Failed to get structure")?;
-            let w: i32 = cap.get_value("width")?.get_some()?;
-            let h: i32 = cap.get_value("height")?.get_some()?;
-            let w = w as usize;
-            let h = h as usize;
-            self.pix_fmt = cap
-                .get::<&str>("format")?
-                .ok_or("Failed to get pixel format")?
-                .to_string();
-
-            let buf = sample
-                .get_buffer_owned()
-                .ok_or_else(|| GStreamerError("Failed to get owned buffer.".into()))?;
-            let mut crop = buf
-                .get_meta::<gstreamer_video::VideoCropMeta>()
-                .map(|m| m.get_rect());
-            // only crop if necessary
-            if Some((0, 0, w as u32, h as u32)) == crop {
-                crop = None;
-            }
-            let buf = buf
-                .into_mapped_buffer_readable()
-                .map_err(|_| GStreamerError("Failed to map buffer.".into()))?;
-            if let Err(..) = crate::would_block_if_equal(&mut self.saved_raw_data, buf.as_slice()) {
+        let same_layout = self.layout == Some(layout);
+        let data = if dma {
+            if !read_linear_dmabuf(&buf, w, h, &mut self.dmabuf_frame)? {
                 return Ok(PixelProvider::NONE);
             }
-            let buf_size = buf.get_size();
-            // BGRx is 4 bytes per pixel
-            if buf_size != (w * h * 4) {
-                // for some reason the width and height of the caps do not guarantee correct buffer
-                // size, so ignore those buffers, see:
-                // https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/985
-                trace!(
-                    "Size of mapped buffer: {} does NOT match size of capturable {}x{}@BGRx, \
-                    dropping it!",
-                    buf_size,
-                    w,
-                    h
-                );
-            } else {
-                // Copy region specified by crop into self.buffer_cropped
-                // TODO: Figure out if ffmpeg provides a zero copy alternative
-                if let Some((x_off, y_off, w_crop, h_crop)) = crop {
-                    let x_off = x_off as usize;
-                    let y_off = y_off as usize;
-                    let w_crop = w_crop as usize;
-                    let h_crop = h_crop as usize;
-                    self.buffer_cropped.clear();
-                    let data = buf.as_slice();
-                    // BGRx is 4 bytes per pixel
-                    self.buffer_cropped.reserve(w_crop * h_crop * 4);
-                    for y in y_off..(y_off + h_crop) {
-                        let i = 4 * (w * y + x_off);
-                        self.buffer_cropped.extend(&data[i..i + 4 * w_crop]);
-                    }
-                    self.width = w_crop;
-                    self.height = h_crop;
-                } else {
-                    self.width = w;
-                    self.height = h;
-                }
-                self.is_cropped = crop.is_some();
-                self.buffer = Some(buf);
+            if same_layout && self.buffer.is_none() && self.previous_dma == self.dmabuf_frame {
+                return Ok(PixelProvider::NONE);
             }
+            self.buffer = None;
+            std::mem::swap(&mut self.previous_dma, &mut self.dmabuf_frame);
+            self.previous_dma.as_slice()
         } else {
-            return Ok(PixelProvider::NONE);
-        }
-        if self.buffer.is_none() {
-            return Err(Box::new(GStreamerError("No buffer available!".into())));
-        }
-        let buf = if self.is_cropped {
-            self.buffer_cropped.as_slice()
-        } else {
-            self.buffer
-                .as_ref()
-                .ok_or("Failed to get buffer as ref")?
-                .as_slice()
+            let mapped = buf
+                .into_mapped_buffer_readable()
+                .map_err(|_| GStreamerError("Failed to map buffer.".into()))?;
+            // During a resize the caps can precede the new buffer (PipeWire #985).
+            if mapped.as_slice().len() != size {
+                return Ok(PixelProvider::NONE);
+            }
+            // The system-memory pipeline uses always-copy. Keep this readable map
+            // for the frame loan and comparison instead of copying it a second time.
+            if same_layout
+                && self
+                    .buffer
+                    .as_ref()
+                    .is_some_and(|old| old.as_slice() == mapped.as_slice())
+            {
+                return Ok(PixelProvider::NONE);
+            }
+            self.buffer.insert(mapped).as_slice()
         };
-        match self.pix_fmt.as_str() {
-            "BGRx" => Ok(PixelProvider::BGR0(self.width, self.height, buf)),
-            "RGBx" => Ok(PixelProvider::RGB0(self.width, self.height, buf)),
-            _ => Err(Box::new(GStreamerError(format!(
-                "Unreachable! Unknown pix_fmt, {}",
-                &self.pix_fmt
-            )))),
-        }
+        self.layout = Some(layout);
+        let (width, height, data) = if let Some((x, y, cw, ch)) = crop {
+            let start = (y as usize * w + x as usize) * 4;
+            let (cw, ch) = (cw as usize, ch as usize);
+            if !pack_rows(data, start, w * 4, cw * 4, ch, &mut self.buffer_cropped) {
+                return Ok(PixelProvider::NONE);
+            }
+            (cw, ch, self.buffer_cropped.as_slice())
+        } else {
+            (w, h, data)
+        };
+        Ok(if bgr {
+            PixelProvider::BGR0(width, height, data)
+        } else {
+            PixelProvider::RGB0(width, height, data)
+        })
     }
 }
 
@@ -998,6 +954,7 @@ fn streams_from_response(response: OrgFreedesktopPortalRequestResponse) -> Vec<P
                         .collect::<HashMap<String, &dyn RefArg>>();
                     let mut info = PwStreamInfo {
                         path,
+                        serial: attributes.get("pipewire-serial").and_then(|v| v.as_u64()),
                         source_type: attributes
                             .get("source_type")
                             .map_or(Some(0), |v| v.as_u64())?,
@@ -1580,21 +1537,15 @@ pub fn fill_displays(
     };
 
     let all_displays = get_displays();
-    if !HAS_POSITION_ATTR.load(Ordering::SeqCst) {
-        if all_displays.displays.len() > 1 {
-            debug!("Multiple Wayland displays detected, adjusting stream positions accordingly.");
-            try_fill_positions(
-                mouse_move_to,
-                get_cursor_pos,
-                &all_displays,
-                shared_displays,
-                &mut rdp_info.streams,
-            )?;
-        }
-        HAS_POSITION_ATTR.store(true, Ordering::SeqCst);
-    }
-
     if all_displays.displays.len() > 1 {
+        try_fill_positions(
+            mouse_move_to,
+            get_cursor_pos,
+            &all_displays,
+            shared_displays,
+            &mut rdp_info.streams,
+        )?;
+        HAS_POSITION_ATTR.store(true, Ordering::SeqCst);
         for (i, sd) in shared_displays.iter_mut().enumerate() {
             if let crate::Display::WAYLAND(d) = sd {
                 let capturable = &mut d.0;
@@ -1671,6 +1622,65 @@ fn corrected_origin(
     }
 }
 
+// Equal pixel modes can still represent different logical sizes on mixed-DPI
+// desks. Use a complete one-to-one match or let the existing cursor probe run.
+fn layout_origins(
+    sizes: impl Iterator<Item = Option<((usize, usize), (usize, usize))>>,
+    outputs: &[WaylandDisplayInfo],
+) -> Option<Vec<(i32, i32)>> {
+    let mut origins = Vec::new();
+    for size in sizes {
+        let (pixels, logical) = size?;
+        let matches = outputs
+            .iter()
+            .filter(|d| (d.width as usize, d.height as usize) == pixels);
+        let mut found = None;
+        for display in matches {
+            let (w, h) = display.logical_size?;
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            if (w as usize, h as usize) == logical {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((display.x, display.y));
+            }
+        }
+        let origin = found?;
+        if origins.contains(&origin) {
+            return None;
+        }
+        origins.push(origin);
+    }
+    Some(origins)
+}
+
+fn distinct_origins(offsets: &[(i32, i32)]) -> bool {
+    offsets
+        .iter()
+        .enumerate()
+        .all(|(i, p)| !offsets[..i].contains(p))
+}
+
+fn preferred_origins(
+    provided: Option<&[(i32, i32)]>,
+    sizes: impl Iterator<Item = Option<((usize, usize), (usize, usize))>>,
+    outputs: &[WaylandDisplayInfo],
+    cached: impl FnOnce() -> Option<Vec<(i32, i32)>>,
+) -> Option<Vec<(i32, i32)>> {
+    // Some portals supply (0, 0) for every screen. Only a unique live
+    // measurement may override duplicate positions, never stale offsets.
+    if let Some(positions) = provided {
+        return if distinct_origins(positions) {
+            None
+        } else {
+            layout_origins(sizes, outputs)
+        };
+    }
+    layout_origins(sizes, outputs).or_else(cached)
+}
+
 fn try_fill_positions(
     mouse_move_to: impl Fn(i32, i32),
     get_cursor_pos: fn() -> Option<(i32, i32)>,
@@ -1678,17 +1688,37 @@ fn try_fill_positions(
     shared_displays: &mut Vec<crate::Display>,
     streams: &mut Vec<PwStreamInfo>,
 ) -> ResultType<()> {
-    let pipewire_display_offset = config::LocalConfig::get_option(PIPEWIRE_DISPLAY_OFFSET_CONF_KEY);
-    if !pipewire_display_offset.is_empty() {
-        if try_fill_positions_from_cache(
-            pipewire_display_offset,
-            displays,
-            shared_displays,
-            streams,
-        ) {
-            return Ok(());
+    // The portal may reorder streams while restoring the same selection.
+    // A unique measurement from this session takes precedence over offsets
+    // recorded by index in a previous session.
+    let sizes = shared_displays.iter().map(|display| match display {
+        crate::Display::WAYLAND(d) if d.0.physical_size_measured => {
+            Some((d.0.physical_size, d.0.logical_size))
         }
-        config::LocalConfig::set_option(PIPEWIRE_DISPLAY_OFFSET_CONF_KEY.to_owned(), "".to_owned());
+        _ => None,
+    });
+    let provided = HAS_POSITION_ATTR
+        .load(Ordering::SeqCst)
+        .then(|| streams.iter().map(|s| s.position).collect::<Vec<_>>());
+    let origins = preferred_origins(provided.as_deref(), sizes, &displays.displays, || {
+        cached_origins(displays, shared_displays.len())
+    });
+    if let Some(origins) = origins {
+        for ((display, stream), origin) in shared_displays
+            .iter_mut()
+            .zip(streams.iter_mut())
+            .zip(origins)
+        {
+            if let crate::Display::WAYLAND(d) = display {
+                d.0.position = origin;
+                stream.position = origin;
+            }
+        }
+        return Ok(());
+    }
+
+    if provided.is_some() {
+        return Ok(());
     }
 
     let mut multi_matched_indices = Vec::new();
@@ -1733,42 +1763,18 @@ fn try_fill_positions(
     Ok(())
 }
 
-fn try_fill_positions_from_cache(
-    cache_str: String,
-    displays: &Arc<Displays>,
-    shared_displays: &mut Vec<crate::Display>,
-    streams: &mut Vec<PwStreamInfo>,
-) -> bool {
-    let Ok(cache) = serde_json::from_str::<PipewireDisplayOffsetCache>(&cache_str) else {
-        return false;
-    };
-
-    if cache.offsets.len() != shared_displays.len() {
-        return false;
+fn cached_origins(displays: &Arc<Displays>, count: usize) -> Option<Vec<(i32, i32)>> {
+    let settings = config::LocalConfig::get_option(PIPEWIRE_DISPLAY_OFFSET_CONF_KEY);
+    let cache = serde_json::from_str::<PipewireDisplayOffsetCache>(&settings).ok()?;
+    if cache.offsets.len() != count
+        || !distinct_origins(&cache.offsets)
+        || cache.display_key != PipewireDisplayOffsetCache::displays_to_key(displays)
+        || cache.restore_token.is_empty()
+        || cache.restore_token != config::LocalConfig::get_option(RESTORE_TOKEN_CONF_KEY)
+    {
+        return None;
     }
-
-    let display_key = PipewireDisplayOffsetCache::displays_to_key(displays);
-    if cache.display_key != display_key {
-        return false;
-    }
-
-    let restore_token = config::LocalConfig::get_option(RESTORE_TOKEN_CONF_KEY);
-    if cache.restore_token != restore_token {
-        return false;
-    }
-
-    for (i, sd) in shared_displays.iter_mut().enumerate() {
-        if let crate::Display::WAYLAND(d) = sd {
-            let capturable = &mut d.0;
-            if let Some((x_off, y_off)) = cache.offsets.get(i) {
-                capturable.position = (*x_off, *y_off);
-                if let Some(pw_stream) = streams.get_mut(i) {
-                    pw_stream.position = (*x_off, *y_off);
-                }
-            }
-        }
-    }
-    true
+    Some(cache.offsets)
 }
 
 fn save_positions_to_cache(displays: &Arc<Displays>, shared_displays: &Vec<crate::Display>) {
@@ -1785,6 +1791,11 @@ fn save_positions_to_cache(displays: &Arc<Displays>, shared_displays: &Vec<crate
         }
     }
 
+    // A failed cursor probe may leave two streams at the same provisional
+    // origin. Re-evaluate on the next session instead of persisting it.
+    if !distinct_origins(&offsets) {
+        return;
+    }
     let display_key = PipewireDisplayOffsetCache::displays_to_key(displays);
     let cache = PipewireDisplayOffsetCache {
         display_key,
@@ -1968,6 +1979,7 @@ fn fill_multi_matched_positions_cursor(
                     dbus_conn: conn.clone(),
                     fd: fd.clone(),
                     path: pw_stream_with_cursor.path,
+                    serial: pw_stream_with_cursor.serial,
                     source_type: pw_stream_with_cursor.source_type,
                     primary: false,
                     position: pw_stream_with_cursor.position,
@@ -2003,7 +2015,7 @@ fn fill_multi_matched_positions_cursor(
                         && wd.height as usize == d.0.physical_size.1
                     {
                         mouse_move_to_(&mouse_move_to, get_cursor_pos, wd.x + 8, wd.y + 8);
-                        rec.saved_raw_data.clear();
+                        rec.reset_frame_comparison();
                         match rec.capture(CAPTURE_TIMEOUT_MS) {
                             Ok(PixelProvider::BGR0(_, _, data2)) if is_bgr => {
                                 if compare_left_up_corner(w, &first_buf, data2) {
@@ -2116,6 +2128,105 @@ mod tests {
     use super::{corrected_origin, drm_format_pix_fmt, pack_rows, WaylandDisplayInfo};
 
     #[test]
+    fn portal_streams_retain_serial_and_legacy_node_id() {
+        use super::*;
+        let mut streams = vec![];
+        for id in [1u32, 2] {
+            let mut fields = PropMap::new();
+            fields.insert("size".into(), Variant(Box::new((1920i32, 1080i32))));
+            if id == 2 {
+                fields.insert(
+                    "pipewire-serial".into(),
+                    Variant(Box::new(6_000_000_001u64)),
+                );
+            }
+            streams.push((id, fields));
+        }
+        let mut results = PropMap::new();
+        results.insert("streams".into(), Variant(Box::new(streams)));
+        let streams = streams_from_response(OrgFreedesktopPortalRequestResponse {
+            response: 0,
+            results,
+        });
+        assert_eq!(streams.len(), 2);
+        assert_eq!((streams[0].path, streams[0].serial), (1, None));
+        assert_eq!(
+            (streams[1].path, streams[1].serial),
+            (2, Some(6_000_000_001))
+        );
+    }
+
+    // Drive the real appsink without a compositor, portal or user desktop.
+    #[test]
+    fn a_reused_stream_delivers_an_initial_sample_and_drops_stale_buffers() {
+        use super::*;
+        use gstreamer_app::AppSrc;
+
+        gst::init().unwrap();
+        let pipeline = gst::parse_launch(
+            "appsrc name=source is-live=true format=time ! appsink name=sink sync=false",
+        )
+        .unwrap()
+        .dynamic_cast::<gst::Pipeline>()
+        .unwrap();
+        let src = pipeline
+            .get_by_name("source")
+            .unwrap()
+            .dynamic_cast::<AppSrc>()
+            .unwrap();
+        let sink = pipeline
+            .get_by_name("sink")
+            .unwrap()
+            .dynamic_cast::<AppSink>()
+            .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let mut rec = PipeWireRecorder::from_pipeline(pipeline, sink);
+        let set_caps = |format: &str, width: u32, height: u32| {
+            let caps =
+                format!("video/x-raw,format={format},width={width},height={height},framerate=30/1");
+            src.set_caps(Some(&caps.parse().unwrap()));
+        };
+        let send = |size: usize, crop| {
+            let mut buf = gst::Buffer::from_mut_slice(vec![7u8; size]);
+            if let Some(crop) = crop {
+                gstreamer_video::VideoCropMeta::add(buf.get_mut().unwrap(), crop);
+            }
+            src.push_buffer(buf).unwrap();
+        };
+
+        set_caps("BGRx", 8, 8);
+        send(256, None);
+        assert!(matches!(
+            rec.capture(2000).unwrap(),
+            PixelProvider::BGR0(8, 8, _)
+        ));
+        send(256, None);
+        assert!(matches!(rec.capture(2000).unwrap(), PixelProvider::NONE));
+        send(5, None);
+        assert!(matches!(rec.capture(2000).unwrap(), PixelProvider::NONE));
+        send(256, Some((3, 2, 6, 6)));
+        assert!(matches!(rec.capture(2000).unwrap(), PixelProvider::NONE));
+        rec.reset_frame_comparison();
+        send(256, None);
+        assert!(matches!(
+            rec.capture(2000).unwrap(),
+            PixelProvider::BGR0(8, 8, _)
+        ));
+        send(256, Some((2, 2, 6, 6)));
+        assert!(
+            matches!(rec.capture(2000).unwrap(), PixelProvider::BGR0(6, 6, d) if d.len() == 144)
+        );
+        set_caps("RGBx", 16, 4);
+        send(256, None);
+        assert!(matches!(
+            rec.capture(2000).unwrap(),
+            PixelProvider::RGB0(16, 4, _)
+        ));
+        send(256, None);
+        assert!(matches!(rec.capture(2000).unwrap(), PixelProvider::NONE));
+    }
+
+    #[test]
     fn a_strided_dmabuf_frame_comes_out_as_packed_rows() {
         // 2x2 BGRx frame at offset 3 with stride 12: 4 bytes of padding after each row.
         let mut src = vec![0xEE; 3 + 12 * 2];
@@ -2154,6 +2265,35 @@ mod tests {
             refresh_rate: 60,
             transform: 0,
         }
+    }
+
+    #[test]
+    fn mixed_dpi_maps_equal_modes_without_guessing_stream_order() {
+        use super::{distinct_origins, layout_origins, preferred_origins};
+        let mode = (3840, 2160);
+        let mut outputs = [output(-1920, 0, (3840, 2160)), output(0, 0, (3840, 2160))];
+        outputs[0].logical_size = Some((1920, 1080));
+        outputs[1].logical_size = Some((2560, 1440));
+        let first = Some((mode, (2560, 1440)));
+        let last = Some((mode, (1920, 1080)));
+        let positions = |a, b| layout_origins([a, b].iter().copied(), &outputs);
+        assert_eq!(positions(last, first), Some(vec![(-1920, 0), (0, 0)]));
+        assert_eq!(positions(first, last), Some(vec![(0, 0), (-1920, 0)]));
+        let reversed = [(-1920, 0), (0, 0)];
+        let current = [first, last];
+        let choose = |origins: Option<&[(i32, i32)]>| {
+            preferred_origins(origins, current.iter().copied(), &outputs, || {
+                Some(reversed.to_vec())
+            })
+        };
+        assert_eq!(choose(None), Some(vec![(0, 0), (-1920, 0)]));
+        assert_eq!(choose(Some(&[(0, 0), (0, 0)])), choose(None));
+        assert_eq!(choose(Some(&reversed)), None);
+        assert_eq!(positions(first, None), None);
+        assert_eq!(positions(first, first), None);
+        assert!(!distinct_origins(&[(0, 0), (-1920, 0), (0, 0)]));
+        outputs[0].logical_size = outputs[1].logical_size;
+        assert_eq!(layout_origins(std::iter::once(first), &outputs), None);
     }
 
     #[test]

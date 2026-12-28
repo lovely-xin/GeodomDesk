@@ -29,6 +29,7 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import android.util.DisplayMetrics
 import androidx.annotation.RequiresApi
@@ -55,7 +56,9 @@ class MainActivity : FlutterActivity() {
 
     private val channelTag = "mChannel"
     private val logTag = "mMainActivity"
+    private var activityChannel: MethodChannel? = null
     private var mainService: MainService? = null
+    private var serviceBound = false
     private sealed class PendingPicker {
         data class ImportFiles(val result: MethodChannel.Result) : PendingPicker()
         data class ExportFile(val source: File, val result: MethodChannel.Result) : PendingPicker()
@@ -76,21 +79,14 @@ class MainActivity : FlutterActivity() {
     private var pendingPicker: PendingPicker? = null
     private val documentPicker by lazy { DocumentPicker(this) }
 
-    private var isAudioStart = false
-    private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        if (MainService.isReady) {
-            Intent(activity, MainService::class.java).also {
-                bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
-            }
-        }
-        flutterMethodChannel = MethodChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
-            channelTag
-        )
-        initFlutterChannel(flutterMethodChannel!!)
+        if (MainService.isReady) bindMainService()
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelTag)
+        activityChannel = channel
+        flutterMethodChannel = channel
+        initFlutterChannel(channel)
         thread {
             try {
                 setCodecInfo()
@@ -255,7 +251,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         documentPicker.close()
-        Log.e(logTag, "onDestroy")
+        activityChannel?.setMethodCallHandler(null)
+        if (flutterMethodChannel === activityChannel) flutterMethodChannel = null
+        activityChannel = null
         // The process can outlive the UI whenever something keeps it alive:
         // MainService, or the accessibility InputService on its own. Only the
         // former gets onTaskRemoved, so close outgoing sessions here too,
@@ -265,11 +263,20 @@ class MainActivity : FlutterActivity() {
         // which must not tear down a live session.
         if (isFinishing) {
             FFI.closeAllSessions()
+            AudioRecordHandle.endOutgoing(this)
         }
-        mainService?.let {
-            unbindService(serviceConnection)
-        }
+        // A successful bind also needs a matching unbind before its callback arrives.
+        if (serviceBound) unbindService(serviceConnection)
+        serviceBound = false
+        mainService = null
         super.onDestroy()
+    }
+
+    private fun bindMainService() {
+        if (!serviceBound) {
+            serviceBound = bindService(
+                Intent(this, MainService::class.java), serviceConnection, Context.BIND_AUTO_CREATE)
+        }
     }
 
     private val serviceConnection = object : ServiceConnection {
@@ -291,9 +298,7 @@ class MainActivity : FlutterActivity() {
             // make sure result will be invoked, otherwise flutter will await forever
             when (call.method) {
                 "init_service" -> {
-                    Intent(activity, MainService::class.java).also {
-                        bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
-                    }
+                    bindMainService()
                     if (MainService.isReady) {
                         result.success(false)
                         return@setMethodCallHandler
@@ -370,11 +375,13 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(true)
                 }
-                "cancel_notification" -> {
-                    if (call.arguments is Int) {
-                        val id = call.arguments as Int
-                        mainService?.cancelNotification(id)
+            "cancel_notification" -> {
+                val id = call.arguments as? Int
+                    val service = mainService
+                    if (id == null || service == null) {
+                        result.success(false)
                     } else {
+                    service.cancelNotification(id)
                         result.success(true)
                     }
                 }
@@ -668,12 +675,20 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                 }
-                "on_voice_call_started" -> {
-                    onVoiceCallStarted()
+            "on_voice_call_started", "on_voice_call_closed" -> {
+                val session = call.arguments as? String
+                val active = call.method == "on_voice_call_started"
+                val ok = !session.isNullOrEmpty() && AudioRecordHandle.outgoing(this, session, active)
+                if (!ok) {
+                    flutterMethodChannel?.invokeMethod("msgbox", mapOf(
+                        "type" to "custom-nook-nocancel-hasclose-error",
+                        "title" to "Voice call",
+                        "text" to if (active) AudioRecordHandle.getVoiceCallStartError(this)
+                            else "Failed to stop voice call."
+                    ))
                 }
-                "on_voice_call_closed" -> {
-                    onVoiceCallClosed()
-                }
+                result.success(ok)
+            }
                 else -> {
                     result.error("-1", "No such method", null)
                 }
@@ -759,6 +774,10 @@ class MainActivity : FlutterActivity() {
         val cursor = contentResolver.query(childrenUri, childColumns, null, null, null)
             ?: return false
         cursor.use {
+            // A provider can return partial rows while loading. Never publish
+            // that snapshot over the existing directory, even for a nested folder.
+            checkDocumentListing(cursor, "Unable to list the selected folder",
+                "The selected folder is still loading. Try again.")
             while (cursor.moveToNext()) {
                 val docId = cursor.getString(0)
                 val name = cursor.getString(1)
@@ -982,50 +1001,12 @@ class MainActivity : FlutterActivity() {
         FFI.setCodecInfo(result.toString())
     }
 
-    private fun onVoiceCallStarted() {
-        var ok = false
-        mainService?.let {
-            ok = it.onVoiceCallStarted()
-        } ?: let {
-            isAudioStart = true
-            ok = audioRecordHandle.onVoiceCallStarted(null)
-        }
-        if (!ok) {
-            // Rarely happens, So we just add log and msgbox here.
-            Log.e(logTag, "onVoiceCallStarted fail")
-            flutterMethodChannel?.invokeMethod("msgbox", mapOf(
-                "type" to "custom-nook-nocancel-hasclose-error",
-                "title" to "Voice call",
-                "text" to audioRecordHandle.getVoiceCallStartError()))
-        } else {
-            Log.d(logTag, "onVoiceCallStarted success")
-        }
-    }
-
-    private fun onVoiceCallClosed() {
-        var ok = false
-        mainService?.let {
-            ok = it.onVoiceCallClosed()
-        } ?: let {
-            isAudioStart = false
-            ok = audioRecordHandle.onVoiceCallClosed(null)
-        }
-        if (!ok) {
-            // Rarely happens, So we just add log and msgbox here.
-            Log.e(logTag, "onVoiceCallClosed fail")
-            flutterMethodChannel?.invokeMethod("msgbox", mapOf(
-                "type" to "custom-nook-nocancel-hasclose-error",
-                "title" to "Voice call",
-                "text" to "Failed to stop voice call."))
-        } else {
-            Log.d(logTag, "onVoiceCallClosed success")
-        }
-    }
 
     override fun onStop() {
         super.onStop()
         val disableFloatingWindow = FFI.getLocalOption("disable-floating-window") == "Y"
-        if (!disableFloatingWindow && MainService.isReady) {
+        if (!disableFloatingWindow && MainService.isReady &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this))) {
             startService(Intent(this, FloatingWindowService::class.java))
         }
     }

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
@@ -53,6 +54,10 @@ const String kAppTypeDesktopFileTransfer = "file transfer";
 const String kAppTypeDesktopViewCamera = "view camera";
 const String kAppTypeDesktopPortForward = "port forward";
 const String kAppTypeDesktopTerminal = "terminal";
+
+// The native multi-window plugin assigns each new engine a process-wide ID.
+// A hidden window keeps its engine and its event stream across tab changes.
+String subWindowEventChannel(int windowId) => 'window,$windowId';
 
 const String kWindowMainWindowOnTop = "main_window_on_top";
 const String kWindowRefreshCurrentUser = "refresh_current_user";
@@ -450,11 +455,18 @@ const kRemoteImageQualityCustom = 'custom';
 
 const kIgnoreDpi = true;
 
-const Set<PointerDeviceKind> kTouchBasedDeviceKinds = {
+const _touchDevices = {
   PointerDeviceKind.touch,
   PointerDeviceKind.stylus,
   PointerDeviceKind.invertedStylus,
 };
+
+// Android accessibility gestures use TOOL_TYPE_UNKNOWN. A size of 1 is
+// also valid for a finger, so neither event needs a second synthetic pointer.
+Set<PointerDeviceKind> get kTouchBasedDeviceKinds =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+        ? const {..._touchDevices, PointerDeviceKind.unknown}
+        : _touchDevices;
 
 // Scale custom related constants
 const String kCustomScalePercentKey =

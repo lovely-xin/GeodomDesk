@@ -45,6 +45,9 @@ pub(crate) struct Receiver {
     submit: Durations,
     interval: Durations,
     input: Durations,
+    input_queue: Durations,
+    input_write: Durations,
+    input_gaps: u32,
     last_submit: Option<Instant>,
     pending: Option<Instant>,
 }
@@ -56,15 +59,27 @@ pub struct FrameTimes {
     submit_us: u32,
     interval_us: Option<u32>,
     input_us: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_queue_us: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_write_us: Option<u32>,
+    input_gaps: u32,
 }
 
 impl Receiver {
+    pub fn input_write(&mut self, queued: Instant, started: Instant, sent: Instant) {
+        self.input_queue.push(started.saturating_duration_since(queued));
+        self.input_write.push(sent.saturating_duration_since(started));
+    }
+
     pub fn mark_input(&mut self, sent: Instant) {
         if !self
             .pending
             .is_some_and(|t| sent.saturating_duration_since(t) < Duration::from_secs(1))
         {
-            self.pending = Some(sent);
+            if self.pending.replace(sent).is_some() {
+                self.input_gaps += 1;
+            }
         }
     }
 
@@ -90,6 +105,8 @@ impl Receiver {
             let elapsed = submitted.saturating_duration_since(input);
             if elapsed <= Duration::from_secs(1) {
                 self.input.push(elapsed);
+            } else {
+                self.input_gaps += 1;
             }
         }
     }
@@ -105,6 +122,9 @@ impl Receiver {
             submit_us: self.submit.take_p95_us()?,
             interval_us: self.interval.take_p95_us(),
             input_us: self.input.take_p95_us(),
+            input_queue_us: self.input_queue.take_p95_us(),
+            input_write_us: self.input_write.take_p95_us(),
+            input_gaps: std::mem::take(&mut self.input_gaps),
         })
     }
 }
@@ -131,6 +151,7 @@ mod tests {
         let mut samples = Receiver::default();
         let start = Instant::now();
         let t = |ms| start + Duration::from_millis(ms);
+        samples.input_write(t(0), t(3), t(5));
         samples.mark_input(t(5));
         samples.mark_input(t(6));
         samples.frame(t(2), t(9), t(12), t(14));
@@ -140,6 +161,9 @@ mod tests {
             (sample.queue_us, sample.decode_us, sample.submit_us),
             (7000, 3000, 2000)
         );
+        assert_eq!(sample.input_queue_us, Some(3000));
+        assert_eq!(sample.input_write_us, Some(2000));
+        assert_eq!(sample.input_gaps, 0);
         samples.frame(t(12), t(13), t(18), t(20));
         assert_eq!(samples.take().unwrap().input_us, Some(15000));
         samples.mark_input(t(21));
@@ -148,5 +172,7 @@ mod tests {
         let sample = samples.take().unwrap();
         assert_eq!(sample.input_us, None);
         assert_eq!(sample.interval_us, None);
+        assert_eq!(sample.input_gaps, 1);
+        assert_eq!(sample.input_write_us, None);
     }
 }

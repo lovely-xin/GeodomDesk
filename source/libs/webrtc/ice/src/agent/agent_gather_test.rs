@@ -117,6 +117,11 @@ async fn test_vnet_gather_listen_udp() -> Result<()> {
             port, 5000,
             "listenUDP with port restriction of 5000 listened on incorrect port ({port})"
         );
+
+        let address = SocketAddr::new(ip, 0);
+        let _last = listen_udp_in_port_range(&nw, u16::MAX, u16::MAX, address).await?;
+        let exhausted = listen_udp_in_port_range(&nw, u16::MAX, u16::MAX, address).await;
+        assert!(matches!(exhausted, Err(crate::Error::ErrPort)));
     }
 
     a.close().await?;

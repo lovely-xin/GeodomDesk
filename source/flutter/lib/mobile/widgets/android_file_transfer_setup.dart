@@ -61,7 +61,14 @@ CustomAlertDialog _setupDialog(void Function([dynamic]) close) {
     minimumSize: const Size(0, kMinInteractiveDimension),
   );
   return CustomAlertDialog(
-    title: Text(translate('Transfer file')),
+    // A global overlay can open over an already focused route. Keep Escape
+    // inside this dialog without preselecting a folder or the Skip action.
+    title: Focus(
+      autofocus: true,
+      skipTraversal: true,
+      includeSemantics: false,
+      child: Text(translate('Transfer file')),
+    ),
     content: Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,

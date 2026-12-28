@@ -216,7 +216,7 @@ impl Conn for AgentConn {
 
         match result {
             Ok(n) => {
-                self.bytes_sent.fetch_add(buf.len(), Ordering::SeqCst);
+                self.bytes_sent.fetch_add(n, Ordering::SeqCst);
                 Ok(n)
             }
             Err(crate::Error::Util(error)) => Err(error),

@@ -54,8 +54,8 @@ pub(super) async fn service_sync_preserves_grants_and_revocations() {
     assert!(is_trusted(&added).await);
     // Installation imports this file, including the original grant deadlines.
     let imported: Config2 = hbb_common::config::load_path(Config2::file());
-    assert_eq!(
-        imported, current,
+    assert!(
+        imported == current,
         "The service importer must receive current grants"
     );
 
@@ -65,8 +65,13 @@ pub(super) async fn service_sync_preserves_grants_and_revocations() {
     assert!(is_trusted(&retained).await);
     assert!(is_trusted(&added).await);
 
+    let options = Config::get_options();
+    let stored = Config2::get().options;
     authority::request(Request::Clear).await.unwrap();
     let cleared = Config2::get_for_sync().unwrap();
+    let disk: Config2 = hbb_common::config::load_path(Config2::file());
+    assert!(disk.options == stored, "Clearing trust changed stored options");
+    assert!(Config::get_options() == options, "Clearing trust changed effective options");
     previous.sync_trusted_devices().unwrap();
     config::sync_config(settings, cleared).unwrap();
     assert!(configuration::devices().await.is_empty());
@@ -87,8 +92,10 @@ async fn unavailable_host_clears_local_trust_before_removal() {
     let options = Config::get_options();
     config::refresh_from_server().await.unwrap();
     let imported: Config2 = hbb_common::config::load_path(Config2::file());
-    assert_eq!(Config::get(), settings);
-    assert_eq!(imported.options, options);
+    // Defaults and policy overrides belong to the effective view, not the file.
+    assert!(Config::get() == settings, "Host settings changed");
+    assert!(imported.options == previous.options, "Stored options changed");
+    assert!(Config::get_options() == options, "Effective options changed");
     assert!(configuration::devices().await.is_empty());
     previous.sync_trusted_devices().unwrap();
     config::sync_config(settings, imported).unwrap();

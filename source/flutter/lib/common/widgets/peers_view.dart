@@ -5,7 +5,6 @@ import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
@@ -427,9 +426,10 @@ List<Peer> matchPeers(List<Peer> source, PeerTabIndex tab, String search,
   final matches = source.where((p) =>
       (filter == null || filter(p)) &&
       (query.isEmpty || matchPeer(query, p, tab)));
-  const limit = 1000;
+  // Keep every match selectable. Cards are built lazily and the native
+  // presence client already splits large status queries into wire batches.
   if (tab == PeerTabIndex.recent) {
-    return matches.take(limit).toList(growable: false);
+    return matches.toList(growable: false);
   }
 
   // Sort a filtered copy, never the address book or its observable list.
@@ -439,7 +439,6 @@ List<Peer> matchPeers(List<Peer> source, PeerTabIndex tab, String search,
       return peers
           .where((p) => p.online)
           .followedBy(peers.where((p) => !p.online))
-          .take(limit)
           .toList(growable: false);
     case PeerSortType.remoteHost:
       peers.sort((a, b) =>
@@ -452,7 +451,7 @@ List<Peer> matchPeers(List<Peer> source, PeerTabIndex tab, String search,
     default:
       peers.sort((a, b) => a.getId().compareTo(b.getId()));
   }
-  return peers.length > limit ? peers.sublist(0, limit) : peers;
+  return peers;
 }
 
 abstract class BasePeersView extends StatelessWidget {
@@ -541,41 +540,12 @@ class AddressBookPeersView extends BasePeersView {
       : super(
           key: key,
           peerTabIndex: PeerTabIndex.ab,
-          peerFilter: (Peer peer) =>
-              _hitTag(gFFI.abModel.selectedTags, peer.tags),
+          peerFilter: (Peer peer) => gFFI.abModel.matchesTagFilter(peer.tags),
           peerCardBuilder: (Peer peer) => AddressBookPeerCard(
             peer: peer,
             menuPadding: menuPadding,
           ),
         );
-
-  static bool _hitTag(List<dynamic> selectedTags, List<dynamic> idents) {
-    if (selectedTags.isEmpty) {
-      return true;
-    }
-    // The result of a no-tag union with normal tags, still allows normal tags to perform union or intersection operations.
-    final selectedNormalTags =
-        selectedTags.where((tag) => tag != kUntagged).toList();
-    if (selectedTags.contains(kUntagged)) {
-      if (idents.isEmpty) return true;
-      if (selectedNormalTags.isEmpty) return false;
-    }
-    if (gFFI.abModel.filterByIntersection.value) {
-      for (final tag in selectedNormalTags) {
-        if (!idents.contains(tag)) {
-          return false;
-        }
-      }
-      return true;
-    } else {
-      for (final tag in selectedNormalTags) {
-        if (idents.contains(tag)) {
-          return true;
-        }
-      }
-      return false;
-    }
-  }
 }
 
 class MyGroupPeerView extends BasePeersView {

@@ -1,5 +1,5 @@
 //! Process-owned loopback mappings. The control socket, rather than a PID, proves liveness.
-use super::{cli, output};
+use super::{auth, cli, output, stage};
 use crate::{
     client::{self, Data, Interface, LoginConfigHandler},
     port_forward_mux::{self, Claim, Tunnel as MuxTunnel, TunnelHandle},
@@ -32,6 +32,7 @@ use tokio::{
 };
 
 const MAX_CHANNELS: usize = 16;
+pub(super) const RAW_PAYLOAD: &str = "raw forwarding; verify application encryption (TLS or SSH)";
 const CONTROL_LIMIT: usize = 2048;
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -60,6 +61,7 @@ struct State {
     closed: AtomicBool,
     closed_tx: watch::Sender<bool>,
     last_error: Mutex<String>,
+    failure_phase: Mutex<Option<&'static str>>,
     mux_handle: Mutex<Option<Arc<TunnelHandle>>>,
     direct: AtomicBool,
     transport: Mutex<Option<&'static str>>,
@@ -74,6 +76,7 @@ impl Default for State {
             closed: AtomicBool::default(),
             closed_tx,
             last_error: Mutex::default(),
+            failure_phase: Mutex::default(),
             mux_handle: Mutex::default(),
             direct: AtomicBool::default(),
             transport: Mutex::default(),
@@ -103,6 +106,21 @@ impl State {
             .last_error
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = message.chars().take(512).collect();
+    }
+
+    fn fail(&self, phase: &'static str, message: String) {
+        self.set_error(message);
+        *self.failure_phase.lock().unwrap_or_else(|p| p.into_inner()) = Some(phase);
+    }
+
+    async fn retry_accept(&self, error: &std::io::Error) -> bool {
+        if !is_transient_accept_error(error) {
+            self.fail("listen", error.to_string());
+            return false;
+        }
+        self.set_error(error.to_string());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        true
     }
 
     fn set_transport(&self, direct: bool, transport: &'static str, multiplexed: bool) {
@@ -251,10 +269,11 @@ impl Record {
             "active_connections":active,"max_connections":max_connections,
             "last_error":*state.last_error.lock().unwrap_or_else(|poison| poison.into_inner()),
             "direct":direct,"transport":transport,"relay":self.relay || !direct,"multiplexed":multiplexed,
+            "application_verified":false,
             "payload_encryption":if multiplexed {
-                "end-to-end encrypted GeodomDesk multiplexed tunnel (plus inner protocol TLS/SSH)"
+                "encrypted GeodomDesk multiplexed frames"
             } else {
-                "end-to-end encrypted GeodomDesk stream (plus inner protocol TLS/SSH)"
+                RAW_PAYLOAD
             }})
     }
 }
@@ -529,8 +548,80 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+// A listener belongs to the exact session that opened it. Dial with a fixed
+// token, but re-read the live selection before handing over any new socket.
+struct MappingOwner {
+    live: cli::ConnectOptions,
+    pinned: cli::ConnectOptions,
+    account: [u8; 32],
+    state: Arc<State>,
+    stop: watch::Sender<bool>,
+    peer_closed: watch::Receiver<bool>,
+    #[cfg(feature = "embedded-ssh")]
+    verified_at: AsyncMutex<Option<Instant>>,
+}
+
+impl MappingOwner {
+    fn fail(&self, error: &hbb_common::anyhow::Error) {
+        self.state.fail(stage::describe(error).1, format!("{error:#}"));
+        self.stop.send_replace(true);
+    }
+
+    fn current(&self) -> bool {
+        if *self.stop.borrow() || *self.peer_closed.borrow() {
+            return false;
+        }
+        if let Err(error) = auth::session_account(self.live.current_token(), self.account) {
+            self.fail(&error);
+            return false;
+        }
+        true
+    }
+
+    async fn admit(&self) -> bool {
+        #[cfg(feature = "embedded-ssh")]
+        {
+            // Concurrent arrivals may share an in-flight check. A later arrival
+            // cannot reuse an earlier response, even for the same account.
+            let arrived = Instant::now();
+            let mut verified_at = self.verified_at.lock().await;
+            if !self.current() {
+                return false;
+            }
+            if verified_at.is_none_or(|at| at < arrived) {
+                let token = self.pinned.token_override.as_deref().unwrap_or_default();
+                let check = tokio::time::timeout(
+                    Duration::from_secs(self.pinned.timeout.into()),
+                    auth::verify_active_session(token),
+                ).await.map_err(|error| auth::account_error(error.into())).and_then(|r| r);
+                if let Err(error) = check {
+                    self.fail(&error);
+                    return false;
+                }
+                *verified_at = Some(Instant::now());
+            }
+        }
+        self.current()
+    }
+
+    async fn open(&self, record: &Record, mux: bool) -> ResultType<cli::Connection> {
+        if !self.current() {
+            bail!("TCP mapping is closing");
+        }
+        let connection = self.pinned.open_forward(&record.remote_host, record.remote_port, mux)
+            .await.inspect_err(|error| {
+                if error.is::<stage::PeerClosed>() || stage::describe(error).1 == "account_auth" {
+                    self.fail(error);
+                }
+            })?;
+        if !self.current() {
+            bail!("TCP mapping closed during connection setup");
+        }
+        Ok(connection)
+    }
+}
+
 pub(super) struct Managed {
-    pub(super) info: Value,
     pub(super) peer: PeerInfo,
     pub(super) setup_errors: Vec<super::stage::SetupError>,
     record: Record,
@@ -541,10 +632,12 @@ pub(super) struct Managed {
 }
 impl Drop for Managed {
     fn drop(&mut self) {
-        self.state.mark_closed();
-        self.task.abort();
+        let _ = self.close_tx.try_send(());
+        // The owner task holds Registration until its data plane has stopped.
+        if !self.task.is_finished() {
+            return;
+        }
         self.state.store_mux(None);
-        // Task abortion drops its JoinSet and every forwarded socket.
         if let Err(error) = fs::remove_file(&self.path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 hbb_common::log::warn!("Cannot remove CLI tunnel record: {error}");
@@ -553,8 +646,16 @@ impl Drop for Managed {
     }
 }
 impl Managed {
+    #[cfg(feature = "embedded-ssh")]
+    pub(super) fn destination(&self) -> (&str, u16, &str) {
+        (&self.record.remote_host, self.record.remote_port, &self.record.device_id)
+    }
+
     pub(super) fn snapshot(&self) -> Value {
         let mut info = self.record.public(&self.state);
+        if !self.setup_errors.is_empty() {
+            info["setup_errors"] = json!(self.setup_errors);
+        }
         if self.is_closed() {
             info["state"] = json!("closed");
         }
@@ -650,7 +751,11 @@ impl Managed {
         options.ssh = None;
         options.admin = None;
         let allow_mux = allow_mux && private_stream.is_none();
-        let first = options.open_forward(&host, remote_port, allow_mux).await?;
+        let token = options.current_token().map_err(auth::account_error)?;
+        let account = auth::account_digest(&token);
+        let pinned = cli::ConnectOptions { token_override: Some(token), ..options.clone() };
+        let first = pinned.open_forward(&host, remote_port, allow_mux).await?;
+        auth::session_account(options.current_token(), account)?;
         let peer = first.peer.clone();
         let setup_errors = first.setup_errors.clone();
         let initial_direct = first.direct();
@@ -685,21 +790,25 @@ impl Managed {
         let registration = Registration(path.clone());
         file.write_all(&serde_json::to_vec(&record)?)?;
         drop(file);
-        let mut info = record.public(&state);
-        if !setup_errors.is_empty() {
-            info["setup_errors"] = json!(setup_errors);
-        }
         let mux_tunnel = Arc::new(MuxTunnel::new());
-        let used_kcp = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop, mut stopping) = watch::channel(false);
+        let mut peer_closed = mux_tunnel.peer_closed();
+        let owner = Arc::new(MappingOwner {
+            live: options,
+            pinned,
+            account,
+            state: state.clone(),
+            stop,
+            peer_closed: peer_closed.clone(),
+            #[cfg(feature = "embedded-ssh")]
+            verified_at: AsyncMutex::new(None),
+        });
         let connect_epoch = Arc::new(AtomicU64::new(0));
         let mux_connect_lock: Arc<AsyncMutex<Option<(u64, String)>>> =
             Arc::new(AsyncMutex::new(None));
         let initial_legacy = if initial_mux {
             let (stream, keep_alive, kcp, _, _, _) = first.into_forward_parts()?;
             if matches!(mux_tunnel.claim(), Claim::Claimed) {
-                if kcp.is_some() {
-                    used_kcp.store(true, Ordering::Relaxed);
-                }
                 let handle = mux_tunnel.set_muxed_with_guard(
                     stream,
                     kcp,
@@ -757,20 +866,16 @@ impl Managed {
                     }=>{
                         let (socket,_)=match accepted {
                             Ok(value)=>value,
-                            Err(error) if is_transient_accept_error(&error)=>{
-                                status.set_error(error.to_string());
-                                tokio::time::sleep(Duration::from_millis(50)).await;
+Err(error) => {
+                                if !status.retry_accept(&error).await {
+                                    break;
+                                }
                                 continue;
-                            }
-                            Err(error)=>{
-                                status.set_error(error.to_string());
-                                break;
                             }
                         };
                         let _ = socket.set_nodelay(true);
-                        if status.closed.load(Ordering::Relaxed) {
-                            drop(socket);
-                            continue;
+                        if !owner.current() {
+                            break;
                         }
                         let claim = match mux_tunnel.claim() {
                             Claim::Muxed(handle) if handle.is_closed() => {
@@ -782,54 +887,24 @@ impl Managed {
                         };
                         match claim {
                             Claim::Muxed(handle) => {
-                                #[cfg(not(feature = "embedded-ssh"))]
-                                {
+                                if channels.len() >= port_forward_mux::MAX_CHANNELS {
+                                    status.set_error("Tunnel reached maximum pending channels".into());
+                                    continue;
+                                }
+                                let owner = owner.clone();
+                                let record = record.clone();
+                                let status = status.clone();
+                                channels.spawn(async move {
+                                    if !owner.admit().await || handle.is_closed() {
+                                        return;
+                                    }
                                     status.store_mux(Some(handle.clone()));
                                     if let Err(error) = handle.open(
-                                        &record.remote_host,
-                                        i32::from(record.remote_port),
-                                        socket,
-                                        Vec::new(),
+                                        &record.remote_host, i32::from(record.remote_port), socket, Vec::new(),
                                     ) {
                                         status.set_error(format!("{error:#}"));
                                     }
-                                }
-                                #[cfg(feature = "embedded-ssh")]
-                                {
-                                    if channels.len() >= port_forward_mux::MAX_CHANNELS {
-                                        status.set_error(format!(
-                                            "Tunnel reached maximum pending/active channels ({})",
-                                            port_forward_mux::MAX_CHANNELS
-                                        ));
-                                        drop(socket);
-                                        continue;
-                                    }
-                                    let options = options.clone();
-                                    let record = record.clone();
-                                    let status = status.clone();
-                                    channels.spawn(async move {
-                                        let checked = match options.current_token() {
-                                            Ok(token) => super::auth::verify_ssh_account(&token).await,
-                                            Err(error) => Err(error),
-                                        };
-                                        if let Err(error) = checked {
-                                            status.set_error(format!("{error:#}"));
-                                            return;
-                                        }
-                                        if status.closed.load(Ordering::Relaxed) || handle.is_closed() {
-                                            return;
-                                        }
-                                        status.store_mux(Some(handle.clone()));
-                                        if let Err(error) = handle.open(
-                                            &record.remote_host,
-                                            i32::from(record.remote_port),
-                                            socket,
-                                            Vec::new(),
-                                        ) {
-                                            status.set_error(format!("{error:#}"));
-                                        }
-                                    });
-                                }
+                                });
                                 continue;
                             }
                             Claim::Claimed => {
@@ -843,29 +918,20 @@ impl Managed {
                                 }
                                 let entry_epoch = connect_epoch.load(Ordering::Acquire);
                                 let saved = first.take().filter(|(_, at)| at.elapsed() < Duration::from_secs(5)).map(|(c, _)| c);
-                                let options = options.clone();
+                                let owner = owner.clone();
                                 let record = record.clone();
                                 let status = status.clone();
                                 let mux_tunnel = mux_tunnel.clone();
-                                let used_kcp = used_kcp.clone();
                                 let connect_epoch = connect_epoch.clone();
                                 let mux_connect_lock = mux_connect_lock.clone();
                                 channels.spawn(async move {
-                                    #[cfg(feature = "embedded-ssh")]
-                                    {
-                                        let checked = match options.current_token() {
-                                            Ok(token) => super::auth::verify_ssh_account(&token).await,
-                                            Err(error) => Err(error),
-                                        };
-                                        if let Err(error) = checked {
-                                            status.set_error(format!("{error:#}"));
-                                            return;
-                                        }
-                                        if status.closed.load(Ordering::Relaxed) {
-                                            return;
-                                        }
+                                    if !owner.admit().await {
+                                        return;
                                     }
                                     let mut last_attempt = mux_connect_lock.lock().await;
+                                    if !owner.current() {
+                                        return;
+                                    }
                                     let inner_claim = match mux_tunnel.claim() {
                                         Claim::Muxed(handle) if handle.is_closed() => {
                                             mux_tunnel.set_failed();
@@ -903,7 +969,7 @@ impl Managed {
                                             let result = async {
                                                 let connection = match saved {
                                                     Some(c) => c,
-                                                    None => options.open_forward(&record.remote_host, record.remote_port, false).await?,
+                                                    None => owner.open(&record, false).await?,
                                                 };
                                                 forward(socket, connection).await
                                             }.await;
@@ -922,7 +988,7 @@ impl Managed {
                                     }
                                     let next = match saved {
                                         Some(c) => Ok(c),
-                                        None => options.open_forward(&record.remote_host, record.remote_port, true).await,
+                                        None => owner.open(&record, true).await,
                                     };
                                     let connection = match next {
                                         Ok(c) => c,
@@ -944,9 +1010,6 @@ impl Managed {
                                                 connect_epoch.fetch_add(1, Ordering::AcqRel);
                                                 *last_attempt = None;
                                                 status.set_transport(direct, transport, true);
-                                                if kcp.is_some() {
-                                                    used_kcp.store(true, Ordering::Relaxed);
-                                                }
                                                 let handle = mux_tunnel.set_muxed_with_guard(
                                                     stream,
                                                     kcp,
@@ -1003,16 +1066,20 @@ impl Managed {
                             continue;
                         }
                         let saved=first.take().filter(|(_,at)|at.elapsed()<Duration::from_secs(5)).map(|(c,_)|c);
-                        let options=options.clone();let record=record.clone();let status=status.clone();
+                        let owner=owner.clone();let record=record.clone();let status=status.clone();
                         status.active.fetch_add(1,Ordering::Relaxed);
                         channels.spawn(async move {
                             struct Count(Arc<State>);
                             impl Drop for Count {fn drop(&mut self){self.0.active.fetch_sub(1,Ordering::Relaxed);}}
                             let _count=Count(status.clone());
                             let result=async {
-                                #[cfg(feature = "embedded-ssh")]
-                                super::auth::verify_ssh_account(&options.current_token()?).await?;
-                                    let connection=match saved {Some(c)=>c,None=>options.open_forward(&record.remote_host,record.remote_port,false).await?};
+                                if !owner.admit().await {
+                                    return Ok(());
+                                }
+                                let connection = match saved {
+                                    Some(c) => c,
+                                    None => owner.open(&record, false).await?,
+                                };
                                 status.set_transport(connection.direct(), connection.transport(), false);
                                 forward(socket,connection).await
                             }.await;
@@ -1022,14 +1089,11 @@ impl Managed {
                     accepted=control.accept()=>{
                         let (socket,_)=match accepted {
                             Ok(value)=>value,
-                            Err(error) if is_transient_accept_error(&error)=>{
-                                status.set_error(error.to_string());
-                                tokio::time::sleep(Duration::from_millis(50)).await;
+Err(error) => {
+                                if !status.retry_accept(&error).await {
+                                    break;
+                                }
                                 continue;
-                            }
-                            Err(error)=>{
-                                status.set_error(error.to_string());
-                                break;
                             }
                         };
                         if controls.len()>=8 {drop(socket);continue;}
@@ -1053,28 +1117,30 @@ impl Managed {
                             }).await;
                         });
                     },
+                    _ = peer_closed.changed() => {
+                        status.fail("connect", "Remote device closed the TCP mapping".into());
+                        break;
+                    }
+                    _ = stopping.changed() => break,
                     _=close_rx.recv()=>break,
                     _=channels.join_next(),if !channels.is_empty()=>{if private {break;}},
                     _=controls.join_next(),if !controls.is_empty()=>{},
                 }
             }
+            owner.stop.send_replace(true);
             drop(listener);
             drop(first);
             channels.shutdown().await;
             status.active.store(0, Ordering::Relaxed);
-            drop(registration);
-            drop(mux_tunnel);
-            if used_kcp.load(Ordering::Relaxed) {
-                crate::port_forward::wait_for_tunnel_close_reasons().await;
-            }
+            mux_tunnel.shutdown().await;
             status.store_mux(None);
             drop(control);
+            drop(registration);
             status.mark_closed();
             released.send_replace(true);
             while controls.join_next().await.is_some() {}
         });
         Ok(Self {
-            info,
             peer,
             setup_errors,
             record: managed_record,
@@ -1087,18 +1153,18 @@ impl Managed {
 
     pub(super) async fn run_program(mut self, program: &str, arguments: &[String]) -> ResultType<i32> {
         let result = self.run_local_program(program, arguments).await;
-        let _ = self.close_tx.try_send(());
-        let cleanup = match tokio::time::timeout(Duration::from_secs(3), &mut self.task).await {
-            Ok(result) => result.context("Tunnel shutdown failed"),
-            Err(_) => {
-                self.task.abort();
-                let _ = (&mut self.task).await;
-                Ok(())
-            }
-        };
+        let cleanup = self.shutdown().await;
         let status = result?;
         cleanup?;
         Ok(status)
+    }
+
+    pub(super) async fn shutdown(&mut self) -> ResultType<()> {
+        let _ = self.close_tx.try_send(());
+        tokio::time::timeout(Duration::from_secs(3), &mut self.task)
+            .await
+            .context("TCP tunnel shutdown unconfirmed")?
+            .context("Tunnel shutdown failed")
     }
 
     async fn run_local_program(&self, program: &str, arguments: &[String]) -> ResultType<i32> {
@@ -1251,17 +1317,21 @@ impl Managed {
                 } => break,
             }
         }
-        let _ = self.close_tx.try_send(());
-        (&mut self.task).await.context("Tunnel shutdown failed")?;
+        self.shutdown().await?;
         let mut info = self.snapshot();
         info["event"] = json!("tunnel_closed");
         info["state"] = json!("closed");
-        info["ok"] = json!(true);
+        let phase = *self.state.failure_phase.lock().unwrap_or_else(|p| p.into_inner());
+        info["ok"] = json!(phase.is_none());
+        if let Some(phase) = phase {
+            info["phase"] = json!(phase);
+            info["code"] = json!(format!("{phase}_failed"));
+        }
         if let Some(id) = close_id {
             info["id"] = id;
         }
         output::write(info)?;
-        Ok(0)
+        Ok(if phase.is_some() { 1 } else { 0 })
     }
 }
 
@@ -1346,6 +1416,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_account_stops_mapping_even_if_original_login_returns() {
+        let live = cli::ConnectOptions {
+            connect_id: "test".into(), id: "test".into(), relay: false,
+            token_override: Some("second".into()), device_password: String::new(),
+            admin: None, timeout: 1, expected_platform: None, expected_hostname: None, ssh: None,
+        };
+        let (stop, stopped) = watch::channel(false);
+        let mut owner = MappingOwner {
+            pinned: cli::ConnectOptions { token_override: Some("first".into()), ..live.clone() },
+            live,
+            account: auth::account_digest("first"),
+            state: Arc::new(State::default()),
+            stop,
+            peer_closed: watch::channel(false).1,
+            #[cfg(feature = "embedded-ssh")]
+            verified_at: AsyncMutex::new(None),
+        };
+        assert!(!owner.admit().await);
+        assert!(*stopped.borrow());
+        assert_eq!(*owner.state.failure_phase.lock().unwrap(), Some("account_auth"));
+        owner.live.token_override = Some("first".into());
+        assert!(!owner.current());
+    }
+
+    #[tokio::test]
+    async fn only_a_fatal_listener_error_marks_the_tunnel_failed() {
+        let state = State::default();
+        assert!(state.retry_accept(&std::io::ErrorKind::ConnectionAborted.into()).await);
+        assert_eq!(*state.failure_phase.lock().unwrap(), None);
+        let error = std::io::Error::new(std::io::ErrorKind::InvalidInput, "listener closed");
+        assert!(!state.retry_accept(&error).await);
+        assert_eq!(*state.failure_phase.lock().unwrap(), Some("listen"));
+        assert_eq!(control_record(1).public(&state)["last_error"], "listener closed");
+    }
+
+    #[test]
+    fn tunnel_status_never_claims_application_verification() {
+        let mut record = control_record(1);
+        let state = State::default();
+        for (multiplexed, description) in [(false, "raw forwarding"), (true, "encrypted GeodomDesk")] {
+            record.multiplexed = multiplexed;
+            let value = record.public(&state);
+            assert_eq!(value["application_verified"], false);
+            assert!(value["payload_encryption"].as_str().unwrap().starts_with(description));
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_shutdown_waits_for_sockets_and_remembers_explicit_peer_close() {
+        use hbb_common::tcp::FramedStream;
+        use tokio::io::AsyncReadExt;
+        for peer_closes in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (server, local) = accepted.unwrap();
+            let mut peer = Stream::Tcp(FramedStream::from(server, local));
+            let stream = Stream::Tcp(FramedStream::from(client.unwrap(), addr));
+            let tunnel = MuxTunnel::new();
+            let handle = tunnel.set_muxed(stream, None, TunnelInterface::new(Arc::default()));
+            let mut sockets = Vec::new();
+            for _ in 0..3 {
+                let (app, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+                handle.open("localhost", 22, accepted.unwrap().0, Vec::new()).unwrap();
+                sockets.push(app.unwrap());
+            }
+            assert_eq!(handle.live_channels(), 3);
+            let mut closed = tunnel.peer_closed();
+            if peer_closes {
+                let mut message = base::message_proto::Message::new();
+                message.mut_misc().set_close_reason("local test".into());
+                peer.send(&message).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), closed.wait_for(|down| *down))
+                    .await.unwrap().unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(2), tunnel.shutdown()).await.unwrap();
+            assert_eq!(*closed.borrow(), peer_closes);
+            assert!(handle.is_closed());
+            assert_eq!(handle.live_channels(), 0);
+            for mut socket in sockets {
+                let count = tokio::time::timeout(Duration::from_secs(1), socket.read(&mut [0u8]))
+                    .await.unwrap().unwrap();
+                assert_eq!(count, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn launch_failure_waits_for_listener_and_record_release() {
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let original_listener = Arc::downgrade(&listener);
@@ -1364,7 +1522,6 @@ mod tests {
             released.mark_closed();
         });
         let mapping = Managed {
-            info: Value::Null,
             peer: PeerInfo::default(),
             setup_errors: Vec::new(),
             record,
@@ -1402,7 +1559,6 @@ mod tests {
             task_state.mark_closed();
         });
         let mapping = Managed {
-            info: Value::Null,
             peer: PeerInfo::default(),
             setup_errors: Vec::new(),
             record,

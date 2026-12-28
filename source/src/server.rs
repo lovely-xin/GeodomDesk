@@ -22,6 +22,7 @@ use hbb_common::{
     socket_client,
     sodiumoxide::crypto::{box_, sign},
     timeout, tokio,
+    tokio_util::sync::CancellationToken,
     ResultType, Stream,
 };
 use base::message_proto::*;
@@ -83,7 +84,6 @@ pub mod video_service;
 pub mod printer_service;
 
 pub type Childs = Arc<Mutex<Vec<std::process::Child>>>;
-type ConnMap = HashMap<i32, ConnInner>;
 
 #[derive(Clone, Default)]
 pub struct ConnectionMeta {
@@ -101,18 +101,10 @@ const CONFIG_SYNC_INITIAL_WAIT_SECS: u64 = 3;
 
 lazy_static::lazy_static! {
     pub static ref CHILD_PROCESS: Childs = Default::default();
-    // A client server used to provide local services(audio, video, clipboard, etc.)
-    // for all initiative connections.
-    //
-    // [Note]
-    // ugly
-    // Now we use this [`CLIENT_SERVER`] to do following operations:
-    // - record local audio, and send to remote
-    pub static ref CLIENT_SERVER: ServerPtr = new();
 }
 
 pub struct Server {
-    connections: ConnMap,
+    stop: CancellationToken,
     services: HashMap<String, Box<dyn Service>>,
     id_count: i32,
 }
@@ -123,7 +115,7 @@ pub type ServerPtrWeak = Weak<RwLock<Server>>;
 #[cfg(test)]
 pub fn new_for_test() -> ServerPtr {
     Arc::new(RwLock::new(Server {
-        connections: HashMap::new(),
+        stop: CancellationToken::new(),
         services: HashMap::new(),
         id_count: 1000,
     }))
@@ -131,7 +123,7 @@ pub fn new_for_test() -> ServerPtr {
 
 pub fn new() -> ServerPtr {
     let mut server = Server {
-        connections: HashMap::new(),
+        stop: CancellationToken::new(),
         services: HashMap::new(),
         id_count: hbb_common::rand::random::<i32>() % 1000 + 1000, // ensure positive
     };
@@ -193,21 +185,10 @@ async fn accept_connection_(
     // see "Only one usage of each socket address is normally permitted" on windows sometimes,
     let listener = new_listener(local_addr, true).await?;
     log::info!("Server listening on: {}", &listener.local_addr()?);
-    if let Ok((stream, addr)) = timeout(CONNECT_TIMEOUT, listener.accept()).await? {
-        // The peer is in: the place goes back before the session runs, as every punch's does.
-        drop(slot);
-        stream.set_nodelay(true).ok();
-        let stream_addr = stream.local_addr()?;
-        create_tcp_connection(
-            server,
-            Stream::from(stream, stream_addr),
-            addr,
-            secure,
-            meta,
-        )
-        .await?;
-    }
-    Ok(())
+    let (stream, addr) = slot.accept_once(listener).await?;
+    stream.set_nodelay(true).ok();
+    let stream_addr = stream.local_addr()?;
+    create_tcp_connection(server, Stream::from(stream, stream_addr), addr, secure, meta).await
 }
 
 pub async fn create_tcp_connection(
@@ -220,7 +201,13 @@ pub async fn create_tcp_connection(
     let mut stream = stream;
     // The address the connection layer keys on, whitelist and admission alike.
     let addr = hbb_common::try_into_v4(addr);
-    let id = server.write().unwrap().get_new_id();
+    let (id, stop) = {
+        let mut state = server.write().unwrap();
+        (state.get_new_id(), state.stop.clone())
+    };
+    if Config::get_bool_option("stop-service") || crate::platform::installing_service() {
+        bail!("Service stopped");
+    }
     // Admitted before the identity handshake, so a peer that stalls in it, or after it without
     // logging in, holds its place the whole time; an address over its share is turned away.
     let Some(unauthorized) = admit_unauthorized(id, addr.ip()) else {
@@ -229,6 +216,7 @@ pub async fn create_tcp_connection(
     // Before the handshake, so its read is bounded too; lifted again at authorization.
     stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
     tokio::select! {
+        _ = stop.cancelled() => bail!("Service stopped"),
         handshake = identity_handshake(&mut stream, secure) => handshake?,
         _ = unauthorized.evicted() => {
             bail!("evicted to make room for a newer unauthenticated connection");
@@ -243,7 +231,7 @@ pub async fn create_tcp_connection(
             .arg("-t 5")
             .spawn()
         {
-            super::CHILD_PROCESS.lock().unwrap().push(task);
+            track_child(task);
         }
         log::info!("wake up macos");
     }
@@ -254,6 +242,7 @@ pub async fn create_tcp_connection(
         Arc::downgrade(&server),
         meta,
         unauthorized,
+        stop,
     )
     .await;
     Ok(())
@@ -488,7 +477,6 @@ impl Server {
                 s.on_subscribe(conn.clone());
             }
         }
-        self.connections.insert(conn.id(), conn);
     }
 
     pub fn add_monitor_connection(
@@ -510,27 +498,24 @@ impl Server {
         }
         #[cfg(target_os = "macos")]
         self.update_enable_retina();
-        self.connections.insert(conn.id(), conn);
     }
 
     pub fn remove_connection(&mut self, conn: &ConnInner) {
         for s in self.services.values() {
             s.on_unsubscribe(conn.id());
         }
-        self.connections.remove(&conn.id());
         #[cfg(target_os = "macos")]
         self.update_enable_retina();
     }
 
+    #[cfg(test)]
+    pub(crate) fn session_stop(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
     pub fn close_connections(&mut self) {
-        let conn_inners: Vec<_> = self.connections.values_mut().collect();
-        for c in conn_inners {
-            let mut misc = Misc::new();
-            misc.set_stop_service(true);
-            let mut msg = Message::new();
-            msg.set_misc(misc);
-            c.send(Arc::new(msg));
-        }
+        // One generation includes handshakes, pending approvals and non-video sessions.
+        std::mem::take(&mut self.stop).cancel();
     }
 
     fn add_service(&mut self, service: Box<dyn Service>) {
@@ -646,21 +631,44 @@ impl Drop for Server {
     }
 }
 
+pub(crate) fn track_child(child: std::process::Child) {
+    #[cfg(windows)]
+    drop(child);
+    #[cfg(not(windows))]
+    {
+        CHILD_PROCESS.lock().unwrap().push(child);
+        check_zombie();
+    }
+}
+
 pub fn check_zombie() {
-    std::thread::spawn(|| loop {
-        let mut lock = CHILD_PROCESS.lock().unwrap();
-        let mut i = 0;
-        while i != lock.len() {
-            let c = &mut (*lock)[i];
-            if let Ok(Some(_)) = c.try_wait() {
-                lock.remove(i);
+    // A tray, stand-alone client or service can own the child. Start a single
+    // waiter in that process and stop polling whenever there is nothing to reap.
+    static REAPER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+    let reaper = REAPER.get_or_init(|| {
+        std::thread::spawn(|| loop {
+            let idle = {
+                let mut children = CHILD_PROCESS.lock().unwrap();
+                children.retain_mut(|child| match child.try_wait() {
+                    Ok(status) => status.is_none(),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => true,
+                    Err(e) => {
+                        log::debug!("Cannot wait for child {}: {e}", child.id());
+                        false
+                    }
+                });
+                children.is_empty()
+            };
+            if idle {
+                std::thread::park();
             } else {
-                i += 1;
+                std::thread::park_timeout(Duration::from_secs(1));
             }
-        }
-        drop(lock);
-        std::thread::sleep(Duration::from_millis(100));
+        })
+        .thread()
+        .clone()
     });
+    reaper.unpark();
 }
 
 /// Start the host server that allows the remote peer to control the current machine.

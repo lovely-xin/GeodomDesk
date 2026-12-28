@@ -259,12 +259,12 @@ where
 }
 
 pub fn is_valid_custom_id(id: &str) -> bool {
-    static PATTERN: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
-    PATTERN.get_or_init(|| {
-        regex::Regex::new(r"^[a-zA-Z][\w-]{5,15}$").ok()
-    })
-    .as_ref()
-    .is_some_and(|pattern| pattern.is_match(id))
+    let bytes = id.as_bytes();
+    (6..=16).contains(&bytes.len())
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 // Support 1.1.10-1, the number after - is a patch version.
@@ -563,6 +563,26 @@ pub fn time_based_rand() -> u32 {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_custom_id_matches_registration_rules() {
+        for id in ["Desk01", "office_A-7", "A123456789012345"] {
+            assert!(is_valid_custom_id(id), "{:?}", id);
+        }
+        for id in [
+            "",
+            "Desk1",
+            "A1234567890123456",
+            "123456",
+            "_Desk1",
+            "Desk.1",
+            "Desk中文",
+            "Desk_１",
+            "Desk01\n",
+        ] {
+            assert!(!is_valid_custom_id(id), "{:?}", id);
+        }
+    }
 
     #[test]
     fn test_mangle() {

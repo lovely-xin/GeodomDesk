@@ -179,31 +179,32 @@ pub fn get_client_conn_id(peer_id: &str) -> Option<i32> {
 
 fn get_conn_id() -> i32 {
     let mut lock = CLIENT_CONN_ID_COUNTER.lock().unwrap();
-    *lock += 1;
+    *lock = lock.checked_add(1).unwrap_or(1);
     *lock
 }
 
+/// Register a new desktop connection. A previous round may still be flushing
+/// its close reason with its receiver locked. Never inherit its queued data.
 pub fn get_rx_cliprdr_client(
     peer_id: &str,
 ) -> (i32, Arc<TokioMutex<UnboundedReceiver<ClipboardFile>>>) {
     let mut lock = VEC_MSG_CHANNEL.write().unwrap();
-    match lock.iter().find(|x| x.peer_id == peer_id) {
-        Some(msg_channel) => (msg_channel.conn_id, msg_channel.receiver.clone()),
-        None => {
-            let (sender, receiver) = unbounded_channel();
-            let receiver = Arc::new(TokioMutex::new(receiver));
-            let receiver2 = receiver.clone();
-            let conn_id = get_conn_id();
-            let msg_channel = MsgChannel {
-                peer_id: peer_id.to_owned(),
-                conn_id,
-                sender,
-                receiver,
-            };
-            lock.push(msg_channel);
-            (conn_id, receiver2)
-        }
+    let mut conn_id = get_conn_id();
+    while lock.iter().any(|channel| channel.conn_id == conn_id) {
+        conn_id = get_conn_id();
     }
+    let (sender, receiver) = unbounded_channel();
+    let receiver = Arc::new(TokioMutex::new(receiver));
+    // Server-side channels have no peer ID. Replace only our own client route
+    // so late cleanup by the old connection ID cannot remove the new sender.
+    lock.retain(|channel| channel.peer_id.is_empty() || channel.peer_id != peer_id);
+    lock.push(MsgChannel {
+        peer_id: peer_id.to_owned(),
+        conn_id,
+        sender,
+        receiver: receiver.clone(),
+    });
+    (conn_id, receiver)
 }
 
 pub fn get_rx_cliprdr_server(conn_id: i32) -> Arc<TokioMutex<UnboundedReceiver<ClipboardFile>>> {
@@ -231,6 +232,29 @@ pub fn remove_channel_by_conn_id(conn_id: i32) {
     if let Some(index) = lock.iter().position(|x| x.conn_id == conn_id) {
         lock.remove(index);
     }
+}
+
+#[cfg(all(test, any(target_os = "windows", feature = "unix-file-copy-paste")))]
+#[test]
+fn reconnect_replaces_the_route_while_the_previous_receiver_is_busy() {
+    let peer = "clipboard-test-reconnect";
+    let (old_id, old) = get_rx_cliprdr_client(peer);
+    let old_reader = old.try_lock().unwrap();
+    send_data(old_id, ClipboardFile::TryEmpty).unwrap();
+
+    let (id, current) = get_rx_cliprdr_client(peer);
+    assert_ne!(old_id, id);
+    let mut reader = current.try_lock().unwrap();
+    drop(old_reader);
+    remove_channel_by_conn_id(old_id);
+    assert_eq!(get_client_conn_id(peer), Some(id));
+    assert!(send_data(old_id, ClipboardFile::TryEmpty).is_err());
+    send_data(id, ClipboardFile::MonitorReady).unwrap();
+    assert!(matches!(reader.try_recv(), Ok(ClipboardFile::MonitorReady)));
+    assert!(!reader.is_closed());
+    remove_channel_by_conn_id(id);
+    assert!(reader.is_closed());
+    assert_eq!(get_client_conn_id(peer), None);
 }
 
 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]

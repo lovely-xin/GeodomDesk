@@ -12,9 +12,8 @@ use crate::mediacodec::{MediaCodecDecoder, H264_DECODER_SUPPORT, H265_DECODER_SU
 #[cfg(feature = "vram")]
 use crate::vram::*;
 use crate::{
-    aom::{self, AomDecoder, AomEncoder, AomEncoderConfig},
-    common::GoogleImage,
-    vpxcodec::{self, VpxDecoder, VpxDecoderConfig, VpxEncoder, VpxEncoderConfig, VpxVideoCodecId},
+    aom::{AomDecoder, AomEncoder, AomEncoderConfig},
+    vpxcodec::{VpxDecoder, VpxDecoderConfig, VpxEncoder, VpxEncoderConfig, VpxVideoCodecId},
     CodecFormat, EncodeInput, EncodeYuvFormat, ImageRgb, ImageTexture,
 };
 
@@ -37,6 +36,8 @@ use hbb_common::{
     sysinfo::System,
     ResultType,
 };
+
+mod batch;
 
 lazy_static::lazy_static! {
     static ref PEER_DECODINGS: Arc<Mutex<HashMap<i32, SupportedDecoding>>> = Default::default();
@@ -107,6 +108,9 @@ pub trait EncoderApi {
         Self: Sized;
 
     fn encode_to_message(&mut self, frame: EncodeInput, ms: i64) -> ResultType<VideoFrame>;
+
+    // Only used for a stalled viewer rejoining a running software stream.
+    fn request_keyframe(&mut self) {}
 
     fn yuvfmt(&self) -> EncodeYuvFormat;
 
@@ -457,6 +461,44 @@ impl Encoder {
 #[cfg(test)]
 mod negotiation_tests {
     use super::*;
+
+    #[test]
+    fn hidden_tail_preserves_the_last_picture_with_odd_padded_planes() {
+        use crate::{GoogleImage, ImageFormat};
+        struct Picture(Chroma, [u8; 72]);
+        impl GoogleImage for Picture {
+            fn width(&self) -> usize {
+                5
+            }
+            fn height(&self) -> usize {
+                3
+            }
+            fn stride(&self) -> Vec<i32> {
+                vec![8; 3]
+            }
+            fn planes(&self) -> Vec<*mut u8> {
+                [0, 24, 48]
+                    .map(|i| self.1[i..].as_ptr().cast_mut())
+                    .to_vec()
+            }
+            fn chroma(&self) -> Chroma {
+                self.0
+            }
+        }
+        for format in [Chroma::I420, Chroma::I444] {
+            let image = Picture(format, std::array::from_fn(|i| 7 * (i % 31) as u8));
+            let mut expected = ImageRgb::new(ImageFormat::ABGR, 1);
+            image.to(&mut expected);
+            let mut out = ImageRgb::new(ImageFormat::ABGR, 1);
+            let mut batch = batch::Pictures::default();
+            batch.push(Some(image), false, &mut out).unwrap();
+            batch.push(None::<Picture>, true, &mut out).unwrap();
+            let mut chroma = None;
+            assert!(batch.finish(&mut out, &mut chroma));
+            assert_eq!(chroma, Some(format));
+            assert_eq!(out.raw, expected.raw);
+        }
+    }
 
     #[test]
     fn same_votes_do_not_restart_the_current_codec() {
@@ -822,24 +864,13 @@ impl Decoder {
         rgb: &mut ImageRgb,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
-        let mut last_frame = vpxcodec::Image::new();
-        for vpx in vpxs.frames.iter() {
-            for frame in decoder.decode(&vpx.data)? {
-                drop(last_frame);
-                last_frame = frame;
-            }
+        let mut batch = batch::Pictures::default();
+        for (i, packet) in vpxs.frames.iter().enumerate() {
+            let image = decoder.decode(&packet.data)?.last();
+            batch.push(image, i + 1 == vpxs.frames.len(), rgb)?;
         }
-        for frame in decoder.flush()? {
-            drop(last_frame);
-            last_frame = frame;
-        }
-        if last_frame.is_null() {
-            Ok(false)
-        } else {
-            *chroma = Some(last_frame.chroma());
-            last_frame.to(rgb);
-            Ok(true)
-        }
+        batch.push(decoder.flush()?.last(), true, rgb)?;
+        Ok(batch.finish(rgb, chroma))
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb
@@ -849,24 +880,13 @@ impl Decoder {
         rgb: &mut ImageRgb,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
-        let mut last_frame = aom::Image::new();
-        for av1 in av1s.frames.iter() {
-            for frame in decoder.decode(&av1.data)? {
-                drop(last_frame);
-                last_frame = frame;
-            }
+        let mut batch = batch::Pictures::default();
+        for (i, packet) in av1s.frames.iter().enumerate() {
+            let image = decoder.decode(&packet.data)?.last();
+            batch.push(image, i + 1 == av1s.frames.len(), rgb)?;
         }
-        for frame in decoder.flush()? {
-            drop(last_frame);
-            last_frame = frame;
-        }
-        if last_frame.is_null() {
-            Ok(false)
-        } else {
-            *chroma = Some(last_frame.chroma());
-            last_frame.to(rgb);
-            Ok(true)
-        }
+        batch.push(decoder.flush()?.last(), true, rgb)?;
+        Ok(batch.finish(rgb, chroma))
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb

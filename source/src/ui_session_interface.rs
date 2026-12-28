@@ -24,6 +24,7 @@ use hbb_common::{
         sync::mpsc,
         time::{Duration as TokioDuration, Instant},
     },
+    tokio_util::sync::CancellationToken,
     whoami, SessionID, Stream,
 };
 use rdev::{Event, EventType::*, KeyCode};
@@ -64,14 +65,12 @@ pub struct Session<T: InvokeUiSession> {
     pub args: Vec<String>,
     pub lc: Arc<RwLock<LoginConfigHandler>>,
     pub sender: Arc<RwLock<Option<mpsc::UnboundedSender<Data>>>>,
-    pub thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     pub ui_handler: T,
     pub server_keyboard_enabled: Arc<RwLock<bool>>,
     pub server_file_transfer_enabled: Arc<RwLock<bool>>,
     pub server_clipboard_enabled: Arc<RwLock<bool>>,
     pub last_change_display: Arc<Mutex<ChangeDisplayRecord>>,
     pub connection_round_state: Arc<Mutex<ConnectionRoundState>>,
-    pub printer_names: Arc<RwLock<HashMap<i32, String>>>,
     // Indicate whether the session is reconnected.
     // Used to auto start file transfer after reconnection.
     pub reconnect_count: Arc<AtomicUsize>,
@@ -99,6 +98,7 @@ pub struct ChangeDisplayRecord {
 }
 
 enum ConnectionState {
+    Idle,
     Connecting,
     Connected,
     Disconnected,
@@ -107,39 +107,78 @@ enum ConnectionState {
 /// ConnectionRoundState is used to control the reconnecting logic.
 pub struct ConnectionRoundState {
     round: u32,
+    last_login: Option<u32>,
     state: ConnectionState,
+    cancel: CancellationToken,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) clipboard_writes: crate::clipboard::ClipboardWrites,
 }
 
 impl ConnectionRoundState {
-    pub fn new_round(&mut self) -> u32 {
-        self.round += 1;
-        self.state = ConnectionState::Connecting;
-        self.round
-    }
-
-    pub fn set_connected(&mut self) {
-        self.state = ConnectionState::Connected;
-    }
-
-    pub fn is_round_gt(&self, round: u32) -> bool {
-        if round == u32::MAX && self.round == 0 {
-            true
-        } else {
-            round < self.round
+    pub(crate) fn begin(&mut self, initial: bool) -> Option<(u32, CancellationToken)> {
+        // A closed view cannot launch a delayed worker. Reattaching a view
+        // must also leave the existing peer's connection alone.
+        if self.cancel.is_cancelled()
+            || matches!(self.state, ConnectionState::Connecting)
+            || (initial && !matches!(self.state, ConnectionState::Idle))
+        {
+            return None;
         }
+        self.cancel_round();
+        self.cancel = CancellationToken::new();
+        self.round = self.round.wrapping_add(1);
+        self.state = ConnectionState::Connecting;
+        Some((self.round, self.cancel.clone()))
+    }
+
+    fn cancel_round(&mut self) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.clipboard_writes.revoke();
+        self.cancel.cancel();
+    }
+
+    pub(crate) fn set_connected(&mut self, round: u32) -> bool {
+        if self.round != round
+            || self.cancel.is_cancelled()
+            || !matches!(self.state, ConnectionState::Connecting)
+        {
+            return false;
+        }
+        self.state = ConnectionState::Connected;
+        true
     }
 
     pub fn set_disconnected(&mut self, round: u32) -> bool {
-        if self.is_round_gt(round) {
+        if self.round != round {
             false
         } else {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            self.clipboard_writes.revoke();
             self.state = ConnectionState::Disconnected;
             true
         }
     }
 
     pub fn is_connected(&self) -> bool {
-        matches!(self.state, ConnectionState::Connected)
+        matches!(self.state, ConnectionState::Connected) && !self.cancel.is_cancelled()
+    }
+
+    pub(crate) fn set_logged_in(&mut self, round: u32) -> bool {
+        if !self.is_current_connected(round) {
+            return false;
+        }
+        self.last_login = Some(round);
+        true
+    }
+
+    pub(crate) fn is_logged_in(&self) -> bool {
+        self.last_login == Some(self.round) && self.is_connected()
+    }
+
+    // A transfer may finish draining while the replacement is still dialing.
+    // Once the replacement logs in it owns the resume queue, including on exit.
+    pub(crate) fn owns_transfers(&self, round: u32) -> bool {
+        self.last_login == Some(round)
     }
 
     pub(crate) fn is_current_connected(&self, round: u32) -> bool {
@@ -151,8 +190,173 @@ impl Default for ConnectionRoundState {
     fn default() -> Self {
         Self {
             round: 0,
-            state: ConnectionState::Connecting,
+            last_login: None,
+            state: ConnectionState::Idle,
+            cancel: CancellationToken::new(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            clipboard_writes: Default::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod round_tests {
+    use super::*;
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn only_running_transfers_resume_automatically_on_reconnect() {
+        type TestSession = Session<crate::flutter::FlutterHandler>;
+        let old = r#"{"remote":"dest","to":"source","file_num":2}"#;
+        assert!(TestSession::restore_transfer(old, true).unwrap().1);
+        assert!(!TestSession::restore_transfer(old, false).unwrap().1);
+        let paused = r#"{"remote":"dest","to":"source","paused":true,"auto_start":true}"#;
+        let (state, auto, pending) = TestSession::restore_transfer(paused, true).unwrap();
+        assert!(pending.paused);
+        assert!(!auto);
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        assert_eq!(state["auto_start"], false);
+        assert!(TestSession::restore_transfer("invalid", true).is_none());
+    }
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn switching_profiles_blocks_new_rules_but_keeps_stop_available() {
+        let session = Session::<crate::flutter::FlutterHandler>::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        session.sender.write().unwrap().replace(tx);
+        {
+            let mut login = session.lc.write().unwrap();
+            login.conn_type = ConnType::PORT_FORWARD;
+            let config = login.get_config();
+            config.loaded_scope = Some("inactive-test-profile".into());
+            config
+                .port_forwards
+                .push((31001, "example.invalid".into(), 80));
+        }
+        assert!(session
+            .update_port_forward(31002, Some(("example.invalid".into(), 80)))
+            .is_err());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(session.lc.read().unwrap().port_forwards.len(), 1);
+        assert!(session.update_port_forward(31001, None).is_err());
+        assert!(matches!(rx.try_recv(), Ok(Data::RemovePortForward(31001))));
+        assert!(session.lc.read().unwrap().port_forwards.is_empty());
+        session.close();
+        assert!(matches!(rx.try_recv(), Ok(Data::Close)));
+    }
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn delayed_input_stays_with_the_original_connection() {
+        let session = Session::<crate::flutter::FlutterHandler>::default();
+        let (first, mut old) = mpsc::unbounded_channel();
+        session.sender.write().unwrap().replace(first.clone());
+        let input = session.for_sender(first);
+        let (next, mut current) = mpsc::unbounded_channel();
+        session.sender.write().unwrap().replace(next);
+
+        input.send(Data::Message(Message::new()));
+        assert!(matches!(old.try_recv(), Ok(Data::Message(_))));
+        drop(old);
+        input.send(Data::Message(Message::new()));
+        assert!(matches!(current.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[cfg(all(feature = "flutter", not(target_os = "ios")))]
+    #[test]
+    fn clipboard_uses_only_the_logged_in_round_and_local_preferences_survive_retry() {
+        let session = Session::<crate::flutter::FlutterHandler>::default();
+        let (sender, mut old) = mpsc::unbounded_channel();
+        session.sender.write().unwrap().replace(sender);
+        let state = &session.connection_round_state;
+        let (first, _) = state.lock().unwrap().begin(true).unwrap();
+        assert!(state.lock().unwrap().set_connected(first));
+        assert!(session.clipboard_sender().is_none());
+        assert!(state.lock().unwrap().set_logged_in(first));
+        let pending = session.clipboard_sender().unwrap();
+
+        session.lc.write().unwrap().get_config().view_only.v = true;
+        session.lc.write().unwrap().record_state = true;
+        let (second, _) = state.lock().unwrap().begin(false).unwrap();
+        let (sender, mut new) = mpsc::unbounded_channel();
+        session.sender.write().unwrap().replace(sender);
+        session.reset_peer_permissions(false);
+        assert!(state.lock().unwrap().set_connected(second));
+        assert!(!state.lock().unwrap().set_logged_in(first));
+        assert!(session.clipboard_sender().is_none());
+        assert!(state.lock().unwrap().set_logged_in(second));
+        pending.send(Data::Close).unwrap();
+        assert!(old.try_recv().is_ok());
+        assert!(new.try_recv().is_err());
+        assert!(!session.is_text_clipboard_required());
+        assert!(*session.server_file_transfer_enabled.read().unwrap());
+        assert!(session.lc.read().unwrap().record_permission);
+        assert!(!session.lc.read().unwrap().record_state);
+        session.lc.write().unwrap().get_config().view_only.v = false;
+        assert!(session.is_text_clipboard_required());
+        session.close();
+        assert!(session.clipboard_sender().is_none());
+    }
+
+    #[test]
+    fn close_precedes_launch_or_prevents_late_success() {
+        let mut state = ConnectionRoundState::default();
+        state.cancel.cancel();
+        assert!(state.begin(true).is_none());
+
+        let mut state = ConnectionRoundState::default();
+        let (first, cancel) = state.begin(true).unwrap();
+        state.cancel.cancel();
+        assert!(cancel.is_cancelled());
+        assert!(!state.set_connected(first));
+        assert!(state.begin(false).is_none());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn clipboard_tickets_follow_reconnect_disconnect_and_close() {
+        let mut state = ConnectionRoundState::default();
+        let (first, _) = state.begin(true).unwrap();
+        assert!(state.set_connected(first));
+        let stale = state.clipboard_writes.ticket();
+        let (second, _) = state.begin(false).unwrap();
+        assert_eq!(stale.strong_count(), 0);
+        assert!(state.set_connected(second));
+        let current = state.clipboard_writes.ticket();
+        assert!(!state.set_disconnected(first));
+        assert_eq!(current.strong_count(), 1);
+        assert!(state.set_disconnected(second));
+        assert_eq!(current.strong_count(), 0);
+        let (third, _) = state.begin(false).unwrap();
+        assert!(state.set_connected(third));
+        let closing = state.clipboard_writes.ticket();
+        state.cancel_round();
+        assert_eq!(closing.strong_count(), 0);
+    }
+
+    #[test]
+    fn reconnect_supersedes_only_an_established_or_finished_round() {
+        let mut state = ConnectionRoundState::default();
+        let (first, cancel) = state.begin(true).unwrap();
+        assert!(state.begin(false).is_none());
+        assert!(state.set_connected(first));
+        assert!(state.set_logged_in(first));
+        assert!(state.begin(true).is_none());
+        let (second, current) = state.begin(false).unwrap();
+        assert!(cancel.is_cancelled());
+        assert!(!current.is_cancelled());
+        assert!(!state.set_connected(first));
+        assert!(state.set_connected(second));
+        assert!(state.owns_transfers(first));
+        assert!(!state.is_logged_in());
+        assert!(state.set_logged_in(second));
+        assert!(!state.owns_transfers(first));
+        assert!(state.owns_transfers(second));
+        assert!(!state.set_disconnected(first));
+        assert!(state.is_current_connected(second));
+        assert!(state.set_disconnected(second));
+        assert!(state.begin(false).is_some());
     }
 }
 
@@ -186,13 +390,22 @@ impl ChangeDisplayRecord {
     }
 }
 
+fn text_clipboard_required(
+    login: &RwLock<LoginConfigHandler>,
+    keyboard: &RwLock<bool>,
+    clipboard: &RwLock<bool>,
+) -> bool {
+    if !*clipboard.read().unwrap() || !*keyboard.read().unwrap() {
+        return false;
+    }
+    let lc = login.read().unwrap();
+    lc.conn_type == ConnType::DEFAULT_CONN && !lc.disable_clipboard.v && !lc.view_only.v
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl SessionPermissionConfig {
     pub fn is_text_clipboard_required(&self) -> bool {
-        *self.server_clipboard_enabled.read().unwrap()
-            && *self.server_keyboard_enabled.read().unwrap()
-            && !self.lc.read().unwrap().disable_clipboard.v
-            && !self.lc.read().unwrap().view_only.v
+        text_clipboard_required(&self.lc, &self.server_keyboard_enabled, &self.server_clipboard_enabled)
     }
 
     #[cfg(feature = "unix-file-copy-paste")]
@@ -396,6 +609,10 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn toggle_option(&self, name: String) {
         let msg = self.lc.write().unwrap().toggle_option(name.clone());
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if matches!(name.as_str(), "disable-clipboard" | "view-only") {
+            self.connection_round_state.lock().unwrap().clipboard_writes.revoke();
+        }
         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
         if name == keys::OPTION_ENABLE_FILE_COPY_PASTE {
             self.send(Data::ToggleClipboardFile);
@@ -426,12 +643,8 @@ impl<T: InvokeUiSession> Session<T> {
         self.lc.read().unwrap().is_privacy_mode_supported()
     }
 
-    #[cfg(not(target_os = "ios"))]
     pub fn is_text_clipboard_required(&self) -> bool {
-        *self.server_clipboard_enabled.read().unwrap()
-            && *self.server_keyboard_enabled.read().unwrap()
-            && !self.lc.read().unwrap().disable_clipboard.v
-            && !self.lc.read().unwrap().view_only.v
+        text_clipboard_required(&self.lc, &self.server_keyboard_enabled, &self.server_clipboard_enabled)
     }
 
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -443,14 +656,17 @@ impl<T: InvokeUiSession> Session<T> {
             && !lc.view_only.v
     }
 
-    #[cfg(feature = "flutter")]
     pub fn refresh_video(&self, display: i32) {
-        if crate::common::is_support_multi_ui_session_num(self.lc.read().unwrap().version) {
-            self.send(Data::Message(LoginConfigHandler::refresh_display(
-                display as _,
-            )));
+        self.send(Data::Message(self.refresh_video_message(display as _)));
+    }
+
+    pub(crate) fn refresh_video_message(&self, display: usize) -> Message {
+        if cfg!(feature = "flutter")
+            && crate::common::is_support_multi_ui_session_num(self.lc.read().unwrap().version)
+        {
+            LoginConfigHandler::refresh_display(display)
         } else {
-            self.send(Data::Message(LoginConfigHandler::refresh()));
+            LoginConfigHandler::refresh()
         }
     }
 
@@ -464,11 +680,6 @@ impl<T: InvokeUiSession> Session<T> {
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
         self.send(Data::Message(msg_out));
-    }
-
-    #[cfg(not(feature = "flutter"))]
-    pub fn refresh_video(&self, _display: i32) {
-        self.send(Data::Message(LoginConfigHandler::refresh()));
     }
 
     pub fn record_screen(&self, start: bool) {
@@ -601,32 +812,82 @@ impl<T: InvokeUiSession> Session<T> {
         crate::platform::is_xfce()
     }
 
+    #[cfg(not(feature = "flutter"))]
     pub fn remove_port_forward(&self, port: i32) {
-        let mut config = self.load_config();
-        config.port_forwards = config
-            .port_forwards
-            .drain(..)
-            .filter(|x| x.0 != port)
-            .collect();
-        self.save_config(config);
-        self.send(Data::RemovePortForward(port));
+        if let Err(error) = self.update_port_forward(port, None) {
+            self.on_error(&error.to_string());
+        }
     }
 
+    #[cfg(not(feature = "flutter"))]
     pub fn add_port_forward(&self, port: i32, remote_host: String, remote_port: i32) {
-        let mut config = self.load_config();
-        if config
-            .port_forwards
-            .iter()
-            .filter(|x| x.0 == port)
-            .next()
-            .is_some()
-        {
-            return;
+        if let Err(error) = self.update_port_forward(port, Some((remote_host, remote_port))) {
+            self.on_error(&error.to_string());
         }
-        let pf = (port, remote_host, remote_port);
-        config.port_forwards.push(pf.clone());
-        self.save_config(config);
-        self.send(Data::AddPortForward(pf));
+    }
+
+    pub(crate) fn update_port_forward(
+        &self,
+        port: i32,
+        target: Option<(String, i32)>,
+    ) -> hbb_common::ResultType<()> {
+        use hbb_common::anyhow::{anyhow, ensure};
+
+        // Serialize edits with the initial list and with other edits to this tab.
+        let mut login = self.lc.write().unwrap();
+        ensure!(login.conn_type == ConnType::PORT_FORWARD, "Not a TCP tunnel");
+        if target.is_none() {
+            // Always retire this tab's mapping, even after logout or a disk error.
+            self.send(Data::RemovePortForward(port));
+            login.get_config().port_forwards.retain(|rule| rule.0 != port);
+        }
+        ensure!(
+            login.uses_current_profile(),
+            "Account changed. Close this tab and reconnect."
+        );
+        let mut config = login.load_config();
+        let add = if let Some((host, remote)) = target {
+            ensure!(
+                (1..=65535).contains(&port) && (1..=65535).contains(&remote),
+                "Invalid port"
+            );
+            ensure!(
+                !config.port_forwards.iter().any(|rule| rule.0 == port),
+                "Already exists"
+            );
+            let sender = self
+                .sender
+                .read()
+                .unwrap()
+                .clone()
+                .filter(|sender| !sender.is_closed())
+                .ok_or_else(|| anyhow!("Disconnected"))?;
+            let rule = (port, host, remote);
+            config.port_forwards.push(rule.clone());
+            Some((sender, rule))
+        } else {
+            config.port_forwards.retain(|rule| rule.0 != port);
+            None
+        };
+        // PeerConfig::store can skip a write. Never start an unlisted mapping
+        // or use the in-memory fallback as confirmation of a successful save.
+        let id = login.get_id();
+        config.store(id);
+        let saved = PeerConfig::load(id);
+        ensure!(
+            login.uses_current_profile()
+                && saved.loaded_scope == login.loaded_scope
+                && saved.port_forwards == config.port_forwards
+                && config.loaded_path(id).is_file(),
+            "Failed to save tunnel settings"
+        );
+        if let Some((sender, rule)) = add {
+            sender
+                .send(Data::AddPortForward(rule.clone()))
+                .map_err(|_| anyhow!("Disconnected"))?;
+            login.get_config().port_forwards.push(rule);
+        }
+        Ok(())
     }
 
     pub fn get_option(&self, k: String) -> String {
@@ -680,8 +941,19 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
+    // Delayed work belongs to the connection that scheduled it, even after a reconnect.
+    fn for_sender(&self, sender: mpsc::UnboundedSender<Data>) -> Self {
+        Self {
+            sender: Arc::new(RwLock::new(Some(sender))),
+            ..self.clone()
+        }
+    }
+
     pub fn input_os_password(&self, pass: String, activate: bool) {
-        input_os_password(pass, activate, self.clone());
+        let Some(sender) = self.sender.read().unwrap().clone() else {
+            return;
+        };
+        input_os_password(pass, activate, self.for_sender(sender));
     }
 
     #[cfg(not(feature = "flutter"))]
@@ -1305,41 +1577,59 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
+    #[cfg(feature = "flutter")]
+    pub(crate) fn start(&self) {
+        self.launch(true, false);
+    }
+
     pub fn reconnect(&self, force_relay: bool) {
-        // 1. If current session is connecting, do not reconnect.
-        // 2. If the connection is established, send `Data::Close`.
-        // 3. If the connection is disconnected, do nothing.
-        let mut connection_round_state_lock = self.connection_round_state.lock().unwrap();
-        if self.thread.lock().unwrap().is_some() {
-            match connection_round_state_lock.state {
-                ConnectionState::Connecting => return,
-                ConnectionState::Connected => self.send(Data::Close),
-                ConnectionState::Disconnected => {}
-            }
-        }
-        let round = connection_round_state_lock.new_round();
-        drop(connection_round_state_lock);
+        self.launch(false, force_relay);
+    }
 
-        let cloned = self.clone();
-
-        // override only if true
-        if true == force_relay {
-            let mut lc = self.lc.write().unwrap();
-            lc.force_relay = true;
-            // An explicit retry-via-relay is a decision about this peer, not transport
-            // necessity: Relay-only ICE for this round like any force-always-relay session,
-            // and it is the one kind of relay that belongs in the peer's saved config.
-            lc.policy_relay = true;
-            lc.peer_relay = true;
+    #[cfg(all(feature = "flutter", not(target_os = "ios")))]
+    pub(crate) fn clipboard_sender(&self) -> Option<mpsc::UnboundedSender<Data>> {
+        // A process-wide notification must never follow the view across
+        // retries, even if preparing its payload outlives the old connection.
+        let state = self.connection_round_state.lock().unwrap();
+        if !state.is_logged_in() {
+            return None;
         }
-        self.lc.write().unwrap().peer_info = None;
-        self.reconnect_count.fetch_add(1, Ordering::SeqCst);
-        let mut lock = self.thread.lock().unwrap();
-        // No need to join the previous thread, because it will exit automatically.
-        // And the previous thread will not change important states.
-        *lock = Some(std::thread::spawn(move || {
-            io_loop(cloned, round);
-        }));
+        self.sender.read().unwrap().clone()
+    }
+
+    fn reset_peer_permissions(&self, force_relay: bool) {
+        // Older peers only send the permissions that differ from these defaults.
+        *self.server_keyboard_enabled.write().unwrap() = true;
+        *self.server_file_transfer_enabled.write().unwrap() = true;
+        *self.server_clipboard_enabled.write().unwrap() = true;
+        let mut lc = self.lc.write().unwrap();
+        lc.peer_relay |= force_relay;
+        lc.peer_info = None;
+        lc.record_permission = true;
+        lc.record_state = false;
+    }
+
+    fn launch(&self, initial: bool, force_relay: bool) {
+        let mut state = self.connection_round_state.lock().unwrap();
+        let Some((round, cancel)) = state.begin(initial) else {
+            return;
+        };
+        let (sender, receiver) = mpsc::unbounded_channel();
+        if let Some(previous) = self.sender.write().unwrap().replace(sender.clone()) {
+            previous.send(Data::Close).ok();
+        }
+        drop(state);
+
+        let handler = self.for_sender(sender.clone());
+        if !initial {
+            self.reset_peer_permissions(force_relay);
+            self.reconnect_count.fetch_add(1, Ordering::SeqCst);
+        }
+        std::thread::spawn(move || {
+            let state = handler.connection_round_state.clone();
+            io_loop(handler, round, cancel, sender, receiver);
+            state.lock().unwrap().set_disconnected(round);
+        });
     }
 
     #[cfg(not(feature = "flutter"))]
@@ -1422,7 +1712,11 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn close(&self) {
-        self.send(Data::Close);
+        let mut state = self.connection_round_state.lock().unwrap();
+        state.cancel_round();
+        if let Some(sender) = self.sender.write().unwrap().take() {
+            sender.send(Data::Close).ok();
+        }
     }
 
     pub fn continue_insecure_connection(&self, continue_insecure: bool) {
@@ -1434,62 +1728,49 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(data);
     }
 
-    fn try_auto_start_job_str(is_reconnected: bool, job_str: &str) -> Option<String> {
-        if is_reconnected {
-            let job_str = job_str.trim();
-            if let Some(stripped) = job_str.strip_suffix('}') {
-                format!(r#"{},"auto_start": true}}"#, stripped).into()
-            } else {
-                // unreachable in normal cases
-                log::warn!(
-                    "The last character is not '}}': {}, auto start is ignored on flutter",
-                    job_str
-                );
-                Some(job_str.to_owned())
-            }
-        } else {
-            None
+    fn restore_transfer(
+        job: &str,
+        reconnected: bool,
+    ) -> Option<(String, bool, base::fs::TransferJobMeta)> {
+        let saved: base::fs::TransferJobMeta = serde_json::from_str(job).ok()?;
+        if saved.remote.is_empty() || saved.to.is_empty() || saved.file_num < 0 {
+            return None;
         }
+        let start = reconnected && !saved.paused;
+        let mut value = serde_json::to_value(&saved).ok()?;
+        if reconnected {
+            value["auto_start"] = start.into();
+        }
+        Some((value.to_string(), start, saved))
     }
 
-    pub fn load_last_jobs(&self) {
+    pub(crate) fn load_last_jobs(&self) -> Vec<base::fs::TransferJobMeta> {
+        let pc = {
+            let login = self.lc.read().unwrap();
+            if login.conn_type != ConnType::FILE_TRANSFER || !login.uses_current_profile() {
+                return Vec::new();
+            }
+            login.load_config()
+        };
         self.clear_all_jobs();
-        let pc = self.load_config();
         if pc.transfer.write_jobs.is_empty() && pc.transfer.read_jobs.is_empty() {
             // no last jobs
-            return;
+            return Vec::new();
         }
         let reconnect_count_thr = if cfg!(feature = "flutter") { 0 } else { 1 };
         let is_reconnected = self.reconnect_count.load(Ordering::SeqCst) > reconnect_count_thr;
-        // TODO: can add a confirm dialog
-        let mut cnt = 1;
-        for job_str in pc.transfer.read_jobs.iter() {
-            if !job_str.is_empty() {
-                self.load_last_job(
-                    cnt,
-                    Self::try_auto_start_job_str(is_reconnected, job_str)
-                        .as_deref()
-                        .unwrap_or(job_str),
-                    is_reconnected,
-                );
-                cnt += 1;
-                log::info!("restore read_job: {:?}", job_str);
-            }
-        }
-        for job_str in pc.transfer.write_jobs.iter() {
-            if !job_str.is_empty() {
-                self.load_last_job(
-                    cnt,
-                    Self::try_auto_start_job_str(is_reconnected, job_str)
-                        .as_deref()
-                        .unwrap_or(job_str),
-                    is_reconnected,
-                );
-                cnt += 1;
-                log::info!("restore write_job: {:?}", job_str);
+        let mut pending = Vec::new();
+        let jobs = pc.transfer.read_jobs.iter().chain(&pc.transfer.write_jobs);
+        for (index, job) in jobs.filter(|job| !job.is_empty()).enumerate() {
+            if let Some((value, start, saved)) = Self::restore_transfer(job, is_reconnected) {
+                pending.push(saved);
+                self.load_last_job(index as i32 + 1, &value, start);
+            } else {
+                log::warn!("Invalid saved transfer job at index {index}");
             }
         }
         self.update_transfer_list();
+        pending
     }
 
     pub fn elevate_direct(&self) {
@@ -1612,8 +1893,6 @@ impl<T: InvokeUiSession> Session<T> {
 
     #[inline]
     pub fn request_voice_call(&self) {
-        #[cfg(target_os = "linux")]
-        std::thread::spawn(crate::ipc::start_pa);
         self.send(Data::NewVoiceCall);
     }
 
@@ -1683,13 +1962,11 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn printer_response(&self, id: i32, path: String, printer_name: String) {
-        self.printer_names.write().unwrap().insert(id, printer_name);
-        let to = std::env::temp_dir().join(format!("rustdesk_printer_{id}"));
         self.send(Data::SendFiles((
             id,
             base::fs::JobType::Printer,
             path,
-            to.to_string_lossy().to_string(),
+            printer_name,
             0,
             false,
             true,
@@ -1721,6 +1998,9 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn first_frame_time(&self, _round: u32, _elapsed_ms: u128) {}
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);
+    fn directory_error(&self, id: i32, _path: &str, err: String) {
+        self.job_error(id, err, -1);
+    }
     fn job_done(&self, id: i32, file_num: i32);
     fn clear_all_jobs(&self);
     fn new_message(&self, msg: String);
@@ -1768,7 +2048,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn update_record_status(&self, start: bool);
     fn update_empty_dirs(&self, _res: ReadEmptyDirsResponse) {}
     fn printer_request(&self, id: i32, path: String);
-    fn handle_screenshot_resp(&self, sid: String, msg: String);
+    fn handle_screenshot_resp(&self, response: ScreenshotResponse);
     fn handle_terminal_response(&self, response: TerminalResponse);
 }
 
@@ -1795,6 +2075,22 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     fn send(&self, data: Data) {
+        let data = match data {
+            Data::Message(msg)
+                if crate::common::media_timing::trace_enabled()
+                    && matches!(
+                        msg.union,
+                        Some(
+                            message::Union::KeyEvent(_)
+                                | message::Union::PointerDeviceEvent(_)
+                                | message::Union::MouseEvent(_)
+                        )
+                    ) =>
+            {
+                Data::TimedInput(msg, std::time::Instant::now())
+            }
+            data => data,
+        };
         if let Some(sender) = self.sender.read().unwrap().as_ref() {
             sender.send(data).ok();
         }
@@ -1817,7 +2113,6 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     fn handle_peer_info(&self, mut pi: PeerInfo) {
-        log::debug!("handle_peer_info :{:?}", pi);
         self.lc.write().unwrap().peer_info = Some(pi.clone());
         if pi.current_display as usize >= pi.displays.len() {
             pi.current_display = 0;
@@ -1825,12 +2120,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         if get_version_number(&pi.version) < get_version_number("1.1.10") {
             self.set_permission("restart", false);
         }
-        if self.is_file_transfer() {
-            if pi.username.is_empty() && pi.windows_sessions.sessions.is_empty() {
-                self.on_error("No active console user logged on, please connect and logon first.");
-                return;
-            }
-        } else if !self.is_port_forward() && !self.is_terminal() {
+        if !self.is_file_transfer() && !self.is_port_forward() && !self.is_terminal() {
             if pi.displays.is_empty() {
                 self.lc.write().unwrap().handle_peer_info(&pi);
                 self.update_privacy_mode();
@@ -1978,62 +2268,76 @@ impl<T: InvokeUiSession> Session<T> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let (sender, receiver) = mpsc::unbounded_channel::<Data>();
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
-    *handler.sender.write().unwrap() = Some(sender.clone());
+async fn io_loop<T: InvokeUiSession>(
+    handler: Session<T>,
+    round: u32,
+    cancel: CancellationToken,
+    sender: mpsc::UnboundedSender<Data>,
+    receiver: mpsc::UnboundedReceiver<Data>,
+) {
+    let Some(key) = cancel.run_until_cancelled(crate::get_key(false)).await else {
+        return;
+    };
     let token = LocalConfig::get_option("access_token");
-    let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {
+        let mut receiver = receiver;
         handler.lc.write().unwrap().port_forward_mux = crate::port_forward::mux_enabled();
         if handler.is_rdp() {
             let port = handler
                 .get_option("rdp_port".to_owned())
-                .parse::<i32>()
+                .parse::<std::num::NonZeroU16>()
+                .map(|port| i32::from(port.get()))
                 .unwrap_or(3389);
-            std::env::set_var(
-                "rdp_username",
-                handler.get_option("rdp_username".to_owned()),
-            );
-            std::env::set_var(
-                "rdp_password",
-                handler.get_option("rdp_password".to_owned()),
-            );
             log::info!("Remote rdp port: {}", port);
-            start_one_port_forward(handler, 0, "".to_owned(), port, receiver, &key).await;
-        } else if handler.args.len() == 0 {
-            let pfs = handler.lc.read().unwrap().port_forwards.clone();
-            let mut queues = HashMap::<i32, mpsc::UnboundedSender<Data>>::new();
-            for d in pfs {
-                sender.send(Data::AddPortForward(d)).ok();
+            cancel
+                .run_until_cancelled(start_one_port_forward(
+                    handler,
+                    0,
+                    "".to_owned(),
+                    port,
+                    receiver,
+                    &key,
+                ))
+                .await;
+        } else if handler.args.is_empty() {
+            let mut queues = HashMap::new();
+            {
+                let login = handler.lc.read().unwrap();
+                for rule in &login.port_forwards {
+                    sender.send(Data::AddPortForward(rule.clone())).ok();
+                }
             }
             loop {
                 match receiver.recv().await {
                     Some(Data::AddPortForward((port, remote_host, remote_port))) => {
-                        if port <= 0 || remote_port <= 0 {
+                        // A fast edit may already be queued when the initial list is read.
+                        if port <= 0 || remote_port <= 0 || queues.contains_key(&port)
+                            || !handler.lc.read().unwrap().uses_current_profile()
+                        {
                             continue;
                         }
                         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
-                        queues.insert(port, sender);
+                        let mapping = cancel.child_token();
+                        // Removing or replacing one mapping also interrupts its pending dial.
+                        queues.insert(port, (sender, mapping.clone().drop_guard()));
                         let handler = handler.clone();
                         let key = key.clone();
                         tokio::spawn(async move {
-                            start_one_port_forward(
-                                handler,
-                                port,
-                                remote_host,
-                                remote_port,
-                                receiver,
-                                &key,
-                            )
-                            .await;
+                            mapping
+                                .run_until_cancelled(start_one_port_forward(
+                                    handler,
+                                    port,
+                                    remote_host,
+                                    remote_port,
+                                    receiver,
+                                    &key,
+                                ))
+                                .await;
                         });
                     }
                     Some(Data::RemovePortForward(port)) => {
-                        if let Some(s) = queues.remove(&port) {
+                        if let Some((s, _)) = queues.remove(&port) {
                             s.send(Data::Close).ok();
                         }
                     }
@@ -2041,46 +2345,74 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                         // Pass the close on before leaving: breaking alone drops the mappings
                         // with this runtime before they ever see it, so no KCP tunnel could
                         // tell its peer it is closing (see the wait below).
-                        for s in queues.values() {
+                        for (s, _) in queues.values() {
                             s.send(Data::Close).ok();
                         }
                         break;
                     }
                     Some(d) => {
-                        for (_, s) in queues.iter() {
+                        for (s, _) in queues.values() {
                             s.send(d.clone()).ok();
                         }
                     }
-                    _ => {}
+                    None => break,
                 }
             }
         } else {
-            let port = handler.args[0].parse::<i32>().unwrap_or(0);
-            if handler.args.len() != 3
-                || handler.args[2].parse::<i32>().unwrap_or(0) <= 0
-                || port <= 0
-            {
-                handler.on_error("Invalid arguments, usage:<br><br> rustdesk --port-forward remote-id listen-port remote-host remote-port");
-            }
-            let remote_host = handler.args[1].clone();
-            let remote_port = handler.args[2].parse::<i32>().unwrap_or(0);
-            start_one_port_forward(
-                handler,
-                port,
-                remote_host,
-                remote_port,
-                receiver,
-                &key,
-            )
-            .await;
+            let Some((port, remote_host, remote_port)) = parse_port_forward_args(&handler.args)
+            else {
+                handler.on_error(
+                    "Invalid port forwarding arguments. Expected a listen port, remote host and remote port.",
+                );
+                return;
+            };
+            cancel
+                .run_until_cancelled(start_one_port_forward(
+                    handler,
+                    port,
+                    remote_host,
+                    remote_port,
+                    receiver,
+                    &key,
+                ))
+                .await;
         }
         // Lets KCP tunnels tell their peers they are closing before this runtime is dropped.
         crate::port_forward::wait_for_tunnel_close_reasons().await;
         return;
     }
-    let mut remote = Remote::new(handler, receiver, sender);
-    remote.io_loop(&key, &token, round).await;
-    let _ = remote.sync_jobs_status_to_local().await;
+    let mut remote = Remote::new(handler, receiver, sender, round);
+    remote.io_loop(&key, &token, &cancel).await;
+    allow_err!(remote.sync_jobs_status_to_local());
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn parse_port_forward_args(args: &[String]) -> Option<(i32, String, i32)> {
+    let [listen, host, remote] = args else {
+        return None;
+    };
+    let listen = listen.parse::<std::num::NonZeroU16>().ok()?;
+    let remote = remote.parse::<std::num::NonZeroU16>().ok()?;
+    Some((listen.get().into(), host.clone(), remote.get().into()))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn port_forward_args_require_two_valid_ports_before_listening() {
+    let parse = |args: &[&str]| {
+        let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        parse_port_forward_args(&args)
+    };
+    assert!(parse(&["1234"]).is_none());
+    assert!(parse(&["1234", "host"]).is_none());
+    for invalid in ["0", "-1", "65536", "bad"] {
+        assert!(parse(&[invalid, "host", "80"]).is_none());
+        assert!(parse(&["1234", "host", invalid]).is_none());
+    }
+    assert_eq!(
+        parse(&["1", "::1", "65535"]),
+        Some((1, "::1".into(), 65535))
+    );
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

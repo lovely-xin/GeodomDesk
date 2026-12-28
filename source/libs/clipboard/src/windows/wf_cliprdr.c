@@ -51,8 +51,6 @@
 #define WF_CLIPRDR_MAX_FORMAT_NAME_WCHARS 255u
 /* Bound the peer-provided UTF-8 scan separately from the converted Windows name. */
 #define WF_CLIPRDR_MAX_FORMAT_NAME_UTF8_BYTES (WF_CLIPRDR_MAX_FORMAT_NAME_WCHARS * 4u)
-/* File clipboard redirection always advertises the descriptor and contents formats. */
-#define WF_CLIPRDR_FILE_FORMAT_COUNT 2u
 #define WF_CLIPRDR_COM_LPT_PREFIX_LENGTH 3u
 /* File lists kept after they were sent, so a transfer still in flight keeps reading its own
  * files after a later copy or paste replaces them. */
@@ -378,7 +376,6 @@ struct _CliprdrStream
 	FILEDESCRIPTORW m_Dsc;
 	void *m_pData;
 	UINT32 m_connID;
-	UINT32 m_streamId;   // unique CLIPRDR streamId; avoids leaking a heap pointer
 	UINT32 m_clipDataId; // id of the file list this stream was created from
 };
 typedef struct _CliprdrStream CliprdrStream;
@@ -399,16 +396,22 @@ struct _CliprdrDataObject
 };
 typedef struct _CliprdrDataObject CliprdrDataObject;
 
+typedef struct
+{
+	UINT32 connID;
+	BOOL current;
+} wfFileRecipient;
+
 struct wf_served_file_list
 {
 	UINT32 id;
-	UINT32 *connIDs; // connections the list was sent to
-	size_t nConnIDs;
+	wfFileRecipient *recipients;
+	size_t nRecipients;
 	UINT64 last_served; // served_file_list_seq when last sent; the lowest is evicted first
 	size_t nFiles;
 	size_t first_file_index;
 	WCHAR **file_names;
-	UINT64 *file_sizes;
+
 	BYTE *descriptors; // the FILEGROUPDESCRIPTORW sent, nonce included
 	SIZE_T descriptorsSize;
 };
@@ -423,11 +426,6 @@ struct wf_clipboard
 	BOOL sync;
 	UINT32 capabilities;
 
-	// This flag is not really needed,
-	// but we can use it to double confirm that files can only be pasted after `Ctrl+C`.
-	// Not sure `is_file_descriptor_from_remote()` is engough to check all cases on all Windows.
-	BOOL copied;
-
 	size_t map_size;
 	size_t map_capacity;
 	formatMapping *format_mappings;
@@ -441,8 +439,9 @@ struct wf_clipboard
 	HANDLE hmem;
 	SIZE_T hmem_data_len;
 	HANDLE thread;
+	HANDLE window_ready;
+	HANDLE shutdown;
 	HANDLE formatDataRespEvent;
-	BOOL formatDataRespReceived;
 	/* Only the pending request may publish hmem; the STA owns it after the response. */
 	SRWLOCK format_data_lock;
 	BOOL format_data_pending;
@@ -454,18 +453,19 @@ struct wf_clipboard
 	ULONG req_fsize;
 	char *req_fdata;
 	HANDLE req_fevent;
-	BOOL req_f_received;
+	SRWLOCK file_data_lock;
+	BOOL file_data_pending;
 	UINT32 req_f_conn_id_expected;     // connID of the outstanding request
 	UINT32 req_f_stream_id_expected;   // streamId of the outstanding request; responses for another are dropped
 	ULONG req_fsize_expected;           // maximum response size of the outstanding request
-	LONG req_f_stream_id_seq;          // source of unique per-stream ids
+	UINT32 next_file_request;
 
 	size_t nFiles;
 	size_t file_array_size;
 	WCHAR **file_names;
 	size_t first_file_index;
 	FILEDESCRIPTORW **fileDescriptor;
-	DWORD file_list_seq;   // clipboard sequence number the file list was read at
+
 	UINT32 file_list_id;   // wf_cliprdr_file_list_id() of the file list, 0 while none is valid
 	wfServedFileList served_file_lists[WF_CLIPRDR_SERVED_FILE_LISTS];
 	UINT64 served_file_list_seq;
@@ -489,13 +489,13 @@ BOOL wf_cliprdr_uninit(wfClipboard *clipboard, CliprdrClientContext *cliprdr);
 BOOL wf_do_empty_cliprdr(wfClipboard *clipboard, UINT32 connID);
 static BOOL wf_empty_cliprdr_on_sta(wfClipboard *clipboard_ctx, UINT32 connID);
 
-static BOOL wf_create_file_obj(UINT32 *connID, wfClipboard *clipboard, IDataObject **ppDataObject);
+static BOOL wf_create_file_obj(UINT32 connID, wfClipboard *clipboard, IDataObject **ppDataObject);
 static void wf_destroy_file_obj(IDataObject *instance);
 static UINT32 get_remote_format_id(wfClipboard *clipboard, UINT32 local_format);
 static UINT cliprdr_send_data_request(UINT32 connID, wfClipboard *clipboard, UINT32 format);
 static UINT cliprdr_send_lock(wfClipboard *clipboard);
 static UINT cliprdr_send_unlock(wfClipboard *clipboard);
-static UINT cliprdr_send_request_filecontents(wfClipboard *clipboard, UINT32 connID, UINT32 streamId,
+static UINT cliprdr_send_request_filecontents(wfClipboard *clipboard, UINT32 connID,
 											  UINT32 clipDataId, ULONG index, UINT32 flag,
 											  DWORD positionhigh, DWORD positionlow, ULONG request);
 
@@ -599,7 +599,7 @@ static HRESULT STDMETHODCALLTYPE CliprdrStream_Read(IStream *This, void *pv, ULO
 	if (cb > WF_CLIPRDR_MAX_RANGE_READ)
 		return wf_cliprdr_stream_read_split(This, (BYTE *)pv, cb, pcbRead);
 
-	ret = cliprdr_send_request_filecontents(clipboard, instance->m_connID, instance->m_streamId,
+	ret = cliprdr_send_request_filecontents(clipboard, instance->m_connID,
 											instance->m_clipDataId, instance->m_lIndex,
 											FILECONTENTS_RANGE, instance->m_lOffset.HighPart,
 											instance->m_lOffset.LowPart, cb);
@@ -626,12 +626,10 @@ static HRESULT STDMETHODCALLTYPE CliprdrStream_Read(IStream *This, void *pv, ULO
 	}
 
 	*pcbRead = clipboard->req_fsize;
-	// Check overflow, can not be a real case
-	if ((instance->m_lOffset.QuadPart + clipboard->req_fsize) < instance->m_lOffset.QuadPart) {
-		// It's better to crash to release the explorer.exe
-		// This is a critical error, because the explorer is waiting for the data
-		// and the m_lOffset is wrong(overflowed)
-		return S_FALSE;
+	if (clipboard->req_fsize > instance->m_lSize.QuadPart - instance->m_lOffset.QuadPart)
+	{
+		*pcbRead = 0;
+		return STG_E_READFAULT;
 	}
 	instance->m_lOffset.QuadPart += clipboard->req_fsize;
 
@@ -849,7 +847,6 @@ static CliprdrStream *CliprdrStream_New(UINT32 connID, ULONG index, void *pData,
 			instance->m_pData = pData;
 			instance->m_lOffset.QuadPart = 0;
 			instance->m_connID = connID;
-			instance->m_streamId = (UINT32)InterlockedIncrement(&clipboard->req_f_stream_id_seq);
 			instance->m_clipDataId = clipDataId;
 
 			if (instance->m_Dsc.dwFlags & FD_ATTRIBUTES)
@@ -861,7 +858,7 @@ static CliprdrStream *CliprdrStream_New(UINT32 connID, ULONG index, void *pData,
 			if (((instance->m_Dsc.dwFlags & FD_FILESIZE) == 0) && !isDir)
 			{
 				/* get content size of this stream */
-				if (cliprdr_send_request_filecontents(clipboard, instance->m_connID, instance->m_streamId,
+				if (cliprdr_send_request_filecontents(clipboard, instance->m_connID,
 													  instance->m_clipDataId, instance->m_lIndex,
 													  FILECONTENTS_SIZE, 0, 0, 8) == CHANNEL_RC_OK)
 				{
@@ -1054,20 +1051,12 @@ static HRESULT STDMETHODCALLTYPE CliprdrDataObject_GetData(IDataObject *This, FO
 	if (!clipboard)
 		return E_INVALIDARG;
 
-	// If `Ctrl+C` is not pressed yet, do not handle the file paste, and empty the clipboard.
-	if (!clipboard->copied) {
-		if (try_open_clipboard(clipboard->hwnd)) {
-			EmptyClipboard();
-			CloseClipboard();
-		}
+	/* OLE clients may keep a reference to an object that has been superseded. */
+	if (clipboard->data_obj != This)
 		return E_UNEXPECTED;
-	}
 
 	if ((idx = cliprdr_lookup_format(instance, pFormatEtc)) == -1)
-	{
-		// empty clipboard here?
 		return DV_E_FORMATETC;
-	}
 
 	pMedium->tymed = instance->m_pFormatEtc[idx].tymed;
 	pMedium->pUnkForRelease = 0;
@@ -1350,7 +1339,7 @@ void CliprdrDataObject_Delete(CliprdrDataObject *instance)
 	}
 }
 
-static BOOL wf_create_file_obj(UINT32 *connID, wfClipboard *clipboard, IDataObject **ppDataObject)
+static BOOL wf_create_file_obj(UINT32 connID, wfClipboard *clipboard, IDataObject **ppDataObject)
 {
 	FORMATETC fmtetc[2];
 	STGMEDIUM stgmeds[2];
@@ -1374,7 +1363,7 @@ static BOOL wf_create_file_obj(UINT32 *connID, wfClipboard *clipboard, IDataObje
 	stgmeds[1].tymed = TYMED_ISTREAM;
 	stgmeds[1].pstm = NULL;
 	stgmeds[1].pUnkForRelease = NULL;
-	*ppDataObject = (IDataObject *)CliprdrDataObject_New(*connID, fmtetc, stgmeds, 2, clipboard);
+	*ppDataObject = (IDataObject *)CliprdrDataObject_New(connID, fmtetc, stgmeds, 2, clipboard);
 	return (*ppDataObject) ? TRUE : FALSE;
 }
 
@@ -1831,213 +1820,69 @@ static BOOL cliprdr_GetUpdatedClipboardFormats(wfClipboard *clipboard, PUINT lpu
 
 static UINT cliprdr_send_format_list(wfClipboard *clipboard, UINT32 connID)
 {
-	UINT rc;
-	int count = 0;
-	UINT32 index;
-	UINT32 numFormats = 0;
-	char formatName[1024];
-	CLIPRDR_FORMAT *formats = NULL;
-	CLIPRDR_FORMAT_LIST formatList = {0};
+	char descriptor[] = "FileGroupDescriptorW";
+	char contents[] = "FileContents";
+	CLIPRDR_FORMAT formats[2] = {0};
+	CLIPRDR_FORMAT_LIST list = {0};
+	BOOL available;
 
-	if (!clipboard)
+	if (!clipboard || !clipboard->context || !clipboard->context->ClientFormatList)
 		return ERROR_INTERNAL_ERROR;
-
-	if (!IsClipboardFormatAvailable(CF_HDROP))
-	{
+	if (!IsClipboardFormatAvailable(CF_HDROP) || !try_open_clipboard(clipboard->hwnd))
 		return ERROR_SUCCESS;
-	}
+	available = IsClipboardFormatAvailable(CF_HDROP);
+	if (!CloseClipboard())
+		return ERROR_INTERNAL_ERROR;
+	if (!available)
+		return ERROR_SUCCESS;
 
-	ZeroMemory(&formatList, sizeof(CLIPRDR_FORMAT_LIST));
-
-	/* Ignore if other app is holding clipboard */
-	if (try_open_clipboard(clipboard->hwnd))
-	{
-		if (!IsClipboardFormatAvailable(CF_HDROP))
-		{
-			if (!CloseClipboard())
-				return ERROR_INTERNAL_ERROR;
-			return ERROR_SUCCESS;
-		}
-
-		// If current process is running as service with SYSTEM user.
-		// Clipboard api works fine for text, but copying files works no good.
-		// GetLastError() returns various error codes
-		count = CountClipboardFormats();
-		if (count == 0)
-		{
-			CloseClipboard();
-			return CHANNEL_RC_NULL_DATA;
-		}
-
-		numFormats = (UINT32)count;
-		if (numFormats < WF_CLIPRDR_FILE_FORMAT_COUNT)
-			numFormats = WF_CLIPRDR_FILE_FORMAT_COUNT;
-		formats = (CLIPRDR_FORMAT *)calloc(numFormats, sizeof(CLIPRDR_FORMAT));
-
-		if (!formats)
-		{
-			CloseClipboard();
-			return CHANNEL_RC_NO_MEMORY;
-		}
-
-		index = 0;
-		// IsClipboardFormatAvailable(CF_HDROP) is checked above
-		UINT fsid = RegisterClipboardFormat(CFSTR_FILEDESCRIPTORW);
-		UINT fcid = RegisterClipboardFormat(CFSTR_FILECONTENTS);
-		if (!fsid || !fcid)
-		{
-			CloseClipboard();
-			free(formats);
-			return ERROR_INTERNAL_ERROR;
-		}
-		formats[index++].formatId = fsid;
-		formats[index++].formatId = fcid;
-		numFormats = index;
-
-		if (!CloseClipboard())
-		{
-			free(formats);
-			return ERROR_INTERNAL_ERROR;
-		}
-
-		for (index = 0; index < numFormats; index++)
-		{
-			if (GetClipboardFormatNameA(formats[index].formatId, formatName, sizeof(formatName)))
-			{
-				formats[index].formatName = _strdup(formatName);
-			}
-			else
-			{
-				formats[index].formatName = NULL;
-			}
-		}
-	}
-
-	formatList.connID = connID;
-	formatList.numFormats = numFormats;
-	formatList.formats = formats;
-	formatList.msgType = CB_FORMAT_LIST;
-
-	// send
-	rc = clipboard->context->ClientFormatList(clipboard->context, &formatList);
-	// No need to check `rc`, `copied` is only used to indicate `Ctrl+C` is pressed.
-	clipboard->copied = TRUE;
-
-	for (index = 0; index < numFormats; index++)
-	{
-		if (formats[index].formatName != NULL)
-		{
-			free(formats[index].formatName);
-			formats[index].formatName = NULL;
-		}
-	}
-	free(formats);
-
-	return rc;
+	/* Only these two formats describe files. The callback copies both names. */
+	formats[0].formatId = RegisterClipboardFormatA(descriptor);
+	formats[0].formatName = descriptor;
+	formats[1].formatId = RegisterClipboardFormatA(contents);
+	formats[1].formatName = contents;
+	if (!formats[0].formatId || !formats[1].formatId)
+		return ERROR_INTERNAL_ERROR;
+	list.connID = connID;
+	list.numFormats = ARRAYSIZE(formats);
+	list.formats = formats;
+	list.msgType = CB_FORMAT_LIST;
+	return clipboard->context->ClientFormatList(clipboard->context, &list);
 }
 
-// Ensure the event is not signaled, and reset it if it is.
-UINT try_reset_event(HANDLE event)
+static UINT wait_response_event(UINT32 connID, wfClipboard *clipboard, HANDLE event)
 {
-	if (!event)
-	{
-		return ERROR_INTERNAL_ERROR;
-	}
+	HANDLE events[] = {clipboard->shutdown, event};
+	DWORD timeout = clipboard->context->ResponseWaitTimeoutSecs * 1000;
+	ULONGLONG start = GetTickCount64();
 
-	DWORD result = WaitForSingleObject(event, 0);
-	if (result == WAIT_OBJECT_0)
+	/* IsStopped cancels a single operation. Shutdown also wakes a blocked STA
+	 * when the last connection is dropping the context. */
+	for (;;)
 	{
-		if (!ResetEvent(event))
+		ULONGLONG elapsed = GetTickCount64() - start;
+		DWORD remaining = elapsed < timeout ? timeout - (DWORD)elapsed : 0;
+		DWORD wait = WaitForMultipleObjects(2, events, FALSE, remaining > 50 ? 50 : remaining);
+		if (clipboard->context->IsStopped)
 		{
-			return GetLastError();
+			wf_do_empty_cliprdr(clipboard, connID);
+			return ERROR_CANCELLED;
 		}
-		else
-		{
+		if (wait == WAIT_OBJECT_0 + 1)
 			return ERROR_SUCCESS;
-		}
+		if (wait != WAIT_TIMEOUT)
+			return ERROR_OPERATION_ABORTED;
+		if (remaining <= 50)
+			break;
 	}
-	else if (result == WAIT_TIMEOUT)
+	if (clipboard->context->NotifyClipboardMsg)
 	{
-		return ERROR_SUCCESS;
-	}
-	else
-	{
-		return ERROR_INTERNAL_ERROR;
-	}
-}
-
-UINT wait_response_event(UINT32 connID, wfClipboard *clipboard, HANDLE event, BOOL* recvedFlag, void **data)
-{
-	UINT rc = ERROR_SUCCESS;
-	clipboard->context->IsStopped = FALSE;
-	DWORD waitOnceTimeoutMillis = 50;
-	int waitCount = 1000 * clipboard->context->ResponseWaitTimeoutSecs / waitOnceTimeoutMillis;
-	int i = 0;
-	for (; i < waitCount; i++)
-	{
-		DWORD waitRes = WaitForSingleObject(event, waitOnceTimeoutMillis);
-		if (waitRes == WAIT_TIMEOUT && clipboard->context->IsStopped == FALSE)
-		{
-			if ((*recvedFlag) == TRUE) {
-				// The data has been received, but the event is still not signaled.
-				// We just skip the rest of the waiting and reset the flag.
-				*recvedFlag = FALSE;
-				// Explicitly set the waitRes to WAIT_OBJECT_0, because we have received the data.
-				waitRes = WAIT_OBJECT_0;
-			} else {
-				// The data has not been received yet, we should continue to wait.
-				continue;
-			}
-		}
-
-		if (!ResetEvent(event))
-		{
-			// NOTE: critical error here, crash may be better
-		}
-
-		if (clipboard->context->IsStopped == TRUE)
-		{
-			wf_do_empty_cliprdr(clipboard, 0);
-			rc = ERROR_INTERNAL_ERROR;
-		}
-
-		if (waitRes != WAIT_OBJECT_0)
-		{
-			return ERROR_INTERNAL_ERROR;
-		}
-
-		if ((*data) == NULL)
-		{
-			rc = ERROR_INTERNAL_ERROR;
-		}
-
-		return rc;
-	}
-
-	if (i == waitCount)
-	{
-		NOTIFICATION_MESSAGE msg;
+		NOTIFICATION_MESSAGE msg = {0};
 		msg.type = 2;
 		msg.msg = "clipboard_wait_response_timeout_tip";
-		msg.details = NULL;
 		clipboard->context->NotifyClipboardMsg(connID, &msg);
-		rc = ERROR_INTERNAL_ERROR;
-
-		if (!ResetEvent(event))
-		{
-			// NOTE: critical error here, crash may be better
-		}
 	}
-	else if ((*data) != NULL)
-	{
-		if (!ResetEvent(event))
-		{
-			// NOTE: critical error here, crash may be better
-		}
-		return ERROR_SUCCESS;
-	}
-
-	return ERROR_INTERNAL_ERROR;
+	return ERROR_TIMEOUT;
 }
 
 static UINT cliprdr_send_data_request(UINT32 connID, wfClipboard *clipboard, UINT32 formatId)
@@ -2055,13 +1900,12 @@ static UINT cliprdr_send_data_request(UINT32 connID, wfClipboard *clipboard, UIN
 		ReleaseSRWLockExclusive(&clipboard->format_data_lock);
 		return ERROR_BUSY;
 	}
-	rc = try_reset_event(clipboard->formatDataRespEvent);
-	if (rc != ERROR_SUCCESS)
+	if (!ResetEvent(clipboard->formatDataRespEvent))
 	{
 		ReleaseSRWLockExclusive(&clipboard->format_data_lock);
-		return rc;
+		return ERROR_INTERNAL_ERROR;
 	}
-	clipboard->formatDataRespReceived = FALSE;
+	clipboard->context->IsStopped = FALSE;
 	clipboard->format_data_conn_id = connID;
 	clipboard->format_data_pending = TRUE;
 	ReleaseSRWLockExclusive(&clipboard->format_data_lock);
@@ -2074,12 +1918,13 @@ static UINT cliprdr_send_data_request(UINT32 connID, wfClipboard *clipboard, UIN
 	rc = clipboard->context->ClientFormatDataRequest(clipboard->context, &formatDataRequest);
 	if (rc == ERROR_SUCCESS)
 	{
-		rc = wait_response_event(connID, clipboard, clipboard->formatDataRespEvent,
-			&clipboard->formatDataRespReceived, &clipboard->hmem);
+		rc = wait_response_event(connID, clipboard, clipboard->formatDataRespEvent);
 	}
 
 	AcquireSRWLockExclusive(&clipboard->format_data_lock);
 	clipboard->format_data_pending = FALSE;
+	if (rc == ERROR_SUCCESS && !clipboard->hmem)
+		rc = ERROR_INVALID_DATA;
 	if (rc != ERROR_SUCCESS)
 	{
 		if (clipboard->hmem && GlobalFree(clipboard->hmem))
@@ -2094,7 +1939,7 @@ static UINT cliprdr_send_data_request(UINT32 connID, wfClipboard *clipboard, UIN
 	return rc;
 }
 
-static UINT cliprdr_send_request_filecontents(wfClipboard *clipboard, UINT32 connID, UINT32 streamId,
+static UINT cliprdr_send_request_filecontents(wfClipboard *clipboard, UINT32 connID,
 									   UINT32 clipDataId, ULONG index, UINT32 flag,
 									   DWORD positionhigh, DWORD positionlow, ULONG nreq)
 {
@@ -2104,18 +1949,22 @@ static UINT cliprdr_send_request_filecontents(wfClipboard *clipboard, UINT32 con
 	if (!clipboard || !clipboard->context || !clipboard->context->ClientFileContentsRequest)
 		return ERROR_INTERNAL_ERROR;
 
-	rc = try_reset_event(clipboard->req_fevent);
-	if (rc != ERROR_SUCCESS)
+	AcquireSRWLockExclusive(&clipboard->file_data_lock);
+	if (clipboard->file_data_pending || clipboard->req_fdata || !ResetEvent(clipboard->req_fevent))
 	{
-		return rc;
+		ReleaseSRWLockExclusive(&clipboard->file_data_lock);
+		return ERROR_BUSY;
 	}
-	clipboard->req_f_received = FALSE;
+	clipboard->context->IsStopped = FALSE;
+	clipboard->file_data_pending = TRUE;
 	clipboard->req_f_conn_id_expected = connID;
-	clipboard->req_f_stream_id_expected = streamId;
+	/* A timed-out read may reply while the same stream retries at a new offset. */
+	fileContentsRequest.streamId = ++clipboard->next_file_request;
+	clipboard->req_f_stream_id_expected = fileContentsRequest.streamId;
 	clipboard->req_fsize_expected = nreq;
+	ReleaseSRWLockExclusive(&clipboard->file_data_lock);
 
 	fileContentsRequest.connID = connID;
-	fileContentsRequest.streamId = streamId;
 	fileContentsRequest.listIndex = index;
 	fileContentsRequest.dwFlags = flag;
 	fileContentsRequest.nPositionLow = positionlow;
@@ -2125,12 +1974,14 @@ static UINT cliprdr_send_request_filecontents(wfClipboard *clipboard, UINT32 con
 	fileContentsRequest.clipDataId = clipDataId;
 	fileContentsRequest.msgFlags = 0;
 	rc = clipboard->context->ClientFileContentsRequest(clipboard->context, &fileContentsRequest);
-	if (rc != ERROR_SUCCESS)
-	{
-		return rc;
-	}
-
-	return wait_response_event(connID, clipboard, clipboard->req_fevent, &clipboard->req_f_received, (void **)&clipboard->req_fdata);
+	if (rc == ERROR_SUCCESS)
+		rc = wait_response_event(connID, clipboard, clipboard->req_fevent);
+	AcquireSRWLockExclusive(&clipboard->file_data_lock);
+	clipboard->file_data_pending = FALSE;
+	if (rc == ERROR_SUCCESS && !clipboard->req_fdata)
+		rc = ERROR_INVALID_DATA;
+	ReleaseSRWLockExclusive(&clipboard->file_data_lock);
+	return rc;
 }
 
 static UINT cliprdr_send_response_filecontents(
@@ -2166,25 +2017,22 @@ static LRESULT CALLBACK cliprdr_proc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM 
 		clipboard = (wfClipboard *)((CREATESTRUCT *)lParam)->lpCreateParams;
 		clipboard->hwnd = hWnd;
 
-		if (!clipboard->legacyApi)
-			clipboard->AddClipboardFormatListener(hWnd);
-		else
+		if (clipboard->legacyApi)
 			clipboard->hWndNextViewer = SetClipboardViewer(hWnd);
-
+		else if (!clipboard->AddClipboardFormatListener(hWnd))
+			return -1;
 		break;
 
 	case WM_CLOSE:
-		DEBUG_CLIPRDR("info: WM_CLOSE");
-
-		if (!clipboard->legacyApi)
-			clipboard->RemoveClipboardFormatListener(hWnd);
-
-		break;
+		/* Shutdown is coordinated with the last connection through the event. */
+		return 0;
 
 	case WM_DESTROY:
 		if (clipboard->legacyApi)
 			ChangeClipboardChain(hWnd, clipboard->hWndNextViewer);
-
+		else
+			clipboard->RemoveClipboardFormatListener(hWnd);
+		PostQuitMessage(0);
 		break;
 
 	case WM_CLIPBOARDUPDATE:
@@ -2215,7 +2063,8 @@ static LRESULT CALLBACK cliprdr_proc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM 
 			break;
 		}
 
-		EmptyClipboard();
+		if (GetClipboardOwner() == hWnd)
+			EmptyClipboard();
 		CloseClipboard();
 		break;
 
@@ -2279,35 +2128,27 @@ static LRESULT CALLBACK cliprdr_proc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM 
 		switch (wParam)
 		{
 		case OLE_SETCLIPBOARD:
-			DEBUG_CLIPRDR("info: OLE_SETCLIPBOARD");
-
+		{
+			IDataObject *next = NULL;
+			IDataObject *previous;
+			if (!wf_create_file_obj((UINT32)(UINT_PTR)lParam, clipboard, &next))
+				break;
 			if (WaitForSingleObject(clipboard->data_obj_mutex, INFINITE) != WAIT_OBJECT_0)
 			{
+				wf_destroy_file_obj(next);
 				break;
 			}
-
-			if (clipboard->data_obj != NULL)
+			previous = clipboard->data_obj;
+			clipboard->data_obj = next;
+			if (OleSetClipboard(next) != S_OK)
 			{
-				wf_destroy_file_obj(clipboard->data_obj);
-				clipboard->data_obj = NULL;
+				clipboard->data_obj = previous;
+				previous = next;
 			}
-			if (wf_create_file_obj((UINT32 *)lParam, clipboard, &clipboard->data_obj))
-			{
-				HRESULT res = OleSetClipboard(clipboard->data_obj);
-				if (res != S_OK)
-				{
-					wf_destroy_file_obj(clipboard->data_obj);
-					clipboard->data_obj = NULL;
-				}
-			}
-			free((void *)lParam);
-
-			if (!ReleaseMutex(clipboard->data_obj_mutex))
-			{
-				// critical error!!!
-			}
-
+			ReleaseMutex(clipboard->data_obj_mutex);
+			wf_destroy_file_obj(previous);
 			break;
+		}
 
 		case OLE_EMPTYCLIPBOARD:
 			DEBUG_CLIPRDR("info: OLE_EMPTYCLIPBOARD");
@@ -2410,33 +2251,49 @@ static int create_cliprdr_window(wfClipboard *clipboard)
 
 static DWORD WINAPI cliprdr_thread_func(LPVOID arg)
 {
-	int ret;
 	MSG msg;
-	BOOL mcode;
 	wfClipboard *clipboard = (wfClipboard *)arg;
-	OleInitialize(0);
-
-	if ((ret = create_cliprdr_window(clipboard)) != 0)
+	if (FAILED(OleInitialize(NULL)))
+		return 1;
+	if (create_cliprdr_window(clipboard) != 0)
 	{
 		OleUninitialize();
-		DEBUG_CLIPRDR("error: create clipboard window failed.");
-		return 0;
+		return 1;
 	}
 
-	while ((mcode = GetMessage(&msg, 0, 0, 0)) != 0)
+	if (SetEvent(clipboard->window_ready))
 	{
-		if (mcode == -1)
+		while (MsgWaitForMultipleObjectsEx(1, &clipboard->shutdown, INFINITE,
+										   QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1)
 		{
-			DEBUG_CLIPRDR("error: clipboard thread GetMessage failed.");
-			break;
-		}
-		else
-		{
+			if (!PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
+				continue;
+			if (msg.message == WM_QUIT)
+				break;
 			TranslateMessage(&msg);
 			DispatchMessage(&msg);
 		}
 	}
 
+	/* Delayed rendering posts a heap-owned list. Drop queued work without
+	 * changing the user's clipboard or waiting for another network request. */
+	while (PeekMessage(&msg, clipboard->hwnd, WM_CLIPRDR_MESSAGE, WM_CLIPRDR_MESSAGE, PM_REMOVE))
+	{
+		if (msg.message == WM_CLIPRDR_MESSAGE && msg.wParam == DELAYED_RENDERING)
+		{
+			FORMAT_IDS *ids = (FORMAT_IDS *)msg.lParam;
+			free(ids->formats);
+			free(ids);
+		}
+	}
+	if (clipboard->data_obj)
+	{
+		wf_empty_cliprdr_on_sta(clipboard, 0);
+		wf_destroy_file_obj(clipboard->data_obj);
+		clipboard->data_obj = NULL;
+	}
+	if (IsWindow(clipboard->hwnd))
+		DestroyWindow(clipboard->hwnd);
 	OleUninitialize();
 	return 0;
 }
@@ -2479,50 +2336,6 @@ static void clear_file_array(wfClipboard *clipboard)
 	clipboard->first_file_index = (size_t)-1;
 }
 
-static BOOL wf_cliprdr_get_file_contents(WCHAR *file_name, BYTE *buffer, LONG positionLow,
-										 LONG positionHigh, DWORD nRequested, DWORD *puSize)
-{
-	BOOL res = FALSE;
-	HANDLE hFile = NULL;
-	DWORD nGet, rc;
-
-	if (!file_name || !buffer || !puSize)
-	{
-		printf("get file contents Invalid Arguments.\n");
-		return FALSE;
-	}
-
-	hFile = CreateFileW(file_name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-						FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-
-	if (hFile == INVALID_HANDLE_VALUE)
-		return FALSE;
-
-	rc = SetFilePointer(hFile, positionLow, &positionHigh, FILE_BEGIN);
-
-	if (rc == INVALID_SET_FILE_POINTER)
-		goto error;
-
-	if (!ReadFile(hFile, buffer, nRequested, &nGet, NULL))
-	{
-		DEBUG_CLIPRDR("ReadFile failed with 0x%08lX.", GetLastError());
-		goto error;
-	}
-
-	res = TRUE;
-error:
-	if (hFile)
-	{
-		if (!CloseHandle(hFile))
-			res = FALSE;
-	}
-
-	if (res)
-		*puSize = nGet;
-
-	return res;
-}
-
 static void wf_cliprdr_free_served_file_list(wfServedFileList *list)
 {
 	size_t i;
@@ -2533,22 +2346,38 @@ static void wf_cliprdr_free_served_file_list(wfServedFileList *list)
 			free(list->file_names[i]);
 		free(list->file_names);
 	}
-	free(list->file_sizes);
-	free(list->connIDs);
+
+	free(list->recipients);
 	free(list->descriptors);
 	ZeroMemory(list, sizeof(*list));
 }
 
-static BOOL wf_cliprdr_served_to(const wfServedFileList *list, UINT32 connID)
+static wfFileRecipient *wf_cliprdr_recipient(wfServedFileList *list, UINT32 connID)
 {
 	size_t i;
-
-	for (i = 0; i < list->nConnIDs; i++)
+	for (i = 0; i < list->nRecipients; i++)
 	{
-		if (list->connIDs[i] == connID)
-			return TRUE;
+		if (list->recipients[i].connID == connID)
+			return &list->recipients[i];
 	}
-	return FALSE;
+	return NULL;
+}
+
+/* Losing a session revokes only that session's saved file selections. */
+static void wf_cliprdr_forget_recipient(wfClipboard *clipboard, UINT32 connID)
+{
+	size_t i;
+	for (i = 0; i < WF_CLIPRDR_SERVED_FILE_LISTS; i++)
+	{
+		wfServedFileList *list = &clipboard->served_file_lists[i];
+		wfFileRecipient *recipient = wf_cliprdr_recipient(list, connID);
+		if (recipient)
+		{
+			*recipient = list->recipients[--list->nRecipients];
+			if (!list->nRecipients)
+				wf_cliprdr_free_served_file_list(list);
+		}
+	}
 }
 
 static void wf_cliprdr_forget_served_file_lists(wfClipboard *clipboard)
@@ -2604,28 +2433,19 @@ static void wf_cliprdr_stamp_file_list(wfClipboard *clipboard, FILEGROUPDESCRIPT
 		ZeroMemory(&dsc->fgd[0].clsid, sizeof(CLSID));
 }
 
-static BOOL wf_cliprdr_copy_file_list(wfClipboard *clipboard, wfServedFileList *list,
+/* The advertised descriptors and paths form a snapshot. The live clipboard may
+ * already refer to a different copy when a remote read arrives. */
+static BOOL wf_cliprdr_save_file_list(wfClipboard *clipboard, wfServedFileList *list,
 									  const FILEGROUPDESCRIPTORW *dsc, SIZE_T size)
 {
-	size_t i;
-
-	list->file_names = (WCHAR **)calloc(clipboard->nFiles, sizeof(WCHAR *));
-	list->file_sizes = (UINT64 *)calloc(clipboard->nFiles, sizeof(UINT64));
 	list->descriptors = (BYTE *)malloc(size);
-	if (!list->file_names || !list->file_sizes || !list->descriptors)
+	if (!list->descriptors)
 		return FALSE;
 	CopyMemory(list->descriptors, dsc, size);
 	list->descriptorsSize = size;
 	list->nFiles = clipboard->nFiles;
-	for (i = 0; i < clipboard->nFiles; i++)
-	{
-		if (!clipboard->file_names[i] ||
-			!(list->file_names[i] = _wcsdup(clipboard->file_names[i])))
-			return FALSE;
-		if (clipboard->fileDescriptor[i])
-			list->file_sizes[i] = ((UINT64)clipboard->fileDescriptor[i]->nFileSizeHigh << 32) |
-								  clipboard->fileDescriptor[i]->nFileSizeLow;
-	}
+	list->file_names = clipboard->file_names;
+	clipboard->file_names = NULL;
 	list->id = clipboard->file_list_id;
 	list->first_file_index = clipboard->first_file_index;
 	return TRUE;
@@ -2633,11 +2453,11 @@ static BOOL wf_cliprdr_copy_file_list(wfClipboard *clipboard, wfServedFileList *
 
 /* One slot per list, shared by every connection it was sent to. A full table evicts the list
  * sent least recently, so a list a transfer has just started on is kept. */
-static void wf_cliprdr_remember_served_file_list(wfClipboard *clipboard, UINT32 connID,
+static BOOL wf_cliprdr_remember_served_file_list(wfClipboard *clipboard, UINT32 connID,
 												 const FILEGROUPDESCRIPTORW *dsc, SIZE_T size)
 {
 	wfServedFileList *list = NULL;
-	UINT32 *connIDs;
+	wfFileRecipient *recipient;
 	size_t i;
 
 	for (i = 0; i < WF_CLIPRDR_SERVED_FILE_LISTS; i++)
@@ -2646,6 +2466,8 @@ static void wf_cliprdr_remember_served_file_list(wfClipboard *clipboard, UINT32 
 			clipboard->served_file_lists[i].id == clipboard->file_list_id)
 		{
 			list = &clipboard->served_file_lists[i];
+			if (!wf_cliprdr_is_same_file_list(clipboard, list, dsc, size))
+				return FALSE;
 			break;
 		}
 	}
@@ -2660,26 +2482,33 @@ static void wf_cliprdr_remember_served_file_list(wfClipboard *clipboard, UINT32 
 				list = &clipboard->served_file_lists[i];
 		}
 		wf_cliprdr_free_served_file_list(list);
-		if (!wf_cliprdr_copy_file_list(clipboard, list, dsc, size))
-		{
-			wf_cliprdr_free_served_file_list(list);
-			return;
-		}
+		if (!wf_cliprdr_save_file_list(clipboard, list, dsc, size))
+			return FALSE;
+	}
+	recipient = wf_cliprdr_recipient(list, connID);
+	if (!recipient)
+	{
+		wfFileRecipient *items =
+			(wfFileRecipient *)realloc(list->recipients, (list->nRecipients + 1) * sizeof(*items));
+		if (!items)
+			return FALSE;
+		list->recipients = items;
+		recipient = &items[list->nRecipients++];
+		recipient->connID = connID;
+	}
+	/* Legacy peers omit clipDataId. Keep the last selection per connection,
+	 * including when another connection advertises one of its older lists. */
+	for (i = 0; i < WF_CLIPRDR_SERVED_FILE_LISTS; i++)
+	{
+		wfFileRecipient *other = wf_cliprdr_recipient(&clipboard->served_file_lists[i], connID);
+		if (other)
+			other->current = other == recipient;
 	}
 	list->last_served = ++clipboard->served_file_list_seq;
-
-	if (wf_cliprdr_served_to(list, connID))
-		return;
-	connIDs = (UINT32 *)realloc(list->connIDs, (list->nConnIDs + 1) * sizeof(UINT32));
-	if (!connIDs)
-		return;
-	connIDs[list->nConnIDs++] = connID;
-	list->connIDs = connIDs;
+	return TRUE;
 }
 
-/* Reads like wf_cliprdr_get_file_contents, but only from the file the list was sent with: a
- * different size or last-write time means the path now names another file, and the read fails
- * rather than continuing a transfer with its bytes. */
+/* Check metadata on the same open handle used for the read. */
 static BOOL wf_cliprdr_get_served_file_contents(const WCHAR *file_name, const FILEDESCRIPTORW *dsc,
 												BYTE *buffer, DWORD positionLow, DWORD positionHigh,
 												DWORD nRequested, DWORD *puSize)
@@ -2723,24 +2552,30 @@ static BOOL wf_cliprdr_read_served_file_list(wfClipboard *clipboard,
 											 BYTE *data, UINT32 cbRequested, DWORD *puSize)
 {
 	wfServedFileList *list = NULL;
+	const FILEDESCRIPTORW *file;
 	size_t i;
 
 	for (i = 0; i < WF_CLIPRDR_SERVED_FILE_LISTS; i++)
 	{
-		if (clipboard->served_file_lists[i].file_names &&
-			clipboard->served_file_lists[i].id == request->clipDataId &&
-			wf_cliprdr_served_to(&clipboard->served_file_lists[i], request->connID))
+		wfServedFileList *item = &clipboard->served_file_lists[i];
+		wfFileRecipient *recipient;
+		if (!item->file_names || (request->haveClipDataId && request->clipDataId != item->id))
+			continue;
+		recipient = wf_cliprdr_recipient(item, request->connID);
+		if (recipient && (request->haveClipDataId || recipient->current))
 		{
-			list = &clipboard->served_file_lists[i];
+			list = item;
 			break;
 		}
 	}
 	if (!list || request->listIndex >= list->nFiles)
 		return FALSE;
 
+	file = &((const FILEGROUPDESCRIPTORW *)list->descriptors)->fgd[request->listIndex];
 	if (request->dwFlags == FILECONTENTS_SIZE)
 	{
-		CopyMemory(data, &list->file_sizes[request->listIndex], sizeof(UINT64));
+		UINT64 size = ((UINT64)file->nFileSizeHigh << 32) | file->nFileSizeLow;
+		CopyMemory(data, &size, sizeof(size));
 		*puSize = sizeof(UINT64);
 		return TRUE;
 	}
@@ -2754,9 +2589,8 @@ static BOOL wf_cliprdr_read_served_file_list(wfClipboard *clipboard,
 		clipboard->context->HandleClipboardFiles(request->connID, list->nFiles, list->file_names);
 	}
 	return wf_cliprdr_get_served_file_contents(
-		list->file_names[request->listIndex],
-		&((const FILEGROUPDESCRIPTORW *)list->descriptors)->fgd[request->listIndex], data,
-		request->nPositionLow, request->nPositionHigh, cbRequested, puSize);
+		list->file_names[request->listIndex], file, data, request->nPositionLow,
+		request->nPositionHigh, cbRequested, puSize);
 }
 
 /* path_name has a '\' at the end. e.g. c:\newfolder\, file_name is c:\newfolder\new.txt */
@@ -2794,18 +2628,8 @@ static FILEDESCRIPTORW *wf_cliprdr_get_file_descriptor(WCHAR *file_name, size_t 
 		fd->dwFlags &= ~FD_WRITESTIME;
 	}
 
-	// Announce the size in the file list. Without FD_FILESIZE the receiving side cannot
-	// trust the size fields, so CliprdrStream_New() asks for each file's size with its own
-	// FILECONTENTS_SIZE request and blocks on the reply. Those requests are made for every
-	// entry up front, while the shell is inside IDataObject::GetData(), so the cost grows
-	// with the number of files and not with their size.
-	//
-	// GetFileSize() reports failure as INVALID_FILE_SIZE, which cannot be told apart from a
-	// genuine 4GB-1 file without GetLastError(). A directory gets no size: whatever the
-	// handle FILE_FLAG_BACKUP_SEMANTICS lets us open above reports is not a file size. A
-	// file whose size cannot be read is rejected rather than sent with the flag off: the
-	// Unix receiver reads the size fields whether or not the flag is set, for compatibility
-	// with older Windows senders, and would take the zero for an empty file.
+	/* FD_FILESIZE avoids a blocking round trip per file in IDataObject::GetData.
+	 * Older Unix receivers use the size directly, even when the flag is absent. */
 	if ((fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
 	{
 		LARGE_INTEGER file_size = {0};
@@ -2877,18 +2701,11 @@ static BOOL wf_cliprdr_add_to_file_arrays(wfClipboard *clipboard, WCHAR *full_fi
 	if (!wf_cliprdr_array_ensure_capacity(clipboard))
 		return FALSE;
 
-	/* add to name array */
-	// `MAX_PATH` is long enough for the file name.
-	// So we just return FALSE if the file name is too long, which is not a normal case.
-	if ((wcslen(full_file_name) + 1) > MAX_PATH)
+	if (wcslen(full_file_name) >= MAX_PATH)
 		return FALSE;
-
-	clipboard->file_names[clipboard->nFiles] = (LPWSTR)calloc(MAX_PATH, sizeof(WCHAR));
-
+	clipboard->file_names[clipboard->nFiles] = _wcsdup(full_file_name);
 	if (!clipboard->file_names[clipboard->nFiles])
 		return FALSE;
-
-	wcsncpy_s(clipboard->file_names[clipboard->nFiles], MAX_PATH, full_file_name, wcslen(full_file_name) + 1);
 	/* add to descriptor array */
 	clipboard->fileDescriptor[clipboard->nFiles] =
 		wf_cliprdr_get_file_descriptor(full_file_name, pathLen);
@@ -2912,77 +2729,34 @@ static BOOL wf_cliprdr_add_to_file_arrays(wfClipboard *clipboard, WCHAR *full_fi
 	return TRUE;
 }
 
-static BOOL wf_cliprdr_traverse_directory(wfClipboard *clipboard, WCHAR *Dir, size_t pathLen)
+static BOOL wf_cliprdr_traverse_directory(wfClipboard *clipboard, const WCHAR *dir, size_t pathLen)
 {
-	HANDLE hFind;
-	WCHAR DirSpec[MAX_PATH];
-	WIN32_FIND_DATAW FindFileData;
+	HANDLE search;
+	WIN32_FIND_DATAW entry;
+	WCHAR path[MAX_PATH];
+	BOOL complete = FALSE;
 
-	if (!clipboard || !Dir)
+	if (!clipboard || !dir || FAILED(StringCchPrintfW(path, MAX_PATH, L"%ls\\*", dir)))
 		return FALSE;
+	search = FindFirstFileW(path, &entry);
+	if (search == INVALID_HANDLE_VALUE)
+		return GetLastError() == ERROR_FILE_NOT_FOUND;
 
-	if (wcslen(Dir) + 3 > MAX_PATH)
-		return FALSE;
-	StringCchCopyW(DirSpec, MAX_PATH, Dir);
-	StringCchCatW(DirSpec, MAX_PATH, L"\\*");
-
-	// hFind = FindFirstFile(DirSpec, &FindFileData);
-	hFind = FindFirstFileW(DirSpec, &FindFileData);
-
-	if (hFind == INVALID_HANDLE_VALUE)
+	do
 	{
-		// printf("FindFirstFile failed with 0x%x.\n", GetLastError());
-		DEBUG_CLIPRDR("FindFirstFile failed with 0x%x.", GetLastError());
-		return FALSE;
-	}
-
-	while (FindNextFileW(hFind, &FindFileData))
-	{
-		// if ((FindFileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-		//         wcscmp(FindFileData.cFileName, _T(".")) == 0 ||
-		//     wcscmp(FindFileData.cFileName, _T("..")) == 0)
-		if ((FindFileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-				wcscmp(FindFileData.cFileName, L".") == 0 ||
-			wcscmp(FindFileData.cFileName, L"..") == 0)
-		{
+		if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0)
 			continue;
-		}
-
-		if ((FindFileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
-		{
-			WCHAR DirAdd[MAX_PATH];
-			if (wcslen(Dir) + wcslen(FindFileData.cFileName) + 2 > MAX_PATH)
-				goto fail;
-			StringCchCopyW(DirAdd, MAX_PATH, Dir);
-			StringCchCatW(DirAdd, MAX_PATH, L"\\");
-			StringCchCatW(DirAdd, MAX_PATH, FindFileData.cFileName);
-
-			if (!wf_cliprdr_add_to_file_arrays(clipboard, DirAdd, pathLen))
-				goto fail;
-
-			if (!wf_cliprdr_traverse_directory(clipboard, DirAdd, pathLen))
-				goto fail;
-		}
-		else
-		{
-			WCHAR fileName[MAX_PATH];
-			if (wcslen(Dir) + wcslen(FindFileData.cFileName) + 2 > MAX_PATH)
-				goto fail;
-			StringCchCopyW(fileName, MAX_PATH, Dir);
-			StringCchCatW(fileName, MAX_PATH, L"\\");
-			StringCchCatW(fileName, MAX_PATH, FindFileData.cFileName);
-
-			if (!wf_cliprdr_add_to_file_arrays(clipboard, fileName, pathLen))
-				goto fail;
-		}
-	}
-
-	FindClose(hFind);
-	return TRUE;
-
-fail:
-	FindClose(hFind);
-	return FALSE;
+		if (FAILED(StringCchPrintfW(path, MAX_PATH, L"%ls\\%ls", dir, entry.cFileName)) ||
+			!wf_cliprdr_add_to_file_arrays(clipboard, path, pathLen))
+			goto done;
+		if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+			!wf_cliprdr_traverse_directory(clipboard, path, pathLen))
+			goto done;
+	} while (FindNextFileW(search, &entry));
+	complete = GetLastError() == ERROR_NO_MORE_FILES;
+done:
+	FindClose(search);
+	return complete;
 }
 
 static UINT wf_cliprdr_send_client_capabilities(wfClipboard *clipboard)
@@ -3101,7 +2875,6 @@ static UINT wf_cliprdr_server_format_list(CliprdrClientContext *context,
 	AcquireSRWLockExclusive(&clipboard->format_map_lock);
 	if (!clear_format_map(clipboard))
 		goto unlock_fail;
-	clipboard->copied = FALSE;
 
 	if (formatList->numFormats > WF_CLIPRDR_MAX_FORMATS)
 		goto fail;
@@ -3111,8 +2884,6 @@ static UINT wf_cliprdr_server_format_list(CliprdrClientContext *context,
 
 	if (!map_ensure_capacity(clipboard, formatList->numFormats))
 		goto fail;
-
-	clipboard->copied = TRUE;
 
 	for (i = 0; i < formatList->numFormats; i++)
 	{
@@ -3186,14 +2957,9 @@ static UINT wf_cliprdr_server_format_list(CliprdrClientContext *context,
 	{
 		if (context->EnableFiles)
 		{
-			UINT32 *p_conn_id = (UINT32 *)calloc(1, sizeof(UINT32));
-			if (p_conn_id) {
-				*p_conn_id = formatList->connID;
-				if (PostMessage(clipboard->hwnd, WM_CLIPRDR_MESSAGE, OLE_SETCLIPBOARD, p_conn_id))
-					rc = CHANNEL_RC_OK;
-				else
-					free(p_conn_id);
-			}
+			rc = PostMessage(clipboard->hwnd, WM_CLIPRDR_MESSAGE, OLE_SETCLIPBOARD,
+							 (LPARAM)(UINT_PTR)formatList->connID)
+					 ? CHANNEL_RC_OK : ERROR_INTERNAL_ERROR;
 		}
 		else
 		{
@@ -3262,7 +3028,6 @@ static UINT wf_cliprdr_server_format_list(CliprdrClientContext *context,
 fail:
 	clear_format_map(clipboard);
 unlock_fail:
-	clipboard->copied = FALSE;
 	ReleaseSRWLockExclusive(&clipboard->format_map_lock);
 	return ERROR_INTERNAL_ERROR;
 }
@@ -3407,7 +3172,7 @@ wf_cliprdr_server_format_data_request(CliprdrClientContext *context,
 		STGMEDIUM stg_medium;
 		DROPFILES *dropFiles;
 		FILEGROUPDESCRIPTORW *groupDsc;
-		clipboard->file_list_seq = GetClipboardSequenceNumber();
+
 		clipboard->file_list_id = 0;
 		result = OleGetClipboard(&dataObj);
 
@@ -3547,8 +3312,9 @@ wf_cliprdr_server_format_data_request(CliprdrClientContext *context,
 			rc = ERROR_SUCCESS;
 			wf_cliprdr_stamp_file_list(clipboard, groupDsc, size);
 			clipboard->file_list_id = wf_cliprdr_file_list_id((const BYTE *)groupDsc, size);
-			wf_cliprdr_remember_served_file_list(clipboard, formatDataRequest->connID, groupDsc,
-												 size);
+			if (!wf_cliprdr_remember_served_file_list(clipboard, formatDataRequest->connID,
+												 groupDsc, size))
+				rc = ERROR_INTERNAL_ERROR;
 		}
 		else
 		{
@@ -3556,6 +3322,7 @@ wf_cliprdr_server_format_data_request(CliprdrClientContext *context,
 			rc = CHANNEL_RC_NO_MEMORY;
 		}
 
+		clear_file_array(clipboard);
 		IDataObject_Release(dataObj);
 	}
 	else
@@ -3627,7 +3394,9 @@ exit:
 	response.requestedFormatData = (BYTE *)buff;
 	if (ERROR_SUCCESS != clipboard->context->ClientFormatDataResponse(clipboard->context, &response))
 	{
-		// CAUTION: if failed to send, server will wait a long time, default 30 seconds.
+		if (requestedFormatId == fileDescriptorFormatId)
+			wf_cliprdr_forget_recipient(clipboard, formatDataRequest->connID);
+		rc = ERROR_INTERNAL_ERROR;
 	}
 
 	if (buff)
@@ -3723,312 +3492,48 @@ wf_cliprdr_server_format_data_response(CliprdrClientContext *context,
 	if (!clipboard)
 		return rc;
 	if (!SetEvent(clipboard->formatDataRespEvent))
-	{
-		// If failed to set event, set flag to indicate the event is received.
-		DEBUG_CLIPRDR("wf_cliprdr_server_format_data_response(), SetEvent failed with 0x%x", GetLastError());
-		clipboard->formatDataRespReceived = TRUE;
 		rc = ERROR_INTERNAL_ERROR;
-	}
 	ReleaseSRWLockExclusive(&clipboard->format_data_lock);
 	return rc;
 }
 
-/**
- * Function description
- *
- * @return 0 on success, otherwise a Win32 error code
- */
-static UINT
-wf_cliprdr_server_file_contents_request(CliprdrClientContext *context,
-										const CLIPRDR_FILE_CONTENTS_REQUEST *fileContentsRequest)
+/* The sender builds its list from CF_HDROP paths. Reading a live OLE stream by
+ * the same index can select another file, especially after expanding folders. */
+static UINT wf_cliprdr_server_file_contents_request(CliprdrClientContext *context,
+												   const CLIPRDR_FILE_CONTENTS_REQUEST *request)
 {
-	DWORD uSize = 0;
-	BYTE *pData = NULL;
-	HRESULT hRet = S_OK;
-	FORMATETC vFormatEtc;
-	LPDATAOBJECT pDataObj = NULL;
-	STGMEDIUM vStgMedium;
-	BOOL bIsStreamFile = TRUE;
-	static LPSTREAM pStreamStc = NULL;
-	static UINT32 uStreamIdStc = 0;
-	static UINT32 uConnIdStc = 0;
 	wfClipboard *clipboard;
-	UINT rc = ERROR_INTERNAL_ERROR;
-	UINT sRc;
-	UINT32 cbRequested;
+	DWORD size = 0;
+	BYTE *data = NULL;
+	UINT32 requested;
+	UINT result = ERROR_INTERNAL_ERROR;
+	UINT sent;
 
-	if (!context || !fileContentsRequest)
-	{
+	if (!context || !request || !context->ClientFileContentsResponse || !context->Custom)
 		return ERROR_INTERNAL_ERROR;
-	}
-
 	clipboard = (wfClipboard *)context->Custom;
 
-	if (!clipboard || !clipboard->context ||
-		!clipboard->context->ClientFileContentsResponse)
-	{
-		return ERROR_INTERNAL_ERROR;
-	}
-
-	// Refuse an unknown request type, or a range over the cap, before allocating for it. Clients
-	// of this version split larger reads; an older Windows client reading more in one
-	// IStream::Read fails, as with unix owners.
-	if ((fileContentsRequest->dwFlags != FILECONTENTS_SIZE &&
-		 fileContentsRequest->dwFlags != FILECONTENTS_RANGE) ||
-		(fileContentsRequest->dwFlags == FILECONTENTS_RANGE &&
-		 fileContentsRequest->cbRequested > WF_CLIPRDR_MAX_RANGE_READ))
-	{
-		ZeroMemory(&vStgMedium, sizeof(STGMEDIUM)); // read at exit
-		goto exit;
-	}
-
-	// If the clipboard is set by the instance, or the file descriptor is from remote,
-	// we should not process the request.
-	// Because this may be the following cases:
-	// 1. `A` -> `B`, `C`
-	// 2. Copy in `A`
-	// 3. Copy in `B`
-	// 4. Paste in `C`
-	// In this case, `C` should not get the file content from `A`. The clipboard is set by `B`.
-	//
-	// Or
-	// 1. `B` -> `A` -> `C`
-	// 2. Copy in `A`
-	// 2. Copy in `B`
-	// 3. Paste in `C`
-	// In this case, `C` should not get the file content from `A`. The clipboard is set by `B`.
-	//
-	// We can simply notify `C` to clear the clipboard when `A` received copy message from `B`,
-	// if connections are in the same process.
-	// But if connections are in different processes, it is not easy to notify the other process.
-	// So we just ignore the request from `C` in this case.
-	if (is_set_by_instance(clipboard) || is_file_descriptor_from_remote()) {
-		rc = ERROR_INTERNAL_ERROR;
-		goto exit;
-	}
-
-	// A stream whose list is no longer the current one reads by path from the list it came from.
-	// Only lists sent to this connection are served.
-	if (fileContentsRequest->haveClipDataId &&
-		fileContentsRequest->clipDataId != clipboard->file_list_id)
-	{
-		ZeroMemory(&vStgMedium, sizeof(STGMEDIUM)); // read at exit
-		cbRequested = fileContentsRequest->dwFlags == FILECONTENTS_SIZE
-						  ? sizeof(UINT64)
-						  : fileContentsRequest->cbRequested;
-		pData = (BYTE *)calloc(1, cbRequested);
-		if (pData && wf_cliprdr_read_served_file_list(clipboard, fileContentsRequest, pData,
-													  cbRequested, &uSize))
-			rc = CHANNEL_RC_OK;
-		goto exit;
-	}
-
-	cbRequested = fileContentsRequest->cbRequested;
-	if (fileContentsRequest->dwFlags == FILECONTENTS_SIZE)
-		cbRequested = sizeof(UINT64);
-
-	pData = (BYTE *)calloc(1, cbRequested);
-
-	if (!pData)
-	{
-		rc = ERROR_INTERNAL_ERROR;
-		goto exit;
-	}
-
-	hRet = OleGetClipboard(&pDataObj);
-
-	if (FAILED(hRet))
-	{
-		printf("filecontents: get ole clipboard failed.\n");
-		rc = ERROR_INTERNAL_ERROR;
-		goto exit;
-	}
-
-	ZeroMemory(&vFormatEtc, sizeof(FORMATETC));
-	ZeroMemory(&vStgMedium, sizeof(STGMEDIUM));
-	vFormatEtc.cfFormat = RegisterClipboardFormat(CFSTR_FILECONTENTS);
-	vFormatEtc.tymed = TYMED_ISTREAM;
-	vFormatEtc.dwAspect = 1;
-	vFormatEtc.lindex = fileContentsRequest->listIndex;
-	vFormatEtc.ptd = NULL;
-
-	if (GetClipboardSequenceNumber() != clipboard->file_list_seq)
-	{
-		// The clipboard changed after the peer got its file list. The live FileContents
-		// belongs to the new copy, so reading it would splice another file into this one.
-		bIsStreamFile = FALSE;
-	}
-	else if ((uStreamIdStc != fileContentsRequest->streamId) ||
-		(uConnIdStc != fileContentsRequest->connID) || !pStreamStc)
-	{
-		LPENUMFORMATETC pEnumFormatEtc;
-		ULONG CeltFetched;
-		FORMATETC vFormatEtc2;
-
-		if (pStreamStc)
-		{
-			IStream_Release(pStreamStc);
-			pStreamStc = NULL;
-		}
-
-		bIsStreamFile = FALSE;
-		hRet = IDataObject_EnumFormatEtc(pDataObj, DATADIR_GET, &pEnumFormatEtc);
-
-		if (hRet == S_OK)
-		{
-			do
-			{
-				hRet = IEnumFORMATETC_Next(pEnumFormatEtc, 1, &vFormatEtc2, &CeltFetched);
-
-				if (hRet == S_OK)
-				{
-					if (vFormatEtc2.cfFormat == RegisterClipboardFormat(CFSTR_FILECONTENTS))
-					{
-						hRet = IDataObject_GetData(pDataObj, &vFormatEtc, &vStgMedium);
-
-						if (hRet == S_OK)
-						{
-							pStreamStc = vStgMedium.pstm;
-							uStreamIdStc = fileContentsRequest->streamId;
-							uConnIdStc = fileContentsRequest->connID;
-							bIsStreamFile = TRUE;
-						}
-
-						break;
-					}
-				}
-			} while (hRet == S_OK);
-		}
-	}
-
-	if (bIsStreamFile == TRUE)
-	{
-		if (fileContentsRequest->dwFlags == FILECONTENTS_SIZE)
-		{
-			STATSTG vStatStg;
-			ZeroMemory(&vStatStg, sizeof(STATSTG));
-			hRet = IStream_Stat(pStreamStc, &vStatStg, STATFLAG_NONAME);
-
-			if (hRet == S_OK)
-			{
-				*((UINT32 *)&pData[0]) = vStatStg.cbSize.LowPart;
-				*((UINT32 *)&pData[4]) = vStatStg.cbSize.HighPart;
-				uSize = cbRequested;
-			}
-		}
-		else if (fileContentsRequest->dwFlags == FILECONTENTS_RANGE)
-		{
-			LARGE_INTEGER dlibMove;
-			ULARGE_INTEGER dlibNewPosition;
-
-			if (clipboard->context->HandleClipboardFiles && clipboard->nFiles > 0 &&
-				fileContentsRequest->listIndex == (UINT32)clipboard->first_file_index &&
-				fileContentsRequest->nPositionLow == 0 &&
-				fileContentsRequest->nPositionHigh == 0) {
-				clipboard->context->HandleClipboardFiles(fileContentsRequest->connID, clipboard->nFiles, clipboard->file_names);
-			}
-
-			dlibMove.HighPart = fileContentsRequest->nPositionHigh;
-			dlibMove.LowPart = fileContentsRequest->nPositionLow;
-			hRet = IStream_Seek(pStreamStc, dlibMove, STREAM_SEEK_SET, &dlibNewPosition);
-
-			if (FAILED(hRet))
-				goto exit;
-			hRet = IStream_Read(pStreamStc, pData, cbRequested, (PULONG)&uSize);
-			if (FAILED(hRet) || uSize > cbRequested)
-				goto exit;
-		}
-	}
+	if (request->dwFlags == FILECONTENTS_SIZE)
+		requested = sizeof(UINT64);
+	else if (request->dwFlags == FILECONTENTS_RANGE &&
+			 request->cbRequested <= WF_CLIPRDR_MAX_RANGE_READ)
+		requested = request->cbRequested;
 	else
-	{
-		if (fileContentsRequest->dwFlags == FILECONTENTS_SIZE)
-		{
-			if (clipboard->nFiles <= fileContentsRequest->listIndex)
-			{
-				rc = ERROR_INTERNAL_ERROR;
-				goto exit;
-			}
-			*((UINT32 *)&pData[0]) =
-				clipboard->fileDescriptor[fileContentsRequest->listIndex]->nFileSizeLow;
-			*((UINT32 *)&pData[4]) =
-				clipboard->fileDescriptor[fileContentsRequest->listIndex]->nFileSizeHigh;
-			uSize = cbRequested;
-		}
-		else if (fileContentsRequest->dwFlags == FILECONTENTS_RANGE)
-		{
-			BOOL bRet;
-			if (clipboard->nFiles <= fileContentsRequest->listIndex)
-			{
-				rc = ERROR_INTERNAL_ERROR;
-				goto exit;
-			}
+		goto respond;
 
-			if (clipboard->context->HandleClipboardFiles && clipboard->nFiles > 0 &&
-				fileContentsRequest->listIndex == (UINT32)clipboard->first_file_index &&
-				fileContentsRequest->nPositionLow == 0 &&
-				fileContentsRequest->nPositionHigh == 0) {
-				clipboard->context->HandleClipboardFiles(fileContentsRequest->connID, clipboard->nFiles, clipboard->file_names);
-			}
-			bRet = wf_cliprdr_get_file_contents(
-				clipboard->file_names[fileContentsRequest->listIndex], pData,
-				fileContentsRequest->nPositionLow, fileContentsRequest->nPositionHigh, cbRequested,
-				&uSize);
+	/* Never forward another remote session's clipboard. */
+	if (is_set_by_instance(clipboard) || is_file_descriptor_from_remote())
+		goto respond;
+	data = (BYTE *)malloc(requested ? requested : 1);
+	if (data && wf_cliprdr_read_served_file_list(clipboard, request, data, requested, &size))
+		result = CHANNEL_RC_OK;
 
-			if (bRet == FALSE)
-			{
-				printf("get file contents failed.\n");
-				uSize = 0;
-				rc = ERROR_INTERNAL_ERROR;
-				goto exit;
-			}
-		}
-	}
-
-	rc = CHANNEL_RC_OK;
-exit:
-
-	if (pDataObj)
-		IDataObject_Release(pDataObj);
-
-	// https://learn.microsoft.com/en-us/windows/win32/api/objidl/nf-objidl-idataobject-getdata#:~:text=value%20of%20its-,pUnkForRelease,-member.%20If%20pUnkForRelease
-	if (pStreamStc && vStgMedium.pUnkForRelease == NULL)
-	{
-		IStream_Release(pStreamStc);
-		pStreamStc = NULL;
-	}
-
-	if (rc != CHANNEL_RC_OK)
-	{
-		uSize = 0;
-	}
-
-	if (uSize == 0)
-	{
-		if (pData)
-		{
-			free(pData);
-			pData = NULL;
-		}
-	}
-
-	sRc =
-		cliprdr_send_response_filecontents(
-			clipboard,
-			fileContentsRequest->connID,
-			rc == CHANNEL_RC_OK ? CB_RESPONSE_OK : CB_RESPONSE_FAIL,
-			fileContentsRequest->streamId,
-			uSize,
-			pData);
-
-	if (pData)
-	{
-		free(pData);
-	}
-
-	// if (sRc != CHANNEL_RC_OK)
-	//     return sRc;
-
-	return rc;
+respond:
+	sent = cliprdr_send_response_filecontents(
+		clipboard, request->connID, result == CHANNEL_RC_OK ? CB_RESPONSE_OK : CB_RESPONSE_FAIL,
+		request->streamId, size, size ? data : NULL);
+	free(data);
+	return sent == CHANNEL_RC_OK ? result : sent;
 }
 
 /**
@@ -4057,11 +3562,16 @@ wf_cliprdr_server_file_contents_response(CliprdrClientContext *context,
 			rc = ERROR_INTERNAL_ERROR;
 			break;
 		}
-		if (fileContentsResponse->connID != clipboard->req_f_conn_id_expected ||
+		AcquireSRWLockExclusive(&clipboard->file_data_lock);
+		if (!clipboard->file_data_pending ||
+			fileContentsResponse->connID != clipboard->req_f_conn_id_expected ||
 			fileContentsResponse->streamId != clipboard->req_f_stream_id_expected)
+		{
+			ReleaseSRWLockExclusive(&clipboard->file_data_lock);
 			return CHANNEL_RC_OK;
+		}
+		clipboard->file_data_pending = FALSE;
 		clipboard->req_fsize = 0;
-		clipboard->req_fdata = NULL;
 
 		if (fileContentsResponse->msgFlags != CB_RESPONSE_OK)
 		{
@@ -4080,23 +3590,19 @@ wf_cliprdr_server_file_contents_response(CliprdrClientContext *context,
 			break;
 		}
 
-		clipboard->req_fsize = fileContentsResponse->cbRequested;
-		/*
-		 * Keep the zero-size allocation: supported Windows builds use the Microsoft
-		 * CRT, where malloc(0) returns a valid pointer. wait_response_event() also
-		 * uses a non-NULL req_fdata to recognize a successful zero-byte response.
-		 * The Rust FFI derives requestedData and cbRequested from the same Vec, so a
-		 * nonzero length cannot have a NULL data pointer on the normal call path.
-		 */
-		clipboard->req_fdata = (char *)malloc(fileContentsResponse->cbRequested);
+		/* An empty successful read must remain distinct from a failed read. */
+		clipboard->req_fdata = (char *)malloc(fileContentsResponse->cbRequested
+											 ? fileContentsResponse->cbRequested : 1);
 		if (!clipboard->req_fdata)
 		{
 			rc = ERROR_INTERNAL_ERROR;
 			break;
 		}
 
-		CopyMemory(clipboard->req_fdata, fileContentsResponse->requestedData,
-				   fileContentsResponse->cbRequested);
+		clipboard->req_fsize = fileContentsResponse->cbRequested;
+		if (clipboard->req_fsize)
+			CopyMemory(clipboard->req_fdata, fileContentsResponse->requestedData,
+					   clipboard->req_fsize);
 
 		rc = CHANNEL_RC_OK;
 	} while (0);
@@ -4104,11 +3610,8 @@ wf_cliprdr_server_file_contents_response(CliprdrClientContext *context,
 	if (!clipboard)
 		return rc;
 	if (!SetEvent(clipboard->req_fevent))
-	{
-		// If failed to set event, set flag to indicate the event is received.
-		DEBUG_CLIPRDR("wf_cliprdr_server_file_contents_response(), SetEvent failed with 0x%x", GetLastError());
-		clipboard->req_f_received = TRUE;
-	}
+		rc = ERROR_INTERNAL_ERROR;
+	ReleaseSRWLockExclusive(&clipboard->file_data_lock);
 	return rc;
 }
 
@@ -4156,18 +3659,19 @@ BOOL is_file_descriptor_from_remote()
 
 BOOL wf_cliprdr_init(wfClipboard *clipboard, CliprdrClientContext *cliprdr)
 {
-	if (!clipboard || !cliprdr)
+	HANDLE started[2];
+	if (!clipboard || !cliprdr || clipboard->context)
 		return FALSE;
 
 	clipboard->context = cliprdr;
 	clipboard->sync = FALSE;
 	clipboard->map_capacity = 32;
 	clipboard->map_size = 0;
-	clipboard->hUser32 = LoadLibraryA("user32.dll");
+	clipboard->hUser32 = GetModuleHandleA("user32.dll");
 	clipboard->data_obj = NULL;
-	clipboard->copied = FALSE;
 	InitializeSRWLock(&clipboard->format_map_lock);
 	InitializeSRWLock(&clipboard->format_data_lock);
+	InitializeSRWLock(&clipboard->file_data_lock);
 	clipboard->format_data_pending = FALSE;
 
 	if (clipboard->hUser32)
@@ -4190,16 +3694,24 @@ BOOL wf_cliprdr_init(wfClipboard *clipboard, CliprdrClientContext *cliprdr)
 
 	if (!(clipboard->formatDataRespEvent = CreateEvent(NULL, TRUE, FALSE, NULL)))
 		goto error;
-	clipboard->formatDataRespReceived = FALSE;
 
-	if (!(clipboard->data_obj_mutex = CreateMutex(NULL, FALSE, "data_obj_mutex")))
+	if (!(clipboard->data_obj_mutex = CreateMutex(NULL, FALSE, NULL)))
 		goto error;
 
 	if (!(clipboard->req_fevent = CreateEvent(NULL, TRUE, FALSE, NULL)))
 		goto error;
-	clipboard->req_f_received = FALSE;
+	clipboard->window_ready = CreateEvent(NULL, TRUE, FALSE, NULL);
+	clipboard->shutdown = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (!clipboard->window_ready || !clipboard->shutdown)
+		goto error;
+	clipboard->thread = CreateThread(NULL, 0, cliprdr_thread_func, clipboard, 0, NULL);
+	if (!clipboard->thread)
+		goto error;
 
-	if (!(clipboard->thread = CreateThread(NULL, 0, cliprdr_thread_func, clipboard, 0, NULL)))
+	/* A failed window creation exits the thread without publishing a context. */
+	started[0] = clipboard->window_ready;
+	started[1] = clipboard->thread;
+	if (WaitForMultipleObjects(2, started, FALSE, INFINITE) != WAIT_OBJECT_0)
 		goto error;
 
 	cliprdr->MonitorReady = wf_cliprdr_monitor_ready;
@@ -4221,46 +3733,22 @@ error:
 
 BOOL wf_cliprdr_uninit(wfClipboard *clipboard, CliprdrClientContext *cliprdr)
 {
-	if (!clipboard || !cliprdr)
+	if (!clipboard || !cliprdr || clipboard->context != cliprdr)
 		return FALSE;
-
-	clipboard->copied = FALSE;
-	cliprdr->Custom = NULL;
-
-	/* discard all contexts in clipboard */
-	if (try_open_clipboard(clipboard->hwnd))
-	{
-		if (is_set_by_instance(clipboard) || is_file_descriptor_from_remote())
-		{
-			if (!EmptyClipboard())
-			{
-				DEBUG_CLIPRDR("EmptyClipboard failed with 0x%x", GetLastError());
-			}
-		}
-		if (!CloseClipboard())
-		{
-			// critical error!!!
-		}
-	}
-	else
-	{
-		DEBUG_CLIPRDR("OpenClipboard failed with 0x%x", GetLastError());
-	}
-
-	if (clipboard->hwnd)
-		PostMessage(clipboard->hwnd, WM_QUIT, 0, 0);
-
 	if (clipboard->thread)
 	{
+		SetEvent(clipboard->shutdown);
 		WaitForSingleObject(clipboard->thread, INFINITE);
 		CloseHandle(clipboard->thread);
 	}
-
-	if (clipboard->data_obj)
-	{
-		wf_destroy_file_obj(clipboard->data_obj);
-		clipboard->data_obj = NULL;
-	}
+	cliprdr->Custom = NULL;
+	if (clipboard->window_ready)
+		CloseHandle(clipboard->window_ready);
+	if (clipboard->shutdown)
+		CloseHandle(clipboard->shutdown);
+	free(clipboard->req_fdata);
+	if (clipboard->hmem)
+		GlobalFree(clipboard->hmem);
 
 	if (clipboard->formatDataRespEvent)
 		CloseHandle(clipboard->formatDataRespEvent);
@@ -4275,6 +3763,7 @@ BOOL wf_cliprdr_uninit(wfClipboard *clipboard, CliprdrClientContext *cliprdr)
 	wf_cliprdr_forget_served_file_lists(clipboard);
 	clear_format_map(clipboard);
 	free(clipboard->format_mappings);
+	ZeroMemory(clipboard, sizeof(*clipboard));
 	return TRUE;
 }
 
@@ -4308,6 +3797,23 @@ BOOL empty_cliprdr(CliprdrClientContext *context, UINT32 connID)
 		return FALSE;
 	}
 
+	/* Rust serializes requests for the snapshots. Wake a pending STA read
+	 * here, before posting cleanup to that same thread. */
+	wf_cliprdr_forget_recipient(clipboard, connID);
+	AcquireSRWLockExclusive(&clipboard->file_data_lock);
+	if (clipboard->file_data_pending && clipboard->req_f_conn_id_expected == connID)
+	{
+		clipboard->file_data_pending = FALSE;
+		SetEvent(clipboard->req_fevent);
+	}
+	ReleaseSRWLockExclusive(&clipboard->file_data_lock);
+	AcquireSRWLockExclusive(&clipboard->format_data_lock);
+	if (clipboard->format_data_pending && clipboard->format_data_conn_id == connID)
+	{
+		clipboard->format_data_pending = FALSE;
+		SetEvent(clipboard->formatDataRespEvent);
+	}
+	ReleaseSRWLockExclusive(&clipboard->format_data_lock);
 	return wf_do_empty_cliprdr(clipboard, connID);
 }
 
@@ -4339,82 +3845,44 @@ static BOOL wf_release_data_obj_if_same(wfClipboard *clipboard_ctx, IDataObject 
 	return ReleaseMutex(clipboard_ctx->data_obj_mutex);
 }
 
-static BOOL wf_empty_clipboard_on_sta(wfClipboard *clipboard_ctx, IDataObject *instance)
+static BOOL wf_empty_cliprdr_on_sta(wfClipboard *clipboard, UINT32 connID)
 {
-	HRESULT current = S_OK;
-	DWORD clipboard_sequence = GetClipboardSequenceNumber();
-	BOOL close_succeeded;
+	CliprdrDataObject *object;
+	IDataObject *instance;
+	DWORD sequence;
+	HRESULT current;
 	BOOL result = TRUE;
 
-	if (instance)
+	if (!clipboard || WaitForSingleObject(clipboard->data_obj_mutex, INFINITE) != WAIT_OBJECT_0)
+		return FALSE;
+	object = (CliprdrDataObject *)clipboard->data_obj;
+	if (!object || (connID && object->m_connID != connID))
+		return ReleaseMutex(clipboard->data_obj_mutex);
+
+	/* OLE can dispatch other messages while we check clipboard ownership. */
+	instance = clipboard->data_obj;
+	IDataObject_AddRef(instance);
+	ReleaseMutex(clipboard->data_obj_mutex);
+	sequence = GetClipboardSequenceNumber();
+	current = OleIsCurrentClipboard(instance);
+	if (current == S_OK)
 	{
-		current = OleIsCurrentClipboard(instance);
-		if (current != S_OK)
+		if (!try_open_clipboard(clipboard->hwnd))
+			result = FALSE;
+		else
 		{
-			if (current != S_FALSE)
-			{
-				DEBUG_CLIPRDR("OleIsCurrentClipboard failed with 0x%x", current);
+			if (sequence && sequence == GetClipboardSequenceNumber() &&
+				clipboard->data_obj == instance)
+				result = EmptyClipboard();
+			if (!CloseClipboard())
 				result = FALSE;
-			}
-			else if (!wf_release_data_obj_if_same(clipboard_ctx, instance))
-				result = FALSE;
-			IDataObject_Release(instance);
-			return result;
 		}
 	}
-
-	/* Clipboard calls can synchronously dispatch messages to another STA. */
-	if (!try_open_clipboard(clipboard_ctx->hwnd))
-	{
-		DEBUG_CLIPRDR("OpenClipboard failed with 0x%x", GetLastError());
-		if (instance)
-			IDataObject_Release(instance);
-		return FALSE;
-	}
-
-	/* OpenClipboard stabilizes the contents; do not clear if they changed while opening. */
-	if (clipboard_sequence == GetClipboardSequenceNumber() &&
-		(instance || is_file_descriptor_from_remote()) && !EmptyClipboard())
-	{
-		DEBUG_CLIPRDR("EmptyClipboard failed with 0x%x", GetLastError());
+	else if (current != S_FALSE)
 		result = FALSE;
-	}
 
-	close_succeeded = CloseClipboard();
-	if (!close_succeeded)
-		DEBUG_CLIPRDR("CloseClipboard failed with 0x%x", GetLastError());
-	if (instance)
-	{
-		if (result && !wf_release_data_obj_if_same(clipboard_ctx, instance))
-			result = FALSE;
-		IDataObject_Release(instance);
-	}
-
-	return close_succeeded && result;
-}
-
-static BOOL wf_empty_cliprdr_on_sta(wfClipboard *clipboard_ctx, UINT32 connID)
-{
-	CliprdrDataObject *instance;
-
-	if (!clipboard_ctx)
-		return FALSE;
-	if (WaitForSingleObject(clipboard_ctx->data_obj_mutex, INFINITE) != WAIT_OBJECT_0)
-		return FALSE;
-
-	instance = (CliprdrDataObject *)clipboard_ctx->data_obj;
-	/* Without a tracked object, continue so stale remote file formats can still be cleared. */
-	if (connID != 0 && instance && instance->m_connID != connID)
-		return ReleaseMutex(clipboard_ctx->data_obj_mutex);
-
-	clipboard_ctx->copied = FALSE;
-	if (instance)
-		IDataObject_AddRef((IDataObject *)instance);
-	if (!ReleaseMutex(clipboard_ctx->data_obj_mutex))
-	{
-		if (instance)
-			IDataObject_Release((IDataObject *)instance);
-		return FALSE;
-	}
-	return wf_empty_clipboard_on_sta(clipboard_ctx, (IDataObject *)instance);
+	if (result)
+		result = wf_release_data_obj_if_same(clipboard, instance);
+	IDataObject_Release(instance);
+	return result;
 }

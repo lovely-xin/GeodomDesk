@@ -61,6 +61,25 @@ class BuildInputsTests(unittest.TestCase):
                             build_inputs.stamp(root, 16701)
                         self.assertFalse((root / build_inputs.CONFIG_NAME).exists())
 
+    def test_plan_requires_the_same_version_for_rust_and_flutter(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            (source / "Cargo.toml").write_text('[package]\nversion = "1.5.5"\n')
+            pubspec = source / "flutter/pubspec.yaml"
+            pubspec.parent.mkdir()
+            output = source / "outputs"
+            env = {"GITHUB_RUN_NUMBER": "128", "GEODOMDESK_BUILD_RUN_OFFSET": "141",
+                   "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(output)}
+            with patch.dict(os.environ, env), patch("sys.argv", ["build_inputs", "plan",
+                                                                  "--source", str(source)]):
+                pubspec.write_text("version: 1.5.4+1\n")
+                with self.assertRaisesRegex(ValueError, "versions differ"):
+                    build_inputs.main()
+                self.assertFalse(output.exists())
+                pubspec.write_text("version: 1.5.5+1\n")
+                build_inputs.main()
+                self.assertEqual(output.read_text(), "version=1.5.5\nbuild_number=26901\n")
+
     def test_revisions_honor_the_existing_channel_order(self):
         self.assertEqual(build_inputs.build_revision(26, 141, 1), 16701)
         release = {
@@ -69,7 +88,10 @@ class BuildInputsTests(unittest.TestCase):
         }
         build_inputs.check_newer_release(release, "1.5.5", 1)
         build_inputs.check_newer_release(release, "1.5.3", 16701)
+        # Identical revisions may be resumed after a failed upload. The uploader
+        # must still verify the existing files, even for this exact revision.
+        build_inputs.check_newer_release(release, "1.5.3", 16601)
         with self.assertRaises(ValueError):
-            build_inputs.check_newer_release(release, "1.5.3", 16601)
+            build_inputs.check_newer_release(release, "1.5.3", 16600)
         with self.assertRaises(ValueError):
             build_inputs.check_newer_release(release, "1.5.2", 50001)

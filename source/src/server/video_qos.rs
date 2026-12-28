@@ -414,6 +414,14 @@ impl VideoQoS {
             })
     }
 
+    pub(super) fn allow_idle_quality(&self) -> bool {
+        self.allow_input_wake()
+            && self.users.values().all(|user| {
+                user.delay.clean_replies >= RESTORE_GUARD_SAMPLES
+                    && user.delay.avg_delay() < DELAY_THRESHOLD_150MS
+            })
+    }
+
     pub fn record(&self) -> bool {
         self.users.iter().any(|u| u.1.record)
     }

@@ -1,7 +1,7 @@
 use crate::{
     client::*,
     flutter_ffi::{EventToUI, SessionID},
-    ui_session_interface::{io_loop, InvokeUiSession, Session},
+    ui_session_interface::{InvokeUiSession, Session},
 };
 use flutter_rust_bridge::StreamSink;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -39,8 +39,14 @@ pub(crate) const APP_TYPE_CM: &str = "main";
 
 #[cfg(target_os = "macos")]
 const CORE_MAIN_EXIT_SUCCESS: i32 = 0;
-#[cfg(target_os = "macos")]
-const CORE_MAIN_EXIT_FAILURE: i32 = 1;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn exit_failed_command(err: hbb_common::anyhow::Error) -> ! {
+    // Both native runners interpret a missing UI request as a successful command.
+    eprintln!("Command failed: {err}");
+    log::error!("Command failed: {err}");
+    crate::common::global_clean();
+    std::process::exit(1);
+}
 
 // Do not remove the following constants.
 // Uncomment them when they are used.
@@ -162,12 +168,7 @@ pub extern "C" fn rustdesk_core_main() -> bool {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     match crate::core_main::core_main() {
         Some(crate::core_main::CoreMainAction::StartUi(_)) => return true,
-        Some(crate::core_main::CoreMainAction::ExitFailure(err)) => {
-            eprintln!("Command failed: {err}");
-            log::error!("Command failed: {err}");
-            #[cfg(target_os = "macos")]
-            std::process::exit(CORE_MAIN_EXIT_FAILURE);
-        }
+        Some(crate::core_main::CoreMainAction::ExitFailure(err)) => exit_failed_command(err),
         None => {
             #[cfg(target_os = "macos")]
             std::process::exit(CORE_MAIN_EXIT_SUCCESS);
@@ -193,9 +194,7 @@ pub extern "C" fn rustdesk_core_main_args(args_len: *mut c_int) -> *mut *mut c_c
             Some(crate::core_main::CoreMainAction::StartUi(args)) => {
                 return rust_args_to_c_args(args, args_len);
             }
-            Some(crate::core_main::CoreMainAction::ExitFailure(err)) => {
-                log::error!("Command failed: {err}");
-            }
+            Some(crate::core_main::CoreMainAction::ExitFailure(err)) => exit_failed_command(err),
             None => {}
         }
         return std::ptr::null_mut() as _;
@@ -274,6 +273,8 @@ pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) ->
 #[derive(Default)]
 struct SessionHandler {
     event_stream: Option<StreamSink<EventToUI>>,
+    screenshot: Arc<std::sync::Mutex<screenshot::Screenshot>>,
+    screenshot_pending: bool,
     // displays of current session.
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
@@ -488,15 +489,41 @@ impl Default for VideoRenderer {
 }
 
 impl VideoRenderer {
+    // A tab keeps its display selection and dimensions across Flutter engines,
+    // but every output belongs to exactly one engine.
+    fn detach_outputs(&self) {
+        for info in self.map_display_sessions.write().unwrap().values_mut() {
+            *info = DisplaySessionInfo {
+                size: info.size,
+                missed: info.missed,
+                ..Default::default()
+            };
+        }
+    }
+
+    // Legacy peers share one output even when the current display changes.
+    fn output_id(&self, display: usize) -> usize {
+        if self.is_support_multi_ui_session {
+            display
+        } else {
+            0
+        }
+    }
+
     // Reserve the slot before asking the peer to switch. An immediate
     // keyframe can precede both the size notification and texture registration.
     fn select_displays(&self, selected: &[usize]) {
-        if !self.is_support_multi_ui_session {
-            return;
-        }
+        let selected = if self.is_support_multi_ui_session {
+            selected
+        } else {
+            &[0]
+        };
         let mut slots = self.map_display_sessions.write().unwrap();
         slots.retain(|display, info| {
             if selected.contains(display) {
+                // A reconnect can reuse a live texture before Dart resets the
+                // waiting dialog. Its first frame must still notify the view.
+                info.notify_render_type = None;
                 return true;
             }
             info.missed = None;
@@ -509,20 +536,29 @@ impl VideoRenderer {
 
     fn set_size(&self, display: usize, width: usize, height: usize) -> bool {
         let mut slots = self.map_display_sessions.write().unwrap();
-        let info = slots.entry(display).or_default();
+        let info = slots.entry(self.output_id(display)).or_default();
         info.size = (width, height);
         info.notify_render_type = None;
         info.take_refresh()
     }
 
     fn register_output(&self, display: usize, kind: RenderType, ptr: usize) -> bool {
+        let display = self.output_id(display);
         let mut slots = self.map_display_sessions.write().unwrap();
+        if ptr == 0 && !slots.contains_key(&display) {
+            return false;
+        }
         let info = slots.entry(display).or_default();
         let output = match kind {
             RenderType::PixelBuffer => &mut info.texture_rgba_ptr,
             #[cfg(feature = "vram")]
             RenderType::Texture => &mut info.gpu_output_ptr,
         };
+        // The source window confirms detachment after the native stream swap.
+        // Keep a reserved slot and any frame missed by the destination.
+        if ptr == 0 && *output == 0 {
+            return false;
+        }
         if *output != 0 && ptr != 0 && *output != ptr {
             log::warn!("Replacing {kind:?} output for display {display}");
         }
@@ -540,29 +576,25 @@ impl VideoRenderer {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn on_rgba(&self, display: usize, rgba: &scrap::ImageRgb) -> bool {
         let mut write_lock = self.map_display_sessions.write().unwrap();
-        let opt_info = if !self.is_support_multi_ui_session {
-            write_lock.values_mut().next()
-        } else {
-            write_lock.get_mut(&display)
-        };
-        let Some(info) = opt_info else {
+        let Some(info) = write_lock.get_mut(&self.output_id(display)) else {
             return false;
         };
         if !info.accept(RenderType::PixelBuffer, (rgba.w, rgba.h)) {
             return false;
         }
-        if let Some(func) = &self.on_rgba_func {
-            unsafe {
-                func(
-                    info.texture_rgba_ptr as _,
-                    rgba.raw.as_ptr() as _,
-                    rgba.raw.len() as _,
-                    rgba.w as _,
-                    rgba.h as _,
-                    rgba.align() as _,
-                )
-            };
-        }
+        let Some(func) = &self.on_rgba_func else {
+            return false;
+        };
+        unsafe {
+            func(
+                info.texture_rgba_ptr as _,
+                rgba.raw.as_ptr() as _,
+                rgba.raw.len() as _,
+                rgba.w as _,
+                rgba.h as _,
+                rgba.align() as _,
+            )
+        };
         if info.notify_render_type != Some(RenderType::PixelBuffer) {
             info.notify_render_type = Some(RenderType::PixelBuffer);
             true
@@ -574,20 +606,16 @@ impl VideoRenderer {
     #[cfg(feature = "vram")]
     pub fn on_texture(&self, display: usize, texture: *mut c_void) -> bool {
         let mut write_lock = self.map_display_sessions.write().unwrap();
-        let opt_info = if !self.is_support_multi_ui_session {
-            write_lock.values_mut().next()
-        } else {
-            write_lock.get_mut(&display)
-        };
-        let Some(info) = opt_info else {
+        let Some(info) = write_lock.get_mut(&self.output_id(display)) else {
             return false;
         };
         if !info.accept(RenderType::Texture, (0, 0)) {
             return false;
         }
-        if let Some(func) = &self.on_texture_func {
-            unsafe { func(info.gpu_output_ptr as _, texture) };
-        }
+        let Some(func) = &self.on_texture_func else {
+            return false;
+        };
+        unsafe { func(info.gpu_output_ptr as _, texture) };
         if info.notify_render_type != Some(RenderType::Texture) {
             info.notify_render_type = Some(RenderType::Texture);
             true
@@ -618,6 +646,61 @@ mod display_target_tests {
             #[cfg(feature = "vram")]
             on_texture_func: None,
         }
+    }
+
+    #[test]
+    fn initial_target_retains_one_miss_for_legacy_and_multi_display_peers() {
+        for multi in [false, true] {
+            let mut r = test_renderer();
+            r.is_support_multi_ui_session = multi;
+            r.select_displays(&[2]);
+            let display = if multi { 2 } else { 0 };
+            let mut slots = r.map_display_sessions.write().unwrap();
+            let info = slots.get_mut(&display).unwrap();
+            assert!(!info.accept(RenderType::PixelBuffer, (1280, 720)));
+            drop(slots);
+            assert!(r.register_output(2, RenderType::PixelBuffer, 19));
+            assert!(!r.set_size(2, 1280, 720));
+            {
+                let mut slots = r.map_display_sessions.write().unwrap();
+                slots.get_mut(&display).unwrap().notify_render_type = Some(RenderType::PixelBuffer);
+            }
+            r.select_displays(&[2]);
+            let slots = r.map_display_sessions.read().unwrap();
+            assert_eq!(slots.len(), 1);
+            assert_eq!(slots[&display].texture_rgba_ptr, 19);
+            assert!(slots[&display].notify_render_type.is_none());
+        }
+    }
+
+    #[test]
+    fn moving_a_tab_retires_only_its_outputs_and_recovers_a_static_frame() {
+        let moving = test_renderer();
+        let sibling = test_renderer();
+        let rgba = RenderType::PixelBuffer;
+        for r in [&moving, &sibling] {
+            r.select_displays(&[1]);
+            r.set_size(1, 3840, 2160);
+            r.register_output(1, rgba, 19);
+            #[cfg(feature = "vram")]
+            r.register_output(1, RenderType::Texture, 20);
+        }
+        moving.detach_outputs();
+        {
+            let mut slots = moving.map_display_sessions.write().unwrap();
+            let info = slots.get_mut(&1).unwrap();
+            assert!(!info.attached());
+            assert_eq!(info.size, (3840, 2160));
+            assert!(!info.accept(rgba, (3840, 2160)));
+        }
+        assert!(!moving.register_output(1, rgba, 0));
+        assert!(!moving.register_output(2, rgba, 0));
+        assert_eq!(moving.map_display_sessions.read().unwrap().len(), 1);
+        #[cfg(feature = "vram")]
+        assert!(!moving.register_output(1, RenderType::Texture, 0));
+        assert!(moving.register_output(1, rgba, 21));
+        assert!(!moving.register_output(1, rgba, 21));
+        assert!(sibling.map_display_sessions.read().unwrap()[&1].ready(rgba, (3840, 2160)));
     }
 
     #[test]
@@ -728,6 +811,29 @@ impl SessionHandler {
 }
 
 impl FlutterHandler {
+    pub(crate) fn begin_screenshot(&self, id: SessionID) -> bool {
+        let mut handlers = self.session_handlers.write().unwrap();
+        let Some(view) = handlers.get_mut(&id) else {
+            return false;
+        };
+        view.screenshot_pending = true;
+        true
+    }
+
+    pub(crate) fn handle_screenshot(&self, id: SessionID, action: String) -> String {
+        let cache = self
+            .session_handlers
+            .read()
+            .unwrap()
+            .get(&id)
+            .map(|view| view.screenshot.clone());
+        // File and clipboard operations must not hold the renderer lock.
+        match cache {
+            Some(cache) => cache.lock().unwrap().handle_screenshot(action),
+            None => "No cached screenshot".to_owned(),
+        }
+    }
+
     /// Push an event to all the event queues.
     /// An event is stored as json in the event queues.
     ///
@@ -779,14 +885,6 @@ impl FlutterHandler {
                     stream.add(EventToUI::Event(out.clone()));
                 }
             }
-        }
-    }
-
-    pub(crate) fn close_event_stream(&self, session_id: SessionID) {
-        // to-do: Make sure the following logic is correct.
-        // No need to remove the display handler, because it will be removed when the connection is closed.
-        if let Some(session) = self.session_handlers.write().unwrap().get_mut(&session_id) {
-            try_send_close_event(&session.event_stream);
         }
     }
 
@@ -990,6 +1088,15 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn directory_error(&self, id: i32, path: &str, err: String) {
+        let value = json!({"path": path, "error": err}).to_string();
+        self.push_event(
+            if id == 0 { "file_dir" } else { "empty_dirs" },
+            &[("is_local", "false"), ("value", &value)],
+            &[],
+        );
+    }
+
     fn job_done(&self, id: i32, file_num: i32) {
         self.push_event(
             "job_done",
@@ -1148,6 +1255,11 @@ impl InvokeUiSession for FlutterHandler {
             .values_mut()
             .for_each(|h| {
                 h.renderer.is_support_multi_ui_session = is_support_multi_ui_session;
+                if !h.displays.is_empty() {
+                    h.renderer.select_displays(&h.displays);
+                } else if (pi.current_display as usize) < pi.displays.len() {
+                    h.renderer.select_displays(&[pi.current_display as usize]);
+                }
             });
         self.push_event(
             "peer_info",
@@ -1367,14 +1479,30 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
-    fn handle_screenshot_resp(&self, sid: String, msg: String) {
-        match SessionID::from_str(&sid) {
-            Ok(sid) => self.push_event_to("screenshot", &[("msg", json!(msg))], &[&sid]),
-            Err(e) => {
-                // Unreachable!
-                log::error!("Failed to parse sid \"{}\", {}", sid, e);
+    fn handle_screenshot_resp(&self, response: ScreenshotResponse) {
+        let Ok(sid) = SessionID::from_str(&response.sid) else {
+            return;
+        };
+        let mut msg = response.msg;
+        {
+            let mut handlers = self.session_handlers.write().unwrap();
+            let Some(view) = handlers.get_mut(&sid) else {
+                return;
+            };
+            if !std::mem::take(&mut view.screenshot_pending) {
+                return;
+            }
+            if msg.is_empty() {
+                if response.data.is_empty() {
+                    msg = "Failed to take screenshot, please try again later.".to_owned();
+                } else {
+                    let mut cache = screenshot::Screenshot::default();
+                    cache.set_screenshot(response.data);
+                    view.screenshot = Arc::new(std::sync::Mutex::new(cache));
+                }
             }
         }
+        self.push_event_to("screenshot", &[("msg", json!(msg))], &[&sid]);
     }
 
     fn handle_terminal_response(&self, response: TerminalResponse) {
@@ -1569,7 +1697,9 @@ pub fn session_add_existed(
     } else {
         ConnType::DEFAULT_CONN
     };
-    sessions::insert_peer_session_id(peer_id, conn_type, session_id, displays);
+    if !sessions::insert_peer_session_id(peer_id, conn_type, session_id, displays) {
+        bail!("Cannot attach this view to an existing session");
+    }
     Ok(())
 }
 
@@ -1612,13 +1742,8 @@ pub fn session_add(
         ConnType::DEFAULT_CONN
     };
 
-    // to-do: check the same id session.
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        if session.lc.read().unwrap().conn_type != conn_type {
-            bail!("same session id is found with different conn type?");
-        }
-        // The same session is added before?
-        bail!("same session id is found");
+    if sessions::get_session_by_session_id(session_id).is_some() {
+        bail!("Session ID is already registered");
     }
 
     LocalConfig::set_remote_id(&id);
@@ -1658,10 +1783,7 @@ pub fn session_add(
         login_method,
     );
 
-    let session = Arc::new(session.clone());
-    sessions::insert_session(session_id.to_owned(), conn_type, session.clone());
-
-    Ok(session)
+    sessions::insert_session(*session_id, conn_type, Arc::new(session))
 }
 
 /// start a session with the given id.
@@ -1674,49 +1796,35 @@ pub fn session_start_(
     session_id: &SessionID,
     id: &str,
     event_stream: StreamSink<EventToUI>,
-) -> ResultType<()> {
-    // is_connected is used to indicate whether to start a peer connection. For two cases:
-    // 1. "Move tab to new window"
-    // 2. multi ui session within the same peer connection.
-    let mut is_connected = false;
-    let mut is_found = false;
-    for s in sessions::get_sessions() {
-        if let Some(h) = s.session_handlers.write().unwrap().get_mut(session_id) {
-            is_connected = h.event_stream.is_some();
-            try_send_close_event(&h.event_stream);
-            #[cfg(windows)]
-            h.software.0.get_mut().unwrap().clear();
-            h.event_stream = Some(event_stream);
-            is_found = true;
-            break;
+) -> ResultType<FlutterSession> {
+    let session = sessions::session_for_start(session_id, id)?;
+    let previous = {
+        let mut views = session.session_handlers.write().unwrap();
+        let Some(handler) = views.get_mut(session_id) else {
+            bail!("The session view was closed");
+        };
+        #[cfg(windows)]
+        handler.software.0.get_mut().unwrap().clear();
+        let previous = handler.event_stream.replace(event_stream);
+        if previous.is_some() {
+            handler.renderer.detach_outputs();
         }
-    }
-    if !is_found {
-        bail!(
-            "No session with peer id {}, session id: {}",
-            id,
-            session_id.to_string()
-        );
-    }
-
-    if let Some(session) = sessions::get_session_by_session_id(session_id) {
-        let is_first_ui_session = session.session_handlers.read().unwrap().len() == 1;
-        if !is_connected && is_first_ui_session {
-            log::info!(
-                "Session {} start, use texture render: {}",
-                id,
-                session.use_texture_render.load(Ordering::Relaxed)
-            );
-            let session = (*session).clone();
-            std::thread::spawn(move || {
-                let round = session.connection_round_state.lock().unwrap().new_round();
-                io_loop(session, round);
-            });
-        }
-        Ok(())
+        previous
+    };
+    // A tab moved to another window keeps its peer and swaps only its stream.
+    try_send_close_event(&previous);
+    if previous.is_some() {
+        // A static peer may send nothing until the destination restores its
+        // cached state and asks for a refresh. Wake just the replaced view.
+        session
+            .ui_handler
+            .push_event_to::<&str>("window_ready", &[], &[session_id]);
     } else {
-        bail!("No session with peer id {}", id)
+        // Several views can register before any stream attaches. The connection
+        // round starts exactly once from Idle, regardless of registration order.
+        session.start();
     }
+    Ok(session)
 }
 
 #[inline]
@@ -1730,7 +1838,7 @@ fn try_send_close_event(event_stream: &Option<StreamSink<EventToUI>>) {
 pub fn update_text_clipboard_required() {
     let is_required = sessions::get_sessions()
         .iter()
-        .filter(|s| s.connection_round_state.lock().unwrap().is_connected())
+        .filter(|s| s.connection_round_state.lock().unwrap().is_logged_in())
         .any(|s| s.is_default() && s.is_text_clipboard_required());
     #[cfg(target_os = "android")]
     let _ = scrap::android::ffi::call_clipboard_manager_enable_client_clipboard(is_required);
@@ -1741,7 +1849,7 @@ pub fn update_text_clipboard_required() {
 pub fn update_file_clipboard_required() {
     let is_required = sessions::get_sessions()
         .iter()
-        .filter(|s| s.connection_round_state.lock().unwrap().is_connected())
+        .filter(|s| s.connection_round_state.lock().unwrap().is_logged_in())
         .any(|s| s.is_default() && s.is_file_clipboard_required());
     Client::set_is_file_clipboard_required(is_required);
 }
@@ -1760,6 +1868,7 @@ pub fn send_clipboard_msg_to_other_sessions(msg: Message, except_session_id: u64
 #[cfg(not(target_os = "ios"))]
 fn send_clipboard_msg_impl(msg: Message, _is_file: bool, except_session_id: Option<u64>) {
     for s in sessions::get_sessions() {
+        let Some(sender) = s.clipboard_sender() else { continue };
         if !s.is_default() {
             continue;
         }
@@ -1773,25 +1882,27 @@ fn send_clipboard_msg_impl(msg: Message, _is_file: bool, except_session_id: Opti
             if crate::is_support_file_copy_paste_num(s.lc.read().unwrap().version)
                 && s.is_file_clipboard_required()
             {
-                s.send(Data::Message(msg.clone()));
+                let _ = sender.send(Data::Message(msg.clone()));
             }
             continue;
         }
         if s.is_text_clipboard_required() {
             // Check if the client supports multi clipboards
             if let Some(message::Union::MultiClipboards(multi_clipboards)) = &msg.union {
-                let version = s.ui_handler.peer_info.read().unwrap().version.clone();
-                let platform = s.ui_handler.peer_info.read().unwrap().platform.clone();
-                if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(
-                    &version,
-                    &platform,
+                let info = s.ui_handler.peer_info.read().unwrap();
+                use crate::clipboard::{clipboard_delivery, ClipboardDelivery};
+                if let ClipboardDelivery::Legacy(text) = clipboard_delivery(
+                    &info.version,
+                    &info.platform,
                     multi_clipboards,
                 ) {
-                    s.send(Data::Message(msg_out));
+                    if let Some(msg_out) = text {
+                        let _ = sender.send(Data::Message(msg_out));
+                    }
                     continue;
                 }
             }
-            s.send(Data::Message(msg.clone()));
+            let _ = sender.send(Data::Message(msg.clone()));
         }
     }
 }
@@ -1815,10 +1926,12 @@ pub mod connection_manager {
     struct FlutterHandler {}
 
     impl InvokeUiCM for FlutterHandler {
-        //TODO port_forward
         fn add_connection(&self, client: &crate::ui_cm_interface::Client) {
-            let client_json = serde_json::to_string(&client).unwrap_or("".into());
-            // send to Android service, active notification no matter UI is shown or not.
+            let Ok(client_json) = serde_json::to_string(client) else {
+                hbb_common::log::error!("Cannot serialize connection for the connection manager");
+                return;
+            };
+            // Android still handles requests when the Flutter activity is closed.
             #[cfg(target_os = "android")]
             if let Err(e) =
                 call_main_service_set_by_name("add_connection", Some(&client_json), None)
@@ -1830,9 +1943,14 @@ pub mod connection_manager {
         }
 
         fn remove_connection(&self, id: i32, close: bool) {
+            let id = id.to_string();
+            #[cfg(target_os = "android")]
+            if let Err(error) = call_main_service_set_by_name("remove_connection", Some(&id), None) {
+                log::debug!("Could not clear connection notifications: {error}");
+            }
             self.push_event(
                 "on_client_remove",
-                &[("id", &id.to_string()), ("close", &close.to_string())],
+                &[("id", &id), ("close", &close.to_string())],
             );
         }
 
@@ -1856,8 +1974,10 @@ pub mod connection_manager {
         }
 
         fn update_voice_call_state(&self, client: &crate::ui_cm_interface::Client) {
-            let client_json = serde_json::to_string(&client).unwrap_or("".into());
-            // send to Android service, active notification no matter UI is shown or not.
+            let Ok(client_json) = serde_json::to_string(client) else {
+                hbb_common::log::error!("Cannot serialize voice call state");
+                return;
+            };
             #[cfg(target_os = "android")]
             if let Err(e) =
                 call_main_service_set_by_name("update_voice_call_state", Some(&client_json), None)
@@ -2143,6 +2263,17 @@ pub fn push_session_event(session_id: &SessionID, name: &str, event: Vec<(&str, 
 
 #[inline]
 pub fn push_global_event(channel: &str, event: String) -> Option<bool> {
+    if channel.starts_with("window,") {
+        // A native window can disappear while its asynchronous registration
+        // is still queued. Prune a dead port on the next broadcast, atomically
+        // with respect to replacement of the same channel.
+        let mut streams = GLOBAL_EVENT_STREAM.write().unwrap();
+        let sent = streams.get(channel)?.add(event);
+        if !sent {
+            streams.remove(channel);
+        }
+        return Some(sent);
+    }
     Some(GLOBAL_EVENT_STREAM.read().unwrap().get(channel)?.add(event))
 }
 
@@ -2157,23 +2288,19 @@ pub fn get_global_event_channels() -> Vec<String> {
 }
 
 pub fn start_global_event_stream(s: StreamSink<String>, app_type: String) -> ResultType<()> {
-    let app_type_values = app_type.split(",").collect::<Vec<&str>>();
-    let mut lock = GLOBAL_EVENT_STREAM.write().unwrap();
-    if !lock.contains_key(app_type_values[0]) {
-        lock.insert(app_type_values[0].to_string(), s);
-    } else {
-        if let Some(_) = lock.insert(app_type.clone(), s) {
-            log::warn!(
-                "Global event stream of type {} is started before, but now removed",
-                app_type
-            );
-        }
+    // Register and retire by the exact same key, including the window ID.
+    let old = GLOBAL_EVENT_STREAM.write().unwrap().insert(app_type, s);
+    if let Some(old) = old {
+        old.close();
     }
     Ok(())
 }
 
 pub fn stop_global_event_stream(app_type: String) {
-    let _ = GLOBAL_EVENT_STREAM.write().unwrap().remove(&app_type);
+    let removed = GLOBAL_EVENT_STREAM.write().unwrap().remove(&app_type);
+    if let Some(stream) = removed {
+        stream.close();
+    }
 }
 
 #[inline]
@@ -2402,6 +2529,35 @@ pub mod sessions {
         SESSIONS.read().unwrap().get(&(peer_id, conn_type)).cloned()
     }
 
+    // LoginConfigHandler::initialize strips the relay suffix and keeps the
+    // server name, excluding its optional connection arguments.
+    fn peer_key(id: &str) -> String {
+        let mut parts = id.split('@');
+        let peer = crate::ui_interface::handle_relay_id(parts.next().unwrap_or_default());
+        match parts.next() {
+            Some(server) => format!("{peer}@{}", server.split('?').next().unwrap_or_default()),
+            None => peer.to_owned(),
+        }
+    }
+
+    pub(super) fn session_for_start(id: &SessionID, peer: &str) -> ResultType<FlutterSession> {
+        let expected = peer_key(peer);
+        SESSIONS
+            .read()
+            .unwrap()
+            .iter()
+            .find(|((key, _), session)| {
+                *key == expected && session.session_handlers.read().unwrap().contains_key(id)
+            })
+            .map(|(_, session)| session.clone())
+            .ok_or_else(|| anyhow!("Session view is not registered for this peer"))
+    }
+
+    fn close_view(id: &SessionID, handler: SessionHandler) {
+        crate::keyboard::shortcuts::clear_session_state(id);
+        try_send_close_event(&handler.event_stream);
+    }
+
     pub fn remove_session_by_session_id(id: &SessionID) -> Option<FlutterSession> {
         let close_related = LocalConfig::get_bool_option(
             keys::OPTION_ALLOW_CLOSE_OTHER_CONNECTIONS_ON_REMOTE_DESKTOP_WINDOW_CLOSE,
@@ -2409,20 +2565,19 @@ pub mod sessions {
         // Detaching the last view and taking the peer out of the map must be
         // atomic with respect to attaching a replacement view on reconnect.
         let mut sessions = SESSIONS.write().unwrap();
-        let mut remove_key = None;
-        for (key, session) in sessions.iter() {
+        let (key, handler) = sessions.iter().find_map(|(key, session)| {
             let mut handlers = session.ui_handler.session_handlers.write().unwrap();
-            if handlers.remove(id).is_none() {
-                continue;
-            }
+            let handler = handlers.remove(id)?;
             if !handlers.is_empty() {
                 check_remove_unused_displays(None, id, session, &handlers);
-                return None;
             }
-            remove_key = Some(key.clone());
-            break;
-        }
-        let key = remove_key?;
+            Some((handlers.is_empty().then(|| key.clone()), handler))
+        })?;
+        let Some(key) = key else {
+            drop(sessions);
+            close_view(id, handler);
+            return None;
+        };
         let removed = sessions.remove(&key)?;
         let related: Vec<_> = if close_related && key.1 == ConnType::DEFAULT_CONN {
             sessions
@@ -2435,6 +2590,7 @@ pub mod sessions {
         };
         // Never call IPC or notify Flutter while holding the global map lock.
         drop(sessions);
+        close_view(id, handler);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         update_session_count_to_server();
         for session in related {
@@ -2469,16 +2625,10 @@ pub mod sessions {
             .map(|(_, session)| session)
             .collect();
         for session in sessions.iter() {
-            let session_ids: Vec<SessionID> = session
-                .ui_handler
-                .session_handlers
-                .read()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect();
-            for session_id in session_ids {
-                session.close_event_stream(session_id);
+            let handlers =
+                std::mem::take(&mut *session.ui_handler.session_handlers.write().unwrap());
+            for (id, handler) in handlers {
+                close_view(&id, handler);
             }
             session.close();
         }
@@ -2600,26 +2750,95 @@ pub mod sessions {
         }
     }
 
-    #[inline]
-    pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) {
-        SESSIONS
-            .write()
-            .unwrap()
-            .entry((session.get_id(), conn_type))
-            .or_insert(session)
+    fn registered(sessions: &HashMap<(String, ConnType), FlutterSession>, id: &SessionID) -> bool {
+        sessions
+            .values()
+            .any(|s| s.session_handlers.read().unwrap().contains_key(id))
+    }
+
+    pub(super) fn insert_session(
+        session_id: SessionID,
+        conn_type: ConnType,
+        session: FlutterSession,
+    ) -> ResultType<FlutterSession> {
+        let key = (session.get_id(), conn_type);
+        let mut sessions = SESSIONS.write().unwrap();
+        // Check and attach under the same lock, including cross-peer races.
+        if registered(&sessions, &session_id) {
+            bail!("Session ID is already registered");
+        }
+        if !session.lc.read().unwrap().uses_current_profile() {
+            bail!("Account changed. Please reconnect.");
+        }
+        // An open view stays usable after an account switch, but new views
+        // must not inherit its connection or remembered credentials.
+        let session = if let Some(existing) = sessions.get(&key) {
+            if !existing.lc.read().unwrap().uses_current_profile() {
+                bail!("Close the previous account's session for this device and reconnect.");
+            }
+            existing.clone()
+        } else {
+            sessions.insert(key, session.clone());
+            session
+        };
+        session
             .ui_handler
             .session_handlers
             .write()
             .unwrap()
             .insert(session_id, Default::default());
+        drop(sessions);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         update_session_count_to_server();
+        Ok(session)
     }
 
-    #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn update_session_count_to_server() {
-        crate::ipc::update_controlling_session_count(SESSIONS.read().unwrap().len()).ok();
+        use hbb_common::tokio::sync::watch;
+        // Unit tests exercise the worker with an in-memory publisher.
+        if cfg!(test) {
+            return;
+        }
+        static UPDATES: std::sync::OnceLock<Option<watch::Sender<()>>> = std::sync::OnceLock::new();
+        let updates = UPDATES.get_or_init(|| {
+            let runtime = match crate::flutter_ffi::desktop_ipc_runtime() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    log::warn!("Cannot start session count publisher: {error}");
+                    return None;
+                }
+            };
+            let (tx, rx) = watch::channel(());
+            runtime.spawn(publish_session_counts(
+                rx,
+                || SESSIONS.read().unwrap().len(),
+                crate::ipc::update_controlling_session_count,
+            ));
+            Some(tx)
+        });
+        if let Some(tx) = updates {
+            tx.send_replace(());
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn publish_session_counts<F: std::future::Future<Output = ResultType<()>>>(
+        mut updates: hbb_common::tokio::sync::watch::Receiver<()>,
+        snapshot: impl Fn() -> usize,
+        mut publish: impl FnMut(usize) -> F,
+    ) {
+        // Queue only a wakeup. Concurrent add/remove calls can arrive out of
+        // order, so each write reads the latest count after the previous send.
+        while updates.changed().await.is_ok() {
+            let count = snapshot();
+            let timeout = std::time::Duration::from_secs(2);
+            match hbb_common::tokio::time::timeout(timeout, publish(count)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::debug!("Session count IPC failed: {error}"),
+                Err(_) => log::debug!("Session count IPC timed out"),
+            }
+        }
     }
 
     #[inline]
@@ -2629,7 +2848,14 @@ pub mod sessions {
         session_id: SessionID,
         displays: Vec<i32>,
     ) -> bool {
-        if let Some(s) = SESSIONS.read().unwrap().get(&(peer_id, conn_type)) {
+        let sessions = SESSIONS.write().unwrap();
+        if registered(&sessions, &session_id) {
+            return false;
+        }
+        if let Some(s) = sessions.get(&(peer_key(&peer_id), conn_type)) {
+            if !s.lc.read().unwrap().uses_current_profile() {
+                return false;
+            }
             let mut h = SessionHandler::default();
             h.displays = displays.iter().map(|x| *x as usize).collect::<_>();
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2639,6 +2865,7 @@ pub mod sessions {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let is_support_multi_ui_session = false;
             h.renderer.is_support_multi_ui_session = is_support_multi_ui_session;
+            h.renderer.select_displays(&h.displays);
             let _ = s
                 .ui_handler
                 .session_handlers
@@ -2683,6 +2910,43 @@ pub mod sessions {
     mod tests {
         use super::*;
         use hbb_common::{config::OVERWRITE_LOCAL_SETTINGS, tokio::sync::mpsc};
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[hbb_common::tokio::test(start_paused = true)]
+        async fn slow_or_failed_session_count_ipc_coalesces_to_latest_count() {
+            use hbb_common::tokio::{self, sync::watch};
+            let count = RwLock::new(1usize);
+            let (tx, rx) = watch::channel(());
+            let (sent, mut received) = mpsc::unbounded_channel();
+            let worker = publish_session_counts(
+                rx,
+                || *count.read().unwrap(),
+                |n| {
+                    sent.send(n).unwrap();
+                    async move {
+                        match n {
+                            1 => std::future::pending().await,
+                            2 => Err(anyhow!("offline")),
+                            _ => Ok(()),
+                        }
+                    }
+                },
+            );
+            let count = &count;
+            let changes = async move {
+                tx.send_replace(());
+                assert_eq!(received.recv().await, Some(1));
+                for n in [4, 3, 2] {
+                    *count.try_write().expect("no lock during IPC") = n;
+                    tx.send_replace(());
+                }
+                assert_eq!(received.recv().await, Some(2));
+                *count.write().unwrap() = 0;
+                tx.send_replace(());
+                assert_eq!(received.recv().await, Some(0));
+            };
+            tokio::join!(worker, changes);
+        }
 
         #[cfg(windows)]
         fn test_frame(color: u8) -> EventToUI {
@@ -2734,6 +2998,45 @@ pub mod sessions {
             assert!(frames.submit(0, test_frame(3), |_| true).is_none());
             frames.consumed(0, |_| false);
             assert!(frames.0.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn screenshot_data_stays_with_its_requesting_window() -> std::io::Result<()> {
+            let ui = FlutterHandler::default();
+            let (a, b) = (SessionID::new_v4(), SessionID::new_v4());
+            for (id, color) in [(a, 1u8), (b, 2u8)] {
+                ui.session_handlers
+                    .write()
+                    .unwrap()
+                    .insert(id, Default::default());
+                assert!(ui.begin_screenshot(id));
+                ui.handle_screenshot_resp(ScreenshotResponse {
+                    sid: id.to_string(),
+                    data: vec![color].into(),
+                    ..Default::default()
+                });
+            }
+            // A duplicate or a failed attempt cannot overwrite a pending save.
+            for msg in ["", "Failed"] {
+                if !msg.is_empty() {
+                    assert!(ui.begin_screenshot(a));
+                }
+                ui.handle_screenshot_resp(ScreenshotResponse {
+                    sid: a.to_string(),
+                    data: vec![3].into(),
+                    msg: msg.to_owned(),
+                    ..Default::default()
+                });
+            }
+            assert_eq!(ui.handle_screenshot(b, "2".to_owned()), "");
+            let path = std::env::temp_dir().join(format!("screenshot-{a}.png"));
+            assert_eq!(ui.handle_screenshot(a, format!("0:{}", path.display())), "");
+            assert_eq!(std::fs::read(&path)?, [1]);
+            std::fs::remove_file(path)?;
+            ui.session_handlers.write().unwrap().remove(&a);
+            assert!(!ui.begin_screenshot(a));
+            assert!(!ui.handle_screenshot(a, "2".to_owned()).is_empty());
+            Ok(())
         }
 
         #[test]
@@ -2794,6 +3097,95 @@ pub mod sessions {
         }
 
         #[test]
+        fn session_stream_requires_its_registered_peer_and_live_view() {
+            let view = SessionID::new_v4();
+            let session = FlutterSession::default();
+            let peer = "view-test-a/r@example.invalid?mode=1";
+            let kind = ConnType::DEFAULT_CONN;
+            session.lc.write().unwrap().initialize(
+                peer.into(),
+                kind,
+                None,
+                false,
+                None,
+                None,
+                None,
+                "",
+            );
+            insert_session(view, kind, session.clone()).unwrap();
+            assert!(Arc::ptr_eq(
+                &session_for_start(&view, peer).unwrap(),
+                &session
+            ));
+            assert!(Arc::ptr_eq(
+                &session_for_start(&view, "view-test-a@example.invalid").unwrap(),
+                &session,
+            ));
+            assert!(session_for_start(&view, "view-test-b@example.invalid").is_err());
+            assert!(session_for_start(&view, "view-test-a@other.invalid").is_err());
+            assert!(
+                insert_session(view, ConnType::VIEW_CAMERA, FlutterSession::default()).is_err()
+            );
+            assert!(session_add_existed(peer.into(), view, vec![0], false).is_err());
+            let second = SessionID::new_v4();
+            session_add_existed(peer.into(), second, vec![1], false).unwrap();
+            let released =
+                Arc::downgrade(&session.session_handlers.read().unwrap()[&second].screenshot);
+            assert!(remove_session_by_session_id(&second).is_none());
+            assert!(released.upgrade().is_none());
+            assert!(session_for_start(&second, peer).is_err());
+            assert!(session_for_start(&view, peer).is_ok());
+            assert!(remove_session_by_session_id(&view).is_some());
+            assert!(session_for_start(&view, peer).is_err());
+            assert!(session_add_existed(peer.into(), second, vec![1], false).is_err());
+        }
+
+        #[test]
+        fn account_switch_prevents_session_reuse_without_closing_the_original_view() {
+            let peer = "account-switch-test";
+            let kind = ConnType::DEFAULT_CONN;
+            let create = || {
+                let session = FlutterSession::default();
+                session.lc.write().unwrap().initialize(
+                    peer.into(),
+                    kind,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    "",
+                );
+                session
+            };
+            let original = create();
+            let (first, second) = (SessionID::new_v4(), SessionID::new_v4());
+            insert_session(first, kind, original.clone()).unwrap();
+            assert!(Arc::ptr_eq(
+                &insert_session(second, kind, create()).unwrap(),
+                &original,
+            ));
+            assert!(remove_session_by_session_id(&second).is_none());
+            {
+                let mut login = original.lc.write().unwrap();
+                let mut previous = login.load_config();
+                previous.loaded_scope = Some("previous-account".into());
+                login.save_config(previous);
+            }
+            assert!(insert_session(second, kind, create()).is_err());
+            assert!(session_add_existed(peer.into(), second, vec![1], false).is_err());
+            assert!(get_session_by_session_id(&second).is_none());
+            assert!(Arc::ptr_eq(
+                &session_for_start(&first, peer).unwrap(),
+                &original
+            ));
+            assert!(remove_session_by_session_id(&first).is_some());
+            assert!(insert_session(second, kind, original).is_err());
+            insert_session(second, kind, create()).unwrap();
+            assert!(remove_session_by_session_id(&second).is_some());
+        }
+
+        #[test]
         fn closing_last_desktop_window_stops_same_peer_connections_before_ui_cleanup() {
             let mut receivers = Vec::new();
             let (desktop_id, display_id) = (SessionID::new_v4(), SessionID::new_v4());
@@ -2833,7 +3225,7 @@ pub mod sessions {
                     .insert(option.into(), value.into());
                 let detached = remove_session_by_session_id(&desktop_id).unwrap();
                 assert!(get_session_by_session_id(&desktop_id).is_none());
-                insert_session(desktop_id, ConnType::DEFAULT_CONN, detached);
+                insert_session(desktop_id, ConnType::DEFAULT_CONN, detached).unwrap();
                 assert!(receivers
                     .iter_mut()
                     .all(|(_, _, rx)| rx.try_recv().is_err()));

@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, Sender},
+        mpsc::{sync_channel, SyncSender},
         Arc,
     },
     time::{Duration, SystemTime},
@@ -32,7 +32,7 @@ use std::{
 
 use fuser::{ReplyDirectory, FUSE_ROOT_ID};
 use hbb_common::log;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use crate::{
     platform::unix::{
@@ -119,17 +119,20 @@ impl fuser::Filesystem for FuseClient {
 
     fn read(
         &mut self,
-        req: &fuser::Request<'_>,
+        _req: &fuser::Request<'_>,
         ino: u64,
         fh: u64,
         offset: i64,
         size: u32,
-        flags: i32,
-        lock_owner: Option<u64>,
+        _flags: i32,
+        _lock_owner: Option<u64>,
         reply: fuser::ReplyData,
     ) {
         let mut server = self.server.lock();
-        server.read(req, ino, fh, offset, size, flags, lock_owner, reply)
+        match FuseServer::read_block(&mut server, ino, fh, offset, size) {
+            Ok(bytes) => reply.data(&bytes),
+            Err(errno) => reply.error(errno),
+        }
     }
 
     fn release(
@@ -173,28 +176,44 @@ pub(crate) struct FuseServer {
     file_handle_counter: AtomicU64,
     // timeout
     timeout: Duration,
-    // file read reply channel
-    rx: Receiver<ClipboardFile>,
+    // FuseClient processes a single read at a time on this mount.
+    pending: Option<PendingRead>,
+    probing_mount: bool,
+}
+
+#[derive(Debug)]
+struct PendingRead {
+    stream_id: i32,
+    reply: SyncSender<(i32, Vec<u8>)>,
 }
 
 impl FuseServer {
     /// create a new fuse server
-    pub fn new(timeout: Duration) -> (Self, Sender<ClipboardFile>) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        (
-            Self {
-                generation: AtomicU64::new(0),
-                files: Vec::new(),
-                file_handle_counter: AtomicU64::new(0),
-                timeout,
-                rx,
-            },
-            tx,
-        )
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            files: Vec::new(),
+            file_handle_counter: AtomicU64::new(0),
+            timeout,
+            pending: None,
+            probing_mount: false,
+        }
     }
 
     pub fn client(server: Arc<Mutex<Self>>) -> FuseClient {
         FuseClient { server }
+    }
+
+    // Checking an existing mount can issue getattr on the very FUSE thread
+    // waiting for this connection. Keep metadata requests moving during the
+    // check, before the next selection can replace the old one.
+    pub(super) fn probe_mount<T>(server: &Mutex<Self>, check: impl FnOnce() -> T) -> T {
+        let mut table = server.lock();
+        table.probing_mount = true;
+        table.pending = None;
+        let result = MutexGuard::unlocked(&mut table, check);
+        table.probing_mount = false;
+        result
     }
 }
 
@@ -203,7 +222,25 @@ impl FuseServer {
         let tree = FuseNode::build_tree(files)?;
         self.files = tree;
         self.generation.fetch_add(1, Ordering::Relaxed);
+        // Dropping the sender wakes a read of the retired selection.
+        self.pending = None;
         Ok(())
+    }
+
+    pub(super) fn receive_reply(&self, clip: ClipboardFile) {
+        if let ClipboardFile::FileContentsResponse {
+            stream_id,
+            msg_flags,
+            requested_data,
+        } = clip
+        {
+            if let Some(read) = &self.pending {
+                if read.stream_id == stream_id {
+                    // Keep only the first matching response, never a stale backlog.
+                    let _ = read.reply.try_send((msg_flags, requested_data));
+                }
+            }
+        }
     }
 }
 
@@ -409,53 +446,6 @@ impl fuser::Filesystem for FuseServer {
         reply.opened(fh, 0);
     }
 
-    // todo: implement retry
-    fn read(
-        &mut self,
-        _req: &fuser::Request<'_>,
-        ino: u64,
-        fh: u64,
-        offset: i64,
-        size: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
-        reply: fuser::ReplyData,
-    ) {
-        let files = &self.files;
-        let Some(entry) = files.get(ino as usize - 1) else {
-            reply.error(libc::ENOENT);
-            log::error!("fuse: read: entry not found");
-            return;
-        };
-        if !entry.have_handler(fh) {
-            reply.error(libc::EBADF);
-            log::error!("fuse: read: entry has no such handler");
-            return;
-        }
-        if entry.attributes.kind != FileType::File {
-            reply.error(libc::ENFILE);
-            log::error!("fuse: read: entry is not a file");
-            return;
-        }
-
-        if entry.marked() {
-            reply.error(libc::EBUSY);
-            log::error!("fuse: read: entry is in gc");
-            return;
-        }
-
-        let bytes = match self.read_node(entry, offset, size) {
-            Ok(b) => b,
-            Err(e) => {
-                log::error!("failed to read entry: {:?}", e);
-                reply.error(libc::EIO);
-                return;
-            }
-        };
-
-        reply.data(bytes.as_slice());
-    }
-
     fn release(
         &mut self,
         _req: &fuser::Request<'_>,
@@ -527,82 +517,71 @@ impl FuseServer {
         self.file_handle_counter.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn read_node(
-        &self,
-        node: &FuseNode,
+    fn read_block(
+        server: &mut MutexGuard<'_, Self>,
+        ino: u64,
+        fh: u64,
         offset: i64,
         size: u32,
-    ) -> Result<Vec<u8>, std::io::Error> {
-        let request_stream_id = rand::random();
-        let cb_requested = unsafe {
-            // convert `size` from u32 to i32
-            // yet with same bit representation
-            std::mem::transmute::<u32, i32>(size)
-        };
-
+    ) -> Result<Vec<u8>, libc::c_int> {
+        if server.probing_mount {
+            return Err(libc::EAGAIN);
+        }
+        let index = ino.checked_sub(1).ok_or(libc::ENOENT)?;
+        let node = server.files.get(index as usize).ok_or(libc::ENOENT)?;
+        if !node.have_handler(fh) {
+            return Err(libc::EBADF);
+        }
+        if node.attributes.kind != FileType::File {
+            return Err(libc::ENFILE);
+        }
+        if node.marked() {
+            return Err(libc::EBUSY);
+        }
+        let conn_id = node.conn_id;
+        let stream_id = rand::random();
         let (n_position_high, n_position_low) =
             ((offset >> 32) as i32, (offset & (u32::MAX as i64)) as i32);
         let request = ClipboardFile::FileContentsRequest {
-            stream_id: request_stream_id,
+            stream_id,
             list_index: node.index as i32,
             dw_flags: 2,
             n_position_low,
             n_position_high,
-            cb_requested,
+            cb_requested: size as i32,
             have_clip_data_id: true,
             clip_data_id: node.clip_data_id,
         };
 
-        send_data(node.conn_id, request.clone()).map_err(|e| {
-            log::error!("failed to send file list to channel: {:?}", e);
-            std::io::Error::new(std::io::ErrorKind::Other, e)
-        })?;
-
-        let mut retry_times = 0;
-
-        // to-do: more tests needed
-        loop {
-            let reply = self.rx.recv_timeout(self.timeout).map_err(|e| {
-                log::error!("failed to receive file list from channel: {:?}", e);
-                std::io::Error::new(std::io::ErrorKind::TimedOut, e)
+        let generation = server.generation.load(Ordering::Relaxed);
+        let timeout = server.timeout;
+        for _ in 0..=READ_RETRY {
+            send_data(conn_id, request.clone()).map_err(|err| {
+                log::error!("failed to send file read request: {err}");
+                libc::EIO
             })?;
-
-            match reply {
-                ClipboardFile::FileContentsResponse {
-                    msg_flags,
-                    stream_id,
-                    requested_data,
-                } => {
-                    if stream_id != request_stream_id {
-                        log::debug!("stream id mismatch, ignore");
-                        continue;
-                    }
-
-                    if msg_flags & 1 == 0 {
-                        retry_times += 1;
-                        if retry_times > READ_RETRY {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::Other,
-                                "failure request",
-                            ));
-                        }
-
-                        send_data(node.conn_id, request.clone()).map_err(|e| {
-                            log::error!("failed to send file list to channel: {:?}", e);
-                            std::io::Error::new(std::io::ErrorKind::Other, e)
-                        })?;
-                        continue;
-                    }
-                    return Ok(requested_data);
-                }
-                _ => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "invalid reply",
-                    ))
+            let (reply, rx) = sync_channel(1);
+            server.pending = Some(PendingRead { stream_id, reply });
+            // The connection loop may need to replace or clear the selection
+            // before it can deliver our reply. Never hold its file table here.
+            let result = MutexGuard::unlocked(server, || rx.recv_timeout(timeout));
+            // A reply may already be queued when a mount probe or replacement
+            // cancels the wait. Neither deliver nor retry a retired request.
+            if server.pending.take().is_none()
+                || server.generation.load(Ordering::Relaxed) != generation
+            {
+                return Err(libc::ESTALE);
+            }
+            match result {
+                Ok((flags, bytes)) if flags & 1 != 0 => return Ok(bytes),
+                Ok(_) => continue,
+                Err(err) => {
+                    log::error!("failed to receive file read response: {err}");
+                    return Err(libc::EIO);
                 }
             }
         }
+        Err(libc::EIO)
     }
 }
 /// a node in the FUSE file tree
@@ -906,6 +885,108 @@ mod fuse_test {
             clip_data_id: 0,
         }
     }
+
+    // Exercise the real connection route without mounting a filesystem.
+    fn read_with_peer(
+        peer: &str,
+        respond: impl FnOnce(&Mutex<FuseServer>, &mut dyn FnMut() -> i32),
+    ) -> Result<Vec<u8>, libc::c_int> {
+        let (conn_id, outbound) = crate::get_rx_cliprdr_client(peer);
+        let mut file = desc_gen("a", FileType::File);
+        file.conn_id = conn_id;
+        file.clip_data_id = 41;
+        let mut table = FuseServer::new(Duration::from_secs(5));
+        table.load_file_list(vec![file]).unwrap();
+        table.files[1].add_handler(7);
+        let server = Mutex::new(table);
+        let mut outbound = outbound.try_lock().unwrap();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let result = FuseServer::read_block(&mut server.lock(), 2, 7, 42, 1);
+                crate::remove_channel_by_conn_id(conn_id);
+                result
+            });
+            respond(&server, &mut || match outbound.blocking_recv() {
+                Some(ClipboardFile::FileContentsRequest {
+                    stream_id,
+                    list_index: 0,
+                    clip_data_id: 41,
+                    have_clip_data_id: true,
+                    n_position_low: 42,
+                    cb_requested: 1,
+                    ..
+                }) => stream_id,
+                other => panic!("unexpected file request: {other:?}"),
+            });
+            reader.join().unwrap()
+        })
+    }
+
+    fn response(stream_id: i32, msg_flags: i32, byte: u8) -> ClipboardFile {
+        ClipboardFile::FileContentsResponse {
+            stream_id,
+            msg_flags,
+            requested_data: vec![byte],
+        }
+    }
+
+    #[test]
+    fn read_ignores_late_replies_and_retries_only_a_matching_failure() {
+        let result = read_with_peer("fuse-read-retry", |server, next| {
+            let id = next();
+            {
+                let table = server.lock();
+                table.receive_reply(response(id.wrapping_add(1), 1, 1));
+                table.receive_reply(response(id, 2, 2));
+            }
+            assert_eq!(next(), id);
+            let table = server.lock();
+            table.receive_reply(response(id, 1, 3));
+            table.receive_reply(response(id, 1, 4));
+        });
+        assert_eq!(result, Ok(vec![3]));
+    }
+
+    #[test]
+    fn clearing_the_selection_wakes_a_read_without_waiting_for_its_reply() {
+        let result = read_with_peer("fuse-read-clear", |server, next| {
+            next();
+            let mut table = server.try_lock_for(Duration::from_secs(2)).unwrap();
+            table.load_file_list(Vec::new()).unwrap();
+        });
+        assert_eq!(result, Err(libc::ESTALE));
+    }
+
+    #[test]
+    fn replacing_the_selection_retires_an_already_queued_reply() {
+        let result = read_with_peer("fuse-read-replace", |server, next| {
+            let id = next();
+            let mut table = server.lock();
+            table.receive_reply(response(id, 1, 7));
+            table
+                .load_file_list(vec![desc_gen("b", FileType::File)])
+                .unwrap();
+        });
+        assert_eq!(result, Err(libc::ESTALE));
+    }
+
+    #[test]
+    fn mount_check_can_get_metadata_while_a_read_is_waiting() {
+        let result = read_with_peer("fuse-probe", |server, next| {
+            next();
+            FuseServer::probe_mount(server, || {
+                let mut table = server.try_lock_for(Duration::from_secs(2)).unwrap();
+                assert_eq!(table.list_root(), vec![PathBuf::from("a")]);
+                assert_eq!(
+                    FuseServer::read_block(&mut table, 2, 7, 42, 1),
+                    Err(libc::EAGAIN)
+                );
+            });
+            assert!(!server.lock().probing_mount);
+        });
+        assert_eq!(result, Err(libc::ESTALE));
+    }
+
     fn generate_descriptions(prefix: &str) -> Vec<FileDescription> {
         let (d0_path, f0_path, f1_path, d1_path, f2_path, f3_path) = if prefix.is_empty() {
             (

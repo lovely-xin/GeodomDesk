@@ -167,7 +167,7 @@ impl TelegramBot {
 
 // The URL carries the bot token: never fall back to accepting an invalid certificate, and drop
 // the URL from errors so the token stays out of the log.
-async fn post_telegram(url: String, body: String) -> ResultType<String> {
+async fn post_telegram(url: String, body: String) -> ResultType<(u16, serde_json::Value)> {
     let resp = crate::hbbs_http::create_http_client_async(TlsType::Rustls)?
         .post(url)
         .header("Content-Type", "application/json")
@@ -176,30 +176,42 @@ async fn post_telegram(url: String, body: String) -> ResultType<String> {
         .send()
         .await
         .map_err(|e| anyhow!("{:?}", e.without_url()))?;
-    resp.text()
+    let status = resp.status().as_u16();
+    let text = resp
+        .text()
         .await
-        .map_err(|e| anyhow!("{:?}", e.without_url()))
+        .map_err(|e| anyhow!("{:?}", e.without_url()))?;
+    let value = serde_json::from_str(&text)
+        .map_err(|_| anyhow!("Invalid Telegram response (HTTP {status})"))?;
+    Ok((status, value))
+}
+
+// Delivery errors reach the host log. Never include the response body.
+fn check_telegram_response(status: u16, value: &serde_json::Value) -> ResultType<()> {
+    if !(200..300).contains(&status) || value["ok"].as_bool() != Some(true) {
+        bail!("Telegram request was unsuccessful (HTTP {status})");
+    }
+    Ok(())
 }
 
 // https://gist.github.com/dideler/85de4d64f66c1966788c1b2304b9caf1
 pub async fn send_2fa_code_to_telegram(text: &str, bot: TelegramBot) -> ResultType<()> {
     let url = format!("https://api.telegram.org/bot{}/sendMessage", bot.token_str);
     let params = serde_json::json!({"chat_id": bot.chat_id, "text": text});
-    post_telegram(url, params.to_string()).await?;
-    Ok(())
+    let (status, value) = post_telegram(url, params.to_string()).await?;
+    check_telegram_response(status, &value)
 }
 
 pub fn get_chatid_telegram(bot_token: &str) -> ResultType<Option<String>> {
     let url = format!("https://api.telegram.org/bot{}/getUpdates", bot_token);
     // because caller is in tokio runtime, so we must run the request in a new thread.
-    let handle = std::thread::spawn(move || -> ResultType<String> {
+    let handle = std::thread::spawn(move || {
         hbb_common::tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(post_telegram(url, String::new()))
     });
-    let resp = handle.join().map_err(|_| anyhow!("Thread panicked"))??;
-    let value = serde_json::from_str::<serde_json::Value>(&resp).map_err(|e| anyhow!(e))?;
+    let (status, value) = handle.join().map_err(|_| anyhow!("Thread panicked"))??;
 
     // Check for an error_code in the response
     if let Some(error_code) = value.get("error_code").and_then(|code| code.as_i64()) {
@@ -214,6 +226,7 @@ pub fn get_chatid_telegram(bot_token: &str) -> ResultType<Option<String>> {
         ));
     }
 
+    check_telegram_response(status, &value)?;
     let chat_id = &value["result"][0]["message"]["chat"]["id"];
     let chat_id = if let Some(id) = chat_id.as_i64() {
         Some(id.to_string())
@@ -237,12 +250,27 @@ pub fn get_chatid_telegram(bot_token: &str) -> ResultType<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{post_telegram, TelegramBot};
+    use super::{check_telegram_response, post_telegram, TelegramBot};
     use hbb_common::tokio::{self, net::TcpListener};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[test]
+    fn telegram_success_requires_http_and_api_confirmation() {
+        let confirmed = serde_json::json!({"ok": true, "result": []});
+        assert!(check_telegram_response(200, &confirmed).is_ok());
+        assert!(check_telegram_response(503, &confirmed).is_err());
+        for body in [
+            serde_json::json!({"ok": false, "description": "private marker"}),
+            serde_json::json!({"ok": "true"}),
+            serde_json::json!({}),
+        ] {
+            let error = check_telegram_response(200, &body).unwrap_err();
+            assert!(!error.to_string().contains("private marker"));
+        }
+    }
 
     #[test]
     fn telegram_bot_debug_redacts_both_token_fields() {

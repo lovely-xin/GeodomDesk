@@ -704,20 +704,14 @@ String formatDurationToTime(Duration duration) {
 }
 
 closeConnection({String? id}) {
-  if (isAndroid || isIOS) {
-    () async {
-      final ffi = gFFI;
-      final epoch = ffi.sessionEpoch;
-      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-          overlays: SystemUiOverlay.values);
-      final context = globalKey.currentContext;
-      if (context == null || !identical(ffi, gFFI) || epoch != ffi.sessionEpoch) {
-        return;
-      }
-      ffi.chatModel.hideChatOverlay();
-      Navigator.popUntil(context, ModalRoute.withName("/"));
-      stateGlobal.isInMainPage = true;
-    }();
+  if (isMobile) {
+    final context = globalKey.currentContext;
+    if (context == null || id != null && id != gFFI.id) return;
+    // The remote page restores system bars on disposal. A stalled platform
+    // channel must not keep the user connected or pop a replacement route.
+    gFFI.chatModel.hideChatOverlay();
+    Navigator.popUntil(context, ModalRoute.withName("/"));
+    stateGlobal.isInMainPage = true;
   } else {
     if (isWeb) {
       Navigator.popUntil(globalKey.currentContext!, ModalRoute.withName("/"));
@@ -765,21 +759,15 @@ typedef DialogBuilder = CustomAlertDialog Function(
     StateSetter setState, void Function([dynamic]) close, BuildContext context);
 
 class Dialog<T> {
-  OverlayEntry? entry;
-  Completer<T?> completer = Completer<T?>();
+  late final OverlayEntry entry;
+  late final InterceptorFunction onBack;
+  final completer = Completer<T?>();
 
-  Dialog();
-
-  void complete(T? res) {
-    try {
-      if (!completer.isCompleted) {
-        completer.complete(res);
-      }
-    } catch (e) {
-      debugPrint("Dialog complete catch error: $e");
-    } finally {
-      entry?.remove();
-    }
+  void complete(T? result) {
+    BackButtonInterceptor.remove(onBack);
+    entry.remove();
+    entry.dispose();
+    completer.complete(result);
   }
 }
 
@@ -794,6 +782,34 @@ class OverlayKeyState {
 }
 
 class OverlayDialogManager {
+  OverlayDialogManager([this._owner]);
+
+  final FFI? _owner;
+
+  // Mobile reuses one FFI and desktop may switch tabs while a dialog is open.
+  // Capture the connection now, before any awaits or later widget rebuilds.
+  bool Function() sessionGuard({bool sameAttempt = false}) {
+    final owner = _owner;
+    final epoch = owner?.sessionEpoch;
+    final id = owner?.id;
+    // A reconnect keeps the page and native ID. Pending input must expire
+    // even when a page-level action such as Cancel is still valid.
+    final attempt = sameAttempt ? owner?.ffiModel.connectionAttempt : null;
+    return () => owner == null ||
+        !owner.closed &&
+            owner.sessionEpoch == epoch &&
+            owner.id == id &&
+            (attempt == null || owner.ffiModel.connectionAttempt == attempt);
+  }
+
+  VoidCallback sessionCancel() {
+    final active = sessionGuard();
+    final id = _owner?.id;
+    return () {
+      if (active() && id != null && id.isNotEmpty) closeConnection(id: id);
+    };
+  }
+
   final Map<String, Dialog> _dialogs = {};
   var _overlayKeyState = OverlayKeyState();
   int _tagCount = 0;
@@ -822,24 +838,20 @@ class OverlayDialogManager {
   bool get hasAny => _dialogs.isNotEmpty;
 
   void dismissAll() {
-    _dialogs.forEach((key, value) {
-      value.complete(null);
-      BackButtonInterceptor.removeByName(key);
-    });
+    for (final dialog in _dialogs.values) {
+      dialog.complete(null);
+    }
     _dialogs.clear();
   }
 
-  void dismissByTag(String tag) {
-    _dialogs[tag]?.complete(null);
-    _dialogs.remove(tag);
-    BackButtonInterceptor.removeByName(tag);
-  }
+  void dismissByTag(String tag) => _dialogs.remove(tag)?.complete(null);
 
   Future<T?> show<T>(DialogBuilder builder,
       {bool clickMaskDismiss = false,
       bool backDismiss = false,
       String? tag,
       bool useAnimation = true,
+      Listenable? refresh,
       bool forceGlobal = false}) {
     final overlayState =
         forceGlobal ? globalKey.currentState?.overlay : _overlayKeyState.state;
@@ -849,25 +861,17 @@ class OverlayDialogManager {
           "[OverlayDialogManager] Failed to show dialog, _overlayState is null, call [setOverlayState] first");
     }
 
-    final String dialogTag;
-    if (tag != null) {
-      dialogTag = tag;
-    } else {
-      dialogTag = _tagCount.toString();
-      _tagCount++;
-    }
-
+    final dialogTag = tag ?? (_tagCount++).toString();
+    // Tags are local to one session. Replacing an entry must also retire its
+    // overlay, back handler and pending result.
+    dismissByTag(dialogTag);
     final dialog = Dialog<T>();
     _dialogs[dialogTag] = dialog;
 
-    close([res]) {
+    void close([dynamic result]) {
+      if (!identical(_dialogs[dialogTag], dialog)) return;
       _dialogs.remove(dialogTag);
-      try {
-        dialog.complete(res);
-      } catch (e) {
-        debugPrint("Dialog complete catch error: $e");
-      }
-      BackButtonInterceptor.removeByName(dialogTag);
+      dialog.complete(result);
     }
 
     dialog.entry = OverlayEntry(builder: (context) {
@@ -886,17 +890,22 @@ class OverlayDialogManager {
               child: StatefulBuilder(builder: (context, setState) {
                 return Listener(
                   onPointerUp: (_) => innerClicked = true,
-                  child: builder(setState, close, overlayState.context),
+                  child: refresh == null
+                      ? builder(setState, close, overlayState.context)
+                      : ListenableBuilder(
+                          listenable: refresh,
+                          builder: (_, __) =>
+                              builder(setState, close, overlayState.context),
+                        ),
                 );
               })));
     });
-    overlayState.insert(dialog.entry!);
-    BackButtonInterceptor.add((stopDefaultButtonEvent, routeInfo) {
-      if (backDismiss) {
-        close();
-      }
+    dialog.onBack = (_, __) {
+      if (backDismiss) close();
       return true;
-    }, name: dialogTag);
+    };
+    overlayState.insert(dialog.entry);
+    BackButtonInterceptor.add(dialog.onBack, ifNotYetIntercepted: true);
     return dialog.completer.future;
   }
 
@@ -1066,10 +1075,6 @@ void showToast(String text,
   });
 }
 
-// TODO
-// - Remove argument "contentPadding", no need for it, all should look the same.
-// - Remove "required" for argument "content". See simple confirm dialog "delete peer", only title and actions are used. No need to "content: SizedBox.shrink()".
-// - Make dead code alive, transform arguments "onSubmit" and "onCancel" into correspondenting buttons "ConfirmOkButton", "CancelButton".
 class CustomAlertDialog extends StatelessWidget {
   const CustomAlertDialog(
       {Key? key,
@@ -1094,51 +1099,102 @@ class CustomAlertDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // request focus
-    FocusScopeNode scopeNode = FocusScopeNode();
-    Future.delayed(Duration.zero, () {
-      if (!scopeNode.hasFocus) scopeNode.requestFocus();
-    });
-    bool tabTapped = false;
     if (isAndroid) gFFI.invokeMethod("enable_soft_keyboard", true);
 
     return FocusScope(
-      node: scopeNode,
       autofocus: true,
-      onKey: (node, key) {
+      onKeyEvent: (node, key) {
+        final focus = FocusManager.instance.primaryFocus;
+        final editor =
+            focus?.context?.findAncestorStateOfType<EditableTextState>();
+        if (editor != null &&
+            !editor.widget.controller.value.composing.isCollapsed) {
+          return KeyEventResult.ignored;
+        }
         if (key.logicalKey == LogicalKeyboardKey.escape) {
-          if (key is RawKeyDownEvent) {
-            onCancel?.call();
-          }
-          return KeyEventResult.handled; // avoid TextField exception on escape
-        } else if (!tabTapped &&
-            onSubmit != null &&
+          if (key is KeyDownEvent) onCancel?.call();
+          return KeyEventResult.handled;
+        }
+        // Let Flutter handle Tab, Shift+Tab and activation of focused buttons.
+        if (onSubmit != null &&
+            (focus == node || editor != null && editor.widget.maxLines == 1) &&
             (key.logicalKey == LogicalKeyboardKey.enter ||
                 key.logicalKey == LogicalKeyboardKey.numpadEnter)) {
-          if (key is RawKeyDownEvent) onSubmit?.call();
-          return KeyEventResult.handled;
-        } else if (key.logicalKey == LogicalKeyboardKey.tab) {
-          if (key is RawKeyDownEvent) {
-            scopeNode.nextFocus();
-            tabTapped = true;
-          }
+          if (key is KeyDownEvent) onSubmit?.call();
           return KeyEventResult.handled;
         }
         return KeyEventResult.ignored;
       },
-      child: AlertDialog(
-          scrollable: true,
-          title: title,
-          content: ConstrainedBox(
-            constraints: contentBoxConstraints,
-            child: content,
-          ),
-          actions: actions,
-          titlePadding: titlePadding ?? MyTheme.dialogTitlePadding(),
-          contentPadding:
-              MyTheme.dialogContentPadding(actions: actions is List),
-          actionsPadding: MyTheme.dialogActionsPadding(),
-          buttonPadding: MyTheme.dialogButtonPadding),
+      child: isMobile ? Builder(builder: _dialog) : _dialog(context),
+    );
+  }
+
+  Widget _dialog(BuildContext context) {
+    // A pinned action row can consume the entire viewport above a landscape
+    // keyboard. Keep the editable subtree in place when the buttons move.
+    final media = isMobile ? MediaQuery.of(context) : null;
+    final compact = media != null &&
+        media.size.height - media.viewInsets.vertical - media.padding.vertical <
+            4 * kMinInteractiveDimension;
+    Widget body = ConstrainedBox(
+      constraints: contentBoxConstraints,
+      child: content,
+    );
+    if (isMobile) {
+      body = Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          body,
+          if (compact && actions != null)
+            OverflowBar(
+              alignment: MainAxisAlignment.end,
+              overflowAlignment: OverflowBarAlignment.end,
+              spacing: MyTheme.dialogButtonPadding.horizontal / 2,
+              children: actions!,
+            ),
+        ],
+      );
+    }
+
+    final dialog = AlertDialog(
+      scrollable: true,
+      insetPadding: compact
+          ? const EdgeInsets.symmetric(horizontal: 16, vertical: 4)
+          : null,
+      title: title,
+      content: body,
+      actions: compact ? null : actions,
+      titlePadding: titlePadding ??
+          MyTheme.dialogTitlePadding().copyWith(top: compact ? 8 : null),
+      contentPadding: MyTheme.dialogContentPadding(actions: actions != null)
+          .copyWith(top: compact ? 8 : null),
+      actionsPadding: MyTheme.dialogActionsPadding(),
+      buttonPadding: MyTheme.dialogButtonPadding,
+    );
+    if (!isMobile) return dialog;
+
+    // Rotation may shrink both the viewport and the keyboard. Flutter only
+    // reveals the caret on its own when the keyboard inset grows.
+    double? viewport;
+    return NotificationListener<ScrollMetricsNotification>(
+      onNotification: (change) {
+        final metrics = change.metrics;
+        if (change.depth != 0 ||
+            metrics.axis != Axis.vertical ||
+            viewport == metrics.viewportDimension) {
+          return false;
+        }
+        viewport = metrics.viewportDimension;
+        final field = FocusManager.instance.primaryFocus?.context;
+        if (field != null &&
+            field.findAncestorWidgetOfExactType<CustomAlertDialog>() == this &&
+            field.findAncestorStateOfType<EditableTextState>() != null) {
+          field.findRenderObject()?.showOnScreen();
+        }
+        return false;
+      },
+      child: dialog,
     );
   }
 }
@@ -1197,27 +1253,25 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     VoidCallback? onSubmit,
     int? submitTimeout}) {
   dialogManager.dismissAll();
-  void closePeer() {
-    if (onCloseSession != null) {
-      onCloseSession();
-    } else {
-      closeConnection();
-    }
-  }
+  final closePeer = onCloseSession ?? dialogManager.sessionCancel();
 
   if (type.contains('insecure-connection')) {
+    final active = dialogManager.sessionGuard(sameAttempt: true);
     Future<void> closeSession() async {
+      if (!active()) return;
       onDismiss?.call();
       await bind.sessionSetCommon(
         sessionId: sessionId,
         key: 'continue-insecure-connection',
         value: 'N',
       );
+      if (!active()) return;
       dialogManager.dismissAll();
       closePeer();
     }
 
     void continueSession() {
+      if (!active()) return;
       onDismiss?.call();
       unawaited(
         bind.sessionSetCommon(
@@ -1364,26 +1418,18 @@ Widget msgboxIcon(String type) {
   return Offstage();
 }
 
-// title should be null
 Widget msgboxContent(String type, String title, String text) {
-  String translateText(String text) {
-    if (text.indexOf('Failed') == 0 && text.indexOf(': ') > 0) {
-      List<String> words = text.split(': ');
-      for (var i = 0; i < words.length; ++i) {
-        words[i] = translate(words[i]);
-      }
-      text = words.join(': ');
-    } else {
-      List<String> words = text.split(' ');
-      if (words.length > 1 && words[0].endsWith('_tip')) {
-        words[0] = translate(words[0]);
-        final rest = text.substring(words[0].length + 1);
-        text = '${words[0]} ${translate(rest)}';
-      } else {
-        text = translate(text);
-      }
+  String translateText(String message) {
+    if (message.startsWith('Failed') && message.contains(': ')) {
+      return message.split(': ').map(translate).join(': ');
     }
-    return text;
+    final split = message.indexOf(' ');
+    if (split > 0 && message.substring(0, split).endsWith('_tip')) {
+      final hint = translate(message.substring(0, split));
+      final detail = translate(message.substring(split + 1));
+      return '$hint $detail';
+    }
+    return translate(message);
   }
 
   return Row(
@@ -1483,56 +1529,9 @@ String readableFileSize(double size) {
   }
 }
 
-/// Flutter can't not catch PointerMoveEvent when size is 1
-/// This will happen in Android AccessibilityService Input
-/// android can't init dispatching size yet ,see: https://stackoverflow.com/questions/59960451/android-accessibility-dispatchgesture-is-it-possible-to-specify-pressure-for-a
-/// use this temporary solution until flutter or android fixes the bug
-class AccessibilityListener extends StatelessWidget {
-  final Widget? child;
-  static final offset = 100;
-
-  AccessibilityListener({this.child});
-
-  @override
-  Widget build(BuildContext context) {
-    return Listener(
-        onPointerDown: (evt) {
-          if (evt.size == 1) {
-            GestureBinding.instance.handlePointerEvent(PointerAddedEvent(
-                pointer: evt.pointer + offset, position: evt.position));
-            GestureBinding.instance.handlePointerEvent(PointerDownEvent(
-                pointer: evt.pointer + offset,
-                size: 0.1,
-                position: evt.position));
-          }
-        },
-        onPointerUp: (evt) {
-          if (evt.size == 1) {
-            GestureBinding.instance.handlePointerEvent(PointerUpEvent(
-                pointer: evt.pointer + offset,
-                size: 0.1,
-                position: evt.position));
-            GestureBinding.instance.handlePointerEvent(PointerRemovedEvent(
-                pointer: evt.pointer + offset, position: evt.position));
-          }
-        },
-        onPointerMove: (evt) {
-          if (evt.size == 1) {
-            GestureBinding.instance.handlePointerEvent(PointerMoveEvent(
-                pointer: evt.pointer + offset,
-                size: 0.1,
-                delta: evt.delta,
-                position: evt.position));
-          }
-        },
-        child: child);
-  }
-}
-
 class AndroidPermissionManager {
-  static Completer<bool>? _completer;
-  static Timer? _timer;
-  static var _current = "";
+  static final _prompts = AndroidPermissionPrompts(
+      (method, type) => gFFI.invokeMethod(method, type));
 
   static Future<bool> check(String type) {
     if (isDesktop || isWeb) {
@@ -1553,35 +1552,62 @@ class AndroidPermissionManager {
       return Future.value(true);
     }
 
-    gFFI.invokeMethod("request_permission", type);
-
-    // clear last task
-    if (_completer?.isCompleted == false) {
-      _completer?.complete(false);
-    }
-    _timer?.cancel();
-
-    _current = type;
-    _completer = Completer<bool>();
-
-    _timer = Timer(Duration(seconds: 120), () {
-      if (_completer == null) return;
-      if (!_completer!.isCompleted) {
-        _completer!.complete(false);
-      }
-      _completer = null;
-      _current = "";
-    });
-    return _completer!.future;
+    return _prompts.request(type);
   }
 
-  static complete(String type, bool res) {
-    if (type != _current) {
-      res = false;
+  static void complete(String type, bool res) => _prompts.complete(type, res);
+}
+
+/// Android presents one permission dialog at a time.
+class AndroidPermissionPrompts {
+  AndroidPermissionPrompts(this._invoke);
+
+  final Future<bool> Function(String method, String type) _invoke;
+  Completer<bool>? _pending;
+  String? _type;
+
+  Future<bool> request(String type) {
+    final active = _pending;
+    if (active != null) {
+      if (_type == type) return active.future;
+      return active.future.then((_) => request(type));
     }
-    _timer?.cancel();
-    _completer?.complete(res);
-    _current = "";
+
+    final pending = Completer<bool>();
+    _pending = pending;
+    _type = type;
+
+    Future<void> dispatch({required bool check}) async {
+      if (_pending != pending) return;
+      bool result;
+      try {
+        result = await _invoke(
+            check ? 'check_permission' : 'request_permission', type);
+      } catch (_) {
+        result = false;
+      }
+      // A successful launch only acknowledges that the request was submitted.
+      if (_pending == pending && (check || !result)) complete(type, result);
+    }
+
+    // XXPermissions 18.5 ignores empty results when Android cancels a prompt.
+    final lifecycle =
+        AppLifecycleListener(onResume: () => dispatch(check: true));
+    final timeout =
+        Timer(const Duration(minutes: 2), () => complete(type, false));
+    unawaited(pending.future.whenComplete(() {
+      lifecycle.dispose();
+      timeout.cancel();
+    }));
+    unawaited(dispatch(check: false));
+    return pending.future;
+  }
+
+  void complete(String type, bool granted) {
+    if (_type != type) return;
+    _type = null;
+    _pending?.complete(granted);
+    _pending = null;
   }
 }
 
@@ -1771,12 +1797,20 @@ class LastWindowPosition {
     }
     try {
       final m = jsonDecode(content);
-      return LastWindowPosition(m["width"], m["height"], m["offsetWidth"],
-          m["offsetHeight"], m["isMaximized"], m["isFullscreen"]);
-    } catch (e) {
-      debugPrintStack(
-          label:
-              'Failed to load LastWindowPosition "$content" ${e.toString()}');
+      double? coordinate(String key) {
+        final value = (m[key] as num?)?.toDouble();
+        return value != null && value.isFinite ? value : null;
+      }
+
+      return LastWindowPosition(
+          coordinate('width'),
+          coordinate('height'),
+          coordinate('offsetWidth'),
+          coordinate('offsetHeight'),
+          m['isMaximized'],
+          m['isFullscreen']);
+    } on Object {
+      debugPrint('Ignoring invalid window position');
       return null;
     }
   }
@@ -1790,7 +1824,7 @@ String get windowFramePrefix =>
 
 typedef WindowKey = ({WindowType type, int? windowId});
 
-LastWindowPosition? _lastWindowPosition = null;
+LastWindowPosition? _lastWindowPosition;
 final Debouncer _saveWindowDebounce = Debouncer(delay: Duration(seconds: 1));
 
 /// Save window position and size on exit
@@ -1800,11 +1834,13 @@ Future<void> saveWindowPosition(WindowType type,
   if (type != WindowType.Main && windowId == null) {
     debugPrint(
         "Error: windowId cannot be null when saving positions for sub window");
+    return;
   }
 
   Offset? position;
   Size? sz;
   late bool isMaximized;
+  final ownsWindow = type == WindowType.Main || kWindowId == windowId;
   bool isFullscreen = stateGlobal.fullscreen.isTrue;
 
   setPreFrame() {
@@ -1840,6 +1876,7 @@ Future<void> saveWindowPosition(WindowType type,
       break;
     default:
       final wc = WindowController.fromWindowId(windowId!);
+      if (!ownsWindow) isFullscreen = await wc.isFullScreen();
       isMaximized = await wc.isMaximized();
       if (isFullscreen || isMaximized) {
         setPreFrame();
@@ -1857,71 +1894,59 @@ Future<void> saveWindowPosition(WindowType type,
       }
       break;
   }
-  if (isWindows && position != null) {
-    const kMinOffset = -10000;
-    const kMaxOffset = 10000;
-    if (position!.dx < kMinOffset ||
-        position!.dy < kMinOffset ||
-        position!.dx > kMaxOffset ||
-        position!.dy > kMaxOffset) {
-      debugPrint("Invalid position: $position, ignore saving position");
-      return;
-    }
+  // A minimized Windows window can be parked at (-32000, -32000).
+  // Large offsets on multi-monitor desktops are checked against screens at restore.
+  if (position != null &&
+      (!position!.isFinite ||
+          (isWindows && position!.dx <= -30000 && position!.dy <= -30000))) {
+    return;
   }
+  if (sz != null && (!sz!.isFinite || sz!.isEmpty)) return;
 
   final pos = LastWindowPosition(sz?.width, sz?.height, position?.dx,
       position?.dy, isMaximized, isFullscreen);
 
   final WindowKey key = (type: type, windowId: windowId);
 
-  final bool haveNewWindowPosition =
-      (_lastWindowPosition == null) || !pos.equals(_lastWindowPosition!);
-  final bool isPreviousNewWindowPositionPending = _saveWindowDebounce.isRunning;
-
-  if (haveNewWindowPosition || isPreviousNewWindowPositionPending) {
+  // Only this engine's own resize events can share a debounce timer.
+  // The main engine also saves child windows immediately before destroying them.
+  if (!ownsWindow) return _saveWindowPositionActual(key, pos);
+  if (flush == true) {
+    _saveWindowDebounce.cancel();
     _lastWindowPosition = pos;
-
-    if (flush ?? false) {
-      // If a previous update is pending, replace it.
-      _saveWindowDebounce.cancel();
-      await _saveWindowPositionActual(key);
-    } else if (haveNewWindowPosition) {
-      _saveWindowDebounce.call(() => _saveWindowPositionActual(key));
-    }
+    await _saveWindowPositionActual(key, pos);
+  } else if (_lastWindowPosition == null || !pos.equals(_lastWindowPosition!)) {
+    _lastWindowPosition = pos;
+    _saveWindowDebounce.call(() => _saveWindowPositionActual(key, pos));
   }
 }
 
-Future<void> _saveWindowPositionActual(WindowKey key) async {
-  LastWindowPosition? pos = _lastWindowPosition;
+Future<void> _saveWindowPositionActual(
+    WindowKey key, LastWindowPosition pos) async {
+  await bind.setLocalFlutterOption(
+      k: windowFramePrefix + key.type.name, v: pos.toString());
 
-  if (pos != null) {
-    debugPrint(
-        "Saving frame: ${key.windowId}: ${pos.width}/${pos.height}, offset:${pos.offsetWidth}/${pos.offsetHeight}, isMaximized:${pos.isMaximized}, isFullscreen:${pos.isFullscreen}");
-
-    await bind.setLocalFlutterOption(
-        k: windowFramePrefix + key.type.name, v: pos.toString());
-
-    if ((key.type == WindowType.RemoteDesktop ||
-            key.type == WindowType.ViewCamera) &&
-        key.windowId != null) {
-      await _saveSessionWindowPosition(key.type, key.windowId!,
-          pos.isMaximized ?? false, pos.isFullscreen ?? false, pos);
-    }
+  if ((key.type == WindowType.RemoteDesktop ||
+          key.type == WindowType.ViewCamera) &&
+      key.windowId != null) {
+    await _saveSessionWindowPosition(key.type, key.windowId!,
+        pos.isMaximized ?? false, pos.isFullscreen ?? false, pos);
   }
 }
 
 Future _saveSessionWindowPosition(WindowType windowType, int windowId,
     bool isMaximized, bool isFullscreen, LastWindowPosition pos) async {
   final remoteList = await DesktopMultiWindow.invokeMethod(
-      windowId, kWindowEventGetRemoteList, null);
+          windowId, kWindowEventGetRemoteList, null)
+      .timeout(const Duration(seconds: 1), onTimeout: () => null);
   getPeerPos(String peerId) {
     if (isMaximized || isFullscreen) {
       final peerPos = bind.mainGetPeerFlutterOptionSync(
           id: peerId, k: windowFramePrefix + windowType.name);
       var lpos = LastWindowPosition.loadFromString(peerPos);
       return LastWindowPosition(
-              lpos?.width ?? pos.offsetWidth,
-              lpos?.height ?? pos.offsetHeight,
+              lpos?.width ?? pos.width,
+              lpos?.height ?? pos.height,
               lpos?.offsetWidth ?? pos.offsetWidth,
               lpos?.offsetHeight ?? pos.offsetHeight,
               isMaximized,
@@ -1932,8 +1957,8 @@ Future _saveSessionWindowPosition(WindowType windowType, int windowId,
     }
   }
 
-  if (remoteList != null) {
-    for (final peerId in remoteList.split(',')) {
+  if (remoteList is String && remoteList.isNotEmpty) {
+    for (final peerId in remoteList.split(',').where((id) => id.isNotEmpty)) {
       bind.mainSetPeerFlutterOptionSync(
           id: peerId,
           k: windowFramePrefix + windowType.name,
@@ -2210,7 +2235,6 @@ Future<bool> initUniLinks() async {
   // check cold boot
   try {
     final initialLink = await getInitialLink();
-    print("initialLink: $initialLink");
     if (initialLink == null || initialLink.isEmpty) {
       return false;
     }
@@ -2221,7 +2245,7 @@ Future<bool> initUniLinks() async {
       return handleUriLink(uriString: initialLink);
     }
   } catch (err) {
-    debugPrintStack(label: "$err");
+    debugPrint('Could not process initial link (${err.runtimeType})');
     return false;
   }
 }
@@ -2247,7 +2271,7 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
       print("uni listen error: uri is empty.");
     }
   }, onError: (err) {
-    print("uni links error: $err");
+    debugPrint('Could not receive link (${err.runtimeType})');
   });
   return sub;
 }
@@ -2854,7 +2878,7 @@ Future<void> onActiveWindowChanged() async {
     try {
       if (isLinux) {
         await Future.wait([
-          saveWindowPosition(WindowType.Main),
+          saveWindowPosition(WindowType.Main, flush: true),
           rustDeskWinManager.closeAllSubWindows()
         ]);
       } else {
@@ -3510,13 +3534,13 @@ parseParamScreenRect(Map<String, dynamic> params) {
 get isInputSourceFlutter => stateGlobal.getInputSource() == "Input source 2";
 
 class _CountDownButton extends StatefulWidget {
+  // Each message owns its timer even if the keyboard moves the action row.
   _CountDownButton({
-    Key? key,
     required this.text,
     required this.second,
     required this.onPressed,
     this.submitOnTimeout = false,
-  }) : super(key: key);
+  }) : super(key: GlobalKey());
   final String text;
   final VoidCallback? onPressed;
   final int second;

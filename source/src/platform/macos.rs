@@ -1739,7 +1739,6 @@ rollback_transaction() {{
         echo "[root-update] Rollback daemon and agents verified healthy" >> {tmp_dir}/rustdesk_root_update.log
     fi
 }}
-trap rollback_transaction EXIT
 gui_uids=""
 for agent_uid in {uid_list}; do
     for pid in $(pgrep -u "$agent_uid" -x {app_name} || true); do
@@ -1756,6 +1755,7 @@ if ! capture_agent_snapshot; then
     exit 1
 fi
 capture_stopping_agent_pids
+trap rollback_transaction EXIT
 if ! stop_daemon; then
     echo "[root-update] daemon did not stop before bundle swap" >> {tmp_dir}/rustdesk_root_update.log
     exit 1

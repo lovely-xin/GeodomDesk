@@ -79,6 +79,7 @@ struct KcpConnection {
 
     recv_sender: Option<Sender<BytesMut>>,
     recv_receiver: Option<Receiver<BytesMut>>,
+    recv_tail: Option<tokio::sync::mpsc::OwnedPermit<BytesMut>>,
 
     send_close_notifier: Arc<Notify>,
     recv_closed: Arc<AtomicBool>,
@@ -91,7 +92,13 @@ impl KcpConnection {
         let kcp = Kcp::new(config)?;
 
         let (send_sender, send_receiver) = tokio::sync::mpsc::channel(128);
-        let (recv_sender, recv_receiver) = tokio::sync::mpsc::channel(128);
+        // Keep the normal 128 slots and reserve one for bytes already ACKed
+        // when a second FIN retires the connection before its reader runs.
+        let (recv_sender, recv_receiver) = tokio::sync::mpsc::channel(129);
+        let recv_tail = recv_sender
+            .clone()
+            .try_reserve_owned()
+            .map_err(|_| Error::Shutdown)?;
 
         Ok(Self {
             conn_id,
@@ -111,6 +118,7 @@ impl KcpConnection {
 
             recv_sender: Some(recv_sender),
             recv_receiver: Some(recv_receiver),
+            recv_tail: Some(recv_tail),
 
             send_close_notifier: Arc::new(Notify::new()),
             recv_closed: Arc::new(AtomicBool::new(false)),
@@ -293,11 +301,7 @@ impl KcpConnection {
             loop {
                 let peeksize = kcp.lock().peeksize();
                 if peeksize < 0 {
-                    // Only an empty queue lets a peer close end the task: the
-                    // peer's FIN goes out after everything it sent was ACKed,
-                    // i.e. that data already sits in rcv_queue, and exiting on
-                    // the flag alone would truncate the tail of the stream
-                    // whenever the reader is slower than the network.
+                    // The FIN handler owns any remaining data once closed.
                     if recv_closed.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
@@ -309,9 +313,23 @@ impl KcpConnection {
                 if buf.capacity() < std::cmp::max(peeksize as usize, 1) {
                     buf.reserve(std::cmp::max(peeksize as usize, 4096));
                 }
-                // Bind first: an `if let` scrutinee's lock guard would live across
-                // the yield await below.
-                let recv_ret = kcp.lock().recv(&mut buf);
+                // Never leave a segment outside both KCP and the channel across
+                // an await. The FIN handler drains under the same lock.
+                let Ok(permit) = recv_sender.reserve().await else {
+                    break;
+                };
+                let recv_ret = {
+                    let mut kcp = kcp.lock();
+                    if recv_closed.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let result = kcp.recv(&mut buf);
+                    if result.is_ok() && !buf.is_empty() {
+                        log::trace!("recv data ({} bytes)", buf.len());
+                        permit.send(buf.split());
+                    }
+                    result
+                };
                 if let Err(e) = recv_ret {
                     // Throttled: the retry below yields rather than parking, so a
                     // persistently failing ikcp_recv would otherwise write this line
@@ -324,17 +342,6 @@ impl KcpConnection {
                     // ever arrive to fire it.
                     tokio::task::yield_now().await;
                     continue;
-                }
-                log::trace!("recv data ({}): {:?}", buf.len(), buf);
-                if buf.is_empty() {
-                    // A zero-length segment (only produced by crafted input) must be
-                    // drained, not asserted on: leaving it queued would wedge the
-                    // stream, and panicking would abort the whole process.
-                    continue;
-                }
-                let send_ret = recv_sender.send(buf.split()).await;
-                if send_ret.is_err() {
-                    break;
                 }
             }
 
@@ -373,9 +380,29 @@ impl KcpConnection {
         self.send_close_notifier.clone()
     }
 
-    fn close_recv(&self) {
+    fn close_recv(&mut self) {
+        let Some(permit) = self.recv_tail.take() else {
+            return;
+        };
+        let mut kcp = self.kcp.lock();
         self.recv_closed
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Only drain complete, in-order data. A reset may leave a gap in the
+        // receive window and never proves the sender finished its message.
+        let mut tail = BytesMut::new();
+        while let Ok(size) = usize::try_from(kcp.peeksize()) {
+            tail.reserve(size.max(1));
+            let mut segment = tail.split_off(tail.len());
+            if let Err(error) = kcp.recv(&mut segment) {
+                throttled_log!(error, "KCP receive on close failed: {:?}", error);
+                break;
+            }
+            tail.unsplit(segment);
+        }
+        drop(kcp);
+        if !tail.is_empty() {
+            permit.send(tail);
+        }
         self.inner.recv_notifier.notify_one();
     }
 }
@@ -707,7 +734,10 @@ impl KcpEndpoint {
     }
 
     /// Stop all streams on this endpoint when its transport stops.
-    pub async fn run_until(&mut self, stop: impl std::future::Future<Output = ()> + Send + 'static) {
+    pub async fn run_until(
+        &mut self,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
         let Some(mut input_receiver) = self.input_receiver.take() else {
             log::error!("input receiver is not set");
             return;
@@ -753,6 +783,20 @@ impl KcpEndpoint {
                     }
                 }
 
+                // If the final FIN was lost, a closed peer answers our repeated
+                // FIN with RST. Publish queued bytes before the FSM allows reap.
+                // Release the state guard before locking the connection.
+                let reset_after_fin = packet.is_bare_reset()
+                    && data
+                        .state_map
+                        .get(&conv)
+                        .is_some_and(|s| matches!(s.fsm, KcpConnectionFSM::LocalClosed));
+                if (packet.header().is_fin() && !packet.header().is_rst()) || reset_after_fin {
+                    if let Some(mut conn) = data.conn_map.get_mut(&conv) {
+                        conn.close_recv();
+                    }
+                }
+
                 let mut state_ref = data.state_map.get_mut(&conv);
                 let state = state_ref.as_deref_mut();
                 let mut out_packet: Option<KcpPacket> = None;
@@ -760,7 +804,6 @@ impl KcpEndpoint {
                 // conn_map must never be locked while a state_map guard is held, or
                 // this loop deadlocks against any task nesting the other way (see
                 // the lock-order note on the clean task below).
-                let mut peer_closed = false;
                 let mut closed = false;
                 let mut peer_closed_now = false;
                 let mut closed_now = false;
@@ -783,9 +826,8 @@ impl KcpEndpoint {
                     }
 
                     established_now = !prev_established && state.is_established();
-                    peer_closed = state.is_peer_closed();
                     closed = state.is_closed();
-                    peer_closed_now = !prev_peer_closed && peer_closed;
+                    peer_closed_now = !prev_peer_closed && state.is_peer_closed();
                     closed_now = !prev_closed && closed;
                 } else {
                     if packet.header().is_rst() {
@@ -832,12 +874,14 @@ impl KcpEndpoint {
                     continue;
                 }
 
-                if peer_closed {
-                    if peer_closed_now {
-                        log::debug!("peer half closed, close recv, conv: {:?}", conv);
-                    }
-                    if let Some(conn) = data.conn_map.get_mut(&conv) {
-                        conn.close_recv()
+                if peer_closed_now {
+                    log::debug!("peer half closed, close recv, conv: {:?}", conv);
+                    // accept/connect may have attached the reader after the
+                    // first lookup. An empty stream must also deliver EOF.
+                    if !closed {
+                        if let Some(mut conn) = data.conn_map.get_mut(&conv) {
+                            conn.close_recv();
+                        }
                     }
                 }
 
@@ -1257,42 +1301,15 @@ mod tests {
     use super::*;
 
     async fn prepare_test() -> (KcpEndpoint, KcpEndpoint, JoinSet<()>) {
-        let mut client_endpoint = KcpEndpoint::new();
-        let mut server_endpoint = KcpEndpoint::new();
-        let mut t = JoinSet::new();
-
-        client_endpoint.run().await;
-        server_endpoint.run().await;
-
-        let client_input_sender = client_endpoint.input_sender();
-        let mut server_output_receiver = server_endpoint.output_receiver().unwrap();
-        t.spawn(async move {
-            while let Some(packet) = server_output_receiver.recv().await {
-                let _ = client_input_sender.send(packet).await;
-            }
-        });
-
-        let server_input_sender = server_endpoint.input_sender();
-        let mut client_output_receiver = client_endpoint.output_receiver().unwrap();
-        t.spawn(async move {
-            while let Some(packet) = client_output_receiver.recv().await {
-                let _ = server_input_sender.send(packet).await;
-            }
-        });
-
-        (client_endpoint, server_endpoint, t)
+        prepare_test_lossy(0, 0, 0, false).await
     }
 
-    // Same wiring as prepare_test, but with flag-targeted handshake loss: drops the
-    // first `syn_drop` SYN packets and the first `ack_drop` handshake ACK+data replies
-    // on the client->server path, and the first `syn_ack_drop` SYN-ACK packets on the
-    // server->client path. Targeted by handshake flags, not by position: the endpoint
-    // interleaves other traffic (pings, retransmits), so a positional drop budget gets
-    // absorbed by unrelated packets and the handshake packet sails through untouched.
+    // Match control flags so interleaved pings never consume the drop budget.
     async fn prepare_test_lossy(
         syn_drop: usize,
         syn_ack_drop: usize,
         ack_drop: usize,
+        mut drop_client_fin: bool,
     ) -> (KcpEndpoint, KcpEndpoint, JoinSet<()>) {
         let mut client_endpoint = KcpEndpoint::new();
         let mut server_endpoint = KcpEndpoint::new();
@@ -1322,6 +1339,10 @@ mod tests {
             let mut ack_dropped = 0usize;
             while let Some(packet) = client_output_receiver.recv().await {
                 let h = packet.header();
+                if drop_client_fin && h.is_fin() {
+                    drop_client_fin = false;
+                    continue;
+                }
                 if h.is_syn() && !h.is_ack() && syn_dropped < syn_drop {
                     syn_dropped += 1;
                     continue;
@@ -1369,8 +1390,12 @@ mod tests {
         for _ in 0..25 {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             for silence in [
-                client_endpoint.peer_silent_for(&conv).expect("client state"),
-                server_endpoint.peer_silent_for(&conv).expect("server state"),
+                client_endpoint
+                    .peer_silent_for(&conv)
+                    .expect("client state"),
+                server_endpoint
+                    .peer_silent_for(&conv)
+                    .expect("server state"),
             ] {
                 worst = worst.max(silence);
             }
@@ -1404,7 +1429,9 @@ mod tests {
         t.abort_all();
 
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let silence = client_endpoint.peer_silent_for(&conv).expect("client state");
+        let silence = client_endpoint
+            .peer_silent_for(&conv)
+            .expect("client state");
         assert!(
             silence > std::time::Duration::from_millis(2_500),
             "a gone peer looked silent for only {silence:?}"
@@ -1417,7 +1444,7 @@ mod tests {
         // connect()'s SYN retransmission (undisturbed by pings) plus the SynReceived
         // duplicate-SYN branch re-emitting the SYN-ACK. accept() is bounded so a
         // regression fails the test instead of hanging the job.
-        let (client_endpoint, server_endpoint, t) = prepare_test_lossy(1, 1, 0).await;
+        let (client_endpoint, server_endpoint, t) = prepare_test_lossy(1, 1, 0, false).await;
 
         let (connect_ret, accept_ret) = tokio::join!(
             client_endpoint.connect(std::time::Duration::from_secs(5), 1, 3, Bytes::from("conn")),
@@ -1452,7 +1479,7 @@ mod tests {
         // already Established and will never send another SYN, so only the server's
         // periodic SYN-ACK retransmit plus the client's duplicate-SYN-ACK re-ACK can
         // finish the handshake and unblock accept().
-        let (client_endpoint, server_endpoint, t) = prepare_test_lossy(0, 0, 1).await;
+        let (client_endpoint, server_endpoint, t) = prepare_test_lossy(0, 0, 1, false).await;
 
         let (connect_ret, accept_ret) = tokio::join!(
             client_endpoint.connect(std::time::Duration::from_secs(5), 1, 3, Bytes::from("conn")),
@@ -1777,7 +1804,10 @@ mod tests {
         let eof = tokio::time::timeout(std::time::Duration::from_secs(3), server_receiver.recv())
             .await
             .expect("reader hung after dropping the first FIN");
-        assert!(fin_rx.try_recv().is_ok(), "no retransmitted FIN on the wire");
+        assert!(
+            fin_rx.try_recv().is_ok(),
+            "no retransmitted FIN on the wire"
+        );
         assert!(eof.is_none(), "expected end-of-stream after close");
 
         drop(client_endpoint);
@@ -1830,6 +1860,57 @@ mod tests {
         drop(client_endpoint);
         drop(server_endpoint);
         t.join_all().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_fins_preserve_the_unread_tail() {
+        check_close_tail(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_final_fin_preserves_the_unread_tail() {
+        // The server retransmits its FIN. The already closed client replies with RST.
+        check_close_tail(true).await;
+    }
+
+    async fn check_close_tail(drop_final_fin: bool) {
+        use std::time::Duration;
+
+        let (client, server, _wire) = prepare_test_lossy(0, 0, 0, drop_final_fin).await;
+        let (connected, accepted) = tokio::join!(
+            client.connect(Duration::from_secs(1), 1, 3, Bytes::new()),
+            timeout(Duration::from_secs(1), server.accept())
+        );
+        let id = connected.unwrap();
+        assert_eq!(accepted.unwrap().unwrap(), id);
+        let (tx, mut replies) = client.conn_sender_receiver(id).unwrap();
+        let (reply_tx, mut rx) = server.conn_sender_receiver(id).unwrap();
+        let transport = Arc::downgrade(&server.data.conn_map.get(&id).unwrap().kcp);
+        drop(reply_tx);
+        assert!(timeout(Duration::from_secs(1), replies.recv())
+            .await
+            .unwrap()
+            .is_none());
+
+        // More than the 128 channel slots, less than the KCP receive window.
+        let payload: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
+        tx.send(BytesMut::from(&payload[..])).await.unwrap();
+        drop(tx);
+        timeout(Duration::from_secs(4), async {
+            // Neither the transport nor a worker may depend on a future read.
+            while !rx.is_closed() || transport.strong_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("close must retire the connection before the reader wakes");
+
+        let mut received = Vec::new();
+        while let Some(chunk) = timeout(Duration::from_secs(1), rx.recv()).await.unwrap() {
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received.len(), payload.len());
+        assert!(received == payload);
     }
 
     #[tokio::test]

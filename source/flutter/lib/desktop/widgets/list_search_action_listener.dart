@@ -22,6 +22,11 @@ class ListSearchActionListener extends StatelessWidget {
     return KeyboardListener(
         autofocus: true,
         onKeyEvent: (kv) {
+          final keyboard = HardwareKeyboard.instance;
+          if (!node.hasPrimaryFocus ||
+              keyboard.isControlPressed ||
+              keyboard.isMetaPressed ||
+              keyboard.isAltPressed) return;
           final ch = kv.character;
           if (ch == null || LogicalKeyboardKey.isControlCharacter(ch)) {
             return;

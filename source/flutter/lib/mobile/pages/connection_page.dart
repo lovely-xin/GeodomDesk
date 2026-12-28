@@ -141,7 +141,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
                                 : MyTheme.darkGray,
                           ),
                         ),
-                        onSubmitted: (_) => onConnect(),
+                        onSubmitted: (_) {
+                          if (!_idController.selectHighlighted()) onConnect();
+                        },
                       );
                     },
                   ),

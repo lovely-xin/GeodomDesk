@@ -28,7 +28,7 @@ import android.accessibilityservice.AccessibilityServiceInfo.FLAG_INPUT_METHOD_E
 import android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.RequiresApi
-import java.util.*
+import java.util.LinkedList
 import kotlin.math.abs
 import kotlin.math.max
 import hbb.MessageOuterClass.KeyEvent
@@ -73,6 +73,7 @@ const val LONG_TAP_DELAY = 200L
 class InputService : AccessibilityService() {
 
     companion object {
+        @Volatile
         var ctx: InputService? = null
         val isOpen: Boolean
             get() = ctx != null
@@ -97,22 +98,41 @@ class InputService : AccessibilityService() {
     private var lastTouchGestureStartTime = 0L
     private var mouseX = 0
     private var mouseY = 0
-    private var timer = Timer()
-    private var recentActionTask: TimerTask? = null
+    private val inputHandler = Handler(Looper.getMainLooper())
+    @Volatile private var inputGeneration = 0L
+    private var longPressTask: Runnable? = null
+    private var recentActionTask: Runnable? = null
     // 100(tap timeout) + 400(long press timeout)
     private val longPressDuration = ViewConfiguration.getTapTimeout().toLong() + ViewConfiguration.getLongPressTimeout().toLong()
 
     private val wheelActionsQueue = LinkedList<GestureDescription>()
     private var isWheelActionsPolling = false
-    private var isWaitingLongPress = false
-
-    private val keyboardHandler = Handler(Looper.getMainLooper())
     private var fakeEditTextForTextStateCalculation: EditText? = null
 
     private var lastX = 0
     private var lastY = 0
 
     private val volumeController: VolumeController by lazy { VolumeController(applicationContext.getSystemService(AUDIO_SERVICE) as AudioManager) }
+
+    // Pointer events arrive on native threads. Serialize the delayed actions
+    // with those events and unbind, without queuing every mouse move on the UI.
+    private fun postInput(delay: Long, action: (Runnable) -> Unit): Runnable {
+        val generation = inputGeneration
+        val task = object : Runnable {
+            override fun run() {
+                synchronized(this@InputService) {
+                    if (ctx === this@InputService && generation == inputGeneration) action(this)
+                }
+            }
+        }
+        inputHandler.postDelayed(task, delay)
+        return task
+    }
+
+    private fun cancelLongPress() {
+        longPressTask?.let { inputHandler.removeCallbacks(it) }
+        longPressTask = null
+    }
 
     /**
      * Handles a remote mouse event on the gesture path. [mask] is the
@@ -121,7 +141,13 @@ class InputService : AccessibilityService() {
      * position. Requires API 24 for the gesture APIs.
      */
     @RequiresApi(Build.VERSION_CODES.N)
+    @Synchronized
     fun onMouseInput(mask: Int, _x: Int, _y: Int) {
+        if (ctx !== this) return
+        // Older devices still support Back, Home and Recents.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N &&
+            mask != BACK_UP && mask != WHEEL_BUTTON_DOWN && mask != WHEEL_BUTTON_UP
+        ) return
         val x = max(0, _x)
         val y = max(0, _y)
 
@@ -130,25 +156,23 @@ class InputService : AccessibilityService() {
             val oldY = mouseY
             mouseX = x * SCREEN_INFO.scale
             mouseY = y * SCREEN_INFO.scale
-            if (isWaitingLongPress) {
+            if (longPressTask != null) {
                 val delta = abs(oldX - mouseX) + abs(oldY - mouseY)
                 if (delta > 8) {
-                    isWaitingLongPress = false
+                    cancelLongPress()
                 }
             }
         }
 
         // left button down, was up
         if (mask == LEFT_DOWN) {
-            isWaitingLongPress = true
-            timer.schedule(object : TimerTask() {
-                override fun run() {
-                    if (isWaitingLongPress) {
-                        isWaitingLongPress = false
-                        continueGesture(mouseX, mouseY)
-                    }
+            cancelLongPress()
+            longPressTask = postInput(longPressDuration) { task ->
+                if (longPressTask === task) {
+                    longPressTask = null
+                    continueGesture(mouseX, mouseY)
                 }
-            }, longPressDuration)
+            }
 
             leftIsDown = true
             startGesture(mouseX, mouseY)
@@ -164,7 +188,7 @@ class InputService : AccessibilityService() {
         if (mask == LEFT_UP) {
             if (leftIsDown) {
                 leftIsDown = false
-                isWaitingLongPress = false
+                cancelLongPress()
                 endGesture(mouseX, mouseY)
                 return
             }
@@ -182,20 +206,20 @@ class InputService : AccessibilityService() {
 
         // long WHEEL_BUTTON_DOWN -> GLOBAL_ACTION_RECENTS
         if (mask == WHEEL_BUTTON_DOWN) {
-            timer.purge()
-            recentActionTask = object : TimerTask() {
-                override fun run() {
-                    performGlobalAction(GLOBAL_ACTION_RECENTS)
+            recentActionTask?.let { inputHandler.removeCallbacks(it) }
+            recentActionTask = postInput(LONG_TAP_DELAY) { task ->
+                if (recentActionTask === task) {
                     recentActionTask = null
+                    performGlobalAction(GLOBAL_ACTION_RECENTS)
                 }
             }
-            timer.schedule(recentActionTask, LONG_TAP_DELAY)
         }
 
         // wheel button up
         if (mask == WHEEL_BUTTON_UP) {
-            if (recentActionTask != null) {
-                recentActionTask!!.cancel()
+            recentActionTask?.let {
+                inputHandler.removeCallbacks(it)
+                recentActionTask = null
                 performGlobalAction(GLOBAL_ACTION_HOME)
             }
             return
@@ -272,7 +296,9 @@ class InputService : AccessibilityService() {
     }
 
     @RequiresApi(Build.VERSION_CODES.N)
+    @Synchronized
     fun onTouchInput(mask: Int, _x: Int, _y: Int) {
+        if (ctx !== this || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         when (mask) {
             TOUCH_PAN_UPDATE -> {
                 mouseX -= _x * SCREEN_INFO.scale
@@ -304,13 +330,10 @@ class InputService : AccessibilityService() {
         }
         wheelActionsQueue.poll()?.let {
             dispatchGesture(it, null, null)
-            timer.purge()
-            timer.schedule(object : TimerTask() {
-                override fun run() {
-                    isWheelActionsPolling = false
-                    consumeWheelActions()
-                }
-            }, WHEEL_DURATION + 10)
+            postInput(WHEEL_DURATION + 10) {
+                isWheelActionsPolling = false
+                consumeWheelActions()
+            }
         } ?: let {
             isWheelActionsPolling = false
             return
@@ -441,6 +464,8 @@ class InputService : AccessibilityService() {
 
     @RequiresApi(Build.VERSION_CODES.N)
     fun onKeyEvent(data: ByteArray) {
+        val generation = inputGeneration
+        if (ctx !== this) return
         val key = KeyEvent.parseFrom(data)
         val text = when {
             key.hasSeq() -> key.getSeq()
@@ -469,11 +494,12 @@ class InputService : AccessibilityService() {
             return
         }
 
-        keyboardHandler.post {
-            if (ctx !== this) return@post
+        inputHandler.post {
+            if (ctx !== this || generation != inputGeneration) return@post
             val nodes = possibleAccessibiltyNodes()
             try {
                 for (node in nodes) {
+                    if (generation != inputGeneration) break
                     if (!trySendKeyEvent(event, node, text)) continue
                     if (up != null) trySendKeyEvent(up, node, null)
                     break
@@ -663,8 +689,6 @@ class InputService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        ctx = this
-        notifyInputState()
         val info = AccessibilityServiceInfo()
         if (Build.VERSION.SDK_INT >= 33) {
             info.flags = FLAG_INPUT_METHOD_EDITOR or FLAG_RETRIEVE_INTERACTIVE_WINDOWS
@@ -676,21 +700,45 @@ class InputService : AccessibilityService() {
         // Size here doesn't matter, we won't show this view.
         fakeEditTextForTextStateCalculation?.layoutParams = LayoutParams(100, 100)
         fakeEditTextForTextStateCalculation?.onPreDraw()
+        ctx = this
+        notifyInputState()
         Log.d(logTag, "onServiceConnected!")
     }
 
-    override fun onDestroy() {
-        keyboardHandler.removeCallbacksAndMessages(null)
-        ctx = null
-        // Keep this fallback even though onUnbind usually notifies first.
+    // The accessibility service outlives a desktop session. A task may already
+    // have left the main queue and be waiting for this lock when we disconnect.
+    @Synchronized
+    internal fun cancelPendingInput() {
+        inputGeneration++
+        inputHandler.removeCallbacksAndMessages(null)
+        longPressTask = null
+        recentActionTask = null
+        wheelActionsQueue.clear()
+        isWheelActionsPolling = false
+        leftIsDown = false
+        mouseX = 0
+        mouseY = 0
+        stroke = null
+        touchPath.reset()
+    }
+
+    private fun releaseInput() {
+        synchronized(this) {
+            cancelPendingInput()
+            fakeEditTextForTextStateCalculation = null
+            if (ctx !== this) return
+            ctx = null
+        }
         notifyInputState()
+    }
+
+    override fun onDestroy() {
+        releaseInput()
         super.onDestroy()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        keyboardHandler.removeCallbacksAndMessages(null)
-        ctx = null
-        notifyInputState()
+        releaseInput()
         return super.onUnbind(intent)
     }
 

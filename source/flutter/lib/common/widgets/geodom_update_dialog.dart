@@ -11,8 +11,6 @@ import 'package:url_launcher/url_launcher.dart';
 const String _kGeodomUpdateDialogTag = 'geodom-software-update-dialog';
 const String _kGeodomManualCheckLoadingTag = 'geodom-manual-update-check-loading';
 const String _kSkippedUpdateReleaseOption = 'geodom-skipped-update-release';
-const String _kFallbackChangelogKey =
-    'This update includes stability improvements, performance optimizations, and bug fixes.';
 
 String _lastAutoPromptedRelease = '';
 bool _updateDialogOpen = false;
@@ -201,7 +199,7 @@ String _formatPublishedDate(String publishedAt) {
 Widget _buildChangelogContent(BuildContext context, String rawChangelog) {
   final changelog = rawChangelog.trim();
   final effective =
-      changelog.isEmpty ? translate(_kFallbackChangelogKey) : changelog;
+      changelog.isEmpty ? "${translate('Changelog')} · ${translate('Not available')}" : changelog;
   final theme = Theme.of(context);
   final bodyStyle = theme.textTheme.bodyMedium?.copyWith(height: 1.5) ??
       const TextStyle(fontSize: 13.5, height: 1.5);

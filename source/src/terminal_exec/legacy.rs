@@ -160,7 +160,8 @@ pub(super) async fn exchange(
     terminal_id: i32,
 ) -> ResultType<TerminalExecResult> {
     let marker = format!("GD{}", uuid::Uuid::new_v4().simple());
-    let (bootstrap, payload) = command(platform, &request, &marker)?;
+    let (bootstrap, payload) = command(platform, &request, &marker)
+        .map_err(|error| super::stage::wrap(error, "prepare", "not_started"))?;
     let line_bytes = input_line_bytes(platform);
     let mut terminal = Transcript {
         terminal_id,

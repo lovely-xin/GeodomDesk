@@ -6,7 +6,6 @@ use scrap::{
     wayland::pipewire::{fill_displays, try_fix_logical_size},
     Capturer, Display, Frame, TraitCapturer,
 };
-use std::collections::HashMap;
 use std::io;
 
 use crate::{
@@ -18,40 +17,36 @@ use crate::{
 };
 
 lazy_static::lazy_static! {
-    static ref CAP_DISPLAY_INFO: RwLock<HashMap<usize, u64>> = RwLock::new(HashMap::new());
-    static ref PIPEWIRE_INITIALIZED: RwLock<bool> = RwLock::new(false);
+    static ref CAP_DISPLAY_INFO: Mutex<DisplayCache> = Mutex::new(DisplayCache::default());
     static ref LOG_SCRAP_COUNT: Mutex<u32> = Mutex::new(0);
     static ref LAST_STAGE_ERR: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
-    static ref ACTIVE_DISPLAY_COUNT: RwLock<usize> = RwLock::new(0);
 }
 
 pub fn init() {
     set_map_err(map_err_scrap);
 }
 
-pub(super) fn increment_active_display_count() -> usize {
-    let mut count = ACTIVE_DISPLAY_COUNT.write().unwrap();
-    *count += 1;
-    *count
+pub(super) struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        let mut cache = CAP_DISPLAY_INFO.lock().unwrap();
+        cache.active -= 1;
+        cache.clear_if_idle();
+    }
 }
 
-pub(super) fn decrement_active_display_count() -> usize {
-    let mut count = ACTIVE_DISPLAY_COUNT.write().unwrap();
-    if *count > 0 {
-        *count -= 1;
-    }
-    *count
+pub(super) fn start_capture() -> ResultType<CaptureGuard> {
+    CAP_DISPLAY_INFO.lock().unwrap().active += 1;
+    let guard = CaptureGuard;
+    ensure_inited()?;
+    Ok(guard)
 }
 
 fn map_err_scrap(err: String) -> io::Error {
-    // to-do: Handle error better, do not restart server
-    // Reached by the capture loop, which is what this crude self-heal was for. A no-reply
-    // during the portal handshake is tagged below and is reported instead of exiting: at
-    // login there is someone waiting to be told, and a portal that is slow to activate is
-    // not a reason to take the service down.
     if err.starts_with("Did not receive a reply") {
-        log::error!("Fatal pipewire error, {}", &err);
-        std::process::exit(-1);
+        log_staged_once(&err);
+        return io::Error::new(io::ErrorKind::TimedOut, WAYLAND_TIMED_OUT);
     }
 
     if let Some(tag) = err.strip_prefix(WAYLAND_STAGE_TAG) {
@@ -62,8 +57,8 @@ fn map_err_scrap(err: String) -> io::Error {
         );
     }
 
-    if DISTRO.name.to_uppercase() == "Ubuntu".to_uppercase() {
-        if DISTRO.version_id < "21".to_owned() {
+    if DISTRO.name.eq_ignore_ascii_case("Ubuntu") {
+        if DISTRO.version_id.as_str() < "21" {
             io::Error::new(io::ErrorKind::Other, SCRAP_UBUNTU_HIGHER_REQUIRED)
         } else {
             try_log(&err);
@@ -156,7 +151,7 @@ fn with_detail(key: &str, detail: &str) -> String {
 }
 
 fn is_ubuntu_before_21() -> bool {
-    DISTRO.name.to_uppercase() == "Ubuntu".to_uppercase() && DISTRO.version_id < "21".to_owned()
+    DISTRO.name.eq_ignore_ascii_case("Ubuntu") && DISTRO.version_id.as_str() < "21"
 }
 
 /// Maps a `<stage>:<kind>:<detail>` tag from the portal handshake, see
@@ -206,6 +201,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_display_has_one_owner_and_survives_a_late_clear() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct TestStream(Arc<AtomicUsize>);
+        impl TraitCapturer for TestStream {
+            fn reset_frame_comparison(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+
+            fn frame(&mut self, _: Duration) -> io::Result<Frame<'_>> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+
+        let resets = Arc::new(AtomicUsize::new(0));
+        let stream: PipeWireStream = Box::new(TestStream(resets.clone()));
+        let slot = Arc::new(Mutex::new(Some(stream)));
+        let mut cache = DisplayCache {
+            active: 1,
+            displays: vec![DisplayInfo::default()],
+            streams: vec![slot.clone()],
+            ..Default::default()
+        };
+        let source = DisplayStream::take(&slot).unwrap();
+        cache.clear_if_idle();
+        assert!(cache.snapshot().is_some());
+        assert!(DisplayStream::take(&slot).is_err());
+        assert_eq!(resets.load(Ordering::Relaxed), 1);
+        drop(source);
+        assert!(DisplayStream::take(&slot).is_ok());
+        assert_eq!(resets.load(Ordering::Relaxed), 2);
+        cache.active = 0;
+        cache.clear_if_idle();
+        assert!(cache.snapshot().is_none());
+        assert_eq!(Arc::strong_count(&slot), 1);
+    }
+
+    #[test]
+    fn a_portal_timeout_only_fails_the_current_capture() {
+        let error = map_err_scrap("Did not receive a reply".into());
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
     fn staged_message_names_the_outcome() {
         let m = |tag| staged_message(tag, false);
         assert_eq!(m("start:declined:"), WAYLAND_DECLINED);
@@ -235,27 +273,69 @@ mod tests {
     }
 }
 
-struct CapturerPtr(*mut Capturer);
+type PipeWireStream = Box<dyn TraitCapturer + Send>;
+type StreamSlot = Arc<Mutex<Option<PipeWireStream>>>;
 
-impl Clone for CapturerPtr {
-    fn clone(&self) -> Self {
-        Self(self.0)
-    }
-}
-
-impl TraitCapturer for CapturerPtr {
-    fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>> {
-        unsafe { (*self.0).frame(timeout) }
-    }
-}
-
-struct CapDisplayInfo {
-    rects: Vec<((i32, i32), usize, usize)>,
-    displays: Vec<DisplayInfo>,
-    num: usize,
+#[derive(Default)]
+struct DisplayCache {
+    active: usize,
     primary: usize,
-    current: usize,
-    capturer: CapturerPtr,
+    displays: Vec<DisplayInfo>,
+    streams: Vec<StreamSlot>,
+}
+
+impl DisplayCache {
+    fn snapshot(&self) -> Option<(Vec<DisplayInfo>, usize)> {
+        (!self.displays.is_empty()).then(|| (self.displays.clone(), self.primary))
+    }
+
+    fn clear_if_idle(&mut self) {
+        if self.active != 0 {
+            return;
+        }
+        self.streams.clear();
+        self.displays.clear();
+        // Invalidate layout on teardown, but keep the expensive DRM availability probe.
+        #[cfg(feature = "drm")]
+        if super::drm_capturer::is_available_cached() {
+            scrap::wayland::display::clear_wayland_displays_cache();
+        }
+    }
+}
+
+// The video thread exclusively owns a stream while frame() lends it a pixel buffer.
+// Returning it on drop avoids restarting other monitors during an encoder change.
+struct DisplayStream {
+    slot: StreamSlot,
+    capture: Option<PipeWireStream>,
+}
+
+impl DisplayStream {
+    fn take(slot: &StreamSlot) -> ResultType<Self> {
+        let mut capture = slot
+            .lock()
+            .unwrap()
+            .take()
+            .context("Display is already capturing")?;
+        // A fresh encoder has no reference frame, even if this display stayed still.
+        capture.reset_frame_comparison();
+        Ok(Self {
+            slot: slot.clone(),
+            capture: Some(capture),
+        })
+    }
+}
+
+impl TraitCapturer for DisplayStream {
+    fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
+        self.capture.as_mut().expect("stream held until drop").frame(timeout)
+    }
+}
+
+impl Drop for DisplayStream {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap() = self.capture.take();
+    }
 }
 
 /// Uinput desktop rect from the DRM display list, for a login screen where no compositor can be
@@ -386,7 +466,7 @@ pub(super) async fn update_uinput_resolution() {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub(super) async fn ensure_inited() -> ResultType<()> {
+async fn ensure_inited() -> ResultType<()> {
     // DRM/KMS capture (opt-in): the root service owns the reader and the capturer self-inits over
     // IPC, so there is no PipeWire recorder to initialize here. But we still must set the uinput
     // desktop rect (check_init does this on the PipeWire path, and the DRM path skips check_init).
@@ -395,7 +475,7 @@ pub(super) async fn ensure_inited() -> ResultType<()> {
         update_uinput_resolution().await;
         return Ok(());
     }
-    check_init().await
+    check_init().await.map(|_| ())
 }
 
 pub(super) fn is_inited() -> Option<Message> {
@@ -406,9 +486,9 @@ pub(super) fn is_inited() -> Option<Message> {
         if super::drm_capturer::is_available_cached() {
             return None;
         }
-        // try_read: an init waiting for the portal's picker holds the write lock, and this runs on
+        // A pending portal picker may still hold the display lock. This runs on
         // every desktop login. Busy (that init, or clear()) answers not inited yet.
-        if !matches!(CAP_DISPLAY_INFO.try_read(), Ok(map) if !map.is_empty()) {
+        if !matches!(CAP_DISPLAY_INFO.try_lock(), Ok(cache) if !cache.displays.is_empty()) {
             let mut msg_out = Message::new();
             let res = MessageBox {
                 msgtype: "nook-nocancel-hasclose".to_owned(),
@@ -440,110 +520,54 @@ pub(super) fn is_inited_msg_delay_ms() -> u64 {
     }
 }
 
-pub(super) async fn check_init() -> ResultType<()> {
-    if !is_x11() {
-        // try_read for the same reason as is_inited; when busy, the same look waits off the worker.
-        let looked = CAP_DISPLAY_INFO.try_read().map(|map| map.is_empty()).ok();
-        let empty = match looked {
-            Some(empty) => empty,
-            None => hbb_common::tokio::task::spawn_blocking(|| {
-                CAP_DISPLAY_INFO.read().unwrap().is_empty()
-            })
+async fn check_init() -> ResultType<(Vec<DisplayInfo>, usize)> {
+    // A concurrent portal picker can hold the display lock for several minutes.
+    let ready = CAP_DISPLAY_INFO.try_lock().map(|cache| cache.snapshot()).ok();
+    let snapshot = match ready {
+        Some(ready) => ready,
+        None => tokio::task::spawn_blocking(|| CAP_DISPLAY_INFO.lock().unwrap().snapshot())
             .await
-            .map_err(|err| anyhow::anyhow!("Wayland display state task failed: {err}"))?,
-        };
-        if empty {
-            if crate::input_service::wayland_use_uinput() {
-                // The cached layout may predate compositor changes made while no session
-                // was active, https://github.com/rustdesk/rustdesk/issues/15601
-                // Read before the rect: an apply that races a layout move is recorded under the
-                // older generation, which only streams built before the move measure under.
-                #[cfg(feature = "drm")]
-                let gen = scrap::wayland::display::wayland_snapshot_generation();
-                scrap::wayland::display::clear_wayland_displays_cache();
-                if let Some((minx, maxx, miny, maxy)) =
-                    scrap::wayland::display::get_desktop_rect_for_uinput()
-                {
-                    log::info!(
-                        "update mouse resolution: ({}, {}), ({}, {})",
-                        minx,
-                        maxx,
-                        miny,
-                        maxy
-                    );
-                    // A display that falls back to PipeWire in a DRM session runs this apply
-                    // too: it goes through the uinput apply thread, in turn with the DRM paths.
-                    #[cfg(feature = "drm")]
-                    if crate::platform::linux::drm_capture_enabled() {
-                        let job = move |rt: &tokio::runtime::Runtime| {
-                            super::display_service::note_input_map_unknown();
-                            match rt.block_on(async {
-                                timeout(
-                                    3_000,
-                                    input_service::update_mouse_resolution(minx, maxx, miny, maxy),
-                                )
-                                .await
-                            }) {
-                                Ok(Ok(())) => {
-                                    super::display_service::set_wayland_uinput_rect((
-                                        minx, maxx, miny, maxy,
-                                    ));
-                                    super::display_service::note_input_map_adopted(gen);
-                                    // Snapshot the per-display layout the client's coordinates
-                                    // will be based on, so the mouse path can correct them if
-                                    // the compositor moves a monitor mid-session.
-                                    super::display_service::set_wayland_layout_baseline(
-                                        scrap::wayland::display::get_display_rects_for_uinput(),
-                                    );
-                                }
-                                Ok(Err(err)) => {
-                                    log::error!("Failed to update mouse resolution: {}", err)
-                                }
-                                Err(err) => log::error!("Failed to update mouse resolution: {}", err),
-                            }
-                        };
-                        if super::display_service::run_uinput_apply(job).await.is_err() {
-                            hbb_common::throttled_log!(
-                                super::display_service::UINPUT_APPLY_LOG_INTERVAL,
-                                error,
-                                "Failed to update mouse resolution: the uinput apply thread is gone"
-                            );
-                        }
-                    } else {
-                        // allow-drm-capture off: the not(drm) apply below, kept in step with it.
-                        match timeout(
+            .context("Wayland display state task failed")?,
+    };
+    if let Some(snapshot) = snapshot {
+        return Ok(snapshot);
+    }
+    if crate::input_service::wayland_use_uinput() {
+        // The cached layout may predate compositor changes made while no session
+        // was active, https://github.com/rustdesk/rustdesk/issues/15601
+        // Read before the rect: an apply that races a layout move is recorded under the
+        // older generation, which only streams built before the move measure under.
+        #[cfg(feature = "drm")]
+        let gen = scrap::wayland::display::wayland_snapshot_generation();
+        scrap::wayland::display::clear_wayland_displays_cache();
+        if let Some((minx, maxx, miny, maxy)) =
+            scrap::wayland::display::get_desktop_rect_for_uinput()
+        {
+            log::info!(
+                "update mouse resolution: ({}, {}), ({}, {})",
+                minx,
+                maxx,
+                miny,
+                maxy
+            );
+            // A display that falls back to PipeWire in a DRM session runs this apply
+            // too: it goes through the uinput apply thread, in turn with the DRM paths.
+            #[cfg(feature = "drm")]
+            if crate::platform::linux::drm_capture_enabled() {
+                let job = move |rt: &tokio::runtime::Runtime| {
+                    super::display_service::note_input_map_unknown();
+                    match rt.block_on(async {
+                        timeout(
                             3_000,
                             input_service::update_mouse_resolution(minx, maxx, miny, maxy),
                         )
                         .await
-                        {
-                            Ok(Ok(())) => {
-                                super::display_service::set_wayland_uinput_rect((
-                                    minx, maxx, miny, maxy,
-                                ));
-                                super::display_service::set_wayland_layout_baseline(
-                                    scrap::wayland::display::get_display_rects_for_uinput(),
-                                );
-                            }
-                            Ok(Err(err)) => {
-                                log::error!("Failed to update mouse resolution: {}", err)
-                            }
-                            Err(err) => log::error!("Failed to update mouse resolution: {}", err),
-                        }
-                    }
-                    // Bound the IPC wait like the periodic refresh does, so a hung
-                    // response can't stall session init.
-                    #[cfg(not(feature = "drm"))]
-                    match timeout(
-                        3_000,
-                        input_service::update_mouse_resolution(minx, maxx, miny, maxy),
-                    )
-                    .await
-                    {
+                    }) {
                         Ok(Ok(())) => {
                             super::display_service::set_wayland_uinput_rect((
                                 minx, maxx, miny, maxy,
                             ));
+                            super::display_service::note_input_map_adopted(gen);
                             // Snapshot the per-display layout the client's coordinates
                             // will be based on, so the mouse path can correct them if
                             // the compositor moves a monitor mid-session.
@@ -551,88 +575,110 @@ pub(super) async fn check_init() -> ResultType<()> {
                                 scrap::wayland::display::get_display_rects_for_uinput(),
                             );
                         }
-                        Ok(Err(err)) => log::error!("Failed to update mouse resolution: {}", err),
+                        Ok(Err(err)) => {
+                            log::error!("Failed to update mouse resolution: {}", err)
+                        }
                         Err(err) => log::error!("Failed to update mouse resolution: {}", err),
                     }
-                } else {
-                    log::warn!("Failed to get desktop rect for uinput");
+                };
+                if super::display_service::run_uinput_apply(job).await.is_err() {
+                    hbb_common::throttled_log!(
+                        super::display_service::UINPUT_APPLY_LOG_INTERVAL,
+                        error,
+                        "Failed to update mouse resolution: the uinput apply thread is gone"
+                    );
+                }
+            } else {
+                // allow-drm-capture off: the not(drm) apply below, kept in step with it.
+                match timeout(
+                    3_000,
+                    input_service::update_mouse_resolution(minx, maxx, miny, maxy),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        super::display_service::set_wayland_uinput_rect((
+                            minx, maxx, miny, maxy,
+                        ));
+                        super::display_service::set_wayland_layout_baseline(
+                            scrap::wayland::display::get_display_rects_for_uinput(),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        log::error!("Failed to update mouse resolution: {}", err)
+                    }
+                    Err(err) => log::error!("Failed to update mouse resolution: {}", err),
                 }
             }
-
-            // The portal can wait minutes for the user to answer its picker, under the write lock:
-            // it serializes inits and orders them with clear(). Wait on a blocking thread, so no
-            // tokio worker is parked meanwhile.
-            hbb_common::tokio::task::spawn_blocking(init_displays)
-                .await
-                .map_err(|err| anyhow::anyhow!("Wayland display init task failed: {err}"))??;
+            // Bound the IPC wait like the periodic refresh does, so a hung
+            // response can't stall session init.
+            #[cfg(not(feature = "drm"))]
+            match timeout(
+                3_000,
+                input_service::update_mouse_resolution(minx, maxx, miny, maxy),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    super::display_service::set_wayland_uinput_rect((
+                        minx, maxx, miny, maxy,
+                    ));
+                    // Snapshot the per-display layout the client's coordinates
+                    // will be based on, so the mouse path can correct them if
+                    // the compositor moves a monitor mid-session.
+                    super::display_service::set_wayland_layout_baseline(
+                        scrap::wayland::display::get_display_rects_for_uinput(),
+                    );
+                }
+                Ok(Err(err)) => log::error!("Failed to update mouse resolution: {}", err),
+                Err(err) => log::error!("Failed to update mouse resolution: {}", err),
+            }
+        } else {
+            log::warn!("Failed to get desktop rect for uinput");
         }
     }
-    Ok(())
+
+    tokio::task::spawn_blocking(init_displays)
+        .await
+        .context("Wayland display init task failed")?
 }
 
-/// The part of `check_init` under the CAP_DISPLAY_INFO write lock, the wait for the user while the
-/// portal's picker is open included. Blocking.
-fn init_displays() -> ResultType<()> {
-    let mut lock = CAP_DISPLAY_INFO.write().unwrap();
-    if lock.is_empty() {
-        // Check if PipeWire is already initialized to prevent duplicate recorder creation
-        if *PIPEWIRE_INITIALIZED.read().unwrap() {
-            log::warn!("wayland_diag: Preventing duplicate PipeWire initialization");
-            return Ok(());
-        }
-
-        let mut all = Display::all()?;
-        log::debug!("Initializing displays with fill_displays()");
-        {
-            let temp_mouse_move_handle = input_service::TemporaryMouseMoveHandle::new();
-            let move_mouse_to = |x, y| temp_mouse_move_handle.move_mouse_to(x, y);
-            fill_displays(move_mouse_to, crate::get_cursor_pos, &mut all)
-                .map_err(map_staged_err)?;
-        }
-        log::debug!("Attempting to fix logical size with try_fix_logical_size()");
-        try_fix_logical_size(&mut all);
-        *PIPEWIRE_INITIALIZED.write().unwrap() = true;
-        let num = all.len();
-        let primary = super::display_service::get_primary_2(&all);
-        let mut displays = super::display_service::update_sync_displays(&all);
-        for display in displays.iter_mut() {
-            display.cursor_embedded = is_cursor_embedded();
-        }
-
-        let mut rects: Vec<((i32, i32), usize, usize)> = Vec::new();
-        for d in &all {
-            rects.push((d.origin(), d.width(), d.height()));
-        }
-
-        log::debug!(
-            "#displays={}, primary={}, rects: {:?}, cpus={}/{}",
-            num,
-            primary,
-            rects,
-            num_cpus::get_physical(),
-            num_cpus::get()
-        );
-
-        // Create individual CapDisplayInfo for each display with its own capturer
-        for (idx, display) in all.into_iter().enumerate() {
-            // No `with_context` here: the peer is shown `format!("{}", err)`, which
-            // renders only the outermost layer, and the mapped reason is the inner one.
-            let capturer = Box::into_raw(Box::new(Capturer::new(display)?));
-            let capturer = CapturerPtr(capturer);
-
-            let cap_display_info = Box::into_raw(Box::new(CapDisplayInfo {
-                rects: rects.clone(),
-                displays: displays.clone(),
-                num,
-                primary,
-                current: idx,
-                capturer,
-            }));
-
-            lock.insert(idx, cap_display_info as u64);
-        }
+fn init_displays() -> ResultType<(Vec<DisplayInfo>, usize)> {
+    let mut cache = CAP_DISPLAY_INFO.lock().unwrap();
+    if let Some(snapshot) = cache.snapshot() {
+        return Ok(snapshot);
     }
-    Ok(())
+    let mut all = Display::all()?;
+    {
+        let mouse = input_service::TemporaryMouseMoveHandle::new();
+        fill_displays(|x, y| mouse.move_mouse_to(x, y), crate::get_cursor_pos, &mut all)
+            .map_err(map_staged_err)?;
+    }
+    try_fix_logical_size(&mut all);
+    if all.is_empty() {
+        bail!(WAYLAND_NO_USABLE_SCREEN);
+    }
+    let primary = super::display_service::get_primary_2(&all);
+    let mut displays = super::display_service::display_infos(&all);
+    for display in &mut displays {
+        display.cursor_embedded = is_cursor_embedded();
+    }
+
+    // Build the complete set before publishing. A failed monitor drops any
+    // recorders created earlier in this attempt and the next login can retry.
+    let mut streams = Vec::with_capacity(all.len());
+    for display in all {
+        let Capturer::WAYLAND(capture) = Capturer::new(display)? else {
+            bail!("Expected a PipeWire display");
+        };
+        let stream: PipeWireStream = Box::new(capture);
+        streams.push(Arc::new(Mutex::new(Some(stream))));
+    }
+    cache.primary = primary;
+    cache.streams = streams;
+    cache.displays = displays.clone();
+    super::display_service::publish_displays(&displays);
+    Ok((displays, primary))
 }
 
 pub(super) async fn get_displays_and_primary() -> ResultType<(Vec<DisplayInfo>, usize)> {
@@ -657,54 +703,13 @@ pub(super) async fn get_displays_and_primary() -> ResultType<(Vec<DisplayInfo>, 
             return Ok(snapshot);
         }
     }
-    check_init().await?;
-    // The read can wait for an init another thread started since: off the worker too.
-    hbb_common::tokio::task::spawn_blocking(|| -> ResultType<(Vec<DisplayInfo>, usize)> {
-        // Keep one read guard so clear/reinitialization cannot split these across cache snapshots.
-        let cap_map = CAP_DISPLAY_INFO.read().unwrap();
-        if let Some(addr) = cap_map.values().next() {
-            let cap_display_info: *const CapDisplayInfo = *addr as _;
-            unsafe {
-                let cap_display_info = &*cap_display_info;
-                Ok((cap_display_info.displays.clone(), cap_display_info.primary))
-            }
-        } else {
-            bail!("Failed to get capturer display info");
-        }
-    })
-    .await
-    .map_err(|err| anyhow::anyhow!("Wayland display info task failed: {err}"))?
+    check_init().await
 }
 
 pub fn clear() {
-    if is_x11() {
-        return;
+    if !is_x11() {
+        CAP_DISPLAY_INFO.lock().unwrap().clear_if_idle();
     }
-    // The DRM path augments its geometry from the compositor's Wayland outputs (logical origin +
-    // scale), which scrap caches process-wide. The PipeWire path clears that cache on session close,
-    // but the DRM path opens no PipeWire session, so without this it would keep matching DRM outputs
-    // against STALE geometry after a monitor hotplug/rotation/scale change. Invalidate it on teardown
-    // so the next session re-reads fresh geometry (lazily, on the next enumeration) and self-heals.
-    #[cfg(feature = "drm")]
-    if super::drm_capturer::is_available_cached() {
-        scrap::wayland::display::clear_wayland_displays_cache();
-    }
-    // NOTE: intentionally do NOT reset the DRM probe cache here. `clear()` runs on every capturer
-    // teardown (which happens on each video-service restart), and re-probing `_drm` from the async
-    // enumeration path blocks the executor long enough to trip "deadline has elapsed" and spiral
-    // into a restart loop. DRM availability is fixed at service start, so the cache stays valid.
-    let mut write_lock = CAP_DISPLAY_INFO.write().unwrap();
-    for (_, addr) in write_lock.iter() {
-        let cap_display_info: *mut CapDisplayInfo = *addr as _;
-        unsafe {
-            let _box_capturer = Box::from_raw((*cap_display_info).capturer.0);
-            let _box_cap_display_info = Box::from_raw(cap_display_info);
-        }
-    }
-    write_lock.clear();
-
-    // Reset PipeWire initialization flag to allow recreation on next init
-    *PIPEWIRE_INITIALIZED.write().unwrap() = false;
 }
 
 /// The portal session close when the last remote connection goes (`AuthedConnID::drop`). A portal
@@ -755,7 +760,7 @@ pub(super) fn try_close_portal_session() {
 #[cfg(feature = "drm")]
 #[tokio::main(flavor = "current_thread")]
 async fn ensure_pipewire_inited() -> ResultType<()> {
-    check_init().await
+    check_init().await.map(|_| ())
 }
 
 pub(super) fn get_capturer_for_display(
@@ -789,12 +794,7 @@ pub(super) fn get_capturer_for_display(
             }
         }
     }
-    // Resolved BEFORE the read guard below, deliberately. `get_display_infos` runs
-    // `augment_with_wayland_geometry`, which is a compositor output roundtrip, and `clear()` takes
-    // the WRITE guard on every capturer teardown -- which is exactly what is happening when a DRM
-    // display is demoted or flapping, i.e. precisely when this path runs. Holding the read guard
-    // across that roundtrip would stall every concurrent teardown for its duration, and the value
-    // does not depend on anything inside the guard.
+    // Compositor queries can block. Resolve them outside the capture lock.
     #[cfg(feature = "drm")]
     let drm_advertised = if super::drm_capturer::is_available_cached() {
         match super::drm_capturer::get_display_infos() {
@@ -804,125 +804,37 @@ pub(super) fn get_capturer_for_display(
     } else {
         None
     };
-    let cap_map = CAP_DISPLAY_INFO.read().unwrap();
-    // Serve ONLY the exact PipeWire entry for this index. Do NOT fall back to another index's
-    // `CapDisplayInfo`: `CapturerPtr` is a bare `*mut Capturer` cloned by raw-pointer copy, so aliasing
-    // one entry to two `display_idx` values would let two video-service threads call `frame()` on the
-    // same `Recorder` with no lock (data race / UB), and it would also mis-map input against the wrong
-    // rect. DRM and PipeWire do not share an index space (the portal often exposes one whole-desktop
-    // stream at index 0), so a demoted non-primary DRM index has no PipeWire entry here; that case is
-    // handled at the source by dropping the demoted display from the advertised list (see
-    // drm_capturer demotion) so the client re-enumerates against a consistent list, rather than being
-    // papered over with a shared/mismatched capturer.
-    if let Some(addr) = cap_map.get(&display_idx) {
-        let cap_display_info: *const CapDisplayInfo = *addr as _;
-        unsafe {
-            let cap_display_info = &*cap_display_info;
-            let rect = cap_display_info.rects[cap_display_info.current];
-            // Reaching here with DRM active means get_capturer_info bailed (a demoted display) and
-            // we fell through to PipeWire. Serve this stream ONLY if its rect matches the
-            // geometry we advertised for this index. The portal typically exposes one whole-desktop
-            // stream, so on a multi-monitor host that rect is the FULL desktop while the advertised DRM
-            // geometry is a single connector -> serving it would stretch the frame and offset all
-            // input. Bail instead; get_display_infos advertised the display offline, so the client
-            // re-enumerates against a consistent list. A single-display host matches (whole-desktop ==
-            // that display) and is served normally. On a pure-PipeWire host is_available() is false and
-            // this guard is skipped, preserving upstream behavior exactly.
-            #[cfg(feature = "drm")]
-            if let Some((advertised, single_display)) = drm_advertised {
-                if let Some(advertised) = advertised {
-                    // BOTH SIDES ARE PHYSICAL, so compare them raw. Traced rather than assumed,
-                    // because it was twice "corrected" to a scale conversion that broke it:
-                    // `rect` is built above from `Display::width()/height()`, and the WAYLAND
-                    // variant of those returns `physical_width()/physical_height()`
-                    // (scrap `common/wayland.rs`), i.e. `PipeWireCapturable.physical_size`.
-                    // `try_fix_logical_size` only repairs the capturable's SEPARATE
-                    // `logical_size` field and never touches `physical_size`, so the rect is not
-                    // logical. The advertised DRM geometry is physical too, in DELIVERED
-                    // orientation: `augment_with_wayland_geometry` transposes width/height for a
-                    // 90/270 output (rustdesk#15886). Whether the portal's caps arrive rotated
-                    // is UNMEASURED on a rotated display (pipewiresrc does not apply
-                    // SPA_META_VideoTransform), so the size half accepts either orientation
-                    // rather than gambling a permanent offline on one of them. Dividing a side
-                    // by the scale would still be wrong: logical against physical.
-                    //
-                    // The size check is what tells one connector apart from the whole-desktop
-                    // rect the portal usually exposes. It is skipped only when BOTH sides say
-                    // there is a single display -- the DRM list has one entry and the PipeWire
-                    // map has one -- because only then is "the whole-desktop stream IS this
-                    // display" true by construction. (The portal can report a different physical
-                    // size for a Full Workspace selection than the connector's mode, which is why
-                    // that case needs the carve-out at all.) The DRM count alone is not enough:
-                    // a monitor on a card the service cannot open is missing from the DRM list
-                    // while the compositor still drives it.
-                    let single_display = single_display && cap_display_info.num == 1;
-                    // Exact orientation only: a transposed stream would be encoded at the
-                    // PipeWire dimensions while the client keeps the advertised (rotated) ones,
-                    // and no wayland path ever reconciles the two, so every frame would be
-                    // rejected client-side. Falling into the bail instead advertises the display
-                    // offline, which the client recovers from by re-enumerating.
-                    let size_matches = advertised.width as usize == rect.1
-                        && advertised.height as usize == rect.2;
-                    let transposed = advertised.width as usize == rect.2
-                        && advertised.height as usize == rect.1;
-                    // The single-display carve-out forgives a size DIFFERENCE (a Full Workspace
-                    // stream may report the workspace, not the mode), but never a transposed
-                    // pair: that is the same served-vs-advertised orientation split as above,
-                    // and it blanks the client the same way.
-                    let consistent = advertised.x == rect.0 .0
-                        && advertised.y == rect.0 .1
-                        && (size_matches || (single_display && !transposed));
-                    if !consistent {
-                        // Recorded so the lone-display carve-out in `mark_demoted_displays` makes
-                        // the "advertised offline" below true for a single display too, instead of
-                        // restart-looping against a stream nothing can serve.
-                        super::drm_capturer::mark_fallback_rejected(display_idx);
-                        bail!(
-                            "drm display {} demoted with no geometry-consistent PipeWire stream{} (advertised {}x{}+{}+{} vs stream {}x{}+{}+{}); advertised offline",
-                            display_idx,
-                            if transposed {
-                                " - stream is transposed vs advertised"
-                            } else {
-                                ""
-                            },
-                            advertised.width,
-                            advertised.height,
-                            advertised.x,
-                            advertised.y,
-                            rect.1,
-                            rect.2,
-                            rect.0 .0,
-                            rect.0 .1
-                        );
-                    }
-                }
-            }
-            Ok(super::video_service::CapturerInfo {
-                origin: rect.0,
-                width: rect.1,
-                height: rect.2,
-                ndisplay: cap_display_info.num,
-                current: cap_display_info.current,
-                privacy_mode_id: 0,
-                _capturer_privacy_mode_id: 0,
-                capturer: Box::new(cap_display_info.capturer.clone()),
-            })
-        }
-    } else {
-        bail!(
-            "Failed to get capturer display info for display {}",
-            display_idx
-        );
-    }
-}
+    let cache = CAP_DISPLAY_INFO.lock().unwrap();
+    let display = cache.displays.get(display_idx)
+        .with_context(|| format!("No PipeWire display at index {display_idx}"))?;
+    let width = display.width as usize;
+    let height = display.height as usize;
 
-pub fn common_get_error() -> String {
-    if DISTRO.name.to_uppercase() == "Ubuntu".to_uppercase() {
-        if DISTRO.version_id < "21".to_owned() {
-            return "".to_owned();
+    // A portal may advertise the entire workspace as a single output. Never
+    // substitute a different monitor or a transposed input coordinate space.
+    #[cfg(feature = "drm")]
+    if let Some((Some(advertised), single_display)) = drm_advertised {
+        let exact = advertised.width == display.width && advertised.height == display.height;
+        let transposed = advertised.width == display.height && advertised.height == display.width;
+        let workspace = single_display && cache.displays.len() == 1 && !transposed;
+        if advertised.x != display.x || advertised.y != display.y || !(exact || workspace) {
+            super::drm_capturer::mark_fallback_rejected(display_idx);
+            bail!(
+                "DRM display {display_idx} has no matching PipeWire stream ({}x{} at {},{} vs {width}x{height} at {},{})",
+                advertised.width, advertised.height, advertised.x, advertised.y,
+                display.x, display.y,
+            );
         }
-    } else {
-        // to-do: check other distros
     }
-    return "".to_owned();
+    let capture = DisplayStream::take(&cache.streams[display_idx])?;
+    Ok(super::video_service::CapturerInfo {
+        origin: (display.x, display.y),
+        width,
+        height,
+        ndisplay: cache.displays.len(),
+        current: display_idx,
+        privacy_mode_id: 0,
+        _capturer_privacy_mode_id: 0,
+        capturer: Box::new(capture),
+    })
 }

@@ -1,231 +1,50 @@
-# RustDesk Guide
+# GeodomDesk 原生客户端与 Flutter
 
-## Project Layout
+## 源码入口
 
-### Directory Structure
-* `src/` Rust app
-* `src/server/` audio / clipboard / input / video / network
-* `src/platform/` platform-specific code
-* `src/ui/` legacy Sciter UI (deprecated)
-* `flutter/` current UI
-* `libs/hbb_common/` shared with the server: rendezvous proto, sockets, `Config` core
-* `libs/base/` (crate `base`) client-only: option keys, message proto, file transfer, platform code
-* `libs/scrap/` screen capture
-* `libs/enigo/` input control
-* `libs/clipboard/` clipboard
-* `libs/base/src/config/keys.rs` the single import path for all options
+| 位置 | 职责 |
+| --- | --- |
+| `src/rendezvous_mediator.rs`、`src/client/` | 信令、连接和控制端会话 |
+| `src/server/` | 被控端连接、音视频、输入、剪贴板和网络服务 |
+| `src/bin/geodomdesk-cli.rs`、`src/terminal_exec/`、`src/port_forward.rs` | CLI 入口、终端和端口转发 |
+| `src/platform/` | 平台差异。平台逻辑集中维护，共享入口只做必要的分发 |
+| `libs/hbb_common/` | 客户端与服务端共用的协议、传输和基础配置。两仓分别维护，改协议要对照两端 |
+| `libs/base/` | 客户端专用功能、消息协议、文件传输和平台代码。选项统一从 `base::config::keys` 导入 |
+| `libs/scrap/`、`libs/enigo/`、`libs/clipboard/` | 屏幕采集、输入、剪贴板 |
+| `flutter/lib/` | `desktop/`、`mobile/` 为平台界面，`common/`、`models/` 为共享组件与模型。`src/ui/` 为旧 Sciter 界面 |
 
-### Key Components
-- **Remote Desktop Protocol**: Custom protocol implemented in `src/rendezvous_mediator.rs` for communicating with rustdesk-server
-- **Screen Capture**: Platform-specific screen capture in `libs/scrap/`
-- **Input Handling**: Cross-platform input simulation in `libs/enigo/`
-- **Audio/Video Services**: Real-time audio/video streaming in `src/server/`
-- **File Transfer**: Secure file transfer implementation in `libs/base/src/fs.rs`
+## 改动边界与评审
 
-`libs/hbb_common` carries the shared transport and protocol code in this repository.
-Put client-only modules in the `libs/base` workspace crate. `base::config::keys` re-exports the handful of keys
-`hbb_common` still reads, so callers get the whole set from that one path.
+- 先看现有路径和所有调用方。问题局限在一个功能时优先在该模块修复，状态放在使用它的地方。功能关闭或不支持时保留原路径。不要让无关调用方为新签名传入占位值。
+- 新逻辑收在所属模块，共享入口保持简短。少量重复可以接受，避免为新功能重写成熟路径。改共享 trait、结构体或接口时说明局部修复为何不可行。引入排序、过期或复用规则前，逐个检查读取方。
+- 评审发现本轮引入的问题时，先简化原改动。按实际后果判断优先级。崩溃、数据丢失、权限问题和用户报告的问题优先复现。罕见场景若能明确报错或使用确定的默认值，避免为维持偏好引入跨组件状态。
+- 普通修复中，低风险边界问题就地处理。涉及新状态、生命周期或结构调整的额外需求，先核对是否在授权范围内。对范围外的低影响问题，在 PR 说明限制。若多轮评审后非测试差异较初版增长超过一半或增加新的状态种类，推送前与维护者确认扩大范围的必要性，沿用已有明确授权。
+- 提交前逐文件核对实际行为变化，移除本次引入的无关重排或格式化。更新子模块时检查准确的提交范围。说明受影响的旧路径、必要性和回归验证。评审 PR 先用 `gh pr diff` 核实改动归属，复审先读作者回复。既有问题单列，区分实际损失和界面表现。
 
-### UI Architecture
-- **Legacy UI**: Sciter-based (deprecated) - files in `src/ui/`
-- **Modern UI**: Flutter-based - files in `flutter/`
-  - Desktop: `flutter/lib/desktop/`
-  - Mobile: `flutter/lib/mobile/`
-  - Shared: `flutter/lib/common/` and `flutter/lib/models/`
+## Rust 与异步任务
 
-## Rust Rules
+- 沿用模块惯例，优先借用、`Result` 和 `?`，按需引入依赖。生产代码避免 `unwrap()`、`expect()`，测试及仅涉及锁中毒的取锁可例外。错误必须传播、处理或明确降级。
+- 同一作用域内每个 crate 的导入合并为一组 `use`，如 `use base::{fs, message_proto::*}`。不同 `#[cfg]` 与 `pub use` 分开。迁移导入时并入已有分组，平台局部依赖可放函数内。
+- 复用 Tokio 运行时，禁止嵌套、在工具函数中隐式创建运行时、在异步路径调用 `Runtime::block_on()` 或 `std::thread::sleep()`。锁不跨 `.await`。并发用 `tokio::spawn` 或通道，阻塞工作交给 `spawn_blocking` 或专用线程。
+- `debug` 及以上会写入日志。逐帧、逐包、输入事件、循环和对端可控制的高频路径使用 `log::trace!`。需留存的故障用 `hbb_common::throttled_log!(interval, level, ...)` 汇总次数。多个记录共用一次判断时再用 `hbb_common::log_throttle::LogThrottle`。
+- 注释只写难以从代码看出的理由、平台约束、兼容处理和安全前提。优先通过命名表达行为。
 
-* Avoid `unwrap()` / `expect()` in production code.
-* Exceptions:
+## Flutter 桥接与 Web
 
-  * tests;
-  * lock acquisition where failure means poisoning, not normal control flow.
-* Otherwise prefer `Result` + `?` or explicit handling.
-* Do not ignore errors silently.
-* Avoid unnecessary `.clone()`.
-* Prefer borrowing when practical.
-* Do not add dependencies unless needed.
-* Keep code simple and idiomatic.
+原生会话由 Rust 驱动。修改 `src/flutter_ffi.rs` 时核对 Dart 包装与签名。原生桥接由 CI 用固定版本的 `flutter_rust_bridge_codegen` 生成，本地不运行生成器。`flutter/lib/generated_bridge.dart`、`src/bridge_generated.rs` 和 `src/bridge_generated.io.rs` 的本地调试改动不随提交交付。
 
-### Logging
+维护 Flutter Web 兼容接口时手写 `flutter/lib/web/bridge.dart` 对应方法，沿用 `SyncReturn<T>`、`Future<T>` 和 `dart:js` 约定。共享 Dart 代码走 `bind`。用 `js.context` 在初始化时注册一次 JS 回调，参考 `onLoadAbFinished`。按能力选择 JS 实现或明确的空操作。
 
-* `debug` and above are written to the log file. A log call that can fire
-  repeatedly (per packet, frame, input event, or loop iteration, or at a rate a
-  peer controls) must not use `debug` or higher unthrottled.
-* For such a site, pick one:
+GeodomDesk 正式网页端是独立的 `web/` 工程。上游 Flutter Web 的 `flutter/web/js/` 属于独立 JS 运行层，当前仓库未跟踪该目录。该运行层的单窗口会话及 Jest 用例在对应源码里维护。不要在共享界面散布 JS 分支，也无需将原生 Rust 会话编译为 WebAssembly。
 
-  * `log::trace!` when the event is expected and the line only helps while
-    actively debugging;
-  * `hbb_common::throttled_log!(interval, level, ...)` when it signals a fault
-    that should still show up in a user's log. It keeps one line per interval
-    with a count of the rest. Use `hbb_common::log_throttle::LogThrottle`
-    directly only when the decision drives more than one log call.
+## 测试
 
-## Tokio Rules
+- 修复优先用最小回归用例复现旧行为，断言用户或 API 可见结果。通常 1–3 个用例即可。测试差异大于修复两倍时先简化准备过程。未经要求不为单个修复增加专用测试框架、生产钩子或模拟层。
+- Rust 单元测试放在实现附近的 `#[cfg(test)]` 模块。平台或 feature 限制跟随被测实现，纯函数可用 `#[cfg(any(feature = "...", test))]`。核对 `../distribution/packaging/run_rust_tests.py` 和 `../.github/workflows/build-client.yml` 的包、平台、特性与过滤器，确认新测试确实运行。缺失时补对应测试入口。
+- Dart 用例放在 `flutter/test/*_test.dart`。CI 在 VM 上运行 `flutter test`，仅浏览器用例需要独立验证。
 
-* Assume a Tokio runtime already exists.
-* Never create nested runtimes.
-* Never call `Runtime::block_on()` inside Tokio / async code.
-* Do not hide runtime creation inside helpers or libraries.
-* Do not hold locks across `.await`.
-* Prefer `.await`, `tokio::spawn`, channels.
-* Use `spawn_blocking` or dedicated threads for blocking work.
-* Do not use `std::thread::sleep()` in async code.
+## 本地化
 
-## Flutter Rust Bridge
+`src/lang/` 中，补译只填空值，不改键名、现有译文、`template.rs` 或人工维护的 `it.rs`。英文来源优先取 `en.rs` 非空值，否则用键名。保留占位符、转义序列、品牌和技术标识。URL 从 `en.rs` 原样复制。
 
-* Do **not** run `flutter_rust_bridge_codegen` — it requires a specific pinned version that is not easy to set up locally.
-* When adding new FFI functions in `src/flutter_ffi.rs`, hand-write the corresponding Dart wrappers instead of regenerating.
-* Web bridge (committed): edit `flutter/lib/web/bridge.dart` directly. Follow the existing patterns there for `SyncReturn<T>` / `Future<T>` and the `dart:js` glue.
-* Native bridge (`flutter/lib/generated_bridge.dart`, `src/bridge_generated.rs`, `src/bridge_generated.io.rs`): these are gitignored and regenerated by the project's CI codegen. Manually editing them locally is fine for development testing, but those edits do not persist into commits.
-
-## Web (Flutter Web) Architecture
-
-Flutter Web in this repo is **not** "Dart compiled to JS via Flutter alone". The runtime is split:
-
-* **Native targets (Win/Mac/Linux/Android/iOS)**: Rust drives sessions via `flutter_rust_bridge`; Dart only renders UI.
-* **Web target**: Rust does **not** run. There is a separate hand-written TypeScript / JavaScript client at `flutter/web/js/` (gitignored — not present in this repo, lives in the maintainer's local tree). It owns connection, codec, keyboard, clipboard, etc. — basically a JS port of the Rust client. The Dart UI talks to it through `flutter/lib/web/bridge.dart`, which uses `dart:js` to call JS-side functions and to register Dart-side callbacks on `window.*`.
-
-Implications when adding any session-runtime feature (keyboard, clipboard, audio, …):
-
-* The Rust implementation in `src/` is for **native only**. Don't try to compile it to wasm.
-* The matching Web-side logic must be written in TS/JS under `flutter/web/js/src/`. It's a translation of the Rust logic, usually simpler — Web is single-window, so any per-session-id plumbing in Rust collapses to a single global on Web.
-* `flutter/lib/web/bridge.dart` is the only place where Dart sees JS. Other Dart code stays platform-agnostic and goes through `bind`. Don't sprinkle `if (isWeb)` runtime branches in shared Dart files to call Web-specific logic — put the platform divergence in the bridge.
-* For JS → Dart events (e.g., a Web matcher firing), the convention is: Dart sets `js.context['onFooBar'] = (...) {...}` once at startup (typically in `mainInit`); the JS side calls `window.onFooBar(...)`. See `onLoadAbFinished`, `onLoadGroupFinished` for reference.
-* The maintainer cannot easily run `flutter_rust_bridge_codegen`, so when a new FFI function lands in `src/flutter_ffi.rs`:
-  1. add the Web counterpart to `flutter/lib/web/bridge.dart` by hand;
-  2. note that on the Web target it may need to be a no-op or a JS bridge call rather than a real Rust invocation.
-
-## Editing Hygiene
-
-* Change only what is required.
-* Prefer the smallest valid diff.
-* Do not refactor unrelated code.
-* Do not make formatting-only changes.
-* Keep naming/style consistent with nearby code.
-
-### Imports
-
-* One `use` per crate. Everything a file takes from the same crate goes in a
-  single braced block, not one statement per item:
-
-  ```rust
-  // no
-  use base::fs;
-  use base::message_proto::*;
-
-  // yes
-  use base::{fs, message_proto::*};
-  ```
-
-* The only reason to split is a `#[cfg(...)]` that does not apply to the whole
-  block -- an attribute binds to one item, so a differently-gated import has to
-  stand on its own. A `pub use` re-export likewise cannot join a plain `use`.
-
-  ```rust
-  #[cfg(not(feature = "flutter"))]
-  use base::fs;
-  use base::message_proto::*;
-  ```
-
-* When splitting an existing `use` because some of its items moved to another
-  crate, fold each side into that crate's existing block rather than leaving a
-  second statement behind.
-
-### Comments
-
-* Avoid comments unless they explain a non-obvious reason, constraint, or workaround.
-* Never restate what the code does; prefer clearer code instead.
-* If the code is self-explanatory, add no comment.
-
-### Be minimally invasive
-
-* Prefer purely additive changes: layer new (`#[cfg]`-gated) blocks or new functions around existing code instead of restructuring it. The ideal diff for a fix adds lines and modifies/deletes none.
-* Do not extract or reshape existing code just to enable your new code; look for a mechanism that leaves existing lines untouched (e.g. hide/show an existing object instead of refactoring its construction into a helper for rebuilding).
-* Accept a little duplication over a restructure. A new function that repeats a few lines of an existing one is a better diff than reshaping the original so both can share it.
-* Put new logic in self-contained functions in the module it belongs to (platform-specific logic in `src/platform/`, with `use` inside the function body to avoid churning shared import blocks). Call sites in shared files (`src/tray.rs`, `src/core_main.rs`, `src/server/connection.rs`, …) should be thin one-line hooks.
-
-### Scope check before touching shared code
-
-* Before changing a shared trait, a shared struct, or the signature of a widely used function, check whether the bug or feature is specific to one path. If it is, keep the change inside that path unless that is impossible, and say in the PR why it was.
-* If an unrelated caller needs `Default::default()`, `None`, or another placeholder solely to satisfy a signature you changed, the diff is too broad: stop and redesign.
-* The expected shape of a fix is a new function in the feature's own module, plus at most a new field or a thin hook in the shared code it needs. Feature-specific state belongs beside the feature's existing state, not in a new abstraction every caller has to learn.
-
-### Mandatory regression-surface check
-
-Before considering any implementation complete, perform a minimization pass over the final diff.
-
-* Inspect every modified existing file and every modified existing code path. Each must be strictly necessary for the requested change. Revert changes that are merely cleanup, refactoring, consistency improvements, or fixes for pre-existing issues.
-* For new features, preserve the existing implementation path when the feature is disabled or unsupported whenever practical. `feature off` should run the old code, not a rewritten equivalent.
-* Do not route existing behavior through a new abstraction merely to share code with the new feature. Prefer a parallel new function or a small amount of duplication over changing a proven existing path.
-* Keep new implementation logic in new or feature-specific modules. Changes to shared/core files should normally be thin hooks, capability checks, or protocol plumbing.
-* Do not fix unrelated pre-existing bugs in the same PR. Put them in a separate change unless they directly block correctness or security of the requested work.
-* For submodule bumps, inspect the exact commit range and ensure unrelated changes are not being pulled into the parent PR.
-* Before finalizing, explicitly report the regression surface: list the existing files and existing runtime paths whose behavior changed, and explain why each change is unavoidable.
-* During review, treat an unnecessarily modified legacy path as a review finding even if tests pass and the rewritten behavior appears equivalent.
-
-### Corner cases raised in review
-
-A refactor added to cover a corner case rarely converges. Each new counter, timestamp, cache or eviction/expiry rule interacts with state that existing code relies on, and the next review round finds the problems it introduced.
-
-* A corner case is still worth fixing when the fix is easy and low-risk: a local change of a few lines that adds no state and changes no existing lookup, such as moving a check or refusing bad input earlier.
-* When the only fix needs new state, a new lifecycle rule or a restructure, and the code already fails cleanly there or behaves as master does, document it as a known limit in the PR instead. Anything beyond the easy fix needs the maintainer's explicit go-ahead first.
-* Before adding state that reorders, expires or reuses existing data, list every lookup that reads that data and check each one still holds.
-* Prefer a clean failure, where the operation reports an error, over machinery that tries to make a rare case succeed.
-* A severity label from any reviewer (P1, Critical, Major) is not a triage result. Apply the next rule by consequence, not by label.
-* A corner case whose fix needs new state is fixed only when it crashes, loses data, weakens security, or a user has reported it. A rare cosmetic or layout glitch (e.g. rotation during an active drag, a feature that is off by default) is a known limit: reply once, list it under "Known limits" in the PR body, and leave the code alone.
-* When a finding is about behavior an earlier commit of this same PR introduced, fix it by removing or simplifying that commit, not by adding a layer on top.
-* Judge growth across all rounds, not per round. If review follow-ups have grown the non-test diff by more than half of the first fix, or added a new kind of state (handles into another component, cross-component references, deferred / post-frame callbacks, timers, caches, flags), stop and ask the maintainer before pushing.
-* When keeping the user's preferred state is hard in a rare case, fall back to a deterministic default computed from the current inputs. Do not coordinate mutable state across components or frames to preserve the preference.
-
-## Tests
-
-* A fix gets regression tests for the reported behavior only: they fail on master and pass with the fix. One to three tests is normal.
-* Assert what the user sees or what the API returns. Do not test private state, the order an algorithm runs its steps in, or each corner case raised in review.
-* Do not add test infrastructure (browser runners, golden/screenshot harnesses, new mock layers, test-only hooks in production code) for a bug fix unless the maintainer asks.
-* If the test diff is more than twice the fix, cut it back to the tests that pin the reported behavior. A state that needs long setup to reach is usually too rare to fix.
-* When the number of tests needed to describe the behavior keeps growing, the implementation is too complex: simplify it instead of adding tests.
-* Dart tests go in `flutter/test/*_test.dart`, nowhere else: CI runs `flutter test` over that directory and nothing outside it. It runs on the VM, so a `@TestOn('browser')` suite runs in no CI job.
-* Rust unit tests go in a `#[cfg(test)]` module beside the code. CI runs `cargo test --workspace` with the default features on x86_64 Linux, `cargo test --lib` on the root package with the release feature set on macOS and Windows plus `-p clipboard` there, and on Linux the `drm` test modules by name plus the `clipboard` package with `unix-file-copy-paste`. On macOS and Windows, a platform-gated test in another workspace crate runs only if that platform's job names the crate with `-p`. Gate a test module on a feature or `target_os` only when the code under test is gated; a pure helper that only a gated path calls gets `#[cfg(any(feature = "...", test))]`, so its tests run everywhere.
-* A test behind a feature that no CI build enables needs a `cargo test` line in `.github/workflows/build-client.yml` that names it. In the Linux drm job, wrap it in `run_drm_tests` so a filter that matches nothing fails instead of passing.
-* Web core tests are `flutter/web/js/src/*.test.ts`, run by jest in that repository's own CI.
-
-## Reviewing a PR
-
-* Review only what the diff introduces. Verify ownership with `gh pr diff` before reporting a finding — if the offending lines are untouched context, it is a pre-existing problem, not this PR's.
-* List pre-existing problems in a separate section at the end, or leave out the ones that are not fatal. Never mix them into the findings the author has to fix.
-* Before re-reviewing, read the author's reply comments. Do not re-raise items they declined on scope grounds.
-* State a finding's consequence exactly: distinguish "the value is lost" from "the shortcut is inert but the value still saves".
-* Do not report a rare corner case as blocking when fixing it needs new state; mark it as a known limit the author may leave unfixed.
-* Treat growth across review rounds as a finding: if the latest commits add more state than the original fix, say so instead of asking for more handling.
-
-## Localization (`src/lang/*.rs`)
-
-Each file is a `HashMap<key, translation>`. Layout:
-
-* `template.rs` is the master list of every key. **Never edit it** as part of translation work.
-* `en.rs` holds only the keys whose English display text differs from the key itself.
-* Every other file (`de.rs`, `fr.rs`, …) carries the full key set; an untranslated entry has an empty value: `("key", "")`.
-* `it.rs` is maintained by hand by its translator. Never fill or change its entries; when adding new keys, append them to it with `""` and leave the translation to the maintainer.
-
-### Finding the English source for a key
-
-When filling an empty entry, determine the source English text with this rule:
-
-* If `key` exists in `en.rs` **with a non-empty value**, that value is the source text (look it up in `en.rs`).
-* Otherwise the **key string itself is the source text** (the key is already plain English).
-
-Then translate that source into the file's target language (infer the language from the file's existing non-empty entries / filename).
-
-### Translation hygiene
-
-* Only fill empty values. Never change keys, and never touch existing non-empty translations.
-* Preserve placeholders (`{}`) and escape sequences (`\n`, `\"`) exactly as in the source.
-* Do not translate brand or technical tokens: `RustDesk`, `Socks5`, `TLS`, `UAC`, `Wayland`, `X11`, `TCP`, `UDP`, `2FA`, `RDP`, `D3D`, etc.
-* Copy URL values (e.g. `doc_*` keys) verbatim from `en.rs`.
-
-### Adding new keys (feature work)
-
-* New English-text keys use sentence case, not Title Case: `Use ID whitelisting`, **not** `Use ID Whitelisting`. Acronyms (ID, IP, 2FA…) stay uppercase. Legacy Title-Case keys (e.g. `Use IP Whitelisting`) stay as-is — do not rename them.
-* Since the key itself is the English display text, a sentence-case key usually needs **no** `en.rs` entry; add one only when the display text must differ from the key (e.g. `*_tip` keys).
-* Append each new key to `template.rs` (with `""`) and to every `src/lang/*.rs` file (translated, or `""` if unsure; always `""` for `it.rs`), at the end of the list.
+新增功能键使用英文句首大写，保留缩写和旧键大小写。追加到 `template.rs` 及各语言表末尾，模板、意大利语和不确定的译文留空。仅当英文显示文本与键名不同时才在 `en.rs` 增加映射。

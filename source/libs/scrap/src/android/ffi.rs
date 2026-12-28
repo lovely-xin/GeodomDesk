@@ -1,7 +1,8 @@
+use crate::android_frame::VideoFrame;
 use jni::objects::JByteBuffer;
 use jni::objects::JString;
 use jni::objects::JValue;
-use jni::sys::jboolean;
+use jni::sys::{jboolean, jint};
 use jni::JNIEnv;
 use jni::{
     objects::{GlobalRef, JClass, JObject},
@@ -14,17 +15,17 @@ use hbb_common::protobuf::Message;
 use jni::errors::{Error as JniError, Result as JniResult};
 use lazy_static::lazy_static;
 use serde::Deserialize;
-use std::ops::Not;
 use std::os::raw::c_void;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 lazy_static! {
     static ref JVM: RwLock<Option<JavaVM>> = RwLock::new(None);
     static ref MAIN_SERVICE_CTX: RwLock<Option<GlobalRef>> = RwLock::new(None); // MainService -> video service / audio service / info
     static ref APPLICATION_CONTEXT: RwLock<Option<GlobalRef>> = RwLock::new(None);
-    static ref VIDEO_RAW: Mutex<FrameRaw> = Mutex::new(FrameRaw::new("video", MAX_VIDEO_FRAME_TIMEOUT));
-    static ref AUDIO_RAW: Mutex<FrameRaw> = Mutex::new(FrameRaw::new("audio", MAX_AUDIO_FRAME_TIMEOUT));
+    static ref VIDEO_RAW: Mutex<VideoFrame> = Mutex::new(VideoFrame::default());
+    static ref AUDIO_RAW: Mutex<Option<AudioFrame>> = Mutex::new(None);
+    static ref AUDIO_READY: [hbb_common::tokio::sync::Notify; 2] = Default::default();
     static ref NDK_CONTEXT_INITED: Mutex<bool> = Default::default();
     static ref MEDIA_CODEC_INFOS: RwLock<Option<MediaCodecInfos>> = RwLock::new(None);
     static ref CLIPBOARD_MANAGER: RwLock<Option<GlobalRef>> = RwLock::new(None);
@@ -32,73 +33,32 @@ lazy_static! {
     static ref CLIPBOARDS_CLIENT: Mutex<Option<MultiClipboards>> = Mutex::new(None);
 }
 
-const MAX_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
-const MAX_AUDIO_FRAME_TIMEOUT: Duration = Duration::from_millis(1000);
-
-struct FrameRaw {
-    name: &'static str,
+#[derive(Default)]
+struct AudioFrame {
     data: Vec<u8>,
-    ready: bool,
-    last_update: Instant,
-    timeout: Duration,
-    enable: bool,
+    voice: bool,
+    arrival: Option<Instant>,
 }
 
-impl FrameRaw {
-    fn new(name: &'static str, timeout: Duration) -> Self {
-        FrameRaw {
-            name,
-            data: Vec::new(),
-            ready: false,
-            last_update: Instant::now(),
-            timeout,
-            enable: false,
-        }
-    }
-
-    fn set_enable(&mut self, value: bool) {
-        self.enable = value;
-        self.ready = false;
-        self.data = Vec::new();
-    }
-
-    fn update(&mut self, data: *mut u8, len: usize) {
-        if self.enable.not() || data.is_null() || len == 0 {
-            return;
-        }
-        let src = unsafe { std::slice::from_raw_parts(data, len) };
-        self.data.clear();
-        self.data.extend_from_slice(src);
-        self.ready = true;
-        self.last_update = Instant::now();
-    }
-
-    fn take<'a>(&mut self, dst: &mut Vec<u8>, last: &mut Vec<u8>) -> Option<()> {
-        if self.enable.not() || !self.ready {
-            return None;
-        }
-        if self.last_update.elapsed() > self.timeout {
-            log::trace!("Failed to take {} raw,timeout!", self.name);
-            return None;
-        }
-        self.ready = false;
-        // Never true: `last` starts empty and only `would_block_if_equal` fills it. Left off on
-        // purpose: Android sends a frame only when the screen recomposes, so repeats are rare.
-        if last.len() == self.data.len() && crate::would_block_if_equal(last, &self.data).is_err()
-        {
-            return None;
-        }
-        std::mem::swap(dst, &mut self.data);
-        Some(())
-    }
+pub fn get_video_raw(dst: &mut Arc<Vec<u8>>, width: usize, height: usize) -> Option<()> {
+    VIDEO_RAW.lock().ok()?.take(dst, width, height)
 }
 
-pub fn get_video_raw<'a>(dst: &mut Vec<u8>, last: &mut Vec<u8>) -> Option<()> {
-    VIDEO_RAW.lock().ok()?.take(dst, last)
-}
-
-pub fn get_audio_raw<'a>(dst: &mut Vec<u8>, last: &mut Vec<u8>) -> Option<()> {
-    AUDIO_RAW.lock().ok()?.take(dst, last)
+pub async fn get_audio_raw(dst: &mut Vec<u8>, voice: bool) -> Option<()> {
+    // The playback and microphone services wait on independent notifications.
+    hbb_common::tokio::time::timeout(
+        Duration::from_millis(100),
+        AUDIO_READY[voice as usize].notified(),
+    )
+    .await
+    .ok()?;
+    let mut audio = AUDIO_RAW.lock().ok()?;
+    let frame = audio.as_mut()?;
+    if frame.voice != voice || frame.arrival.take()?.elapsed() > Duration::from_millis(200) {
+        return None;
+    }
+    std::mem::swap(dst, &mut frame.data);
+    Some(())
 }
 
 pub fn get_clipboards(client: bool) -> Option<MultiClipboards> {
@@ -109,32 +69,55 @@ pub fn get_clipboards(client: bool) -> Option<MultiClipboards> {
     }
 }
 
+fn with_buffer(env: &JNIEnv, buffer: JByteBuffer, read: impl FnOnce(&[u8])) {
+    if let (Ok(data), Ok(len)) = (
+        env.get_direct_buffer_address(&buffer),
+        env.get_direct_buffer_capacity(&buffer),
+    ) {
+        if !data.is_null() && len > 0 && len <= isize::MAX as usize {
+            // SAFETY: Kotlin keeps the direct buffer live and exclusive until JNI returns.
+            read(unsafe { std::slice::from_raw_parts(data, len) });
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_ffi_FFI_onVideoFrameUpdate(
     env: JNIEnv,
     _class: JClass,
-    buffer: JObject,
+    buffer: JByteBuffer,
+    width: jint,
+    height: jint,
+    row_stride: jint,
 ) {
-    let jb = JByteBuffer::from(buffer);
-    if let Ok(data) = env.get_direct_buffer_address(&jb) {
-        if let Ok(len) = env.get_direct_buffer_capacity(&jb) {
-            VIDEO_RAW.lock().unwrap().update(data, len);
-        }
+    if width <= 0 || height <= 0 || row_stride <= 0 {
+        return;
     }
+    with_buffer(&env, buffer, |data| {
+        if let Ok(mut video) = VIDEO_RAW.lock() {
+            video.publish(data, width as usize, height as usize, row_stride as usize);
+        }
+    });
 }
 
 #[no_mangle]
 pub extern "system" fn Java_ffi_FFI_onAudioFrameUpdate(
     env: JNIEnv,
     _class: JClass,
-    buffer: JObject,
+    buffer: JByteBuffer,
+    voice: jboolean,
 ) {
-    let jb = JByteBuffer::from(buffer);
-    if let Ok(data) = env.get_direct_buffer_address(&jb) {
-        if let Ok(len) = env.get_direct_buffer_capacity(&jb) {
-            AUDIO_RAW.lock().unwrap().update(data, len);
+    with_buffer(&env, buffer, |data| {
+        if let Ok(mut audio) = AUDIO_RAW.lock() {
+            if let Some(frame) = audio.as_mut() {
+                frame.data.clear();
+                frame.data.extend_from_slice(data);
+                frame.voice = voice != 0;
+                frame.arrival = Some(Instant::now());
+                AUDIO_READY[frame.voice as usize].notify_one();
+            }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -143,19 +126,21 @@ pub extern "system" fn Java_ffi_FFI_onClipboardUpdate(
     _class: JClass,
     buffer: JByteBuffer,
 ) {
-    if let Ok(data) = env.get_direct_buffer_address(&buffer) {
-        if let Ok(len) = env.get_direct_buffer_capacity(&buffer) {
-            let data = unsafe { std::slice::from_raw_parts(data, len) };
-            if let Ok(clips) = MultiClipboards::parse_from_bytes(&data[1..]) {
-                let is_client = data[0] == 1;
-                if is_client {
-                    *CLIPBOARDS_CLIENT.lock().unwrap() = Some(clips);
-                } else {
-                    *CLIPBOARDS_HOST.lock().unwrap() = Some(clips);
-                }
+    with_buffer(&env, buffer, |data| {
+        let Some((&side, body)) = data.split_first() else {
+            return;
+        };
+        if let Ok(clips) = MultiClipboards::parse_from_bytes(body) {
+            let queue = if side == 1 {
+                &*CLIPBOARDS_CLIENT
+            } else {
+                &*CLIPBOARDS_HOST
+            };
+            if let Ok(mut slot) = queue.lock() {
+                *slot = Some(clips);
             }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -168,11 +153,10 @@ pub extern "system" fn Java_ffi_FFI_setFrameRawEnable(
     let mut env = env;
     if let Ok(name) = env.get_string(&name) {
         let name: String = name.into();
-        let value = value.eq(&1);
-        if name.eq("video") {
-            VIDEO_RAW.lock().unwrap().set_enable(value);
-        } else if name.eq("audio") {
-            AUDIO_RAW.lock().unwrap().set_enable(value);
+        match name.as_str() {
+            "video" => VIDEO_RAW.lock().unwrap().set_enable(value != 0),
+            "audio" => *AUDIO_RAW.lock().unwrap() = (value != 0).then(AudioFrame::default),
+            _ => {}
         }
     };
 }
@@ -304,23 +288,39 @@ pub fn call_main_service_pointer_input(kind: &str, mask: i32, x: i32, y: i32) ->
     }
 }
 
+// Native input and clipboard threads may stay attached across many events.
+// Release the temporary byte array and any pending Java exception per call.
+fn call_byte_array_method(
+    env: &mut JNIEnv,
+    target: &GlobalRef,
+    method: &str,
+    data: &[u8],
+) -> JniResult<()> {
+    let result = env.with_local_frame(4, |env| -> JniResult<()> {
+        let data = env.byte_array_from_slice(data)?;
+        env.call_method(
+            target,
+            method,
+            "([B)V",
+            &[JValue::Object(&JObject::from(data))],
+        )?;
+        Ok(())
+    });
+    if result.is_err() && env.exception_check()? {
+        env.exception_clear()?;
+    }
+    result
+}
+
 pub fn call_main_service_key_event(data: &[u8]) -> JniResult<()> {
     if let (Some(jvm), Some(ctx)) = (
         JVM.read().unwrap().as_ref(),
         MAIN_SERVICE_CTX.read().unwrap().as_ref(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
-        let data = env.byte_array_from_slice(data)?;
-
-        env.call_method(
-            ctx,
-            "rustKeyEventInput",
-            "([B)V",
-            &[JValue::Object(&JObject::from(data))],
-        )?;
-        return Ok(());
+        call_byte_array_method(&mut env, ctx, "rustKeyEventInput", data)
     } else {
-        return Err(JniError::ThrowFailed(-1));
+        Err(JniError::ThrowFailed(-1))
     }
 }
 
@@ -347,17 +347,9 @@ pub fn call_clipboard_manager_update_clipboard(data: &[u8]) -> JniResult<()> {
         CLIPBOARD_MANAGER.read().unwrap().as_ref(),
     ) {
         let mut env = jvm.attach_current_thread()?;
-        let data = env.byte_array_from_slice(data)?;
-
-        env.call_method(
-            cm,
-            "rustUpdateClipboard",
-            "([B)V",
-            &[JValue::Object(&JObject::from(data))],
-        )?;
-        return Ok(());
+        call_byte_array_method(&mut env, cm, "rustUpdateClipboard", data)
     } else {
-        return Err(JniError::ThrowFailed(-1));
+        Err(JniError::ThrowFailed(-1))
     }
 }
 

@@ -5,7 +5,8 @@ import 'package:dash_chat_2/dash_chat_2.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter_hbb/common.dart' show SessionID;
+import 'package:flutter_hbb/common.dart'
+    show OverlayDialogManager, SessionID, globalKey, isMobile, msgBox;
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/shortcut_constants.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
@@ -45,6 +46,57 @@ class _ChatBinding extends Fake implements RustdeskImpl {
 class _ToolbarBinding extends _ChatBinding {
   String option = '';
   int voiceCallRequests = 0;
+  final password = Completer<String?>();
+  final disconnect = Completer<void>();
+  final inputs = <String>[];
+
+  @override
+  Future<String?> sessionGetOption(
+          {required SessionID sessionId, required String arg, dynamic hint}) =>
+      arg == 'os-password' ? password.future : Future.value('');
+
+  @override
+  Future<void> sessionInputOsPassword(
+      {required SessionID sessionId,
+      required String value,
+      dynamic hint}) async {
+    inputs.add('password');
+  }
+
+  @override
+  Future<void> sessionInputString(
+      {required SessionID sessionId,
+      required String value,
+      dynamic hint}) async {
+    inputs.add('clipboard');
+  }
+
+  @override
+  Future<void> sessionPeerOption(
+      {required SessionID sessionId,
+      required String name,
+      required String value,
+      dynamic hint}) async {
+    inputs.add(name);
+  }
+
+  @override
+  void sessionEnqueueMouse(
+      {required SessionID sessionId, required String msg, dynamic hint}) {}
+
+  @override
+  Future<void> sessionSetCommon(
+          {required SessionID sessionId,
+          required String key,
+          required String value,
+          dynamic hint}) =>
+      disconnect.future;
+
+  @override
+  String mainGetPeerOptionSync(
+          {required String id, required String key, dynamic hint}) =>
+      '';
+
   @override
   Future<void> sessionRequestVoiceCall(
       {required SessionID sessionId, dynamic hint}) async {
@@ -144,6 +196,12 @@ Future<void> _rawKey(InputModel input,
 
 class _Session extends Fake implements FFI {
   @override
+  int sessionEpoch = 1;
+  @override
+  late final dialogManager = OverlayDialogManager(this);
+  @override
+  late final inputModel = InputModel(WeakReference<FFI>(this));
+  @override
   bool closed = false;
   @override
   final String id = 'test-peer';
@@ -173,6 +231,149 @@ void main() {
   });
 
   tearDown(() => model.clear());
+
+  testWidgets('deferred input belongs to the originating connection attempt',
+      (tester) async {
+    final binding = _ToolbarBinding();
+    platformFFI.setBindingForTesting(binding);
+    final clipboard = Completer<Object?>();
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async =>
+            call.method == 'Clipboard.getData' ? await clipboard.future : null);
+    await tester.pumpWidget(const SizedBox());
+    final context = tester.element(find.byType(SizedBox));
+    void send() {
+      final entries = toolbarControls(context, session.id, session);
+      entries.singleWhere((e) => e.trailingIcon != null).onPressed!();
+      entries
+          .singleWhere(
+              (e) => e.actionId == kShortcutActionSendClipboardKeystrokes)
+          .onPressed!();
+    }
+
+    send();
+    session.sessionEpoch++; // Reopening the same peer reuses the native ID.
+    binding.password.complete('fixture');
+    await tester.pump();
+    expect(binding.inputs, isEmpty);
+    send();
+    await tester.pump();
+    expect(binding.inputs, ['password']);
+    // Invalidate the attempt without changing the ID or page epoch.
+    session.ffiModel.clear();
+    clipboard.complete({'text': 'fixture'});
+    await tester.pump();
+    expect(binding.inputs, ['password']);
+    send();
+    await tester.pump();
+    expect(binding.inputs, ['password', 'password', 'clipboard']);
+  });
+
+  testWidgets('an old password prompt cannot save or type on a reopened peer',
+      (tester) async {
+    final binding = _ToolbarBinding()..password.complete('');
+    platformFFI.setBindingForTesting(binding);
+    await tester.pumpWidget(
+        MaterialApp(navigatorKey: globalKey, home: const Scaffold()));
+    Future<void> submit({required bool replaced}) async {
+      toolbarControls(globalKey.currentContext!, session.id, session)
+          .singleWhere((e) => e.trailingIcon != null)
+          .onPressed!();
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'fixture');
+      if (replaced) session.sessionEpoch++;
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      expect(session.dialogManager.hasAny, isFalse);
+    }
+
+    await submit(replaced: true);
+    expect(binding.inputs, isEmpty);
+    await submit(replaced: false);
+    expect(binding.inputs, ['os-password', 'auto-login', 'password']);
+  });
+
+  testWidgets('a mobile Wayland confirmation expires on page replacement',
+      (tester) async {
+    final binding = _ToolbarBinding();
+    platformFFI.setBindingForTesting(binding);
+    final previous = isMobile;
+    isMobile = true;
+    final first = waylandKeyboardConnectionId(session);
+    addTearDown(() {
+      clearWaylandKeyboardPromptSuppressedForConnection(first);
+      isMobile = previous;
+      session.dialogManager.dismissAll();
+      session.closed = true;
+      session.inputModel.disposeRelativeMouseMode();
+    });
+    session.ffiModel.pi
+      ..platform = kPeerPlatformLinux
+      ..platformAdditions[kPlatformAdditionsIsWayland] = true;
+    final pending = Completer<void>();
+    tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.getData') {
+        if (session.sessionEpoch > 1) await pending.future;
+        return {'text': 'fixture'};
+      }
+      if (call.method == 'Clipboard.hasStrings') return {'value': true};
+      return null;
+    });
+    await tester.pumpWidget(
+        MaterialApp(navigatorKey: globalKey, home: const Scaffold()));
+    void send() {
+      toolbarControls(globalKey.currentContext!, session.id, session)
+          .singleWhere(
+              (e) => e.actionId == kShortcutActionSendClipboardKeystrokes)
+          .onPressed!();
+    }
+
+    send();
+    await tester.pump();
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+    send();
+    await tester.pump();
+    expect(binding.inputs, ['clipboard', 'clipboard']);
+    session.sessionEpoch++;
+    send();
+    await tester.pump();
+    expect(find.text('OK'), findsOneWidget);
+    expect(session.inputModel.keyboardInputAllowed, isFalse);
+    await tester.tap(find.text('OK'));
+    await tester.pump();
+    session.sessionEpoch++;
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(session.inputModel.keyboardInputAllowed, isFalse);
+    expect(session.dialogManager.hasAny, isFalse);
+    expect(binding.inputs, hasLength(2));
+  });
+
+  testWidgets('late disconnect cannot dismiss a replacement connection prompt',
+      (tester) async {
+    final binding = _ToolbarBinding();
+    platformFFI.setBindingForTesting(binding);
+    await tester.pumpWidget(
+        MaterialApp(navigatorKey: globalKey, home: const Scaffold()));
+    final dialogs = session.dialogManager;
+    var closed = false;
+    msgBox(session.sessionId, 'insecure-connection', 'Warning', 'Confirm', '',
+        dialogs, onCloseSession: () => closed = true);
+    await tester.pump();
+    await tester.tap(find.text('Disconnect'));
+    dialogs.dismissAll();
+    session.ffiModel.clear();
+    final next = dialogs.showLoading('Connecting...');
+    binding.disconnect.complete();
+    await tester.pump();
+    expect(closed, isFalse);
+    expect(dialogs.existing(next), isTrue);
+    dialogs.dismissAll();
+    await tester.pumpAndSettle();
+  });
 
   for (final peer in [
     kPeerPlatformWindows,

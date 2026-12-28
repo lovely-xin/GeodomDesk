@@ -147,6 +147,19 @@ async fn recent_devices(token: &str) -> ResultType<(Vec<Device>, &'static str)> 
         }
     }
     if let Some(error) = unavailable {
+        // Different tokens can represent the same account. A fresh, verified
+        // profile is required before consulting another login's history.
+        if let Ok(owner) = tokio::time::timeout(
+            Duration::from_secs(2), verified_owner(token),
+        ).await {
+            if let Some(owner) = owner? {
+                if let Some(peers) = crate::geodomdesk_recent::cli_peers(token, Some(&owner)) {
+                    if !peers.is_empty() {
+                        return Ok((peers, "desktop_cache"));
+                    }
+                }
+            }
+        }
         return Err(stage::wrap(error, "recent", "not_started"));
     }
     let owner = verified_owner(token).await?;
@@ -229,7 +242,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
     match args.next().as_deref() {
         Some("list" | "ls") => {}
         Some("--help" | "-h") => {
-            println!("{}", cli::USAGE);
+            cli::print_usage();
             return Ok(0);
         }
         _ => bail!(
@@ -237,13 +250,11 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
         ),
     }
     let Some(options) = ListOptions::parse(args)? else {
-        println!("{}", cli::USAGE);
+        cli::print_usage();
         return Ok(0);
     };
     let limit = options.limit.unwrap_or(usize::MAX);
-    let token = auth::account_token(None, true)
-        .await
-        .map_err(|error| stage::wrap(error, "account_auth", "not_started"))?;
+    let (_, token) = auth::active_account().map_err(auth::account_error)?;
     let (mut peers, origin) = recent_devices(&token).await?;
     if !peers.is_empty() {
         // SyncConfig replaces process-wide settings. Only use it after the

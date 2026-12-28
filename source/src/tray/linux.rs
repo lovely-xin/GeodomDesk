@@ -80,7 +80,9 @@ pub(crate) fn ensure_running() {
         return;
     }
     hbb_common::allow_err!(crate::platform::check_autostart_config());
-    hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
+    if let Ok(child) = crate::run_me(vec!["--tray"]) {
+        crate::server::track_child(child);
+    }
 }
 
 pub(super) fn run() -> ResultType<()> {
@@ -89,7 +91,6 @@ pub(super) fn run() -> ResultType<()> {
     };
     let _indicator = indicator()?;
     gtk::init()?;
-    crate::server::check_zombie();
     super::make_tray()
 }
 

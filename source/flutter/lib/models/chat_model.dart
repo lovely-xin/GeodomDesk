@@ -86,6 +86,7 @@ class ChatModel with ChangeNotifier {
 
   @override
   void dispose() {
+    onVoiceCallClosed('');
     _focusTimer?.cancel();
     inputNode.removeListener(_updateChatInputControl);
     _restoreChatInputControl();
@@ -355,6 +356,35 @@ class ChatModel with ChangeNotifier {
     }
   }
 
+  // History is grouped by peer. A draft belongs only to one live connection.
+  void _selectRecipient(MessageKey key) {
+    if (_currentKey.peerId == key.peerId && _currentKey.connId == key.connId) {
+      return;
+    }
+    final clients = _currentKey.connId >= 0 || key.connId >= 0
+        ? parent.target?.serverModel.clients
+        : null;
+    final previous = clients?.firstWhereOrNull((client) =>
+        client.id == _currentKey.connId &&
+        client.peerId == _currentKey.peerId &&
+        !client.disconnected);
+    if (previous != null) {
+      previous.chatDraft = textController.value.copyWith(composing: TextRange.empty);
+    }
+    final next = clients?.firstWhereOrNull((client) =>
+        client.id == key.connId && client.peerId == key.peerId && !client.disconnected);
+    _currentKey = key;
+    textController.value = next?.chatDraft ?? TextEditingValue.empty;
+    next?.chatDraft = null;
+  }
+
+  void forgetRecipient(int connId) {
+    if (_currentKey.connId == connId) {
+      _currentKey = MessageKey('', -2);
+      textController.clear();
+    }
+  }
+
   changeCurrentKey(MessageKey key) {
     updateConnIdOfKey(key);
     String? peerName;
@@ -376,7 +406,7 @@ class ChatModel with ChangeNotifier {
         _messages[key]?.chatUser.firstName = peerName;
       }
     }
-    _currentKey = key;
+    _selectRecipient(key);
     notifyListeners();
     mobileClearClientUnread(key.connId);
   }
@@ -388,7 +418,10 @@ class ChatModel with ChangeNotifier {
       return;
     }
     if (text.isEmpty) return;
-    if (desktopType == DesktopType.cm) {
+    final manager = desktopType == DesktopType.cm;
+    // An approval can arrive while the native window or chat panel is opening.
+    bool reviewing() => manager && session.serverModel.selectedApproval != null;
+    if (manager && !reviewing()) {
       await showCmWindow();
     }
     String? peerId;
@@ -411,7 +444,7 @@ class ChatModel with ChangeNotifier {
       showChatIconOverlay();
     }
     // show chat page
-    await showChatPage(messagekey);
+    if (!reviewing()) await showChatPage(messagekey);
     late final ChatUser chatUser;
     if (id == clientModeID) {
       chatUser = ChatUser(
@@ -449,14 +482,13 @@ class ChatModel with ChangeNotifier {
         return;
       }
       if (isDesktop) {
-        windowOnTop(null);
-        // disable auto jumpTo other tab when hasFocus, and mark unread message
-        final currentSelectedTab =
-            session.serverModel.tabController.state.value.selectedTabInfo;
-        if (currentSelectedTab.key != id.toString() && inputNode.hasFocus) {
+        if (!manager) windowOnTop(null);
+        final typingElsewhere =
+            inputNode.hasFocus && session.serverModel.selectedClient?.id != id;
+        if (reviewing() || typingElsewhere) {
           client.unreadChatMessageCount.value += 1;
         } else {
-          parent.target?.serverModel.jumpTo(id);
+          session.serverModel.jumpTo(id);
         }
       } else {
         if (HomePage.homeKey.currentState?.isChatPageCurrentTab != true ||
@@ -469,9 +501,9 @@ class ChatModel with ChangeNotifier {
     }
     insertMessage(messagekey,
         ChatMessage(text: text, user: chatUser, createdAt: DateTime.now()));
-    if (id == clientModeID || _currentKey.peerId.isEmpty) {
+    if (id == clientModeID || _currentKey.peerId.isEmpty && !reviewing()) {
       // client or invalid
-      _currentKey = messagekey;
+      _selectRecipient(messagekey);
       mobileClearClientUnread(messagekey.connId);
     }
     latestReceivedKey = messagekey;
@@ -536,7 +568,7 @@ class ChatModel with ChangeNotifier {
       return;
     }
     if (_currentKey == key || _currentKey.peerId.isEmpty) {
-      _currentKey = key; // hash != assign
+      _selectRecipient(key);
     }
   }
 
@@ -631,19 +663,28 @@ class ChatModel with ChangeNotifier {
     _voiceCallStatus.value = VoiceCallStatus.waitingForResponse;
   }
 
-  void onVoiceCallStarted() {
+  String? _captureId;
+
+  Future<void> onVoiceCallStarted() async {
+    if (_voiceCallStatus.value == VoiceCallStatus.connected) return;
     _voiceCallStatus.value = VoiceCallStatus.connected;
-    if (isAndroid) {
-      parent.target?.invokeMethod("on_voice_call_started");
+    if (!isAndroid) return;
+    final captureId = const Uuid().v4();
+    _captureId = captureId;
+    final started = await parent.target
+        ?.invokeMethodWithResult<bool>('on_voice_call_started', captureId);
+    if (started != true && _captureId == captureId) {
+      _captureId = null;
+      closeVoiceCall();
     }
   }
 
   void onVoiceCallClosed(String reason) {
     _voiceCallStatus.value = VoiceCallStatus.notStarted;
-    if (isAndroid) {
-      // We can always invoke "on_voice_call_closed"
-      // no matter if the `_voiceCallStatus` was `VoiceCallStatus.notStarted` or not.
-      parent.target?.invokeMethod("on_voice_call_closed");
+    final captureId = _captureId;
+    _captureId = null;
+    if (captureId != null) {
+      parent.target?.invokeMethod('on_voice_call_closed', captureId);
     }
   }
 

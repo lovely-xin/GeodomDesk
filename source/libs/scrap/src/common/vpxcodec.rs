@@ -50,6 +50,7 @@ pub struct VpxEncoder {
     id: VpxVideoCodecId,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    force_keyframe: bool,
 }
 
 pub struct VpxDecoder {
@@ -129,6 +130,16 @@ impl EncoderApi for VpxEncoder {
                     VPX_ENCODER_ABI_VERSION as _
                 ));
 
+                // A rejected control below must also destroy the initialized codec.
+                let mut encoder = Self {
+                    ctx,
+                    width: config.width as _,
+                    height: config.height as _,
+                    id: config.codec,
+                    i444,
+                    yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    force_keyframe: false,
+                };
                 if config.codec == VpxVideoCodecId::VP9 {
                     // set encoder internal speed settings
                     // in ffmpeg, it is --speed option
@@ -145,7 +156,11 @@ impl EncoderApi for VpxEncoder {
                     Higher numbers (7 or 8) will be lower quality but more manageable for lower latency
                     use cases and also for lower CPU power devices such as mobile.
                     */
-                    call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 7,));
+                    call_vpx!(vpx_codec_control_(
+                        &mut encoder.ctx,
+                        VP8E_SET_CPUUSED as _,
+                        7
+                    ));
                     // set row level multi-threading
                     /*
                     as some people in comments and below have already commented,
@@ -158,30 +173,27 @@ impl EncoderApi for VpxEncoder {
                     $tile_rows * $tile_columns
                     */
                     call_vpx!(vpx_codec_control_(
-                        &mut ctx,
+                        &mut encoder.ctx,
                         VP9E_SET_ROW_MT as _,
                         1 as c_int
                     ));
 
                     call_vpx!(vpx_codec_control_(
-                        &mut ctx,
+                        &mut encoder.ctx,
                         VP9E_SET_TILE_COLUMNS as _,
                         4 as c_int
                     ));
                 } else if config.codec == VpxVideoCodecId::VP8 {
                     // https://github.com/webmproject/libvpx/blob/972149cafeb71d6f08df89e91a0130d6a38c4b15/vpx/vp8cx.h#L172
                     // https://groups.google.com/a/webmproject.org/g/webm-discuss/c/DJhSrmfQ61M
-                    call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 12,));
+                    call_vpx!(vpx_codec_control_(
+                        &mut encoder.ctx,
+                        VP8E_SET_CPUUSED as _,
+                        12
+                    ));
                 }
 
-                Ok(Self {
-                    ctx,
-                    width: config.width as _,
-                    height: config.height as _,
-                    id: config.codec,
-                    i444,
-                    yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
-                })
+                Ok(encoder)
             }
             _ => Err(anyhow!("encoder type mismatch")),
         }
@@ -206,6 +218,10 @@ impl EncoderApi for VpxEncoder {
         } else {
             Err(VpxNoOutput.into())
         }
+    }
+
+    fn request_keyframe(&mut self) {
+        self.force_keyframe = true;
     }
 
     fn yuvfmt(&self) -> crate::EncodeYuvFormat {
@@ -284,12 +300,17 @@ impl VpxEncoder {
             data.as_ptr() as _,
         ));
 
+        let flags = if std::mem::take(&mut self.force_keyframe) {
+            VPX_EFLAG_FORCE_KF
+        } else {
+            0
+        };
         call_vpx!(vpx_codec_encode(
             &mut self.ctx,
             &image,
             pts as _,
             1, // Duration
-            0, // Flags
+            flags as _,
             VPX_DL_REALTIME as _,
         ));
 
@@ -402,7 +423,7 @@ impl Drop for VpxEncoder {
         unsafe {
             let result = vpx_codec_destroy(&mut self.ctx);
             if result != VPX_CODEC_OK {
-                panic!("failed to destroy vpx codec");
+                log::warn!("Failed to destroy VPX encoder: {result:?}");
             }
         }
     }
@@ -562,30 +583,16 @@ pub struct DecodeFrames<'a> {
 }
 
 impl<'a> Iterator for DecodeFrames<'a> {
-    type Item = Image;
+    type Item = Image<'a>;
     fn next(&mut self) -> Option<Self::Item> {
         let img = unsafe { vpx_codec_get_frame(self.ctx, &mut self.iter) };
-        if img.is_null() {
-            return None;
-        } else {
-            return Some(Image(img));
-        }
+        // The decoder owns the frame list until the next decode (including flush).
+        unsafe { img.as_ref() }.map(Image)
     }
 }
 
-// https://chromium.googlesource.com/webm/libvpx/+/bali/vpx/src/vpx_image.c
-pub struct Image(*mut vpx_image_t);
-impl Image {
-    #[inline]
-    pub fn new() -> Self {
-        Self(std::ptr::null_mut())
-    }
-
-    #[inline]
-    pub fn is_null(&self) -> bool {
-        self.0.is_null()
-    }
-
+pub struct Image<'a>(&'a vpx_image_t);
+impl Image<'_> {
     #[inline]
     pub fn format(&self) -> vpx_img_fmt_t {
         // VPX_IMG_FMT_I420
@@ -594,11 +601,11 @@ impl Image {
 
     #[inline]
     pub fn inner(&self) -> &vpx_image_t {
-        unsafe { &*self.0 }
+        self.0
     }
 }
 
-impl GoogleImage for Image {
+impl GoogleImage for Image<'_> {
     #[inline]
     fn width(&self) -> usize {
         self.inner().d_w as _
@@ -623,14 +630,6 @@ impl GoogleImage for Image {
         match self.inner().fmt {
             vpx_img_fmt::VPX_IMG_FMT_I444 => Chroma::I444,
             _ => Chroma::I420,
-        }
-    }
-}
-
-impl Drop for Image {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { vpx_img_free(self.0) };
         }
     }
 }

@@ -9,7 +9,6 @@ import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
-import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
@@ -385,102 +384,85 @@ void changeIdWhiteList({Function()? callback}) async {
   });
 }
 
-Future<String> changeDirectAccessPort(
-    String currentIP, String currentPort) async {
-  final controller = TextEditingController(text: currentPort);
-  await gFFI.dialogManager.show((setState, close, context) {
-    return CustomAlertDialog(
-      title: Text(translate("Change Local Port")),
-      content: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const SizedBox(height: 8.0),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                        maxLines: null,
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(
-                            hintText: '21128',
-                            isCollapsed: true,
-                            prefix: Text('$currentIP : '),
-                            suffix: IconButton(
-                                padding: EdgeInsets.zero,
-                                icon: const Icon(Icons.clear, size: 16),
-                                onPressed: () => controller.clear())),
-                        inputFormatters: [
-                          FilteringTextInputFormatter.allow(RegExp(
-                              r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
-                        ],
-                        controller: controller,
-                        autofocus: true)
-                    .workaroundFreezeLinuxMint(),
-              ),
-            ],
-          ),
-        ],
-      ),
-      actions: [
-        dialogButton("Cancel", onPressed: close, isOutline: true),
-        dialogButton("OK", onPressed: () async {
-          await bind.mainSetOption(
-              key: kOptionDirectAccessPort, value: controller.text);
-          close();
-        }),
-      ],
-      onCancel: close,
-    );
-  });
-  return controller.text;
-}
+Future<String?> changeDirectAccessPort(String currentIP, String currentPort) =>
+    _editNumberOption(kOptionDirectAccessPort, currentPort,
+        title: 'Change Local Port', hint: '21128', prefix: '$currentIP : ');
 
-Future<String> changeAutoDisconnectTimeout(String old) async {
-  final controller = TextEditingController(text: old);
-  await gFFI.dialogManager.show((setState, close, context) {
+Future<String?> changeAutoDisconnectTimeout(String old) =>
+    _editNumberOption(kOptionAutoDisconnectTimeout, old,
+        title: 'Timeout in minutes', hint: '10');
+
+Future<String?> _editNumberOption(String key, String current,
+    {required String title, required String hint, String? prefix}) async {
+  final dialogs = gFFI.dialogManager;
+  if (dialogs.existing(key)) return null;
+  final field = GlobalKey<FormFieldState<String>>();
+  var saving = false;
+  String? error;
+
+  return dialogs.show<String>((setState, close, context) {
+    void cancel() {
+      if (!saving) close();
+    }
+
+    Future<void> submit() async {
+      final editor = field.currentState;
+      if (editor == null || saving || !dialogs.existing(key)) return;
+      final value = editor.value ?? '';
+      final number = int.tryParse(value);
+      // Empty and zero both select the native default.
+      if (value.isNotEmpty &&
+          (number == null ||
+              number < 0 ||
+              number > 65535 ||
+              number.toString() != value)) {
+        setState(() => error = translate('Invalid format'));
+        return;
+      }
+      setState(() {
+        saving = true;
+        error = null;
+      });
+      try {
+        await bind.mainSetOption(key: key, value: value);
+        if (editor.mounted) close(value);
+      } catch (_) {
+        if (!editor.mounted) return;
+        setState(() {
+          saving = false;
+          error = translate('Failed');
+        });
+      }
+    }
+
     return CustomAlertDialog(
-      title: Text(translate("Timeout in minutes")),
-      content: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const SizedBox(height: 8.0),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                        maxLines: null,
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(
-                            hintText: '10',
-                            isCollapsed: true,
-                            suffix: IconButton(
-                                padding: EdgeInsets.zero,
-                                icon: const Icon(Icons.clear, size: 16),
-                                onPressed: () => controller.clear())),
-                        inputFormatters: [
-                          FilteringTextInputFormatter.allow(RegExp(
-                              r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
-                        ],
-                        controller: controller,
-                        autofocus: true)
-                    .workaroundFreezeLinuxMint(),
-              ),
-            ],
+      title: Text(translate(title)),
+      content: TextFormField(
+        key: field,
+        initialValue: current,
+        autofocus: true,
+        enabled: !saving,
+        keyboardType: TextInputType.number,
+        decoration: InputDecoration(
+          hintText: hint,
+          prefixText: prefix,
+          errorText: error,
+          suffixIcon: IconButton(
+            icon: const Icon(Icons.clear, size: 16),
+            onPressed: saving ? null : () => field.currentState?.didChange(''),
           ),
-        ],
-      ),
+        ),
+        onFieldSubmitted: (_) => submit(),
+      ).workaroundFreezeLinuxMint(),
       actions: [
-        dialogButton("Cancel", onPressed: close, isOutline: true),
-        dialogButton("OK", onPressed: () async {
-          await bind.mainSetOption(
-              key: kOptionAutoDisconnectTimeout, value: controller.text);
-          close();
-        }),
+        dialogButton('Cancel',
+            onPressed: saving ? null : cancel, isOutline: true),
+        dialogButton('OK', onPressed: saving ? null : submit),
       ],
-      onCancel: close,
+      onSubmit: submit,
+      onCancel: cancel,
     );
-  });
-  return controller.text;
+  }, tag: key);
 }
 
 class DialogTextField extends StatelessWidget {
@@ -494,6 +476,7 @@ class DialogTextField extends StatelessWidget {
   final TextEditingController controller;
   final FocusNode? focusNode;
   final TextInputType? keyboardType;
+  final TextInputAction? textInputAction;
   final List<TextInputFormatter>? inputFormatters;
   final int? maxLength;
   final bool autoFocus;
@@ -516,6 +499,7 @@ class DialogTextField extends StatelessWidget {
       this.suffixIcon,
       this.hintText,
       this.keyboardType,
+      this.textInputAction,
       this.inputFormatters,
       this.maxLength,
       required this.title,
@@ -545,6 +529,7 @@ class DialogTextField extends StatelessWidget {
                 autocorrect: !sensitive && !obscureText,
                 enableSuggestions: !sensitive && !obscureText,
                 keyboardType: keyboardType,
+                textInputAction: textInputAction,
                 inputFormatters: inputFormatters,
                 maxLength: maxLength,
               ),
@@ -913,11 +898,12 @@ class _PasswordWidgetState extends State<PasswordWidget> {
 
 void wrongPasswordDialog(SessionID sessionId,
     OverlayDialogManager dialogManager, type, title, text) {
+  final cancelSession = dialogManager.sessionCancel();
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
     cancel() {
       close();
-      closeConnection();
+      cancelSession();
     }
 
     submit() {
@@ -986,11 +972,15 @@ _connectDialog(
   String? osAccountDescTip,
   bool waitForAccept = false,
 }) async {
+  final cancelSession = dialogManager.sessionCancel();
+  final active = dialogManager.sessionGuard(sameAttempt: true);
   final errUsername = ''.obs;
+  String? passwordError;
   var rememberPassword = false;
   if (passwordController != null) {
     rememberPassword =
         await bind.sessionGetRemember(sessionId: sessionId) ?? false;
+    if (!active()) return;
   }
   if (osUsernameController != null) {
     osUsernameController.addListener(() {
@@ -1004,10 +994,11 @@ _connectDialog(
   dialogManager.show((setState, close, context) {
     cancel() {
       close();
-      closeConnection();
+      cancelSession();
     }
 
     submit() {
+      if (!active()) return;
       if (osUsernameController != null) {
         if (osUsernameController.text.trim().isEmpty) {
           errUsername.value = translate('Empty Username');
@@ -1016,9 +1007,12 @@ _connectDialog(
         }
       }
       final osUsername = osUsernameController?.text.trim() ?? '';
-      final osPassword = osPasswordController?.text.trim() ?? '';
-      final password = passwordController?.text.trim() ?? '';
-      if (passwordController != null && password.isEmpty) return;
+      final osPassword = osPasswordController?.text ?? '';
+      final password = passwordController?.text ?? '';
+      if (passwordController != null && password.isEmpty) {
+        setState(() => passwordError = translate('Empty Password'));
+        return;
+      }
       gFFI.login(
         osUsername,
         osPassword,
@@ -1036,7 +1030,7 @@ _connectDialog(
             dialogManager);
       } else {
         dialogManager.showLoading(translate('Logging in...'),
-            onCancel: closeConnection);
+            onCancel: cancelSession);
       }
     }
 
@@ -1085,6 +1079,7 @@ _connectDialog(
           DialogTextField(
             title: translate(DialogTextField.kUsernameTitle),
             controller: osUsernameController,
+            textInputAction: isMobile ? TextInputAction.next : null,
             prefixIcon: DialogTextField.kUsernameIcon,
             errorText: null,
           ),
@@ -1118,6 +1113,7 @@ _connectDialog(
           PasswordWidget(
             controller: passwordController,
             autoFocus: osUsernameController == null,
+            errorText: passwordError,
           ),
           rememberWidget(
             translate('Remember password'),
@@ -1184,142 +1180,37 @@ void showWaitUacDialog(
           ));
 }
 
-// Another username && password dialog?
 void showRequestElevationDialog(
     SessionID sessionId, OverlayDialogManager dialogManager) {
-  RxString groupValue = ''.obs;
-  RxString errUser = ''.obs;
-  RxString errPwd = ''.obs;
-  TextEditingController userController = TextEditingController();
-  TextEditingController pwdController = TextEditingController();
-
-  void onRadioChanged(String? value) {
-    if (value != null) {
-      groupValue.value = value;
-    }
-  }
-
-  // TODO get from theme
-  final double fontSizeNote = 13.00;
-
-  Widget OptionRequestPermissions = Obx(
-    () => Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Radio(
-          visualDensity: VisualDensity(horizontal: -4, vertical: -4),
-          value: '',
-          groupValue: groupValue.value,
-          onChanged: onRadioChanged,
-        ).marginOnly(right: 10),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              InkWell(
-                hoverColor: Colors.transparent,
-                onTap: () => groupValue.value = '',
-                child: Text(
-                  translate('Ask the remote user for authentication'),
-                ),
-              ).marginOnly(bottom: 10),
-              Text(
-                translate('Choose this if the remote account is administrator'),
-                style: TextStyle(fontSize: fontSizeNote),
-              ),
-            ],
-          ).marginOnly(top: 3),
-        ),
-      ],
-    ),
-  );
-
-  Widget OptionCredentials = Obx(
-    () => Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Radio(
-          visualDensity: VisualDensity(horizontal: -4, vertical: -4),
-          value: 'logon',
-          groupValue: groupValue.value,
-          onChanged: onRadioChanged,
-        ).marginOnly(right: 10),
-        Expanded(
-          child: InkWell(
-            hoverColor: Colors.transparent,
-            onTap: () => onRadioChanged('logon'),
-            child: Text(
-              translate('Transmit the username and password of administrator'),
-            ),
-          ).marginOnly(top: 4),
-        ),
-      ],
-    ),
-  );
-
-  Widget UacNote = Container(
-    padding: EdgeInsets.fromLTRB(10, 8, 8, 8),
-    decoration: BoxDecoration(
-      color: MyTheme.currentThemeMode() == ThemeMode.dark
-          ? Color.fromARGB(135, 87, 87, 90)
-          : Colors.grey[100],
-      borderRadius: BorderRadius.circular(8),
-      border: Border.all(color: Colors.grey),
-    ),
-    child: Row(
-      children: [
-        Icon(Icons.info_outline_rounded, size: 20).marginOnly(right: 10),
-        Expanded(
-          child: Text(
-            translate('still_click_uac_tip'),
-            style: TextStyle(
-                fontSize: fontSizeNote, fontWeight: FontWeight.normal),
-          ),
-        )
-      ],
-    ),
-  );
-
-  var content = Obx(
-    () => Column(
-      children: [
-        OptionRequestPermissions.marginOnly(bottom: 15),
-        OptionCredentials,
-        Offstage(
-          offstage: 'logon' != groupValue.value,
-          child: Column(
-            children: [
-              UacNote.marginOnly(bottom: 10),
-              DialogTextField(
-                controller: userController,
-                title: translate('Username'),
-                hintText: translate('elevation_username_tip'),
-                prefixIcon: DialogTextField.kUsernameIcon,
-                errorText: errUser.isEmpty ? null : errUser.value,
-              ),
-              PasswordWidget(
-                controller: pwdController,
-                autoFocus: false,
-                errorText: errPwd.isEmpty ? null : errPwd.value,
-              ),
-            ],
-          ).marginOnly(left: stateGlobal.isPortrait.isFalse ? 35 : 0),
-        ).marginOnly(top: 10),
-      ],
-    ),
-  );
+  final active = dialogManager.sessionGuard(sameAttempt: true);
+  final userController = TextEditingController();
+  final pwdController = TextEditingController();
+  var useLogon = false;
+  String? errUser;
+  String? errPwd;
 
   dialogManager.dismissAll();
   dialogManager.show(tag: '$sessionId-request-elevation',
       (setState, close, context) {
+    void select(bool? logon) {
+      if (logon == null || useLogon == logon) return;
+      setState(() {
+        useLogon = logon;
+        errUser = errPwd = null;
+      });
+    }
+
     void submit() {
-      if (groupValue.value == 'logon') {
-        if (userController.text.isEmpty) {
-          errUser.value = translate('Empty Username');
-          return;
-        }
-        if (pwdController.text.isEmpty) {
-          errPwd.value = translate('Empty Password');
+      if (!active()) return close();
+      if (useLogon) {
+        if (userController.text.isEmpty || pwdController.text.isEmpty) {
+          setState(() {
+            errUser = userController.text.isEmpty
+                ? translate('Empty Username')
+                : null;
+            errPwd =
+                pwdController.text.isEmpty ? translate('Empty Password') : null;
+          });
           return;
         }
         bind.sessionElevateWithLogon(
@@ -1335,7 +1226,55 @@ void showRequestElevationDialog(
 
     return CustomAlertDialog(
       title: Text(translate('Request Elevation')),
-      content: content,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          RadioListTile<bool>(
+            contentPadding: EdgeInsets.zero,
+            dense: !isMobile,
+            title: Text(translate('Ask the remote user for authentication')),
+            subtitle: Text(translate(
+                'Choose this if the remote account is administrator')),
+            value: false,
+            groupValue: useLogon,
+            onChanged: select,
+          ),
+          RadioListTile<bool>(
+            contentPadding: EdgeInsets.zero,
+            dense: !isMobile,
+            title: Text(translate(
+                'Transmit the username and password of administrator')),
+            value: true,
+            groupValue: useLogon,
+            onChanged: select,
+          ),
+          if (useLogon) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Row(
+                children: [
+                  const Icon(Icons.info_outline_rounded, size: 20),
+                  const SizedBox(width: 10),
+                  Expanded(child: Text(translate('still_click_uac_tip'))),
+                ],
+              ),
+            ),
+            DialogTextField(
+              controller: userController,
+              title: translate('Username'),
+              hintText: translate('elevation_username_tip'),
+              textInputAction: isMobile ? TextInputAction.next : null,
+              prefixIcon: DialogTextField.kUsernameIcon,
+              errorText: errUser,
+            ),
+            PasswordWidget(
+              controller: pwdController,
+              autoFocus: false,
+              errorText: errPwd,
+            ),
+          ],
+        ],
+      ),
       actions: [
         dialogButton(
           'Cancel',
@@ -1352,6 +1291,11 @@ void showRequestElevationDialog(
       onSubmit: submit,
       onCancel: close,
     );
+  }).whenComplete(() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      userController.dispose();
+      pwdController.dispose();
+    });
   });
 }
 
@@ -1411,10 +1355,12 @@ void showElevationError(SessionID sessionId, String type, String title,
 
 void showWaitAcceptDialog(SessionID sessionId, String type, String title,
     String text, OverlayDialogManager dialogManager) {
+  final cancelSession = dialogManager.sessionCancel();
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
     onCancel() {
-      closeConnection();
+      close();
+      cancelSession();
     }
 
     return CustomAlertDialog(
@@ -1430,6 +1376,7 @@ void showWaitAcceptDialog(SessionID sessionId, String type, String title,
 
 void showRestartRemoteDevice(PeerInfo pi, String id, SessionID sessionId,
     OverlayDialogManager dialogManager) async {
+  final active = dialogManager.sessionGuard(sameAttempt: true);
   final res = await dialogManager
       .show<bool>((setState, close, context) => CustomAlertDialog(
             title: Row(children: [
@@ -1456,42 +1403,43 @@ void showRestartRemoteDevice(PeerInfo pi, String id, SessionID sessionId,
             onCancel: close,
             onSubmit: () => close(true),
           ));
-  if (res == true) bind.sessionRestartRemoteDevice(sessionId: sessionId);
+  if (res == true && active()) {
+    bind.sessionRestartRemoteDevice(sessionId: sessionId);
+  }
 }
 
-showSetOSPassword(
-  SessionID sessionId,
-  bool login,
-  OverlayDialogManager dialogManager,
-  String? osPassword,
-  Function()? closeCallback,
-) async {
-  final controller = TextEditingController();
-  osPassword ??=
+Future<void> showSetOSPassword(FFI ffi, {required bool login}) async {
+  final sessionId = ffi.sessionId;
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
+  bool canInput() => active() && ffi.ffiModel.keyboard;
+  if (!canInput()) return;
+  final osPassword =
       await bind.sessionGetOption(sessionId: sessionId, arg: 'os-password') ??
           '';
+  if (!canInput()) return;
+  if (login && osPassword.isNotEmpty) {
+    await bind.sessionInputOsPassword(sessionId: sessionId, value: osPassword);
+    return;
+  }
   var autoLogin =
       await bind.sessionGetOption(sessionId: sessionId, arg: 'auto-login') !=
           '';
-  controller.text = osPassword;
-  dialogManager.show((setState, close, context) {
-    closeWithCallback([dynamic]) {
-      close();
-      if (closeCallback != null) closeCallback();
-    }
-
+  if (!canInput()) return;
+  final controller = TextEditingController(text: osPassword);
+  await ffi.dialogManager.show((setState, close, context) {
     submit() {
-      var text = controller.text.trim();
+      if (!canInput()) return close();
+      final text = controller.text;
       bind.sessionPeerOption(
           sessionId: sessionId, name: 'os-password', value: text);
       bind.sessionPeerOption(
           sessionId: sessionId,
           name: 'auto-login',
           value: autoLogin ? 'Y' : '');
-      if (text != '' && login) {
+      if (text.isNotEmpty && login) {
         bind.sessionInputOsPassword(sessionId: sessionId, value: text);
       }
-      closeWithCallback();
+      close();
     }
 
     return CustomAlertDialog(
@@ -1525,7 +1473,7 @@ showSetOSPassword(
         dialogButton(
           "Cancel",
           icon: Icon(Icons.close_rounded),
-          onPressed: closeWithCallback,
+          onPressed: close,
           isOutline: true,
         ),
         dialogButton(
@@ -1535,8 +1483,10 @@ showSetOSPassword(
         ),
       ],
       onSubmit: submit,
-      onCancel: closeWithCallback,
+      onCancel: close,
     );
+  }).whenComplete(() {
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
   });
 }
 
@@ -1587,10 +1537,12 @@ Widget buildNoteTextField({
 }
 
 showAuditDialog(FFI ffi) async {
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
   final controller = TextEditingController(
       text: bind.sessionGetLastAuditNote(sessionId: ffi.sessionId));
   ffi.dialogManager.show((setState, close, context) {
     submit() {
+      if (!active()) return close();
       var text = controller.text;
       bind.sessionSendNote(sessionId: ffi.sessionId, note: text);
       close();
@@ -1862,18 +1814,40 @@ void deleteConfirmDialog(Function onSubmit, String title) async {
 
 void editAbTagDialog(
     List<dynamic> currentTags, Function(List<dynamic>) onSubmit) {
+  final model = gFFI.abModel;
+  final book = model.current;
+  final tags = List.of(model.currentAbTags);
+  final selectedTag = List<dynamic>.of(currentTags).obs;
+  var closed = false;
   var isInProgress = false;
-
-  final tags = List.of(gFFI.abModel.currentAbTags);
-  var selectedTag = currentTags.obs;
+  String? error;
 
   gFFI.dialogManager.show((setState, close, context) {
     submit() async {
+      if (closed || isInProgress) return;
+      if (!book.sessionActive) return close();
+      if (!model.isCurrentBook(book) || !book.canWrite()) {
+        setState(() => error = translate('push_ab_failed_tip'));
+        return;
+      }
       setState(() {
         isInProgress = true;
+        error = null;
       });
-      await onSubmit(selectedTag);
-      close();
+      // Multi-selection handles its own failure toast. A single-peer save
+      // returns false to keep this draft open for a retry.
+      bool saved;
+      try {
+        saved = await onSubmit(selectedTag.toList()) != false;
+      } catch (_) {
+        saved = false;
+      }
+      if (closed) return;
+      if (saved || !book.sessionActive) return close();
+      setState(() {
+        isInProgress = false;
+        error = translate('push_ab_failed_tip');
+      });
     }
 
     return CustomAlertDialog(
@@ -1889,6 +1863,7 @@ void editAbTagDialog(
                       name: e,
                       tags: selectedTag,
                       onTap: () {
+                        if (isInProgress || closed) return;
                         if (selectedTag.contains(e)) {
                           selectedTag.remove(e);
                         } else {
@@ -1899,32 +1874,52 @@ void editAbTagDialog(
                   .toList(growable: false),
             ),
           ),
-          // NOT use Offstage to wrap LinearProgressIndicator
+          if (error != null)
+            Text(error!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error)),
           if (isInProgress) const LinearProgressIndicator(),
         ],
       ),
       actions: [
         dialogButton("Cancel", onPressed: close, isOutline: true),
-        dialogButton("OK", onPressed: submit),
+        dialogButton("OK", onPressed: isInProgress ? null : submit),
       ],
       onSubmit: submit,
       onCancel: close,
     );
-  });
+  }).whenComplete(() => closed = true);
 }
 
 void editAbPeerNoteDialog(String id) {
+  final model = gFFI.abModel;
+  final book = model.current;
+  if (book.isLegacy() || !book.canWrite() || !model.isCurrentBook(book)) return;
+  final peer = model.find(id);
+  if (peer == null) return;
+  final controller = TextEditingController(text: peer.note);
+  var closed = false;
   var isInProgress = false;
-  final currentNote = gFFI.abModel.getPeerNote(id);
-  var controller = TextEditingController(text: currentNote);
+  String? error;
 
   gFFI.dialogManager.show((setState, close, context) {
     submit() async {
+      if (closed || isInProgress) return;
+      if (!book.sessionActive) return close();
+      if (!model.isCurrentBook(book)) {
+        setState(() => error = translate('push_ab_failed_tip'));
+        return;
+      }
       setState(() {
         isInProgress = true;
+        error = null;
       });
-      await gFFI.abModel.changeNote(id: id, note: controller.text);
-      close();
+      final saved = await model.changeNote(id: id, note: controller.text);
+      if (closed) return;
+      if (saved || !book.sessionActive) return close();
+      setState(() {
+        isInProgress = false;
+        error = translate('push_ab_failed_tip');
+      });
     }
 
     return CustomAlertDialog(
@@ -1934,12 +1929,15 @@ void editAbPeerNoteDialog(String id) {
         children: [
           TextField(
             controller: controller,
+            readOnly: isInProgress,
             autofocus: true,
             maxLines: 3,
             minLines: 1,
             maxLength: 300,
             decoration: InputDecoration(
               labelText: translate('Note'),
+              errorText: error,
+              errorMaxLines: 3,
             ),
           ).workaroundFreezeLinuxMint(),
           // NOT use Offstage to wrap LinearProgressIndicator
@@ -1948,11 +1946,14 @@ void editAbPeerNoteDialog(String id) {
       ),
       actions: [
         dialogButton("Cancel", onPressed: close, isOutline: true),
-        dialogButton("OK", onPressed: submit),
+        dialogButton("OK", onPressed: isInProgress ? null : submit),
       ],
       onSubmit: submit,
       onCancel: close,
     );
+  }).whenComplete(() {
+    closed = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
   });
 }
 
@@ -2101,29 +2102,58 @@ void change2fa({Function()? callback}) async {
   final secretRegex = RegExp(r'secret=([^&]+)');
   final secret = secretRegex.firstMatch(new2fa)?.group(1);
   String? errorText;
+  var active = true;
+  var verifying = false;
   final controller = TextEditingController();
   gFFI.dialogManager.show((setState, close, context) {
-    onVerify() async {
-      if (await bind.mainVerify2Fa(code: controller.text.trim())) {
-        callback?.call();
-        close();
-      } else {
-        errorText = translate('wrong-2fa-code');
-      }
+    late final Dialog2FaField codeField;
+
+    void dismiss() {
+      active = false;
+      close();
     }
 
-    final codeField = Dialog2FaField(
+    void onVerify() async {
+      if (!active || verifying || !codeField.isReady) return;
+      final code = controller.text;
+      setState(() {
+        verifying = true;
+        errorText = null;
+      });
+      var failure = 'wrong-2fa-code';
+      bool verified;
+      try {
+        verified = await bind.mainVerify2Fa(code: code);
+      } catch (_) {
+        verified = false;
+        failure = 'Failed';
+      }
+      if (!active) return;
+      if (verified) {
+        dismiss();
+        callback?.call();
+        return;
+      }
+      // A correction typed during verification still gets one automatic check.
+      final changed = controller.text != code;
+      setState(() {
+        verifying = false;
+        errorText = changed ? null : translate(failure);
+      });
+      if (changed) onVerify();
+    }
+
+    codeField = Dialog2FaField(
       controller: controller,
       errorText: errorText,
-      onChanged: () => setState(() => errorText = null),
-      title: translate('Verification code'),
-      readyCallback: () {
-        onVerify();
-        setState(() {});
+      onChanged: () {
+        if (active) setState(() => errorText = null);
       },
+      title: translate('Verification code'),
+      readyCallback: onVerify,
     );
 
-    getOnSubmit() => codeField.isReady ? onVerify : null;
+    final submit = !verifying && codeField.isReady ? onVerify : null;
 
     return CustomAlertDialog(
       title: Text(translate("enable-2fa-title")),
@@ -2146,14 +2176,19 @@ void change2fa({Function()? callback}) async {
           SelectableText(secret ?? '', style: TextStyle(fontSize: 12))
               .marginOnly(bottom: 12),
           Row(children: [Expanded(child: codeField)]),
+          if (verifying) const LinearProgressIndicator(),
         ],
       ),
       actions: [
-        dialogButton("Cancel", onPressed: close, isOutline: true),
-        dialogButton("OK", onPressed: getOnSubmit()),
+        dialogButton("Cancel", onPressed: dismiss, isOutline: true),
+        dialogButton("OK", onPressed: submit),
       ],
-      onCancel: close,
+      onSubmit: submit,
+      onCancel: dismiss,
     );
+  }).whenComplete(() {
+    active = false;
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
   });
 }
 
@@ -2162,22 +2197,29 @@ void enter2FaDialog(
   final controller = TextEditingController();
   final RxBool submitReady = false.obs;
   final RxBool trustThisDevice = false.obs;
+  final cancelSession = dialogManager.sessionCancel();
+  final active = dialogManager.sessionGuard(sameAttempt: true);
+  var closed = false;
 
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
+    late final Dialog2FaField codeField;
+
     cancel() {
+      if (closed) return;
+      closed = true;
       close();
-      closeConnection();
+      cancelSession();
     }
 
     submit() {
+      if (closed || !active() || !codeField.isReady) return;
+      closed = true;
       gFFI.send2FA(sessionId, controller.text.trim(), trustThisDevice.value);
       close();
       dialogManager.showLoading(translate('Logging in...'),
-          onCancel: closeConnection);
+          onCancel: cancelSession);
     }
-
-    late Dialog2FaField codeField;
 
     codeField = Dialog2FaField(
       controller: controller,
@@ -2219,6 +2261,9 @@ void enter2FaDialog(
         ],
         onSubmit: submit,
         onCancel: cancel);
+  }).whenComplete(() {
+    closed = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
   });
 }
 
@@ -2277,7 +2322,9 @@ void showWindowsSessionsDialog(
 void addPeersToAbDialog(
   List<Peer> peers,
 ) async {
+  final source = gFFI.abModel.current;
   Future<bool> addTo(String abname) async {
+    if (!gFFI.abModel.isCurrentBook(source)) return false;
     final mapList = peers.map((e) {
       var json = e.toJson();
       // remove password when add to another address book to avoid re-share
@@ -2286,6 +2333,7 @@ void addPeersToAbDialog(
       return json;
     }).toList();
     final errMsg = await gFFI.abModel.addPeersTo(mapList, abname);
+    if (!gFFI.abModel.isCurrentBook(source)) return false;
     if (errMsg == null) {
       showToast(translate('Successful'));
       return true;
@@ -2325,6 +2373,7 @@ void addPeersToAbDialog(
       if (isInProgress.value) {
         return;
       }
+      if (!gFFI.abModel.isCurrentBook(source)) return close();
       if (controller.text != gFFI.abModel.translatedName(currentName.value)) {
         BotToast.showText(
             text:
@@ -2334,7 +2383,8 @@ void addPeersToAbDialog(
       }
       isInProgress.value = true;
       try {
-        if (await addTo(currentName.value)) {
+        if (await addTo(currentName.value) ||
+            !gFFI.abModel.isCurrentBook(source)) {
           close();
         }
       } finally {

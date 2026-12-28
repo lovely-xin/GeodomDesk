@@ -134,23 +134,24 @@ pub(super) async fn account_token(
     if let Some(username) = username {
         return request_account_token(username, non_interactive, false).await;
     }
-    #[cfg(feature = "embedded-ssh")]
-    if let Some((_, token)) = saved_cli_account()? {
-        return Ok(token);
-    }
-    let token = LocalConfig::get_option("access_token");
-    if token.is_empty() {
-        bail!("{}", missing_account_message());
-    }
-    Ok(token)
+    active_account().map(|(_, token)| token)
 }
 
-pub(super) fn missing_account_message() -> &'static str {
-    if cfg!(feature = "embedded-ssh") {
-        "Run geodomdesk-cli account login --user USER or supply --account-user"
-    } else {
-        "Sign in to GeodomDesk first or supply --account-user"
+/// A long-lived process must see sign-out and account switches made by a
+/// separate process. Read the same sources for listing, status and dialing.
+pub(super) fn active_account() -> ResultType<(&'static str, String)> {
+    #[cfg(feature = "embedded-ssh")]
+    if let Some((_, token)) = saved_cli_account()? {
+        return Ok(("cli", token));
     }
+    let token = LocalConfig::get_option_from_file("access_token");
+    if !token.is_empty() {
+        return Ok(("desktop", token));
+    }
+    if cfg!(feature = "embedded-ssh") {
+        bail!("Not signed in. Run geodomdesk-cli account login --user USER");
+    }
+    bail!("Sign in to GeodomDesk on this desktop first")
 }
 
 async fn request_account_token(
@@ -164,20 +165,49 @@ async fn request_account_token(
         "GeodomDesk account password: ",
         non_interactive,
     )?;
-    let body = serde_json::to_string(&serde_json::json!({
+    #[cfg(feature = "embedded-ssh")]
+    let existing = if remember { None } else { saved_cli_account()? };
+    let body = login_body(&account, remember, ui_interface::get_login_device_info());
+    let (status, response) = tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::common::post_terminal_login(serde_json::to_string(&body)?),
+    )
+    .await
+    .context("GeodomDesk account sign-in timed out")??;
+    let token = parse_account_response(status, &response)?;
+    // A server may return an existing token. Never take ownership of a
+    // borrowed desktop or persistent CLI login just to clean up one command.
+    if desktop_token(&token) {
+        bail!("Account service reused the desktop token for a CLI login");
+    }
+    #[cfg(feature = "embedded-ssh")]
+    if existing.is_some_and(|(_, saved)| token == saved) {
+        bail!("Account service reused the saved CLI token for a temporary login");
+    }
+    Ok(token)
+}
+
+fn login_body(
+    account: &Credentials,
+    remember: bool,
+    device: impl serde::Serialize,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
         "username": account.username,
         "password": account.password,
         "autoLogin": remember,
         "type": "account",
-        "deviceInfo": ui_interface::get_login_device_info(),
-    }))?;
-    let (status, response) = tokio::time::timeout(
-        Duration::from_secs(20),
-        crate::common::post_terminal_login(body),
-    )
-    .await
-    .context("GeodomDesk account sign-in timed out")??;
-    parse_account_response(status, &response)
+        "deviceInfo": device,
+    });
+    if !remember {
+        body["session_kind"] = serde_json::json!("cli");
+    }
+    body
+}
+
+fn desktop_token(token: &str) -> bool {
+    token == LocalConfig::get_option("access_token")
+        || token == LocalConfig::get_option_from_file("access_token")
 }
 
 fn parse_account_response(status: u16, response: &str) -> ResultType<String> {
@@ -257,6 +287,17 @@ mod tests {
     }
 
     #[test]
+    fn only_single_invocations_request_temporary_sessions() {
+        let account = super::Credentials { username: "fixture".into(), password: String::new() };
+        let temporary = super::login_body(&account, false, ());
+        let persistent = super::login_body(&account, true, ());
+        assert_eq!(temporary["session_kind"], "cli");
+        assert_eq!(temporary["autoLogin"], false);
+        assert!(persistent.get("session_kind").is_none());
+        assert_eq!(persistent["autoLogin"], true);
+    }
+
+    #[test]
     fn account_login_accepts_only_a_successful_token_response() {
         let valid = r#"{"type":"access_token","access_token":"test-token"}"#;
         assert_eq!(parse_account_response(200, valid).unwrap(), "test-token");
@@ -276,10 +317,21 @@ mod tests {
     }
 }
 
-#[cfg(feature = "embedded-ssh")]
-static SSH_ACCOUNT_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<Option<([u8; 32], std::time::Instant)>>,
-> = std::sync::OnceLock::new();
+#[derive(Clone)]
+struct VerifiedProfile {
+    // The internal account key is stable across renames. Never send it as a username.
+    owner: String,
+    login: String,
+}
+
+struct VerifiedAccount {
+    digest: [u8; 32],
+    verified_at: std::time::Instant,
+    profile: VerifiedProfile,
+}
+
+static ACCOUNT_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<VerifiedAccount>>> =
+    std::sync::OnceLock::new();
 
 pub(super) fn account_digest(token: &str) -> [u8; 32] {
     hbb_common::sodiumoxide::crypto::hash::sha256::hash(token.as_bytes()).0
@@ -297,16 +349,15 @@ pub(super) fn session_account(token: ResultType<String>, expected: [u8; 32]) -> 
 
 #[cfg(feature = "embedded-ssh")]
 pub(super) async fn verify_ssh_account(token: &str) -> ResultType<()> {
-    check_ssh_account(token, true).await
+    check_account(token, true).await.map(|_| ())
 }
 
 #[cfg(feature = "embedded-ssh")]
 pub(super) async fn verify_active_session(token: &str) -> ResultType<()> {
-    check_ssh_account(token, false).await
+    check_account(token, false).await.map(|_| ())
 }
 
-#[cfg(feature = "embedded-ssh")]
-async fn check_ssh_account(token: &str, cache_allowed: bool) -> ResultType<()> {
+async fn check_account(token: &str, cache_allowed: bool) -> ResultType<VerifiedProfile> {
     if token.is_empty() || token.bytes().any(|byte| !byte.is_ascii_graphic()) {
         return Err(super::stage::wrap(
             anyhow!("GeodomDesk session is missing or invalid. Run account login"),
@@ -315,12 +366,12 @@ async fn check_ssh_account(token: &str, cache_allowed: bool) -> ResultType<()> {
         ));
     }
     let digest = account_digest(token);
-    let cache = SSH_ACCOUNT_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let cache = ACCOUNT_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if cache_allowed {
         let guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some((cached_digest, verified_at)) = *guard {
-            if cached_digest == digest && verified_at.elapsed() < Duration::from_secs(60) {
-                return Ok(());
+        if let Some(cached) = guard.as_ref() {
+            if cached.digest == digest && cached.verified_at.elapsed() < Duration::from_secs(60) {
+                return Ok(cached.profile.clone());
             }
         }
     }
@@ -334,19 +385,23 @@ async fn check_ssh_account(token: &str, cache_allowed: bool) -> ResultType<()> {
         verified_profile(status, &body)
     }
     .await;
-    if checked.is_ok() {
-        let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-        *guard = Some((digest, std::time::Instant::now()));
-    } else {
-        let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-        if guard
-            .as_ref()
-            .is_some_and(|(cached_digest, _)| *cached_digest == digest)
-        {
-            *guard = None;
+    let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    match checked {
+        Ok(profile) => {
+            *guard = Some(VerifiedAccount {
+                digest,
+                verified_at: std::time::Instant::now(),
+                profile: profile.clone(),
+            });
+            Ok(profile)
+        }
+        Err(error) => {
+            if guard.as_ref().is_some_and(|cached| cached.digest == digest) {
+                *guard = None;
+            }
+            Err(account_error(error))
         }
     }
-    checked.map_err(|error| super::stage::wrap(error, "account_auth", "not_started"))
 }
 
 // A CLI login may belong to another company even on the same desktop.
@@ -356,8 +411,8 @@ pub(super) async fn separate_identity(token: &str) -> Option<String> {
         return None;
     }
     // A profile lookup must not consume the whole terminal/tunnel connection budget.
-    let owner = match tokio::time::timeout(Duration::from_secs(2), verified_recent_owner(token)).await {
-        Ok(Ok(owner)) => owner,
+    let profile = match tokio::time::timeout(Duration::from_secs(2), check_account(token, true)).await {
+        Ok(Ok(profile)) => profile,
         _ => {
             hbb_common::log::warn!("CLI account unavailable, using only explicit device credentials");
             return Some(String::new());
@@ -365,29 +420,25 @@ pub(super) async fn separate_identity(token: &str) -> Option<String> {
     };
     if !desktop.is_empty()
         && LocalConfig::get_option("access_token") == desktop
-        && crate::geodomdesk_recent::signed_in_account().as_deref() == Some(owner.as_str())
+        && crate::geodomdesk_recent::signed_in_account().as_deref() == Some(profile.owner.as_str())
     {
         None
     } else {
-        Some(owner)
+        Some(profile.login)
     }
 }
 
+#[cfg(feature = "embedded-ssh")]
 pub(super) async fn verified_recent_owner(token: &str) -> ResultType<String> {
-    let result = async {
-        let (status, body) = tokio::time::timeout(
-            Duration::from_secs(10),
-            crate::common::post_terminal_account("currentUser", "{}".into(), Some(token)),
-        ).await.context("GeodomDesk account verification timed out")??;
-        let profile = fetch_profile(status, &body)?;
-        Ok(profile["name"].as_str().context("Missing account name")?.to_owned())
-    }.await;
-    result.map_err(|error| super::stage::wrap(error, "account_auth", "not_started"))
+    check_account(token, false).await.map(|profile| profile.owner)
 }
 
-#[cfg(feature = "embedded-ssh")]
-fn verified_profile(status: u16, body: &str) -> ResultType<()> {
-    fetch_profile(status, body).map(|_| ())
+fn verified_profile(status: u16, body: &str) -> ResultType<VerifiedProfile> {
+    let profile = fetch_profile(status, body)?;
+    Ok(VerifiedProfile {
+        owner: LocalConfig::account_key(body).context("Invalid account identity")?,
+        login: profile["name"].as_str().context("Missing account name")?.to_owned(),
+    })
 }
 
 fn fetch_profile(status: u16, body: &str) -> ResultType<serde_json::Value> {
@@ -504,9 +555,17 @@ pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> Re
                     trimmed
                 }
             };
-            let token = request_account_token(username, non_interactive, true).await?;
-            verify_ssh_account(&token).await?;
-            save_cli_account(&token).await?;
+            let token = request_account_token(username, non_interactive, true)
+                .await
+                .map_err(account_error)?;
+            let result = async {
+                verify_active_session(&token).await?;
+                save_cli_account(&token).await
+            }.await;
+            if let Err(error) = result {
+                release_temporary(&token).await;
+                return Err(error);
+            }
             println!("GeodomDesk CLI signed in.");
         }
         Some("status" | "whoami") => {
@@ -526,22 +585,16 @@ pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> Re
                     _ => bail!("Unknown account status option: {flag}"),
                 }
             }
-            let (source, token) = if let Some((_, token)) = saved_cli_account()? {
-                ("cli", token)
-            } else {
-                let desktop = LocalConfig::get_option("access_token");
-                if desktop.is_empty() {
-                    bail!("Not signed in. Run geodomdesk-cli account login --user USER");
-                }
-                ("desktop", desktop)
-            };
+            let (source, token) = active_account().map_err(account_error)?;
             let (status, body) = tokio::time::timeout(
                 Duration::from_secs(10),
                 crate::common::post_terminal_account("currentUser", "{}".into(), Some(&token)),
             )
             .await
-            .context("GeodomDesk account verification timed out")??;
-            let profile = fetch_profile(status, &body)?;
+            .context("GeodomDesk account verification timed out")
+            .and_then(|response| response)
+            .map_err(account_error)?;
+            let profile = fetch_profile(status, &body).map_err(account_error)?;
             let name = profile["name"].as_str().unwrap_or_default().trim();
             let display_name = profile["display_name"].as_str().unwrap_or_default().trim();
             if json {
@@ -572,25 +625,43 @@ pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> Re
                 }
             }
             if let Some((saved, token)) = saved_cli_account()? {
-                {
-                    let path = account_path()?;
-                    let _lock = lock_account(&path)?;
-                    if read_account(&path)?.as_deref() == Some(&saved) {
-                        std::fs::remove_file(path)?;
-                    }
+                clear_cli_account(&account_path()?, &saved)?;
+                if !desktop_token(&token) {
+                    revoke_account(&token).await.context(
+                        "CLI account cache cleared. The server did not confirm token revocation",
+                    )?;
                 }
-                revoke_account(&token).await.context(
-                    "CLI account cache cleared. The server did not confirm token revocation",
-                )?;
             }
-            println!("GeodomDesk CLI signed out.");
+            if LocalConfig::get_option_from_file("access_token").is_empty() {
+                println!("GeodomDesk CLI signed out.");
+            } else {
+                println!("GeodomDesk CLI signed out. The desktop sign-in remains available. Check account status before connecting.");
+            }
         }
         _ => bail!("Use account login, account status, or account logout"),
     }
     Ok(0)
 }
 
-#[cfg(feature = "embedded-ssh")]
+pub(super) fn account_error(error: hbb_common::anyhow::Error) -> hbb_common::anyhow::Error {
+    super::stage::wrap(error, "account_auth", "not_started")
+}
+
+pub(super) async fn release_temporary(token: &str) {
+    if desktop_token(token) {
+        return;
+    }
+    #[cfg(feature = "embedded-ssh")]
+    if !saved_cli_account().is_ok_and(|saved| saved.is_none_or(|(_, saved)| saved != token)) {
+        eprintln!("Cannot confirm exclusive ownership of the new CLI token, skipping revocation");
+        return;
+    }
+    if !matches!(tokio::time::timeout(Duration::from_secs(3), revoke_account(token)).await, Ok(Ok(()))) {
+        // The caller may already have committed a command. Keep its outcome.
+        eprintln!("Account service did not confirm cleanup of the new CLI token");
+    }
+}
+
 async fn revoke_account(token: &str) -> ResultType<()> {
     let (status, body) = tokio::time::timeout(
         Duration::from_secs(10),
@@ -706,6 +777,16 @@ fn lock_account(path: &std::path::Path) -> ResultType<std::fs::File> {
 }
 
 #[cfg(feature = "embedded-ssh")]
+fn clear_cli_account(path: &std::path::Path, expected: &[u8]) -> ResultType<()> {
+    let _lock = lock_account(path)?;
+    if read_account(path)?.as_deref() != Some(expected) {
+        bail!("The CLI login changed. Check account status before signing out");
+    }
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[cfg(feature = "embedded-ssh")]
 async fn save_cli_account(token: &str) -> ResultType<()> {
     let path = account_path()?;
     let authority = account_authority();
@@ -721,7 +802,11 @@ async fn save_cli_account(token: &str) -> ResultType<()> {
         previous
     };
     if let Some(previous) = previous {
-        let _ = revoke_account(&previous).await;
+        if !desktop_token(&previous) {
+            if let Err(error) = revoke_account(&previous).await {
+                eprintln!("Signed in, but the previous CLI token could not be revoked: {error:#}");
+            }
+        }
     }
     Ok(())
 }
@@ -779,6 +864,24 @@ mod ssh_account_tests {
     }
 
     #[test]
+    fn verified_identity_separates_account_key_from_login_and_display() {
+        let profile = |name: &str, account: &str| {
+            let body = serde_json::json!({"account_id":account, "name":name, "display_name":"Alias"});
+            verified_profile(200, &body.to_string())
+        };
+        let id = "01234567-0123-4123-8123-123456789abc";
+        let first = profile("original", id).unwrap();
+        let renamed = profile("new", id).unwrap();
+        let other = profile("original", "01234567-0123-4123-8123-123456789abd").unwrap();
+        assert_eq!(first.owner, renamed.owner);
+        assert_ne!(first.owner, other.owner);
+        assert_ne!(first.owner, first.login);
+        assert_eq!(renamed.login, "new");
+        assert!(profile("original", "invalid").is_err());
+        assert_eq!(verified_profile(200, r#"{"name":"legacy"}"#).unwrap().owner, "legacy");
+    }
+
+    #[test]
     fn account_cache_is_protected_replaceable_and_scoped() {
         hbb_common::sodiumoxide::init().unwrap();
         let root =
@@ -799,10 +902,13 @@ mod ssh_account_tests {
             .any(|bytes| bytes == token.as_bytes()));
         assert!(read_cli_account(&path, &other).unwrap().is_none());
         write_cli_account(&path, &authority, "replacement-token").unwrap();
-        assert_eq!(
-            read_cli_account(&path, &authority).unwrap().unwrap().1,
-            "replacement-token"
-        );
+
+        // A stale logout must leave a newer sign-in usable.
+        assert!(super::clear_cli_account(&path, &stored).is_err());
+        let (fresh, current) = read_cli_account(&path, &authority).unwrap().unwrap();
+        assert_eq!(current, "replacement-token");
+        super::clear_cli_account(&path, &fresh).unwrap();
+        assert!(read_cli_account(&path, &authority).unwrap().is_none());
         std::fs::write(&path, token).unwrap();
         assert!(read_cli_account(&path, &authority).is_err());
         std::fs::remove_dir_all(root).unwrap();

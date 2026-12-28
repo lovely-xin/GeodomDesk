@@ -333,7 +333,7 @@ pub fn match_event(event: &rdev::Event) -> Option<String> {
     // AltGraph is text input, not the ordinary Alt recorded in a shortcut.
     // Keep the shared modifier snapshot unchanged for remote key encoding.
     #[cfg(target_os = "windows")]
-    if unsafe { super::IS_0X021D_DOWN }
+    if super::IS_0X021D_DOWN.load(std::sync::atomic::Ordering::Relaxed)
         && super::MODIFIERS_STATE.lock().unwrap().get(&rdev::Key::AltGr) == Some(&true)
     {
         return None;
@@ -452,7 +452,19 @@ pub fn enter_view_only(session_id: &hbb_common::SessionID) {
 }
 
 #[cfg(feature = "flutter")]
+pub(super) fn expects_key_up(key: rdev::Key) -> bool {
+    let forwarded = super::TO_RELEASE.lock().unwrap().contains_key(&key);
+    forwarded || FIRED_KEYS.lock().unwrap().contains(&key)
+}
+
+#[cfg(feature = "flutter")]
 pub fn transfer_released_modifiers(from: &hbb_common::SessionID, to: &hbb_common::SessionID) {
+    // Source 1 releases these with its grab owner, even if another
+    // window becomes the selected tab before native focus changes.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if super::IS_RDEV_ENABLED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     if from == to {
         return;
     }
