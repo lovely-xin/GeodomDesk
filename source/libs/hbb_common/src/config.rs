@@ -819,12 +819,32 @@ impl Config {
         }
 
         let modified = get_modified_time(source);
-        if modified > get_modified_time(&target) && modified < installed {
-            store_path(target, identity)?;
+        let replace_identity = modified > get_modified_time(&target) && modified < installed;
+        if !replace_identity && updated_settings.is_none() {
+            return Ok(());
+        }
+
+        // Stage and sync both selected files before replacing either. The final
+        // renames are independent and the second one can still fail.
+        let staging = Self::staging_dir(&target)?;
+        let new_identity = replace_identity
+            .then(|| Self::stage_file(&staging, &target, &identity))
+            .transpose()?;
+        let new_settings = updated_settings
+            .map(|options| Self::stage_file(&staging, &settings, &options))
+            .transpose()?;
+
+        if let Some(file) = new_identity {
+            fs::rename(file, target)?;
             log::info!("Imported device identity");
         }
-        if let Some(options) = updated_settings {
-            store_path(settings, options)?;
+        if let Some(file) = new_settings {
+            if let Err(err) = fs::rename(file, settings) {
+                if replace_identity {
+                    return Err(anyhow!("Imported identity but could not replace settings: {err}"));
+                }
+                return Err(err.into());
+            }
             log::info!("Imported device settings");
         }
         Ok(())
@@ -967,18 +987,42 @@ impl Config {
         }
     }
 
-    fn store_atomic(path: std::path::PathBuf, value: &impl serde::Serialize) -> Result<()> {
-        let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-        let write = || -> Result<()> {
-            store_path(temporary.clone(), value)?;
-            std::fs::OpenOptions::new().write(true).open(&temporary)?.sync_all()?;
-            std::fs::rename(&temporary, &path)?;
-            Ok(())
-        };
-        if let Err(err) = write() {
-            let _ = std::fs::remove_file(temporary);
-            return Err(err);
+    fn staging_dir(target: &Path) -> Result<tempfile::TempDir> {
+        let parent = target
+            .parent()
+            .ok_or_else(|| anyhow!("Missing configuration directory"))?;
+        fs::create_dir_all(parent)?;
+        Ok(tempfile::tempdir_in(parent)?)
+    }
+
+    fn stage_file(
+        staging: &tempfile::TempDir,
+        target: &Path,
+        value: &impl serde::Serialize,
+    ) -> Result<PathBuf> {
+        match fs::metadata(target) {
+            Ok(meta) if !meta.is_file() || (cfg!(windows) && meta.permissions().readonly()) => {
+                return Err(anyhow!(
+                    "Cannot replace configuration file '{}'",
+                    target.display()
+                ));
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
         }
+        let name = target
+            .file_name()
+            .ok_or_else(|| anyhow!("Missing configuration filename"))?;
+        // confy creates its own temporary file beside the output, including on write failure.
+        let file = staging.path().join(name);
+        store_path(file.clone(), value)?;
+        fs::OpenOptions::new().write(true).open(&file)?.sync_all()?;
+        Ok(file)
+    }
+
+    fn store_atomic(path: PathBuf, value: &impl serde::Serialize) -> Result<()> {
+        let staging = Self::staging_dir(&path)?;
+        fs::rename(Self::stage_file(&staging, &path, value)?, path)?;
         Ok(())
     }
 
@@ -3537,13 +3581,26 @@ mod tests {
         assert!(!import().unwrap_err().to_string().contains("secret_marker"));
         assert!(!target.exists() && !settings.exists());
 
+        let mut options = Config2::default();
+        options.options.insert("language".into(), "zh-cn".into());
+        fs::create_dir(&settings).unwrap();
+        store_path(companion.clone(), &options).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&companion)
+            .unwrap()
+            .set_modified(crate::get_modified_time(&settings) + Duration::from_secs(60))
+            .unwrap();
+        assert!(import().is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        fs::remove_dir(&settings).unwrap();
+
         fs::write(&companion, "").unwrap();
         import().unwrap();
         assert_eq!(try_load_path::<Config>(&target).unwrap(), identity);
         assert!(!settings.exists());
 
-        let mut options = Config2::default();
-        options.options.insert("language".into(), "zh-cn".into());
         store_path(companion, &options).unwrap();
         import().unwrap();
         assert_eq!(try_load_path::<Config2>(&settings).unwrap(), options);

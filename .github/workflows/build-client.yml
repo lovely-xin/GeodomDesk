@@ -653,6 +653,10 @@ jobs:
           # Flutter generates gradlew and local.properties for the Gradle test.
           flutter build apk --debug --no-pub --target-platform android-arm64 --build-name "$VERSION" --build-number "$BUILD_NUMBER"
           (cd android && bash gradlew :app:testDebugUnitTest --tests com.carriez.flutter_hbb.RemoteTextEditTest -Ptarget-platform=android-arm64)
+      - name: Check Android release resources before merging
+        if: github.event_name != 'push'
+        working-directory: source/flutter/android
+        run: bash gradlew :app:lintVitalRelease -Ptarget-platform=android-arm64
       - name: Verify a debug ARM64 candidate without release credentials
         if: github.event_name != 'push'
         working-directory: source/flutter

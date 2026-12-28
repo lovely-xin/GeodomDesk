@@ -41,6 +41,7 @@ chrono = "0.4"
 libc = "0.2"
 dlopen = "0.1"
 toml = "0.7"
+tempfile = "3.10.1"
 uuid = { version = "1.16", features = ["v4"] }
 # new sysinfo issue: https://github.com/rustdesk/rustdesk/pull/6330#issuecomment-2270871442
 sysinfo = { git = "https://github.com/rustdesk-org/sysinfo", branch = "rlim_max" }
@@ -87,7 +88,6 @@ protobuf-codegen = { version = "3.7" }
 [dev-dependencies]
 clap = "4.5.51"
 rcgen = { version = "0.13.2", default-features = false, features = ["ring", "pem"] }
-tempfile = "3.10.1"
 webrtc = "0.13.0" # keep in lockstep with [dependencies] webrtc (rustc 1.75 pin, see above)
 
 
