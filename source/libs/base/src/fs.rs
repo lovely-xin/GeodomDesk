@@ -404,6 +404,9 @@ pub struct TransferJob {
     pub r#type: JobType,
     pub remote: String,
     pub data_source: DataSource,
+    // A local print destination belongs to this receive job, never to a peer or checkpoint.
+    #[serde(skip)]
+    pub printer_name: Option<String>,
     pub show_hidden: bool,
     pub is_remote: bool,
     pub is_last_job: bool,

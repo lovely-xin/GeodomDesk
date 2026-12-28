@@ -805,6 +805,24 @@ impl<T: InvokeUiSession> Remote<T> {
         true
     }
 
+    #[cfg(windows)]
+    async fn print_received_job(mut job: fs::TransferJob) {
+        let id = job.id;
+        let printer = job.printer_name.take();
+        match job.get_buf_data().await {
+            Ok(Some(data)) => {
+                // The spooler can block while the printer is offline.
+                std::thread::spawn(move || {
+                    if let Err(err) = crate::platform::send_raw_data_to_printer(printer, data) {
+                        log::error!("Print job {id} failed: {err}");
+                    }
+                });
+            }
+            Ok(None) => log::error!("Print job {id} has no data"),
+            Err(err) => log::error!("Failed to read print job {id}: {err}"),
+        }
+    }
+
     fn handle_job_status(&mut self, id: i32, file_num: i32, err: Option<String>) {
         if let Some(err) = err {
             // A batch failure is final, even during progress throttling.
@@ -1100,7 +1118,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let od = can_enable_overwrite_detection(self.handler.lc.read().unwrap().version);
                 if is_remote {
                     log::debug!("New download job {id}");
-                    let to = match r#type {
+                    let destination = match r#type {
                         fs::JobType::Generic => {
                             if let Err(err) = fs::download::validate_download_name(
                                 &path,
@@ -1115,20 +1133,29 @@ impl<T: InvokeUiSession> Remote<T> {
                             fs::DataSource::MemoryCursor(std::io::Cursor::new(Vec::new()))
                         }
                     };
-                    self.write_jobs.push(fs::TransferJob::new_write(
+                    let mut job = fs::TransferJob::new_write(
                         id,
                         r#type,
                         path.clone(),
-                        to,
+                        destination,
                         file_num,
                         include_hidden,
                         is_remote,
                         od,
-                    ));
-                    allow_err!(
-                        peer.send(&fs::new_send(id, r#type, path, file_num, include_hidden))
-                            .await
                     );
+                    let requested = peer
+                        .send(&fs::new_send(id, r#type, path, file_num, include_hidden))
+                        .await;
+                    if r#type == fs::JobType::Printer {
+                        if let Err(err) = requested {
+                            log::error!("Failed to request print job {id}: {err}");
+                            return true;
+                        }
+                        job.printer_name = Some(to);
+                    } else {
+                        allow_err!(requested);
+                    }
+                    self.write_jobs.push(job);
                 } else {
                     #[cfg(target_os = "android")]
                     let result = {
@@ -1700,9 +1727,6 @@ impl<T: InvokeUiSession> Remote<T> {
         msg_out.set_file_action(file_action);
         allow_err!(peer.send(&msg_out).await);
         if let Some(job) = fs::remove_job(id, &mut self.write_jobs) {
-            if job.r#type == fs::JobType::Printer {
-                self.handler.printer_names.write().unwrap().remove(&id);
-            }
             #[cfg(target_os = "android")]
             let mut job = job;
             #[cfg(target_os = "android")]
@@ -2444,57 +2468,25 @@ impl<T: InvokeUiSession> Remote<T> {
                         Some(file_response::Union::Done(d)) => {
                             self.unconfirmed_uploads.remove(&d.id);
                             self.last_update_jobs_status.1.remove(&d.id);
-                            let mut err: Option<String> = None;
-                            let mut job_type = fs::JobType::Generic;
-                            let mut printer_data = None;
+                            let mut error = None;
                             if let Some(mut job) = fs::remove_job(d.id, &mut self.write_jobs) {
-                                err = job
+                                error = job
                                     .finish_receive()
                                     .await
                                     .err()
                                     .map(|err| err.to_string())
                                     .or_else(|| job.job_error());
-                                job_type = job.r#type;
-                                printer_data = match job.get_buf_data().await {
-                                    Ok(d) => d,
-                                    Err(e) => {
-                                        log::error!("Failed to get the printer data: {}", e);
-                                        None
-                                    }
-                                };
-                            }
-                            match job_type {
-                                fs::JobType::Generic => {
-                                    self.handle_job_status(d.id, d.file_num, err);
-                                }
-                                fs::JobType::Printer => {
-                                    #[cfg(windows)]
-                                    let printer_name = self.handler.printer_names.write().unwrap().remove(&d.id);
-                                    if let Some(err) = err {
-                                        log::error!("Receive print job failed, error {err}");
+                                if job.r#type == fs::JobType::Printer {
+                                    if let Some(err) = error {
+                                        log::error!("Failed to receive print job {}: {err}", d.id);
                                     } else {
-                                        log::info!(
-                                            "Receive print job done, data len: {:?}",
-                                            printer_data.as_ref().map(|d| d.len()).unwrap_or(0)
-                                        );
-                                        #[cfg(target_os = "windows")]
-                                        if let Some(data) = printer_data {
-                                            // Spawn a new thread to handle the print job.
-                                            // Or print job will block the ui thread.
-                                            std::thread::spawn(move || {
-                                                if let Err(e) =
-                                                    crate::platform::send_raw_data_to_printer(
-                                                        printer_name,
-                                                        data,
-                                                    )
-                                                {
-                                                    log::error!("Print job error: {}", e);
-                                                }
-                                            });
-                                        }
+                                        #[cfg(windows)]
+                                        Self::print_received_job(job).await;
                                     }
+                                    return true;
                                 }
                             }
+                            self.handle_job_status(d.id, d.file_num, error);
                         }
                         Some(file_response::Union::Error(e)) => {
                             if matches!(e.id, 0 | -1) {
@@ -2528,7 +2520,6 @@ impl<T: InvokeUiSession> Remote<T> {
                                     self.handle_job_status(e.id, e.file_num, Some(e.error));
                                 }
                                 fs::JobType::Printer => {
-                                    self.handler.printer_names.write().unwrap().remove(&e.id);
                                     if e.error == crate::common::PRINT_JOB_EXPIRED {
                                         self.handler.msgbox("custom-error", "Printer", &e.error, "");
                                     } else {
@@ -3696,31 +3687,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_or_expired_prints_release_the_job_and_destination() {
+    async fn print_destinations_follow_their_jobs_until_expiry_or_cancellation() {
         let (mut remote, mut peer, _far) = remote_and_peer().await;
+        *remote.handler.sender.write().unwrap() = Some(remote.sender.clone());
         for id in [11, 12] {
-            remote.handler.printer_names.write().unwrap().insert(id, "fixture".into());
-            remote.write_jobs.push(fs::TransferJob::new_write(
+            remote.handler.printer_response(
                 id,
-                fs::JobType::Printer,
                 format!("RustDesk://FsJob//Printer/{id}"),
-                fs::DataSource::MemoryCursor(std::io::Cursor::new(Vec::new())),
-                1,
-                false,
-                true,
-                false,
-            ));
+                format!("fixture-{id}"),
+            );
+            let data = remote.receiver.try_recv().unwrap();
+            assert!(remote.handle_msg_from_ui(data, &mut peer).await);
         }
+        assert_eq!(remote.write_jobs.len(), 2);
+        assert!(!serde_json::to_string(&remote.write_jobs).unwrap().contains("fixture-"));
         let expired = fs::new_error(11, crate::common::PRINT_JOB_EXPIRED, -1);
         let bytes = expired.write_to_bytes().unwrap();
         assert!(remote.handle_msg_from_peer(&bytes, &mut peer).await);
         assert_eq!(remote.write_jobs.len(), 1);
-        assert!(!remote.handler.printer_names.read().unwrap().contains_key(&11));
-        assert!(remote.handler.printer_names.read().unwrap().contains_key(&12));
+        assert_eq!(remote.write_jobs[0].id, 12);
+        assert_eq!(remote.write_jobs[0].printer_name.as_deref(), Some("fixture-12"));
 
         remote.cancel_transfer_job(12, &mut peer).await;
         assert!(remote.write_jobs.is_empty());
-        assert!(remote.handler.printer_names.read().unwrap().is_empty());
     }
 
     #[tokio::test]
