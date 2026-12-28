@@ -53,6 +53,14 @@ impl Profile {
         Some(version.unwrap_or(self.timestamp))
     }
 
+    // As in RecentPeerSnapshot, an alias or settings edit does not prove
+    // the peer was visited again. A local visit is merged independently.
+    fn follows_removal(&self, deleted: u64) -> bool {
+        self.timestamp > deleted
+            && (self.removed
+                || self.reset_at.is_some_and(|at| at >= deleted && at < self.timestamp))
+    }
+
     fn credential_time(&self) -> u64 {
         self.hash_updated_at.unwrap_or(self.timestamp).min(self.timestamp)
     }
@@ -531,7 +539,7 @@ impl RecentIndex {
                 continue;
             };
             let ts = profile.timestamp;
-            if pending.get(&peer.id).is_some_and(|&deleted| deleted >= ts) {
+            if pending.get(&peer.id).is_some_and(|&at| !profile.follows_removal(at)) {
                 continue;
             }
             let slot = entries.entry(peer.id.clone()).or_insert((0, None, 0));
@@ -865,7 +873,7 @@ fn cached_device(id: &str) -> Option<(AbPeer, u64)> {
     let removals: HashMap<String, u64> = serde_json::from_str(&removed).unwrap_or_default();
     if let Some(&deleted) = removals.get(id) {
         // Opening an ID directly while offline must not restore a deleted profile.
-        if parse(&peer.geodom_recent)?.timestamp <= deleted {
+        if !parse(&peer.geodom_recent)?.follows_removal(deleted) {
             return None;
         }
     }
@@ -1314,7 +1322,16 @@ mod tests {
         assert!(merge(40, 50, false, &pending).is_empty());
         assert_eq!(merge(51, 50, true, &pending)[0]["alias"], "Local");
         assert_eq!(merge(51, 30, false, &pending)[0]["alias"], "Local");
-        assert_eq!(merge(40, 51, false, &pending)[0]["alias"], "Cloud");
+        // A newer row may just be a rename on another device. Only a
+        // post-deletion visit can restore a pending removal.
+        assert!(merge(40, 51, false, &pending).is_empty());
+        assert_eq!(merge(51, 80, false, &pending)[0]["alias"], "Local");
+        let mut peer = remote(&id, 80, false);
+        for (reset, visible) in [(49, false), (50, true), (65, true), (80, false)] {
+            peer.geodom_recent = serde_json::json!({"timestamp":80,"reset_at":reset}).to_string();
+            let rows = RecentIndex::new(vec![peer.clone()], &pending, 0).finish();
+            assert_eq!(!rows.is_empty(), visible, "reset {reset}");
+        }
     }
 
     #[test]

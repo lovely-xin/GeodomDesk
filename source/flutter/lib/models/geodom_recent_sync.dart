@@ -730,8 +730,9 @@ class GeodomRecentSync with WidgetsBindingObserver {
               ? jsonDecode(remote.geodomRecent) as Map<String, dynamic>
               : <String, dynamic>{};
           final credentialAt = profile['hash_updated_at'];
-          if (_supportsRevisions && credentialAt is int && credentialAt > entry.value) {
-            // Another device saved a new credential after this offline forget.
+          // Older servers can supply a credential clock without supporting
+          // conditional writes. A later save still supersedes this forget.
+          if (credentialAt is int && credentialAt > entry.value) {
             cleared[entry.key] = entry.value;
             continue;
           }

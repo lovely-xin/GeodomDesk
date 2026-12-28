@@ -1874,22 +1874,25 @@ void main() {
   testWidgets('a later credential change supersedes a queued forget',
       (tester) async {
     final recent = await startRecent();
-    await recent.setSupport(true, binding.token, edits: true, revisions: true);
     const id = '123456789';
     const queue = 'geodom-recent-sync-forgotten';
-    binding.options[queue] = jsonEncode({id: 120});
-    binding.recentRows = jsonEncode([localRow(id, 120)]);
-    recent.schedule(force: true);
-    await snapshot(tester, [
-      {
-        'id': id,
-        'hash': base64Encode(List.filled(32, 4)),
-        'geodom_recent': jsonEncode({'timestamp': 300, 'hash_updated_at': 180}),
-      }
-    ]);
-    expect(binding.requestPaths, isNot(contains('/api/recent/peer')));
-    expect(binding.options[queue], '{}');
-    expect(recent.syncing.value, isFalse);
+    for (final (edits, revisions) in [(false, false), (true, false), (true, true)]) {
+      await recent.setSupport(true, binding.token,
+          edits: edits, revisions: revisions);
+      binding.options[queue] = jsonEncode({id: 120});
+      binding.recentRows = jsonEncode([localRow(id, 120)]);
+      recent.schedule(force: true);
+      await snapshot(tester, [
+        {
+          'id': id,
+          'hash': base64Encode(List.filled(32, 4)),
+          'geodom_recent': jsonEncode({'timestamp': 300, 'hash_updated_at': 180}),
+        }
+      ]);
+      expect(binding.requestPaths, isNot(contains('/api/recent/peer')));
+      expect(binding.options[queue], '{}');
+      expect(recent.syncing.value, isFalse);
+    }
   });
 
   testWidgets('a visit after an offline delete replaces only pre-delete data',
