@@ -495,6 +495,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                           : () async {
                               final port = await changeDirectAccessPort(
                                   _localIP, _directAccessPort);
+                              if (!mounted || port == null) return;
                               setState(() {
                                 _directAccessPort = port;
                               });
@@ -542,6 +543,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                           : () async {
                               final timeout = await changeAutoDisconnectTimeout(
                                   _autoDisconnectTimeout);
+                              if (!mounted || timeout == null) return;
                               setState(() {
                                 _autoDisconnectTimeout = timeout;
                               });

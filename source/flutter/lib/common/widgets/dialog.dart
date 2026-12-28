@@ -385,102 +385,85 @@ void changeIdWhiteList({Function()? callback}) async {
   });
 }
 
-Future<String> changeDirectAccessPort(
-    String currentIP, String currentPort) async {
-  final controller = TextEditingController(text: currentPort);
-  await gFFI.dialogManager.show((setState, close, context) {
-    return CustomAlertDialog(
-      title: Text(translate("Change Local Port")),
-      content: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const SizedBox(height: 8.0),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                        maxLines: null,
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(
-                            hintText: '21128',
-                            isCollapsed: true,
-                            prefix: Text('$currentIP : '),
-                            suffix: IconButton(
-                                padding: EdgeInsets.zero,
-                                icon: const Icon(Icons.clear, size: 16),
-                                onPressed: () => controller.clear())),
-                        inputFormatters: [
-                          FilteringTextInputFormatter.allow(RegExp(
-                              r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
-                        ],
-                        controller: controller,
-                        autofocus: true)
-                    .workaroundFreezeLinuxMint(),
-              ),
-            ],
-          ),
-        ],
-      ),
-      actions: [
-        dialogButton("Cancel", onPressed: close, isOutline: true),
-        dialogButton("OK", onPressed: () async {
-          await bind.mainSetOption(
-              key: kOptionDirectAccessPort, value: controller.text);
-          close();
-        }),
-      ],
-      onCancel: close,
-    );
-  });
-  return controller.text;
-}
+Future<String?> changeDirectAccessPort(String currentIP, String currentPort) =>
+    _editNumberOption(kOptionDirectAccessPort, currentPort,
+        title: 'Change Local Port', hint: '21128', prefix: '$currentIP : ');
 
-Future<String> changeAutoDisconnectTimeout(String old) async {
-  final controller = TextEditingController(text: old);
-  await gFFI.dialogManager.show((setState, close, context) {
+Future<String?> changeAutoDisconnectTimeout(String old) =>
+    _editNumberOption(kOptionAutoDisconnectTimeout, old,
+        title: 'Timeout in minutes', hint: '10');
+
+Future<String?> _editNumberOption(String key, String current,
+    {required String title, required String hint, String? prefix}) async {
+  final dialogs = gFFI.dialogManager;
+  if (dialogs.existing(key)) return null;
+  final field = GlobalKey<FormFieldState<String>>();
+  var saving = false;
+  String? error;
+
+  return dialogs.show<String>((setState, close, context) {
+    void cancel() {
+      if (!saving) close();
+    }
+
+    Future<void> submit() async {
+      final editor = field.currentState;
+      if (editor == null || saving || !dialogs.existing(key)) return;
+      final value = editor.value ?? '';
+      final number = int.tryParse(value);
+      // Empty and zero both select the native default.
+      if (value.isNotEmpty &&
+          (number == null ||
+              number < 0 ||
+              number > 65535 ||
+              number.toString() != value)) {
+        setState(() => error = translate('Invalid format'));
+        return;
+      }
+      setState(() {
+        saving = true;
+        error = null;
+      });
+      try {
+        await bind.mainSetOption(key: key, value: value);
+        if (editor.mounted) close(value);
+      } catch (_) {
+        if (!editor.mounted) return;
+        setState(() {
+          saving = false;
+          error = translate('Failed');
+        });
+      }
+    }
+
     return CustomAlertDialog(
-      title: Text(translate("Timeout in minutes")),
-      content: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const SizedBox(height: 8.0),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                        maxLines: null,
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(
-                            hintText: '10',
-                            isCollapsed: true,
-                            suffix: IconButton(
-                                padding: EdgeInsets.zero,
-                                icon: const Icon(Icons.clear, size: 16),
-                                onPressed: () => controller.clear())),
-                        inputFormatters: [
-                          FilteringTextInputFormatter.allow(RegExp(
-                              r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$')),
-                        ],
-                        controller: controller,
-                        autofocus: true)
-                    .workaroundFreezeLinuxMint(),
-              ),
-            ],
+      title: Text(translate(title)),
+      content: TextFormField(
+        key: field,
+        initialValue: current,
+        autofocus: true,
+        enabled: !saving,
+        keyboardType: TextInputType.number,
+        decoration: InputDecoration(
+          hintText: hint,
+          prefixText: prefix,
+          errorText: error,
+          suffixIcon: IconButton(
+            icon: const Icon(Icons.clear, size: 16),
+            onPressed: saving ? null : () => field.currentState?.didChange(''),
           ),
-        ],
-      ),
+        ),
+        onFieldSubmitted: (_) => submit(),
+      ).workaroundFreezeLinuxMint(),
       actions: [
-        dialogButton("Cancel", onPressed: close, isOutline: true),
-        dialogButton("OK", onPressed: () async {
-          await bind.mainSetOption(
-              key: kOptionAutoDisconnectTimeout, value: controller.text);
-          close();
-        }),
+        dialogButton('Cancel',
+            onPressed: saving ? null : cancel, isOutline: true),
+        dialogButton('OK', onPressed: saving ? null : submit),
       ],
-      onCancel: close,
+      onSubmit: submit,
+      onCancel: cancel,
     );
-  });
-  return controller.text;
+  }, tag: key);
 }
 
 class DialogTextField extends StatelessWidget {

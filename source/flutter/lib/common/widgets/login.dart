@@ -702,7 +702,8 @@ const kAuthReqTypeOidc = 'oidc/';
 
 Future<bool?>? _activeLoginDialog;
 
-// call this directly
+String get _currentLoginToken => bind.mainGetLocalOption(key: 'access_token');
+
 Future<bool?> loginDialog() {
   final activeDialog = _activeLoginDialog;
   if (activeDialog != null) {
@@ -729,6 +730,8 @@ Future<bool?> _openLoginDialog() async {
   var password = TextEditingController();
   final userFocusNode = FocusNode();
   var active = true;
+  final initialToken = _currentLoginToken;
+  bool sessionChanged() => _currentLoginToken != initialToken;
   Timer? focusTimer;
   if (!hideAccountPasswordLogin) {
     userFocusNode.requestFocus();
@@ -822,7 +825,13 @@ Future<bool?> _openLoginDialog() async {
             }
             final verified = await verificationCodeDialog(
                 resp.user, resp.secret, isEmailVerification);
-            if (verified == true && active) close?.call(true);
+            if (active) {
+              if (verified == true) {
+                close?.call(true);
+              } else if (sessionChanged()) {
+                onDialogCancel();
+              }
+            }
           }
           break;
         default:
@@ -858,12 +867,19 @@ Future<bool?> _openLoginDialog() async {
                 uuid: await bind.mainGetUuid(),
                 autoLogin: true,
                 type: HttpType.kAuthReqTypeAccount),
-            isCurrent: () => active);
-        if (active && resp != null) {
-          await handleLoginResponse(resp, close);
+            isCurrent: () => active && !sessionChanged());
+        if (!active) return;
+        if (resp == null) {
+          onDialogCancel();
+          return;
         }
+        await handleLoginResponse(resp, close);
       } catch (err) {
-        passwordMsg = _loginError(err);
+        if (active && sessionChanged()) {
+          onDialogCancel();
+        } else {
+          passwordMsg = _loginError(err);
+        }
       } finally {
         if (active) {
           curOP.value = '';
@@ -1101,6 +1117,11 @@ Future<bool?> verificationCodeDialog(
   String? errorText;
 
   final code = TextEditingController();
+  final email = isEmailVerification && user?.email != null
+      ? TextEditingController(text: user!.email)
+      : null;
+  final initialToken = _currentLoginToken;
+  bool sessionChanged() => _currentLoginToken != initialToken;
 
   final res = await gFFI.dialogManager.show<bool>((setState, close, context) {
     void cancel() {
@@ -1125,18 +1146,27 @@ Future<bool?> verificationCodeDialog(
                 uuid: await bind.mainGetUuid(),
                 autoLogin: true,
                 type: HttpType.kAuthReqTypeEmailCode),
-            isCurrent: () => active);
-        if (!active || resp == null) return;
+            isCurrent: () => active && !sessionChanged());
+        if (!active) return;
+        if (resp == null) {
+          cancel();
+          return;
+        }
         if (resp.type == HttpType.kAuthResTypeToken &&
             (resp.access_token?.isNotEmpty ?? false)) {
-          if (active) close(true);
+          close(true);
           return;
         }
         errorText = translate('Invalid login response');
       } catch (err) {
+        if (!active) return;
+        if (sessionChanged()) {
+          cancel();
+          return;
+        }
         errorText = _loginError(err);
       }
-      if (active) setState(() => isInProgress = false);
+      setState(() => isInProgress = false);
     }
 
     void clearError() {
@@ -1164,32 +1194,16 @@ Future<bool?> verificationCodeDialog(
         contentBoxConstraints: BoxConstraints(maxWidth: 300),
         content: Column(
           children: [
-            Offstage(
-                offstage: !isEmailVerification || user?.email == null,
-                child: TextField(
-                  decoration: InputDecoration(
-                      labelText: "Email", prefixIcon: Icon(Icons.email)),
-                  readOnly: true,
-                  controller: TextEditingController(text: user?.email),
-                ).workaroundFreezeLinuxMint()),
-            isEmailVerification ? const SizedBox(height: 8) : const Offstage(),
+            if (email != null) ...[
+              TextField(
+                decoration: const InputDecoration(
+                    labelText: "Email", prefixIcon: Icon(Icons.email)),
+                readOnly: true,
+                controller: email,
+              ).workaroundFreezeLinuxMint(),
+              const SizedBox(height: 8),
+            ],
             codeField,
-            /*
-            CheckboxListTile(
-              contentPadding: const EdgeInsets.all(0),
-              dense: true,
-              controlAffinity: ListTileControlAffinity.leading,
-              title: Row(children: [
-                Expanded(child: Text(translate("Trust this device")))
-              ]),
-              value: trustThisDevice,
-              onChanged: (v) {
-                if (v == null) return;
-                setState(() => trustThisDevice = !trustThisDevice);
-              },
-            ),
-            */
-            // NOT use Offstage to wrap LinearProgressIndicator
             if (isInProgress) const LinearProgressIndicator(),
           ],
         ),
@@ -1201,7 +1215,10 @@ Future<bool?> verificationCodeDialog(
         ]);
   }).whenComplete(() {
     active = false;
-    WidgetsBinding.instance.addPostFrameCallback((_) => code.dispose());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      code.dispose();
+      email?.dispose();
+    });
   });
   return res;
 }

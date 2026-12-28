@@ -1,6 +1,5 @@
 import 'dart:math';
 
-import 'package:bot_toast/bot_toast.dart';
 import 'package:dropdown_button2/dropdown_button2.dart';
 import 'package:dynamic_layouts/dynamic_layouts.dart';
 import 'package:flutter/material.dart';
@@ -326,9 +325,10 @@ class _AddressBookState extends State<AddressBook> {
       }
       tags = [kUntagged, ...tags].toList();
       final editPermission = gFFI.abModel.current.canWrite();
-      tagBuilder(String e) {
+      tagBuilder(String e, bool isUntaggedFilter) {
         return AddressBookTag(
             name: e,
+            isUntaggedFilter: isUntaggedFilter,
             tags: gFFI.abModel.selectedTags,
             onTap: () {
               if (gFFI.abModel.selectedTags.contains(e)) {
@@ -346,7 +346,7 @@ class _AddressBookState extends State<AddressBook> {
           itemCount: tags.length,
           itemBuilder: (BuildContext context, int index) {
             final e = tags[index];
-            return tagBuilder(e);
+            return tagBuilder(e, index == 0);
           });
       final maxHeight = max(MediaQuery.of(context).size.height / 6, 100.0);
       return Obx(() => stateGlobal.isPortrait.isFalse
@@ -425,7 +425,7 @@ class _AddressBookState extends State<AddressBook> {
     final canWrite = book.canWrite();
     final items = [
       if (canWrite) getEntry(translate("Add ID"), () => addIdToCurrentAb(book)),
-      if (canWrite) getEntry(translate("Add Tag"), abAddTag),
+      if (canWrite) getEntry(translate("Add Tag"), () => abAddTag(book)),
       getEntry(translate("Unselect all tags"), gFFI.abModel.unsetSelectedTags),
       if (gFFI.abModel.legacyMode.value)
         sortMenuItem(), // It's already sorted after pulling down
@@ -686,35 +686,42 @@ class _AddressBookState extends State<AddressBook> {
     });
   }
 
-  void abAddTag() async {
-    var field = "";
-    var msg = "";
+  void abAddTag(BaseAb book) async {
+    final model = gFFI.abModel;
+    final controller = TextEditingController();
+    String? error;
+    var closed = false;
     var isInProgress = false;
-    TextEditingController controller = TextEditingController(text: field);
-    gFFI.dialogManager.show((setState, close, context) {
+    await gFFI.dialogManager.show((setState, close, context) {
       submit() async {
+        if (closed || isInProgress) return;
+        if (!book.sessionActive) return close();
+        if (!model.isCurrentBook(book) || !book.canWrite()) {
+          setState(() => error = translate('push_ab_failed_tip'));
+          return;
+        }
+        // Check multi-word translations before splitting on spaces as well.
+        final fields = controller.text
+            .split(RegExp(r'[,;\n]+'))
+            .map((s) => s.trim())
+            .where((s) => s.isNotEmpty);
+        final tags = fields.expand((s) => s.split(RegExp(r'\s+'))).toList();
+        final invalid = abTagNameError([...fields, ...tags]);
+        if (invalid != null) {
+          setState(() => error = invalid);
+          return;
+        }
         setState(() {
-          msg = "";
+          error = null;
           isInProgress = true;
         });
-        field = controller.text.trim();
-        if (field.isEmpty) {
-          // pass
-        } else {
-          final tags = field.trim().split(RegExp(r"[\s,;\n]+"));
-          field = tags.join(',');
-          for (var t in [kUntagged, translate(kUntagged)]) {
-            if (tags.contains(t)) {
-              BotToast.showText(
-                  contentColor: Colors.red, text: 'Tag name cannot be "$t"');
-              isInProgress = false;
-              return;
-            }
-          }
-          gFFI.abModel.addTags(tags);
-          // final currentPeers
-        }
-        close();
+        final saved = await model.addTags(tags);
+        if (closed) return;
+        if (saved || !book.sessionActive) return close();
+        setState(() {
+          isInProgress = false;
+          error = translate('push_ab_failed_tip');
+        });
       }
 
       return CustomAlertDialog(
@@ -731,9 +738,11 @@ class _AddressBookState extends State<AddressBook> {
                 Expanded(
                   child: TextField(
                     maxLines: null,
-                    decoration: InputDecoration(
-                      errorText: msg.isEmpty ? null : translate(msg),
-                    ),
+                    readOnly: isInProgress,
+                    decoration: InputDecoration(errorText: error),
+                    onChanged: (_) {
+                      if (error != null) setState(() => error = null);
+                    },
                     controller: controller,
                     autofocus: true,
                   ).workaroundFreezeLinuxMint(),
@@ -749,11 +758,14 @@ class _AddressBookState extends State<AddressBook> {
         ),
         actions: [
           dialogButton("Cancel", onPressed: close, isOutline: true),
-          dialogButton("OK", onPressed: submit),
+          dialogButton("OK", onPressed: isInProgress ? null : submit),
         ],
         onSubmit: submit,
         onCancel: close,
       );
+    }).whenComplete(() {
+      closed = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
     });
   }
 }
@@ -763,12 +775,14 @@ class AddressBookTag extends StatelessWidget {
   final RxList<dynamic> tags;
   final Function()? onTap;
   final bool showActionMenu;
+  final bool isUntaggedFilter;
 
   const AddressBookTag(
       {Key? key,
       required this.name,
       required this.tags,
       this.onTap,
+      this.isUntaggedFilter = false,
       this.showActionMenu = true})
       : super(key: key);
 
@@ -783,8 +797,7 @@ class AddressBookTag extends StatelessWidget {
     }
 
     const double radius = 8;
-    final isUnTagged = name == kUntagged;
-    final showAction = showActionMenu && !isUnTagged;
+    final showAction = showActionMenu && !isUntaggedFilter;
     return GestureDetector(
       onTap: onTap,
       onTapDown: showAction ? setPosition : null,
@@ -802,7 +815,7 @@ class AddressBookTag extends StatelessWidget {
             child: IntrinsicWidth(
               child: Row(
                 children: [
-                  if (!isUnTagged)
+                  if (!isUntaggedFilter)
                     Container(
                       width: radius,
                       height: radius,
@@ -813,7 +826,7 @@ class AddressBookTag extends StatelessWidget {
                               : gFFI.abModel.getCurrentAbTagColor(name)),
                     ).marginOnly(right: radius / 2),
                   Expanded(
-                    child: Text(isUnTagged ? translate(name) : name,
+                    child: Text(isUntaggedFilter ? translate(name) : name,
                         style: TextStyle(
                             overflow: TextOverflow.ellipsis,
                             color: tags.contains(name) ? Colors.white : null)),
@@ -826,28 +839,22 @@ class AddressBookTag extends StatelessWidget {
   }
 
   void _showMenu(BuildContext context, RelativeRect pos) {
+    final book = gFFI.abModel.current;
     final items = [
       getEntry(translate("Rename"), () {
         renameDialog(
             oldName: name,
             validator: (String? newName) {
-              if (newName == null || newName.isEmpty) {
-                return translate('Can not be empty');
+              if (!gFFI.abModel.isCurrentBook(book) || !book.canWrite()) {
+                return translate('push_ab_failed_tip');
               }
-              if (newName != name &&
-                  gFFI.abModel.currentAbTags.contains(newName)) {
-                return translate('Already exists');
-              }
-              return null;
+              if (newName?.trim() == name) return null;
+              return abTagNameError([newName ?? ''], existing: book.tags);
             },
             onSubmit: (String newName) {
               if (name != newName) {
                 gFFI.abModel.renameTag(name, newName);
               }
-              Future.delayed(Duration.zero, () => Get.back());
-            },
-            onCancel: () {
-              Future.delayed(Duration.zero, () => Get.back());
             });
       }),
       getEntry(translate(translate('Change Color')), () async {

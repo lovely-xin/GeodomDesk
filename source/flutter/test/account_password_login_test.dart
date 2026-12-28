@@ -17,6 +17,7 @@ class _Binding extends Fake implements RustdeskImpl {
   String? authenticatedProvider;
   Future<String?>? loginOptionsResponse;
   String token = '';
+  String? tokenAfterSessionWrite;
   String hostId = '123456789';
   bool disablePanels = false;
   int recentLoads = 0;
@@ -160,6 +161,7 @@ class _Binding extends Fake implements RustdeskImpl {
         token = data['token'];
         options['user_info'] = data['user_info'];
         writes.add(key);
+        if (tokenAfterSessionWrite != null) token = tokenAfterSessionWrite!;
       } else {
         await mainSetLocalOption(key: data['key'], value: data['value']);
       }
@@ -190,7 +192,8 @@ class _Binding extends Fake implements RustdeskImpl {
     final path = Uri.parse(url).path;
     if (path == '/api/login-options') {
       yield await loginOptionsResponse ??
-          jsonEncode({'body': '["oidc/azure"]', 'headers': {}, 'status_code': 200});
+          jsonEncode(
+              {'body': '["oidc/azure"]', 'headers': {}, 'status_code': 200});
       return;
     }
     requestPaths.add(path);
@@ -228,6 +231,7 @@ void main() {
     binding.hidePasswordLogin = '';
     binding.authResult = '';
     binding.token = '';
+    binding.tokenAfterSessionWrite = null;
     binding.hostId = '123456789';
     binding.disablePanels = false;
     binding.recentLoads = 0;
@@ -263,7 +267,8 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('Android login keeps cancel and submit accessible on narrow screens',
+  testWidgets(
+      'Android login keeps cancel and submit accessible on narrow screens',
       (tester) async {
     final mobile = isMobile;
     isMobile = true;
@@ -305,7 +310,8 @@ void main() {
     final model = gFFI.userModel;
     addTearDown(() => model.reset());
     final result = {'type': 'access_token', 'access_token': 'session-fixture'};
-    expect(() => model.getLoginResponseFromAuthBody(result), throwsFormatException);
+    expect(() => model.getLoginResponseFromAuthBody(result),
+        throwsFormatException);
     expect(model.isLogin, isFalse);
     model.getLoginResponseFromAuthBody({
       ...result,
@@ -345,7 +351,8 @@ void main() {
     await submit();
     expect(binding.requestPaths, ['/api/login', '/api/login']);
     const unavailable = 'Account verification is temporarily unavailable';
-    binding.requests.last.complete(response({'error': unavailable}, status: 503));
+    binding.requests.last
+        .complete(response({'error': unavailable}, status: 503));
     await tester.pumpAndSettle();
     expect(find.text(unavailable), findsOneWidget);
     binding.requests.first.complete(response({
@@ -361,7 +368,8 @@ void main() {
     await tester.pump();
     expect(find.text(unavailable), findsNothing);
     expect(binding.requests, hasLength(3));
-    binding.requests.last.complete(response({'type': 'access_token', 'access_token': ''}));
+    binding.requests.last
+        .complete(response({'type': 'access_token', 'access_token': ''}));
     await tester.pumpAndSettle();
     expect(find.text('Invalid login response'), findsOneWidget);
     expect(binding.writes, isEmpty);
@@ -369,7 +377,8 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('verification submits once and cancellation discards a late token',
+  testWidgets(
+      'verification submits once and cancellation discards a late token',
       (tester) async {
     await tester.pumpWidget(MaterialApp(
       navigatorKey: globalKey,
@@ -395,6 +404,72 @@ void main() {
     expect(gFFI.userModel.isLogin, isFalse);
   });
 
+  testWidgets(
+      'email verification allows a corrected code and keeps the session',
+      (tester) async {
+    addTearDown(() => gFFI.userModel.reset());
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      home: const Scaffold(),
+    ));
+    final user = UserPayload.fromJson(
+        {'name': 'account', 'email': 'account@example.org'});
+    final result = verificationCodeDialog(user, 'challenge', true);
+    await tester.pumpAndSettle();
+    final field = find.byType(TextField).last;
+    await tester.enterText(field, 'first1');
+    await tester.pump();
+    binding.requests.single
+        .complete(response({'error': 'Invalid code'}, status: 400));
+    await tester.pumpAndSettle();
+    expect(find.text('Invalid code'), findsOneWidget);
+    expect(binding.writes, isEmpty);
+    await tester.enterText(field, 'next02');
+    await tester.pump();
+    expect(binding.requests, hasLength(2));
+    binding.requests.last.complete(response({
+      'type': 'access_token',
+      'access_token': 'email-session',
+      'user': {'name': 'account'}
+    }));
+    await tester.pumpAndSettle();
+    expect(find.byType(CustomAlertDialog), findsNothing);
+    expect(await result, isTrue);
+    expect(binding.token, 'email-session');
+  });
+
+  for (final afterWrite in [false, true]) {
+    testWidgets(
+        'verification closes when another session wins '
+        '${afterWrite ? "after" : "before"} saving the login', (tester) async {
+      await tester.pumpWidget(MaterialApp(
+        navigatorKey: globalKey,
+        home: const Scaffold(),
+      ));
+      final result = verificationCodeDialog(null, 'challenge', false);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '123456');
+      await tester.pump();
+      if (afterWrite) {
+        binding.tokenAfterSessionWrite = 'other-session';
+      } else {
+        binding.token = 'other-session';
+      }
+      binding.requests.single.complete(response({
+        'type': 'access_token',
+        'access_token': 'superseded',
+        'user': {'name': 'previous account'}
+      }));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(CustomAlertDialog), findsNothing);
+      expect(await result, isNot(true));
+      expect(binding.token, 'other-session');
+      expect(gFFI.userModel.isLogin, isFalse);
+      if (!afterWrite) expect(binding.writes, isEmpty);
+    });
+  }
+
   testWidgets('a delayed 401 cannot sign out the next account', (tester) async {
     binding.token = 'previous';
     gFFI.userModel.refreshCurrentUser();
@@ -414,7 +489,8 @@ void main() {
     const id = '12345678-1234-1234-1234-123456789abc';
     binding.token = 'established';
     binding.disablePanels = true;
-    binding.options['user_info'] = jsonEncode({'name': 'account', 'account_id': id});
+    binding.options['user_info'] =
+        jsonEncode({'name': 'account', 'account_id': id});
     final model = gFFI.userModel;
     addTearDown(() => model.reset());
     model.refreshCurrentUser();
@@ -454,7 +530,8 @@ void main() {
     const uuid = '12345678-1234-1234-1234-123456789abc';
     const account = '\taccount-id:$uuid';
     binding.token = 'current';
-    binding.options['user_info'] = jsonEncode({'name': 'same', 'account_id': uuid});
+    binding.options['user_info'] =
+        jsonEncode({'name': 'same', 'account_id': uuid});
     for (final model in [gFFI.recentPeersModel, gFFI.favoritePeersModel]) {
       addTearDown(model.clearAccountData);
       Future<void> deliver(String owner, int order, String id) async {
@@ -497,7 +574,8 @@ void main() {
     await gFFI.serverModel.fetchID();
   });
 
-  testWidgets('device list retries after a failure without caching an empty list',
+  testWidgets(
+      'device list retries after a failure without caching an empty list',
       (tester) async {
     binding.token = 'current';
     gFFI.userModel.userName.value = 'account';
@@ -532,7 +610,8 @@ void main() {
     expect(binding.writes, ['group']);
   });
 
-  testWidgets('a partial directory preserves the cache and allows a normal retry',
+  testWidgets(
+      'a partial directory preserves the cache and allows a normal retry',
       (tester) async {
     binding.token = 'current';
     gFFI.userModel.userName.value = 'account';
@@ -555,10 +634,20 @@ void main() {
       await future;
     }
 
-    final valid = response({'total': 1, 'data': [{'id': '123456789'}]});
+    final valid = response({
+      'total': 1,
+      'data': [
+        {'id': '123456789'}
+      ]
+    });
     await load(valid);
     expect(group.peers.single.id, '123456789');
-    await load(response({'total': 2, 'data': [{'id': '987654321'}]}));
+    await load(response({
+      'total': 2,
+      'data': [
+        {'id': '987654321'}
+      ]
+    }));
     expect(group.peers.single.id, '123456789');
     expect(group.groupLoadError.value, isNotEmpty);
     expect(binding.writes, ['group']);
@@ -599,10 +688,12 @@ void main() {
     expect(jsonDecode(binding.options['user_info']!)['account_id'], id);
     expect(model.accountKey, '\taccount-id:$id');
     expect(model.accountLabel, '同名（智库）');
-    expect(() => model.getLoginResponseFromAuthBody({
-      ...data,
-      'user': {'name': '同名', 'account_id': 'bad'},
-    }), throwsFormatException);
+    expect(
+        () => model.getLoginResponseFromAuthBody({
+              ...data,
+              'user': {'name': '同名', 'account_id': 'bad'},
+            }),
+        throwsFormatException);
     expect(model.accountKey, '\taccount-id:$id');
     model.getLoginResponseFromAuthBody({
       ...data,
@@ -611,18 +702,20 @@ void main() {
     expect(model.accountKey, 'account-id:$id');
   });
 
-  testWidgets('group cache retains login and device group names', (tester) async {
+  testWidgets('group cache retains login and device group names',
+      (tester) async {
     final group = gFFI.groupModel;
     await group.reset();
     addTearDown(group.reset);
     binding.token = 'cache-owner';
-    binding.cachedGroup = Completer<String>()..complete(jsonEncode({
-      'access_token': binding.token,
-      'peers': [
-        {'id': '123456789', 'login_name': '同名', 'device_group_name': '设计'},
-        {'id': '987654321', 'loginName': '旧格式'},
-      ],
-    }));
+    binding.cachedGroup = Completer<String>()
+      ..complete(jsonEncode({
+        'access_token': binding.token,
+        'peers': [
+          {'id': '123456789', 'login_name': '同名', 'device_group_name': '设计'},
+          {'id': '987654321', 'loginName': '旧格式'},
+        ],
+      }));
     await group.loadCache();
     expect(group.peers.first.loginName, '同名');
     expect(group.peers.first.device_group_name, '设计');
@@ -668,7 +761,9 @@ void main() {
     expect(books.current.canWrite(), isFalse);
     binding.requests.last.complete(response({
       'data': jsonEncode({
-        'peers': [{'id': '123456789'}],
+        'peers': [
+          {'id': '123456789'}
+        ],
         'tags': <String>[],
       }),
     }));
@@ -680,7 +775,8 @@ void main() {
     expect(binding.writes, ['save-ab']);
   });
 
-  testWidgets('legacy edits retain over-quota peers and require a valid refresh',
+  testWidgets(
+      'legacy edits retain over-quota peers and require a valid refresh',
       (tester) async {
     await startBooks();
     final books = gFFI.abModel;
@@ -690,7 +786,9 @@ void main() {
     final valid = response({
       'licensed_devices': 1,
       'data': jsonEncode({
-        'peers': [for (final id in ids) {'id': id}],
+        'peers': [
+          for (final id in ids) {'id': id}
+        ],
         'tags': ['home'],
       }),
     });
@@ -712,7 +810,10 @@ void main() {
     await tester.pump();
     binding.requests.last.complete(response({
       'data': jsonEncode({
-        'peers': [{'id': 'partial'}, {}],
+        'peers': [
+          {'id': 'partial'},
+          {}
+        ],
       }),
     }));
     await tester.pump();
@@ -740,7 +841,9 @@ void main() {
       'ab_entries': [
         {
           'name': 'Legacy address book',
-          'peers': [{'id': '123456789'}],
+          'peers': [
+            {'id': '123456789'}
+          ],
           'tags': ['home'],
         }
       ],
@@ -767,17 +870,22 @@ void main() {
     expect(binding.writes, isEmpty);
   });
 
-  testWidgets('restoring a book never clears caches or adopts a delayed account',
+  testWidgets(
+      'restoring a book never clears caches or adopts a delayed account',
       (tester) async {
     await startBooks();
     final books = gFFI.abModel;
     binding.cachedAb = jsonEncode({
       'access_token': binding.token,
-      'ab_entries': [{
-        'guid': 'my-book',
-        'name': 'My address book',
-        'peers': [{'id': '123456789'}],
-      }],
+      'ab_entries': [
+        {
+          'guid': 'my-book',
+          'name': 'My address book',
+          'peers': [
+            {'id': '123456789'}
+          ],
+        }
+      ],
     });
     binding.options['geodom-recent-cache'] = 'keep';
     await books.loadCache();
@@ -806,7 +914,8 @@ void main() {
     final fresh = books.pullAb(force: ForcePullAb.listAndCurrent, quiet: false);
     await tester.pump();
     expect(binding.requests, hasLength(2));
-    binding.requests.first.complete(response({'error': 'expired'}, status: 401));
+    binding.requests.first
+        .complete(response({'error': 'expired'}, status: 401));
     await tester.pump();
     await old;
     expect(binding.token, 'next');
@@ -855,12 +964,17 @@ void main() {
     final update = books.current.changeAlias(id: '123456789', alias: '改名');
     await tester.pump();
     expect(binding.requestPaths.last, '/api/ab/peer/update/second');
-    binding.requests.last.complete(jsonEncode({'status_code': 200, 'body': '', 'headers': {}}));
+    binding.requests.last
+        .complete(jsonEncode({'status_code': 200, 'body': '', 'headers': {}}));
     await tester.pump();
     expect(await update, isTrue);
-    final refresh = books.pullAb(force: ForcePullAb.listAndCurrent, quiet: false);
+    final refresh =
+        books.pullAb(force: ForcePullAb.listAndCurrent, quiet: false);
     await bookResponse(tester, 'personal', {'guid': 'my-book'});
-    await bookResponse(tester, 'shared/profiles', {'total': 1, 'data': [shared[1]]});
+    await bookResponse(tester, 'shared/profiles', {
+      'total': 1,
+      'data': [shared[1]]
+    });
     await bookResponse(tester, 'peers', {'total': 0, 'data': []});
     await bookResponse(tester, 'tags/my-book', []);
     await refresh;
@@ -868,7 +982,8 @@ void main() {
     expect(books.addressbooks.containsKey(names[3]), isFalse);
   });
 
-  testWidgets('incomplete pages, duplicate rows and tag errors preserve prior data',
+  testWidgets(
+      'incomplete pages, duplicate rows and tag errors preserve prior data',
       (tester) async {
     await startBooks();
     final books = gFFI.abModel;
@@ -876,22 +991,42 @@ void main() {
     await bookResponse(tester, 'personal', {'guid': 'mine'});
     await bookResponse(tester, 'settings', {'max_peer_one_ab': 200});
     await bookResponse(tester, 'shared/profiles', {'total': 0, 'data': []});
-    await bookResponse(tester, 'peers', {'total': 1, 'data': [{'id': 'original'}]});
-    await bookResponse(tester, 'tags/mine', [{'name': 'original-tag', 'color': 1}]);
+    await bookResponse(tester, 'peers', {
+      'total': 1,
+      'data': [
+        {'id': 'original'}
+      ]
+    });
+    await bookResponse(tester, 'tags/mine', [
+      {'name': 'original-tag', 'color': 1}
+    ]);
     await pull;
     final snapshot = binding.cachedAb;
     binding.writes.clear();
     final page = List.generate(100, (i) => {'id': 'device-$i'});
-    for (final mode in ['short', 'duplicate', 'changed-total', 'status', 'tags']) {
+    for (final mode in [
+      'short',
+      'duplicate',
+      'changed-total',
+      'status',
+      'tags'
+    ]) {
       final retry = books.pullAb(force: ForcePullAb.current, quiet: false);
       await bookResponse(tester, 'peers', {
-        'total': 101, 'data': mode == 'short' ? page.take(99).toList() : page,
+        'total': 101,
+        'data': mode == 'short' ? page.take(99).toList() : page,
       });
       if (mode != 'short') {
-        await bookResponse(tester, 'peers', {
-          'total': mode == 'changed-total' ? 102 : 101,
-          'data': [mode == 'duplicate' ? page.first : {'id': 'last'}],
-        }, status: mode == 'status' ? 503 : 200);
+        await bookResponse(
+            tester,
+            'peers',
+            {
+              'total': mode == 'changed-total' ? 102 : 101,
+              'data': [
+                mode == 'duplicate' ? page.first : {'id': 'last'}
+              ],
+            },
+            status: mode == 'status' ? 503 : 200);
       }
       if (mode == 'tags') {
         await bookResponse(tester, 'tags/mine', [], status: 503);
@@ -904,7 +1039,12 @@ void main() {
       expect(binding.writes, isEmpty);
     }
     final retry = books.pullAb(force: null, quiet: false);
-    await bookResponse(tester, 'peers', {'total': 1, 'data': [{'id': 'updated'}]});
+    await bookResponse(tester, 'peers', {
+      'total': 1,
+      'data': [
+        {'id': 'updated'}
+      ]
+    });
     await bookResponse(tester, 'tags/mine', []);
     await retry;
     expect(books.currentAbPeers.single.id, 'updated');
@@ -912,7 +1052,8 @@ void main() {
     expect(binding.writes, ['save-ab']);
   });
 
-  testWidgets('switching companies leaves offline edits for the native owner change',
+  testWidgets(
+      'switching companies leaves offline edits for the native owner change',
       (tester) async {
     const owner = 'geodom-recent-sync-account';
     const first = '同名';
@@ -940,7 +1081,8 @@ void main() {
     expect(binding.writes, isEmpty);
   });
 
-  testWidgets('recent sync keeps deletions on short or repeated pages and coalesces refresh',
+  testWidgets(
+      'recent sync keeps deletions on short or repeated pages and coalesces refresh',
       (tester) async {
     binding.token = 'current';
     gFFI.userModel.userName.value = 'account';
@@ -961,7 +1103,10 @@ void main() {
     const cache = 'geodom-recent-cache';
     binding.options[removals] = jsonEncode({'123456789': 1});
     final row = {'id': '987654321', 'alias': '测试设备'};
-    for (final rows in [[row], [row, row]]) {
+    for (final rows in [
+      [row],
+      [row, row]
+    ]) {
       recent.schedule(force: true);
       await tester.pump();
       expect(binding.requestPaths.last, '/api/recent/peers');
@@ -971,8 +1116,15 @@ void main() {
       expect(binding.writes, isEmpty);
     }
     // If the snapshot cannot be saved, its stale row must stay hidden.
-    final complete = response({'total': 1, 'data': [row]});
-    final stale = jsonEncode({'peers': [{'id': '123456789'}]});
+    final complete = response({
+      'total': 1,
+      'data': [row]
+    });
+    final stale = jsonEncode({
+      'peers': [
+        {'id': '123456789'}
+      ]
+    });
     binding.options[cache] = stale;
     binding.failNextCommonWrite = cache;
     recent.schedule(force: true);
@@ -1018,28 +1170,35 @@ void main() {
   }
 
   Map<String, dynamic> localRow(String id, int time,
-      {String hash = '', Map<String, int> edits = const {}}) => {
-    'id': id,
-    'alias': '本机别名',
-    'platform': 'Linux',
-    'hash': hash,
-    'geodom_recent': jsonEncode({'timestamp': time, 'view_style': 'adaptive'}),
-    if (edits.isNotEmpty) 'geodom_edit_times': jsonEncode(edits),
-  };
+          {String hash = '', Map<String, int> edits = const {}}) =>
+      {
+        'id': id,
+        'alias': '本机别名',
+        'platform': 'Linux',
+        'hash': hash,
+        'geodom_recent':
+            jsonEncode({'timestamp': time, 'view_style': 'adaptive'}),
+        if (edits.isNotEmpty) 'geodom_edit_times': jsonEncode(edits),
+      };
 
-  Future<void> snapshot(WidgetTester tester, List<Map<String, dynamic>> rows) async {
+  Future<void> snapshot(
+      WidgetTester tester, List<Map<String, dynamic>> rows) async {
     await tester.pump();
     expect(binding.requestPaths.last, '/api/recent/peers');
-    binding.requests.last.complete(response({'total': rows.length, 'data': rows}));
+    binding.requests.last
+        .complete(response({'total': rows.length, 'data': rows}));
     await tester.pump();
   }
 
   Future<Map<String, dynamic>> acknowledge(WidgetTester tester,
       {int status = 200}) async {
     expect(binding.requestPaths.last, '/api/recent/peer');
-    final sent = jsonDecode(binding.requestBodies.last!) as Map<String, dynamic>;
+    final sent =
+        jsonDecode(binding.requestBodies.last!) as Map<String, dynamic>;
     binding.requests.last.complete(jsonEncode({
-      'status_code': status, 'body': '', 'headers': <String, String>{},
+      'status_code': status,
+      'body': '',
+      'headers': <String, String>{},
     }));
     await tester.pump();
     return sent;
@@ -1055,7 +1214,8 @@ void main() {
       books = runZoned(() => AbModel(WeakReference(gFFI)),
           zoneSpecification: ZoneSpecification(
         createPeriodicTimer: (self, parent, zone, duration, callback) {
-          return periodic = parent.createPeriodicTimer(zone, duration, callback);
+          return periodic =
+              parent.createPeriodicTimer(zone, duration, callback);
         },
       ));
     } finally {
@@ -1064,7 +1224,8 @@ void main() {
     try {
       const disabled = 'geodom-recent-sync-disabled';
       binding.options[disabled] = '["account"]';
-      final pull = books.pullAb(force: ForcePullAb.listAndCurrent, quiet: false);
+      final pull =
+          books.pullAb(force: ForcePullAb.listAndCurrent, quiet: false);
       await bookResponse(tester, 'personal', {'guid': 'mine'});
       await bookResponse(tester, 'settings', {'geodom_recent_store': 1});
       await bookResponse(tester, 'shared/profiles', {}, status: 503);
@@ -1090,7 +1251,8 @@ void main() {
     }
   });
 
-  testWidgets('offline rename cannot resend a forgotten hash, explicit save can',
+  testWidgets(
+      'offline rename cannot resend a forgotten hash, explicit save can',
       (tester) async {
     final recent = await startRecent();
     final saved = base64Encode(List.filled(32, 4));
@@ -1099,57 +1261,71 @@ void main() {
       'id': id,
       'hash': '',
       'geodom_recent': jsonEncode({
-        'timestamp': 200, 'hash_updated_at': 180, 'edited_fields': ['alias'],
+        'timestamp': 200,
+        'hash_updated_at': 180,
+        'edited_fields': ['alias'],
       }),
     };
     binding.recentRows = jsonEncode([
-      localRow(id, 300, hash: saved, edits: {'hash': 100, 'alias': 290, 'view_style': 260}),
+      localRow(id, 300,
+          hash: saved, edits: {'hash': 100, 'alias': 290, 'view_style': 260}),
     ]);
     recent.schedule(force: true);
     await snapshot(tester, [cleared]);
     final alias = await acknowledge(tester);
     expect(alias.containsKey('hash'), isFalse);
     expect(alias.containsKey('geodom_edit_times'), isFalse);
-    expect(jsonDecode(alias['geodom_recent'])['edit_fields'], ['alias', 'view_style']);
+    expect(jsonDecode(alias['geodom_recent'])['edit_fields'],
+        ['alias', 'view_style']);
     final renamed = {
-      ...cleared, 'geodom_recent': jsonEncode({'timestamp': 300, 'hash_updated_at': 180}),
+      ...cleared,
+      'geodom_recent': jsonEncode({'timestamp': 300, 'hash_updated_at': 180}),
     };
     await snapshot(tester, [renamed]);
     expect(recent.syncing.value, isFalse);
 
-    binding.recentRows = jsonEncode([localRow(id, 360, hash: saved, edits: {'hash': 350})]);
+    binding.recentRows = jsonEncode([
+      localRow(id, 360, hash: saved, edits: {'hash': 350})
+    ]);
     recent.schedule(force: true);
     await snapshot(tester, [renamed]);
     final remembered = await acknowledge(tester);
     expect(remembered['hash'], saved);
     final active = {
-      ...remembered, 'geodom_recent': jsonEncode({'timestamp': 360, 'hash_updated_at': 360}),
+      ...remembered,
+      'geodom_recent': jsonEncode({'timestamp': 360, 'hash_updated_at': 360}),
     };
     await snapshot(tester, [active]);
-    binding.recentRows = jsonEncode([localRow(id, 420, hash: saved, edits: {'hash': 350})]);
+    binding.recentRows = jsonEncode([
+      localRow(id, 420, hash: saved, edits: {'hash': 350})
+    ]);
     recent.schedule(force: true);
     await snapshot(tester, [active]);
     final passive = await acknowledge(tester);
     expect(passive.containsKey('hash'), isFalse);
-    expect(jsonDecode(passive['geodom_recent']).containsKey('edit_fields'), isFalse);
+    expect(jsonDecode(passive['geodom_recent']).containsKey('edit_fields'),
+        isFalse);
     await snapshot(tester, [passive]);
     expect(recent.syncing.value, isFalse);
   });
 
-  testWidgets('rebase only the newer fields of an offline edit and refresh after a conflict',
+  testWidgets(
+      'rebase only the newer fields of an offline edit and refresh after a conflict',
       (tester) async {
     final recent = await startRecent();
     await recent.setSupport(true, binding.token, edits: true, revisions: true);
     const id = '123456789';
     final saved = base64Encode(List.filled(32, 2));
     binding.recentRows = jsonEncode([
-      localRow(id, 300, hash: saved, edits: {'alias': 280, 'view_style': 270, 'hash': 190}),
+      localRow(id, 300,
+          hash: saved, edits: {'alias': 280, 'view_style': 270, 'hash': 190}),
     ]);
     final cloud = {
       'id': id,
       'alias': 'Current',
       'geodom_recent': jsonEncode({
-        'timestamp': 400, 'hash_updated_at': 180,
+        'timestamp': 400,
+        'hash_updated_at': 180,
         'edited_fields': ['alias', 'view_style'],
         'edit_versions': {'alias': 320, 'view_style': 220},
       }),
@@ -1176,7 +1352,8 @@ void main() {
     recent.schedule(force: true);
     await snapshot(tester, [deleted]);
     expect(recent.syncing.value, isFalse);
-    expect(binding.requestPaths.where((p) => p == '/api/recent/peer'), hasLength(1));
+    expect(binding.requestPaths.where((p) => p == '/api/recent/peer'),
+        hasLength(1));
     expect(binding.recentQueries.last['reviewed'][id], isNull);
   });
 
@@ -1209,18 +1386,25 @@ void main() {
     final recent = await startRecent();
     await recent.setSupport(true, binding.token, edits: true, revisions: true);
     const id = '123456789';
-    binding.recentRows = jsonEncode([localRow(id, 150, edits: {'alias': 148})]);
+    binding.recentRows = jsonEncode([
+      localRow(id, 150, edits: {'alias': 148})
+    ]);
     recent.schedule(force: true);
     await snapshot(tester, [localRow(id, 400)]);
     final sent = await acknowledge(tester);
     expect(sent['alias'], '本机别名');
     expect(jsonDecode(sent['geodom_recent']), {
-      'timestamp': 401, 'base_revision': 400, 'edit_fields': ['alias'],
+      'timestamp': 401,
+      'base_revision': 400,
+      'edit_fields': ['alias'],
       'edit_times': {'alias': 148},
     });
     final confirmed = {
       ...sent,
-      'geodom_recent': jsonEncode({'timestamp': 401, 'edited_fields': ['alias']}),
+      'geodom_recent': jsonEncode({
+        'timestamp': 401,
+        'edited_fields': ['alias']
+      }),
     };
     await snapshot(tester, [confirmed]);
     recent.schedule(force: true);
@@ -1229,7 +1413,8 @@ void main() {
     expect(recent.syncing.value, isFalse);
   });
 
-  testWidgets('explicit alias removal uses the edit capability only when advertised',
+  testWidgets(
+      'explicit alias removal uses the edit capability only when advertised',
       (tester) async {
     final recent = await startRecent();
     const id = '987654321';
@@ -1237,7 +1422,8 @@ void main() {
       await recent.setSupport(true, binding.token, edits: supported);
       final row = localRow(id, 300, edits: {'alias': 260, 'force_relay': 270});
       row['alias'] = '';
-      row['geodom_recent'] = jsonEncode({'timestamp': 300, 'force_relay': false});
+      row['geodom_recent'] =
+          jsonEncode({'timestamp': 300, 'force_relay': false});
       binding.recentRows = jsonEncode([row]);
       recent.schedule(force: true);
       await snapshot(tester, [localRow(id, 200)]);
@@ -1245,7 +1431,8 @@ void main() {
       final profile = jsonDecode(sent['geodom_recent']);
       expect(sent['alias'], '');
       expect(profile['force_relay'], isFalse);
-      expect(profile['edit_fields'], supported ? ['alias', 'force_relay'] : null);
+      expect(
+          profile['edit_fields'], supported ? ['alias', 'force_relay'] : null);
       await snapshot(tester, [sent]);
       expect(recent.syncing.value, isFalse);
     }
@@ -1264,12 +1451,16 @@ void main() {
       for (final aliasAt in [110, 190]) {
         binding.options[forget] = jsonEncode({id: 120});
         binding.recentRows = jsonEncode([
-          localRow(id, aliasAt < 120 ? 120 : 200, hash: saved,
-              edits: {'alias': aliasAt, 'view_style': aliasAt}),
+          localRow(id, aliasAt < 120 ? 120 : 200,
+              hash: saved, edits: {'alias': aliasAt, 'view_style': aliasAt}),
         ]);
         recent.schedule(force: true);
         await snapshot(tester, [
-          {...localRow(id, 100, hash: saved), 'alias': 'Old', 'hostname': 'Remote'},
+          {
+            ...localRow(id, 100, hash: saved),
+            'alias': 'Old',
+            'hostname': 'Remote'
+          },
         ]);
         final update = await acknowledge(tester);
         expect(binding.recentQueries.last['urgent'][id], 0);
@@ -1293,7 +1484,10 @@ void main() {
     const removed = '123456789';
     const active = '987654321';
     final cloud = [
-      {'id': removed, 'geodom_recent': jsonEncode({'timestamp': 50, 'removed': true})},
+      {
+        'id': removed,
+        'geodom_recent': jsonEncode({'timestamp': 50, 'removed': true})
+      },
       localRow(active, 60),
     ];
     final renamed = localRow(removed, 70, edits: {'alias': 65});
@@ -1302,7 +1496,9 @@ void main() {
     await snapshot(tester, cloud);
     expect(binding.recentQueries.last['removed'], {removed: 50});
     expect(recent.syncing.value, isFalse);
-    binding.recentRows = jsonEncode([{...renamed, 'geodom_visited_at': '62'}]);
+    binding.recentRows = jsonEncode([
+      {...renamed, 'geodom_visited_at': '62'}
+    ]);
     recent.schedule(force: true);
     await snapshot(tester, cloud);
     final sent = await acknowledge(tester);
@@ -1321,11 +1517,13 @@ void main() {
     binding.options[queue] = jsonEncode({id: 120});
     binding.recentRows = jsonEncode([localRow(id, 120)]);
     recent.schedule(force: true);
-    await snapshot(tester, [{
-      'id': id,
-      'hash': base64Encode(List.filled(32, 4)),
-      'geodom_recent': jsonEncode({'timestamp': 300, 'hash_updated_at': 180}),
-    }]);
+    await snapshot(tester, [
+      {
+        'id': id,
+        'hash': base64Encode(List.filled(32, 4)),
+        'geodom_recent': jsonEncode({'timestamp': 300, 'hash_updated_at': 180}),
+      }
+    ]);
     expect(binding.requestPaths, isNot(contains('/api/recent/peer')));
     expect(binding.options[queue], '{}');
     expect(recent.syncing.value, isFalse);
@@ -1341,12 +1539,16 @@ void main() {
     final saved = base64Encode(List.filled(32, 2));
     for (final remember in [false, true]) {
       binding.options[pending] = jsonEncode({id: 200});
-      binding.recentRows = jsonEncode([{
-        ...localRow(id, 250, hash: remember ? saved : '', edits: {
-          'alias': 225, 'view_style': 150, if (remember) 'hash': 230,
-        }),
-        'geodom_visited_at': '240',
-      }]);
+      binding.recentRows = jsonEncode([
+        {
+          ...localRow(id, 250, hash: remember ? saved : '', edits: {
+            'alias': 225,
+            'view_style': 150,
+            if (remember) 'hash': 230,
+          }),
+          'geodom_visited_at': '240',
+        }
+      ]);
       recent.schedule(force: true);
       await snapshot(tester, [localRow(id, 100, hash: old)]);
       final update = await acknowledge(tester, status: 409);
@@ -1361,9 +1563,12 @@ void main() {
       await snapshot(tester, [localRow(id, 101, hash: old)]);
       final retry = await acknowledge(tester);
       expect(jsonDecode(retry['geodom_recent'])['base_revision'], 101);
-      await snapshot(tester, [{
-        ...retry, 'geodom_recent': jsonEncode({'timestamp': 250, 'reset_at': 200}),
-      }]);
+      await snapshot(tester, [
+        {
+          ...retry,
+          'geodom_recent': jsonEncode({'timestamp': 250, 'reset_at': 200}),
+        }
+      ]);
       expect(binding.options[pending], '{}');
     }
   });
@@ -1375,7 +1580,10 @@ void main() {
     const pending = 'geodom-recent-sync-removals';
     binding.options[pending] = jsonEncode({id: 200});
     binding.recentRows = jsonEncode([
-      {...localRow(id, 240, edits: {'alias': 230}), 'geodom_visited_at': '180'},
+      {
+        ...localRow(id, 240, edits: {'alias': 230}),
+        'geodom_visited_at': '180'
+      },
     ]);
     recent.schedule(force: true);
     await snapshot(tester, [localRow(id, 140)]);
@@ -1386,7 +1594,8 @@ void main() {
     expect(recent.syncing.value, isFalse);
   });
 
-  testWidgets('one rejected row defers independently and a newer revision retries',
+  testWidgets(
+      'one rejected row defers independently and a newer revision retries',
       (tester) async {
     final recent = await startRecent();
     final first = localRow('123456789', 5);
@@ -1400,7 +1609,8 @@ void main() {
     expect(recent.syncing.value, isFalse);
     recent.schedule(force: true);
     await snapshot(tester, [second]);
-    expect(binding.recentQueries.last['known'], {'123456789': 5, '987654321': 4});
+    expect(
+        binding.recentQueries.last['known'], {'123456789': 5, '987654321': 4});
     expect(recent.syncing.value, isFalse);
     final corrected = localRow('123456789', 6);
     binding.recentRows = jsonEncode([corrected]);
@@ -1451,10 +1661,12 @@ void main() {
     expect(recent.syncing.value, isFalse);
   });
 
-  testWidgets('a confirmed full batch advances immediately without a polling loop',
+  testWidgets(
+      'a confirmed full batch advances immediately without a polling loop',
       (tester) async {
     final recent = await startRecent();
-    final local = List.generate(33, (i) => localRow((123456789 + i).toString(), i + 1));
+    final local =
+        List.generate(33, (i) => localRow((123456789 + i).toString(), i + 1));
     binding.recentRows = jsonEncode(local);
     recent.schedule(force: true);
     await snapshot(tester, []);
@@ -1469,7 +1681,8 @@ void main() {
     expect((await acknowledge(tester))['id'], local.last['id']);
     await snapshot(tester, local);
     expect(recent.syncing.value, isFalse);
-    expect(binding.requestPaths.where((p) => p == '/api/recent/peer'), hasLength(33));
+    expect(binding.requestPaths.where((p) => p == '/api/recent/peer'),
+        hasLength(33));
   });
 
   testWidgets('failed local device edits cannot issue remote changes',
@@ -1490,7 +1703,8 @@ void main() {
     expect(binding.requests, isEmpty);
   });
 
-  testWidgets('failed offline queue write is never reported as a completed delete',
+  testWidgets(
+      'failed offline queue write is never reported as a completed delete',
       (tester) async {
     final recent = await startRecent();
     const pending = 'geodom-recent-sync-removals';
@@ -1501,14 +1715,17 @@ void main() {
     expect(binding.requests, isEmpty);
   });
 
-  testWidgets('a delayed device cache cannot replace a new account', (tester) async {
+  testWidgets('a delayed device cache cannot replace a new account',
+      (tester) async {
     binding.token = 'previous';
     binding.cachedGroup = Completer<String>();
     final load = gFFI.groupModel.loadCache();
     binding.token = 'next';
     binding.cachedGroup!.complete(jsonEncode({
       'access_token': 'previous',
-      'users': [{'name': 'stale'}]
+      'users': [
+        {'name': 'stale'}
+      ]
     }));
     await load;
     expect(gFFI.groupModel.users, isEmpty);
@@ -1551,7 +1768,8 @@ void main() {
     });
   }
 
-  testWidgets('a malformed provider response is visible without a password form',
+  testWidgets(
+      'a malformed provider response is visible without a password form',
       (tester) async {
     binding.hidePasswordLogin = 'Y';
     binding.authResult = jsonEncode({

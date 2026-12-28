@@ -37,6 +37,22 @@ const _legacyAddressBookName = "Legacy address book";
 
 const kUntagged = "Untagged";
 
+// Validate only new names. Existing tags may predate the filter or match its
+// translation after a locale change and must still be readable and renamable.
+String? abTagNameError(Iterable<String> names,
+    {Iterable<String> existing = const []}) {
+  if (names.isEmpty) return translate('Can not be empty');
+  final untagged = translate(kUntagged).trim();
+  for (final raw in names) {
+    final name = raw.trim();
+    if (name.isEmpty) return translate('Can not be empty');
+    if (name == kUntagged || name == untagged || existing.contains(name)) {
+      return "$name · ${translate('Already exists')}";
+    }
+  }
+  return null;
+}
+
 enum ForcePullAb {
   listAndCurrent,
   current,
@@ -546,7 +562,7 @@ class AbModel {
 
 // #region tags
   Future<bool> addTags(List<String> tagList) async {
-    tagList.removeWhere((e) => e == kUntagged);
+    if (abTagNameError(tagList) != null) return false;
     final ret = await current.addTags(tagList, {});
     await pullNonLegacyAfterChange();
     _saveCache();
@@ -554,6 +570,7 @@ class AbModel {
   }
 
   Future<bool> renameTag(String oldTag, String newTag) async {
+    if (abTagNameError([newTag], existing: currentAbTags) != null) return false;
     final ret = await current.renameTag(oldTag, newTag);
     await pullNonLegacyAfterChange();
     if (!ret) return false;
@@ -1324,7 +1341,7 @@ class LegacyAb extends BaseAb {
   @override
   Future<bool> addTags(
       List<String> tagList, Map<String, int> tagColorMap) async {
-    if (!canWrite()) return false;
+    if (!canWrite() || abTagNameError(tagList) != null) return false;
     for (var e in tagList) {
       if (!tagContainBy(e)) {
         tags.add(e);
@@ -1338,10 +1355,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> renameTag(String oldTag, String newTag) async {
-    if (!canWrite()) return false;
-    if (tags.contains(newTag)) {
-      BotToast.showText(
-          contentColor: Colors.red, text: 'Tag $newTag already exists');
+    if (!canWrite() || abTagNameError([newTag], existing: tags) != null) {
       return false;
     }
     tags.value = tags.map((e) {
@@ -1765,6 +1779,7 @@ class Ab extends BaseAb {
   @override
   Future<bool> addTags(
       List<String> tagList, Map<String, int> tagColorMap) async {
+    if (abTagNameError(tagList) != null) return false;
     try {
       final api =
           "${await bind.mainGetApiServer()}/api/ab/tag/add/${profile.guid}";
@@ -1794,11 +1809,7 @@ class Ab extends BaseAb {
 
   @override
   Future<bool> renameTag(String oldTag, String newTag) async {
-    if (tags.contains(newTag)) {
-      BotToast.showText(
-          contentColor: Colors.red, text: 'Tag $newTag already exists');
-      return false;
-    }
+    if (abTagNameError([newTag], existing: tags) != null) return false;
     try {
       final api =
           "${await bind.mainGetApiServer()}/api/ab/tag/rename/${profile.guid}";

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/address_book.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
@@ -18,11 +19,20 @@ import 'fixtures/client_binding.dart';
 
 class _Binding extends ClientBinding {
   String account = 'first';
+  int apiLookups = 0;
+
+  @override
+  Future<String> mainGetApiServer({dynamic hint}) async {
+    apiLookups++;
+    throw StateError('Invalid tags must not reach the API');
+  }
 
   @override
   String translate(
           {required String name, required String locale, dynamic hint}) =>
-      name.replaceAll('{', '').replaceAll('}', '');
+      name == kUntagged
+          ? 'No tags'
+          : name.replaceAll('{', '').replaceAll('}', '');
   @override
   String mainGetLocalOption({required String key, dynamic hint}) =>
       key == 'access_token' ? account : '';
@@ -125,6 +135,89 @@ void main() {
     await tester.tap(find.text('Add ID'));
     await tester.pumpAndSettle();
   }
+
+  test('both book formats reject reserved destinations before any write',
+      () async {
+    binding.apiLookups = 0;
+    for (final book in <BaseAb>[
+      _LegacyBook()..result = Future.value(true),
+      Ab(AbProfile.fromJson({}), true),
+    ]) {
+      select(book);
+      book.tags.add('work');
+      book.peers.single.tags = ['work'];
+      book.tagColors['work'] = 42;
+      for (final bad in ['  Untagged ', ' No tags ', '   ']) {
+        final batch = List<String>.unmodifiable(['safe', bad]);
+        expect(await gFFI.abModel.addTags(batch), isFalse);
+        expect(await gFFI.abModel.renameTag('work', bad), isFalse);
+        expect(await book.addTags(batch, {}), isFalse);
+        expect(await book.renameTag('work', bad), isFalse);
+      }
+      expect(book.tags, ['work']);
+      expect(book.peers.single.tags, ['work']);
+      expect(book.tagColors, {'work': 42});
+    }
+    expect(binding.apiLookups, 0);
+  });
+
+  testWidgets('add tag keeps an invalid batch editable without progress',
+      (tester) async {
+    final book = _LegacyBook()..result = Future.value(true);
+    select(book);
+    await show(tester, const AddressBook());
+    await tester.tap(find.byIcon(Icons.more_vert).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add Tag'));
+    await tester.pumpAndSettle();
+    final field = find.descendant(
+        of: find.byType(CustomAlertDialog), matching: find.byType(TextField));
+    for (final bad in [kUntagged, 'No tags']) {
+      await tester.enterText(field, 'desk; $bad');
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      expect(find.text('$bad · Already exists'), findsOneWidget);
+      expect(find.text('desk; $bad'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(book.tags, isEmpty);
+    }
+    await tester.enterText(field, 'desk, team');
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+    expect(book.tags, ['desk', 'team']);
+    expect(find.text('Add Tag'), findsNothing);
+  });
+
+  testWidgets('a stored Untagged tag can be renamed away from the filter',
+      (tester) async {
+    final book = _LegacyBook()..result = Future.value(true);
+    select(book);
+    book.tags.addAll([kUntagged, 'taken']);
+    book.tagColors[kUntagged] = 42;
+    book.peers.single.tags = [kUntagged];
+    await show(tester, const AddressBook());
+    final stored = find.descendant(
+        of: find.byType(AddressBookTag), matching: find.text(kUntagged));
+    await tester.longPress(stored);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Rename'));
+    await tester.pumpAndSettle();
+    final field = find.byType(TextFormField);
+    for (final bad in ['No tags', 'taken']) {
+      await tester.enterText(field, '  $bad  ');
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      expect(find.text('$bad · Already exists'), findsOneWidget);
+      expect(book.tags, [kUntagged, 'taken']);
+    }
+    await tester.enterText(field, '  work  ');
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+    expect(book.tags, ['work', 'taken']);
+    expect(book.tagColors['work'], 42);
+    expect(book.peers.single.tags, ['work']);
+    expect(find.byType(TextFormField), findsNothing);
+  });
 
   testWidgets('legacy address book keeps notes visible without an edit action',
       (tester) async {
