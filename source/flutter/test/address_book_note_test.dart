@@ -6,6 +6,7 @@ import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/address_book.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
+import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
@@ -51,6 +52,17 @@ class _LegacyBook extends LegacyAb {
   @override
   Future<bool> pushAb({bool toastIfFail = true, bool toastIfSucc = true}) =>
       result;
+}
+
+class _RecoveringBook extends _LegacyBook {
+  int refreshes = 0;
+  @override
+  Future<bool> pullAbImpl({quiet = false}) async {
+    refreshes++;
+    tags.value = ['work'];
+    peers.single.tags = ['work'];
+    return true;
+  }
 }
 
 class _Book extends DummyAb {
@@ -186,6 +198,77 @@ void main() {
     await tester.pumpAndSettle();
     expect(book.tags, ['desk', 'team']);
     expect(find.text('Add Tag'), findsNothing);
+  });
+
+  testWidgets('the no-tags filter is distinct from a legacy tag with that name',
+      (tester) async {
+    final book = _LegacyBook()..result = Future.value(true);
+    select(book);
+    book.tags.addAll([kUntagged, 'work']);
+    final tagged = book.peers.single..tags = [kUntagged];
+    final untagged = Peer.fromJson({'id': '123456788'});
+    final other = Peer.fromJson({'id': '123456787', 'tags': ['work']});
+    await show(tester, const AddressBook());
+    final visible = AddressBookPeersView().peerFilter!;
+    final peers = [tagged, untagged, other];
+    Future<void> choose(String label) async {
+      await tester.tap(find.descendant(
+          of: find.byType(AddressBookTag), matching: find.text(label)));
+      await tester.pumpAndSettle();
+    }
+
+    await choose('No tags');
+    expect(peers.where(visible), [untagged]);
+    await choose(kUntagged);
+    expect(peers.where(visible), [tagged, untagged]);
+    await choose('No tags');
+    expect(peers.where(visible), [tagged]);
+    await choose('work');
+    final intersect = gFFI.abModel.filterByIntersection;
+    final previous = intersect.value;
+    addTearDown(() => intersect.value = previous);
+    intersect.value = true;
+    expect(peers.where(visible), isEmpty);
+    intersect.value = false;
+    expect(peers.where(visible), [tagged, other]);
+    gFFI.abModel.unsetSelectedTags();
+    expect(peers.where(visible), peers);
+  });
+
+  test('switching books during a rename keeps the other filter intact', () async {
+    final saved = Completer<bool>();
+    final book = _LegacyBook()..result = saved.future;
+    select(book);
+    book.tags.add('old');
+    book.selectedTags.add('old');
+    final pending = gFFI.abModel.renameTag('old', 'work');
+    final other = _Book();
+    select(other);
+    other.selectedTags.add('old');
+    saved.complete(true);
+    expect(await pending, isTrue);
+    expect(other.refreshes, 0);
+    expect(other.selectedTags, ['old']);
+    expect(book.selectedTags, ['work']);
+  });
+
+  test('failed legacy changes reload the server copy before the next write',
+      () async {
+    final book = _RecoveringBook();
+    select(book);
+    book.tags.add('work');
+    book.peers.single.tags = ['work'];
+    book.selectedTags.add('work');
+    expect(await gFFI.abModel.deleteTag('work'), isFalse);
+    expect(book.refreshes, 1);
+    expect(book.tags, ['work']);
+    expect(book.peers.single.tags, ['work']);
+    expect(book.selectedTags, ['work']);
+    book.result = Future.value(true);
+    expect(await gFFI.abModel.deleteTag('work'), isTrue);
+    expect(book.refreshes, 1);
+    expect(book.selectedTags, isEmpty);
+    expect(book.peers.single.tags, isEmpty);
   });
 
   testWidgets('a stored Untagged tag can be renamed away from the filter',

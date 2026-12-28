@@ -316,25 +316,24 @@ class _AddressBookState extends State<AddressBook> {
 
   Widget _buildTags() {
     return Obx(() {
-      List tags;
-      if (gFFI.abModel.sortTags.value) {
-        tags = gFFI.abModel.currentAbTags.toList();
-        tags.sort();
-      } else {
-        tags = gFFI.abModel.currentAbTags.toList();
-      }
-      tags = [kUntagged, ...tags].toList();
-      final editPermission = gFFI.abModel.current.canWrite();
-      tagBuilder(String e, bool isUntaggedFilter) {
+      final model = gFFI.abModel;
+      final book = model.current;
+      final tags = book.tags.toList();
+      if (model.sortTags.value) tags.sort();
+      final editPermission = book.canWrite();
+
+      Widget tagBuilder(String name, {bool untagged = false}) {
         return AddressBookTag(
-            name: e,
-            isUntaggedFilter: isUntaggedFilter,
-            tags: gFFI.abModel.selectedTags,
+            name: name,
+            isUntaggedFilter: untagged,
+            tags: book.selectedTags,
             onTap: () {
-              if (gFFI.abModel.selectedTags.contains(e)) {
-                gFFI.abModel.selectedTags.remove(e);
+              if (untagged) {
+                book.includeUntagged.toggle();
+              } else if (book.selectedTags.contains(name)) {
+                book.selectedTags.remove(name);
               } else {
-                gFFI.abModel.selectedTags.add(e);
+                book.selectedTags.add(name);
               }
             },
             showActionMenu: editPermission);
@@ -343,11 +342,10 @@ class _AddressBookState extends State<AddressBook> {
       gridView(bool isPortrait) => DynamicGridView.builder(
           shrinkWrap: isPortrait,
           gridDelegate: SliverGridDelegateWithWrapping(),
-          itemCount: tags.length,
-          itemBuilder: (BuildContext context, int index) {
-            final e = tags[index];
-            return tagBuilder(e, index == 0);
-          });
+          itemCount: tags.length + 1,
+          itemBuilder: (BuildContext context, int index) => index == 0
+              ? tagBuilder(kUntagged, untagged: true)
+              : tagBuilder(tags[index - 1]));
       final maxHeight = max(MediaQuery.of(context).size.height / 6, 100.0);
       return Obx(() => stateGlobal.isPortrait.isFalse
           ? gridView(false)
@@ -786,6 +784,10 @@ class AddressBookTag extends StatelessWidget {
       this.showActionMenu = true})
       : super(key: key);
 
+  bool get _selected => isUntaggedFilter
+      ? gFFI.abModel.current.includeUntagged.value
+      : tags.contains(name);
+
   @override
   Widget build(BuildContext context) {
     var pos = RelativeRect.fill;
@@ -806,8 +808,10 @@ class AddressBookTag extends StatelessWidget {
       onLongPress: showAction ? () => _showMenu(context, pos) : null,
       child: Obx(() => Container(
             decoration: BoxDecoration(
-                color: tags.contains(name)
-                    ? gFFI.abModel.getCurrentAbTagColor(name)
+                color: _selected
+                    ? (isUntaggedFilter
+                        ? MyTheme.accent
+                        : gFFI.abModel.getCurrentAbTagColor(name))
                     : Theme.of(context).colorScheme.background,
                 borderRadius: BorderRadius.circular(4)),
             margin: const EdgeInsets.symmetric(horizontal: 4.0, vertical: 4.0),
@@ -821,7 +825,7 @@ class AddressBookTag extends StatelessWidget {
                       height: radius,
                       decoration: BoxDecoration(
                           shape: BoxShape.circle,
-                          color: tags.contains(name)
+                          color: _selected
                               ? Colors.white
                               : gFFI.abModel.getCurrentAbTagColor(name)),
                     ).marginOnly(right: radius / 2),
@@ -829,7 +833,7 @@ class AddressBookTag extends StatelessWidget {
                     child: Text(isUntaggedFilter ? translate(name) : name,
                         style: TextStyle(
                             overflow: TextOverflow.ellipsis,
-                            color: tags.contains(name) ? Colors.white : null)),
+                            color: _selected ? Colors.white : null)),
                   ),
                 ],
               ),
@@ -840,24 +844,26 @@ class AddressBookTag extends StatelessWidget {
 
   void _showMenu(BuildContext context, RelativeRect pos) {
     final book = gFFI.abModel.current;
+    bool canEdit() => gFFI.abModel.isCurrentBook(book) && book.canWrite();
     final items = [
       getEntry(translate("Rename"), () {
         renameDialog(
             oldName: name,
             validator: (String? newName) {
-              if (!gFFI.abModel.isCurrentBook(book) || !book.canWrite()) {
+              if (!canEdit()) {
                 return translate('push_ab_failed_tip');
               }
               if (newName?.trim() == name) return null;
               return abTagNameError([newName ?? ''], existing: book.tags);
             },
             onSubmit: (String newName) {
-              if (name != newName) {
+              if (name != newName && canEdit()) {
                 gFFI.abModel.renameTag(name, newName);
               }
             });
       }),
-      getEntry(translate(translate('Change Color')), () async {
+      getEntry(translate('Change Color'), () async {
+        if (!canEdit()) return;
         final model = gFFI.abModel;
         Color oldColor = model.getCurrentAbTagColor(name);
         Color newColor = await showColorPickerDialog(
@@ -876,13 +882,12 @@ class AddressBookTag extends StatelessWidget {
               dialogCancelButtonLabel: translate("Cancel")),
           showColorCode: true,
         );
-        if (oldColor != newColor) {
+        if (oldColor != newColor && canEdit()) {
           model.setTagColor(name, newColor);
         }
       }),
       getEntry(translate("Delete"), () {
-        gFFI.abModel.deleteTag(name);
-        Future.delayed(Duration.zero, () => Get.back());
+        if (canEdit()) gFFI.abModel.deleteTag(name);
       }),
     ];
 

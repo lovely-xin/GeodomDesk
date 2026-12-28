@@ -5,7 +5,6 @@ import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
@@ -541,41 +540,12 @@ class AddressBookPeersView extends BasePeersView {
       : super(
           key: key,
           peerTabIndex: PeerTabIndex.ab,
-          peerFilter: (Peer peer) =>
-              _hitTag(gFFI.abModel.selectedTags, peer.tags),
+          peerFilter: (Peer peer) => gFFI.abModel.matchesTagFilter(peer.tags),
           peerCardBuilder: (Peer peer) => AddressBookPeerCard(
             peer: peer,
             menuPadding: menuPadding,
           ),
         );
-
-  static bool _hitTag(List<dynamic> selectedTags, List<dynamic> idents) {
-    if (selectedTags.isEmpty) {
-      return true;
-    }
-    // The result of a no-tag union with normal tags, still allows normal tags to perform union or intersection operations.
-    final selectedNormalTags =
-        selectedTags.where((tag) => tag != kUntagged).toList();
-    if (selectedTags.contains(kUntagged)) {
-      if (idents.isEmpty) return true;
-      if (selectedNormalTags.isEmpty) return false;
-    }
-    if (gFFI.abModel.filterByIntersection.value) {
-      for (final tag in selectedNormalTags) {
-        if (!idents.contains(tag)) {
-          return false;
-        }
-      }
-      return true;
-    } else {
-      for (final tag in selectedNormalTags) {
-        if (idents.contains(tag)) {
-          return true;
-        }
-      }
-      return false;
-    }
-  }
 }
 
 class MyGroupPeerView extends BasePeersView {

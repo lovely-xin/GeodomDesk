@@ -158,7 +158,6 @@ class AbModel {
 
   RxList<Peer> get currentAbPeers => current.peers;
   RxList<String> get currentAbTags => current.tags;
-  RxList<String> get selectedTags => current.selectedTags;
 
   RxBool get currentAbLoading => current.abLoading;
   bool get currentAbEmpty => current.peers.isEmpty && current.tags.isEmpty;
@@ -463,7 +462,7 @@ class AbModel {
     }
     String? errMsg = await ab.addPeers(ps);
     if (!active()) return translate('push_ab_failed_tip');
-    await pullNonLegacyAfterChange(name: name);
+    if (!ab.isLegacy()) await ab.pullAb(quiet: true);
     if (!active()) return translate('push_ab_failed_tip');
     if (name == _currentName.value) {
       _refreshTab();
@@ -473,21 +472,24 @@ class AbModel {
     return errMsg;
   }
 
-  Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags) async {
-    bool ret = await current.changeTagForPeers(ids, tags);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
+  Future<bool> _changeBook(Future<bool> Function(BaseAb) change) async {
+    final book = current;
+    if (!book.sessionActive || !book.canWrite()) return false;
+    final saved = await change(book);
+    // Legacy edits are optimistic whole-book writes. After a failed POST,
+    // read back the server state before another edit can overwrite it.
+    if (!book.isLegacy() || !saved) await book.pullAb(quiet: true);
+    if (!book.sessionActive) return false;
+    if (book.isLegacy() && saved) book.peers.refresh();
     _saveCache();
-    return ret;
+    return saved;
   }
 
-  Future<bool> changeAlias({required String id, required String alias}) async {
-    bool res = await current.changeAlias(id: id, alias: alias);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
-    _saveCache();
-    return res;
-  }
+  Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags) =>
+      _changeBook((book) => book.changeTagForPeers(ids, tags));
+
+  Future<bool> changeAlias({required String id, required String alias}) =>
+      _changeBook((book) => book.changeAlias(id: id, alias: alias));
 
   Future<bool> changeNote({required String id, required String note}) async {
     final book = current;
@@ -530,32 +532,33 @@ class AbModel {
   }
 
   Future<bool> deletePeers(List<String> ids) async {
-    final ret = await current.deletePeers(ids);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
+    final book = current;
+    final saved = await _changeBook((ab) => ab.deletePeers(ids));
+    if (!isCurrentBook(book)) return saved;
     _refreshTab();
-    _saveCache();
-    if (legacyMode.value && current.isPersonal()) {
-      // non-legacy mode not add peers automatically
-      Future.delayed(Duration(seconds: 2), () async {
-        if (!shouldSyncAb()) return;
-        var hasSynced = false;
-        for (var id in ids) {
-          if (await bind.mainPeerExists(id: id)) {
-            hasSynced = true;
-            break;
-          }
-        }
-        if (hasSynced) {
-          BotToast.showText(
-              contentColor: Colors.lightBlue,
-              text: translate('synced_peer_readded_tip'));
-          _syncAllFromRecent = true;
-        }
-      });
-    }
     _callbackPeerUpdate();
-    return ret;
+    if (saved && book.isLegacy()) unawaited(_checkLegacySync(book, ids));
+    return saved;
+  }
+
+  Future<void> _checkLegacySync(BaseAb book, List<String> ids) async {
+    bool enabled() =>
+        isCurrentBook(book) && !recentDevices.supported.value && shouldSyncAb();
+    if (!enabled()) return;
+    try {
+      for (final id in ids) {
+        final exists = await bind.mainPeerExists(id: id);
+        if (!enabled()) return;
+        if (!exists) continue;
+        BotToast.showText(
+            contentColor: Colors.lightBlue,
+            text: translate('synced_peer_readded_tip'));
+        _syncAllFromRecent = true;
+        return;
+      }
+    } catch (error) {
+      debugPrint('Recent peer lookup failed (${error.runtimeType})');
+    }
   }
 
 // #endregion
@@ -563,40 +566,28 @@ class AbModel {
 // #region tags
   Future<bool> addTags(List<String> tagList) async {
     if (abTagNameError(tagList) != null) return false;
-    final ret = await current.addTags(tagList, {});
-    await pullNonLegacyAfterChange();
-    _saveCache();
-    return ret;
+    return _changeBook((book) => book.addTags(tagList, {}));
   }
 
   Future<bool> renameTag(String oldTag, String newTag) async {
     if (abTagNameError([newTag], existing: currentAbTags) != null) return false;
-    final ret = await current.renameTag(oldTag, newTag);
-    await pullNonLegacyAfterChange();
-    if (!ret) return false;
-    selectedTags.value = selectedTags.map((e) {
-      if (e == oldTag) {
-        return newTag;
-      } else {
-        return e;
-      }
-    }).toList();
-    _saveCache();
-    return ret;
+    return _changeBook((book) async {
+      if (!await book.renameTag(oldTag, newTag)) return false;
+      final index = book.selectedTags.indexOf(oldTag);
+      if (index >= 0) book.selectedTags[index] = newTag;
+      return true;
+    });
   }
 
-  Future<bool> setTagColor(String tag, Color color) async {
-    final ret = await current.setTagColor(tag, color);
-    await pullNonLegacyAfterChange();
-    _saveCache();
-    return ret;
-  }
+  Future<bool> setTagColor(String tag, Color color) =>
+      _changeBook((book) => book.setTagColor(tag, color));
 
-  Future<bool> deleteTag(String tag) async {
-    final ret = await current.deleteTag(tag);
-    await pullNonLegacyAfterChange();
-    _saveCache();
-    return ret;
+  Future<bool> deleteTag(String tag) {
+    return _changeBook((book) async {
+      if (!await book.deleteTag(tag)) return false;
+      book.selectedTags.remove(tag);
+      return true;
+    });
   }
 
 // #endregion
@@ -792,8 +783,20 @@ class AbModel {
     return currentAbPeers.where((element) => element.id == id).isNotEmpty;
   }
 
+  bool matchesTagFilter(List<dynamic> tags) {
+    final book = current;
+    final selected = book.selectedTags;
+    if (selected.isEmpty) return !book.includeUntagged.value || tags.isEmpty;
+    if (tags.isEmpty) return book.includeUntagged.value;
+    return filterByIntersection.value
+        ? selected.every(tags.contains)
+        : selected.any(tags.contains);
+  }
+
   void unsetSelectedTags() {
-    selectedTags.clear();
+    final book = current;
+    book.selectedTags.clear();
+    book.includeUntagged.value = false;
   }
 
   List<dynamic> getPeerTags(String id) {
@@ -815,9 +818,6 @@ class AbModel {
   }
 
   Color getCurrentAbTagColor(String tag) {
-    if (tag == kUntagged) {
-      return MyTheme.accent;
-    }
     int? colorValue = current.tagColors[tag];
     if (colorValue != null) {
       return Color(colorValue);
@@ -867,20 +867,6 @@ class AbModel {
 
   void _refreshTab() {
     platformFFI.tryHandle({'name': LoadEvent.addressBook});
-  }
-
-  // should not call this function in a loop call stack
-  Future<void> pullNonLegacyAfterChange({String? name}) async {
-    if (name == null) {
-      if (current.name() != _legacyAddressBookName) {
-        return await current.pullAb(quiet: true);
-      }
-    } else if (name != _legacyAddressBookName) {
-      final ab = addressbooks[name];
-      if (ab != null) {
-        return await ab.pullAb(quiet: true);
-      }
-    }
   }
 
   List<String> idExistIn(String id) {
@@ -958,7 +944,9 @@ abstract class BaseAb {
   final peers = List<Peer>.empty(growable: true).obs;
   final RxList<String> tags = <String>[].obs;
   final RxMap<String, int> tagColors = Map<String, int>.fromEntries([]).obs;
-  final selectedTags = List<String>.empty(growable: true).obs;
+  final selectedTags = <String>[].obs;
+  // Older books can contain a real tag with the same name as the filter.
+  final includeUntagged = false.obs;
 
   final pullError = "".obs;
   final pushError = "".obs;
@@ -1239,11 +1227,10 @@ class LegacyAb extends BaseAb {
   @override
   Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags) async {
     if (!canWrite()) return false;
-    peers.map((e) {
-      if (ids.contains(e.id)) {
-        e.tags = tags;
-      }
-    }).toList();
+    final selected = ids.toSet();
+    for (final peer in peers) {
+      if (selected.contains(peer.id)) peer.tags = List.of(tags);
+    }
     return await pushAb();
   }
 
@@ -1358,21 +1345,12 @@ class LegacyAb extends BaseAb {
     if (!canWrite() || abTagNameError([newTag], existing: tags) != null) {
       return false;
     }
-    tags.value = tags.map((e) {
-      if (e == oldTag) {
-        return newTag;
-      } else {
-        return e;
-      }
-    }).toList();
-    for (var peer in peers) {
-      peer.tags = peer.tags.map((e) {
-        if (e == oldTag) {
-          return newTag;
-        } else {
-          return e;
-        }
-      }).toList();
+    final index = tags.indexOf(oldTag);
+    if (index < 0) return false;
+    tags[index] = newTag;
+    for (final peer in peers) {
+      if (!peer.tags.contains(oldTag)) continue;
+      peer.tags = peer.tags.map((e) => e == oldTag ? newTag : e).toList();
     }
     int? oldColor = tagColors[oldTag];
     if (oldColor != null) {
@@ -1394,15 +1372,11 @@ class LegacyAb extends BaseAb {
   @override
   Future<bool> deleteTag(String tag) async {
     if (!canWrite()) return false;
-    gFFI.abModel.selectedTags.remove(tag);
     tags.removeWhere((element) => element == tag);
     tagColors.remove(tag);
     for (var peer in peers) {
-      if (peer.tags.isEmpty) {
-        continue;
-      }
       if (peer.tags.contains(tag)) {
-        peer.tags.remove(tag);
+        peer.tags = peer.tags.where((name) => name != tag).toList();
       }
     }
     return await pushAb();
