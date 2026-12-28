@@ -268,6 +268,140 @@ void main() {
   }
 
   testWidgets(
+      'Android login keeps the active field above the landscape keyboard',
+      (tester) async {
+    final mobile = isMobile;
+    isMobile = true;
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(393, 851);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 315);
+    addTearDown(() {
+      isMobile = mobile;
+      tester.view.reset();
+    });
+
+    await openLogin(tester);
+    final account = find.byType(TextField).first;
+    final password = find.byType(TextField).last;
+    await tester.enterText(account, 'demo');
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(851, 393);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 249);
+    await tester.pumpAndSettle();
+    expect(account.hitTestable(), findsOneWidget);
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(find.text('demo'), findsOneWidget);
+
+    expect(tester.widget<TextField>(account).textInputAction,
+        TextInputAction.next);
+    await tester.testTextInput.receiveAction(TextInputAction.next);
+    await tester.pumpAndSettle();
+    expect(password.hitTestable(), findsOneWidget);
+    expect(tester.widget<TextField>(password).focusNode!.hasFocus, isTrue);
+    expect(binding.requests, isEmpty);
+    tester.testTextInput.enterText('fixture');
+    await tester.pumpAndSettle();
+    expect(password.hitTestable(), findsOneWidget);
+    tester.view.physicalSize = const Size(393, 851);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 315);
+    await tester.pumpAndSettle();
+    expect(password.hitTestable(), findsOneWidget);
+    tester.view.physicalSize = const Size(851, 393);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 249);
+    await tester.pumpAndSettle();
+    expect(password.hitTestable(), findsOneWidget);
+    expect(tester.widget<TextField>(password).controller!.text, 'fixture');
+
+    final cancel = find.widgetWithText(TextButton, 'Cancel');
+    await tester.ensureVisible(cancel);
+    await tester.pumpAndSettle();
+    expect(cancel.hitTestable(), findsOneWidget);
+    expect(
+        find.widgetWithText(TextButton, 'Login').hitTestable(), findsOneWidget);
+    await tester.tap(cancel);
+    await tester.pumpAndSettle();
+    expect(find.byType(CustomAlertDialog), findsNothing);
+    expect(binding.requests, isEmpty);
+  });
+
+  testWidgets(
+      'landscape verification preserves input and can dismiss the keyboard',
+      (tester) async {
+    final mobile = isMobile;
+    isMobile = true;
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(851, 393);
+    addTearDown(() {
+      isMobile = mobile;
+      tester.view.reset();
+      gFFI.dialogManager.dismissAll();
+    });
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      home: const Scaffold(),
+    ));
+    final user =
+        UserPayload.fromJson({'name': 'account', 'email': 'a@example.org'});
+    final result = verificationCodeDialog(user, 'challenge', true);
+    await tester.pumpAndSettle();
+    final code = find.byType(TextField).last;
+    await tester.enterText(code, '123');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 249);
+    await tester.pumpAndSettle();
+    expect(code.hitTestable(), findsOneWidget);
+    tester.testTextInput.hide();
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(code).controller!.text, '123');
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(await result, isNull);
+    expect(binding.requests, isEmpty);
+  });
+
+  testWidgets('login options report one error and retry without clearing input',
+      (tester) async {
+    binding.loginOptionsResponse = Future.value('');
+    addTearDown(() => binding.loginOptionsResponse = null);
+    await openLogin(tester);
+    expect(find.text('network_error_tip'), findsOneWidget);
+    expect(find.textContaining('ClientException'), findsNothing);
+    await tester.enterText(find.byType(TextField).first, 'account');
+
+    Future<void> retry(List<Object> providers) async {
+      binding.loginOptionsResponse = Future.value(response([
+        'oidc/', // Superseded when common-oidc is present.
+        'common-oidc/${jsonEncode(providers)}',
+      ]));
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(find.text('account'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    }
+
+    await retry([
+      {'name': 'azure'},
+      {'icon': 12}
+    ]);
+    expect(find.text('Invalid login response'), findsOneWidget);
+    expect(find.text('Continue with Microsoft'), findsNothing);
+    await retry([
+      {'name': 'azure', 'icon': 1}
+    ]);
+    expect(find.text('Invalid login response'), findsOneWidget);
+    await retry([
+      {'name': 'azure', 'icon': ''},
+      {'name': '测试'}
+    ]);
+    expect(find.text('Retry'), findsNothing);
+    expect(find.text('Continue with Microsoft'), findsOneWidget);
+    expect(find.text('Continue with 测试'), findsOneWidget);
+    expect(binding.requests, isEmpty);
+    gFFI.dialogManager.dismissAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
       'Android login keeps cancel and submit accessible on narrow screens',
       (tester) async {
     final mobile = isMobile;

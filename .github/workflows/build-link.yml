@@ -72,6 +72,8 @@ jobs:
         with:
           workspaces: link
           prefix-key: geodomlink
+          cache-targets: false
+          cache-bin: false
       - name: Install Ubuntu desktop and headless test dependencies
         if: runner.os == 'Linux'
         run: |

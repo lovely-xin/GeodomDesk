@@ -11,6 +11,8 @@ import '../utils/http_service.dart' as http;
 import 'model.dart';
 import 'platform_model.dart';
 
+typedef OidcProvider = ({String op, String? icon});
+
 class UserModel {
   String? _refreshingToken;
   final RxString userName = ''.obs;
@@ -308,29 +310,45 @@ class UserModel {
   /// Throws on network failures, non-success responses, and invalid response
   /// data. Returns an empty list when no API server is configured or a
   /// successful response contains no third-party login options.
-  static Future<List<dynamic>> queryOidcLoginOptions() async {
+  static Future<List<OidcProvider>> queryOidcLoginOptions() async {
     final url = await bind.mainGetApiServer();
     if (url.trim().isEmpty) return [];
     final resp = await http.get(Uri.parse('$url/api/login-options'));
-    const successStatusCodeStart = 200;
-    const successStatusCodeEnd = 300;
-    if (resp.statusCode < successStatusCodeStart ||
-        resp.statusCode >= successStatusCodeEnd) {
-      throw RequestException(
-          resp.statusCode, resp.reasonPhrase ?? 'Request failed');
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw RequestException(resp.statusCode, resp.reasonPhrase ?? '');
     }
-    final List<String> ops = [];
-    for (final item in jsonDecode(resp.body)) {
-      ops.add(item as String);
+
+    if (resp.statusCode == 204) return [];
+
+    const invalid = FormatException('Invalid login options');
+    OidcProvider provider(Object? name, [Object? icon]) {
+      if (name is! String || name.trim().isEmpty) throw invalid;
+      if (icon == null || icon == '') return (op: name, icon: null);
+      if (icon is! String) throw invalid;
+      return (op: name, icon: icon);
     }
-    for (final item in ops) {
-      if (item.startsWith('common-oidc/')) {
-        return jsonDecode(item.substring('common-oidc/'.length));
+
+    const common = 'common-oidc/';
+    const legacy = 'oidc/';
+    final options = jsonDecode(decode_http_response(resp));
+    if (options is! List) throw invalid;
+
+    // A common provider list supersedes the legacy per-provider entries.
+    final legacyNames = <String>[];
+    for (final item in options) {
+      if (item is! String) throw invalid;
+      if (item.startsWith(common)) {
+        final entries = jsonDecode(item.substring(common.length));
+        if (entries is! List) throw invalid;
+        return entries.map<OidcProvider>((entry) {
+          if (entry is! Map) throw invalid;
+          return provider(entry['name'], entry['icon']);
+        }).toList();
+      }
+      if (item.startsWith(legacy)) {
+        legacyNames.add(item.substring(legacy.length));
       }
     }
-    return ops
-        .where((item) => item.startsWith('oidc/'))
-        .map((item) => {'name': item.substring('oidc/'.length)})
-        .toList();
+    return legacyNames.map(provider).toList();
   }
 }

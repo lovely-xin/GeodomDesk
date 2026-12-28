@@ -123,14 +123,28 @@ async fn upload_only_commits_its_own_complete_file() {
     assert!(!dir.0.join("file.txt.digest").exists());
 }
 
+async fn new_upload(dir: &DownloadDir) -> TransferJob {
+    let mut job = dir.upload();
+    let digest = FileTransferDigest {
+        id: job.id(),
+        file_size: 8,
+        last_modified: 1,
+        ..Default::default()
+    };
+    assert!(job.set_digest(0, digest.file_size, digest.last_modified));
+    assert!(matches!(
+        job.receive_digest(false, &digest).await.unwrap(),
+        DigestCheckResult::NoSuchFile
+    ));
+    job
+}
+
 #[tokio::test]
 async fn a_new_upload_cannot_replace_a_file_created_after_the_digest_check() {
     for before_first_block in [true, false] {
         let dir = DownloadDir::new();
         let path = dir.0.join("file.txt");
-        let mut job = dir.upload();
-        assert!(job.set_digest(0, 8, 1));
-        job.expect_new_upload(0);
+        let mut job = new_upload(&dir).await;
         if !before_first_block {
             job.write(block()).await.unwrap();
         }
@@ -152,9 +166,7 @@ async fn a_new_upload_cannot_replace_a_file_created_after_the_digest_check() {
 #[tokio::test]
 async fn cleanup_failure_does_not_turn_a_committed_upload_into_an_error() {
     let dir = DownloadDir::new();
-    let mut job = dir.upload();
-    assert!(job.set_digest(0, 8, 1));
-    job.expect_new_upload(0);
+    let mut job = new_upload(&dir).await;
     job.write(block()).await.unwrap();
     let metadata = dir.0.join("file.txt.digest");
     std::fs::remove_file(&metadata).unwrap();
@@ -261,6 +273,42 @@ fn sender(path: PathBuf, id: i32, detect_overwrite: bool) -> TransferJob {
         id, JobType::Generic, String::new(), DataSource::FilePath(path),
         0, false, false, detect_overwrite,
     ).unwrap()
+}
+
+#[tokio::test]
+async fn an_upload_checkpoint_waits_for_the_receiver_to_advance() {
+    let dir = DownloadDir::new();
+    for name in ["first", "second"] {
+        std::fs::write(dir.0.join(name), b"file").unwrap();
+    }
+    for confirm_each in [true, false] {
+        let mut job = sender(dir.0.clone(), 1, confirm_each);
+        job.init_data_stream_for_cm().await.unwrap();
+        if confirm_each {
+            assert!(job.confirm(&approval(0, 0)).await);
+        }
+        assert!(!job.read().await.unwrap().unwrap().data.is_empty());
+        assert!(job.read().await.unwrap().unwrap().data.is_empty());
+        assert_eq!(job.file_num(), 1);
+        let saved = job.gen_meta();
+        assert_eq!((saved.file_num, saved.paused), (0, true));
+
+        job.init_data_stream_for_cm().await.unwrap();
+        assert!(!job.confirm(&approval(0, 0)).await);
+        assert_eq!(job.gen_meta().file_num, 0);
+        if confirm_each {
+            assert!(job.confirm(&approval(1, 0)).await);
+            let saved = job.gen_meta();
+            assert_eq!((saved.file_num, saved.paused), (1, false));
+        }
+        job.read().await.unwrap().unwrap();
+        assert!(job.read().await.unwrap().unwrap().data.is_empty());
+        let saved = job.gen_meta();
+        assert_eq!(
+            (saved.file_num, saved.paused),
+            (i32::from(confirm_each), true)
+        );
+    }
 }
 
 #[tokio::test]
@@ -608,12 +656,6 @@ async fn download_does_not_publish_or_remove_unreceived_staging_files() {
     job.remove_download_file();
     assert_eq!(std::fs::read(&target).unwrap(), b"original");
     assert_eq!(std::fs::read(&staging).unwrap(), b"another transfer");
-
-    let metadata_only = DownloadDir::new();
-    let metadata = metadata_only.0.join("file.txt.digest");
-    std::fs::write(&metadata, b"unrelated file").unwrap();
-    assert!(metadata_only.job().write(block()).await.is_err());
-    assert_eq!(std::fs::read(metadata).unwrap(), b"unrelated file");
 }
 
 #[test]
@@ -800,7 +842,9 @@ async fn legacy_pairs_resume_only_with_a_matching_digest_and_offset() {
         }
         assert_eq!(std::fs::read(&staging).unwrap(), b"rec");
         job.set_digest(0, 8, 32);
-        if !download {
+        if download {
+            job.confirm(&approval(0, 3)).await;
+        } else {
             job.resume_upload(0, 3).await.unwrap();
         }
         job.write(rest).await.unwrap();
@@ -808,4 +852,315 @@ async fn legacy_pairs_resume_only_with_a_matching_digest_and_offset() {
         assert_eq!(std::fs::read(dir.0.join("file.txt")).unwrap(), b"received");
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
     }
+}
+
+#[tokio::test]
+async fn choosing_restart_after_a_legacy_resume_offer_preserves_the_old_pair() {
+    let dir = DownloadDir::new();
+    let staging = dir.0.join("file.txt.download");
+    let sidecar = dir.0.join("file.txt.digest");
+    let metadata = br#"{"size":8,"modified":32}"#;
+    std::fs::write(&staging, b"old").unwrap();
+    std::fs::write(&sidecar, metadata).unwrap();
+    let mut job = dir.job();
+    job.is_resume = true;
+    job.set_digest(0, 8, 32);
+    let digest = FileTransferDigest {
+        id: 1,
+        file_size: 8,
+        last_modified: 32,
+        ..Default::default()
+    };
+    let DigestCheckResult::NeedConfirm(reply) = job.download_digest(true, &digest).await.unwrap()
+    else {
+        panic!("expected a resume offer");
+    };
+    assert_eq!(reply.transferred_size, 3);
+    assert!(job.confirm(&approval(0, 0)).await);
+    job.write(block()).await.unwrap();
+    job.finish_receive().await.unwrap();
+    assert_eq!(std::fs::read(dir.0.join("file.txt")).unwrap(), b"received");
+    assert_eq!(std::fs::read(staging).unwrap(), b"old");
+    assert_eq!(std::fs::read(sidecar).unwrap(), metadata);
+}
+
+#[tokio::test]
+async fn new_download_uses_free_staging_without_asking_to_replace_a_neighbour() {
+    for suffix in [".download", ".digest"] {
+        let dir = DownloadDir::new();
+        let neighbour = dir.0.join(format!("file.txt{suffix}"));
+        std::fs::write(&neighbour, b"keep").unwrap();
+        let mut job = dir.job();
+        let digest = FileTransferDigest {
+            id: 1,
+            file_size: 8,
+            last_modified: 20,
+            ..Default::default()
+        };
+        assert!(job.set_digest(0, digest.file_size, digest.last_modified));
+        assert!(matches!(
+            job.download_digest(true, &digest).await.unwrap(),
+            DigestCheckResult::NoSuchFile
+        ));
+        job.write(block()).await.unwrap();
+        job.finish_receive().await.unwrap();
+        assert_eq!(std::fs::read(&neighbour).unwrap(), b"keep");
+        assert_eq!(std::fs::read(dir.0.join("file.txt")).unwrap(), b"received");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn restarting_an_interrupted_upload_requires_a_decision_even_after_preflight() {
+    let dir = DownloadDir::new();
+    let path = dir.0.join("file.txt");
+    let digest = FileTransferDigest {
+        id: 1,
+        file_size: 8,
+        last_modified: 2,
+        ..Default::default()
+    };
+    let mut pending = new_upload(&dir).await;
+
+    let mut other = dir.upload();
+    other.set_digest(0, 9, 1);
+    other.write(block()).await.unwrap();
+    assert!(other.finish_receive().await.is_err());
+
+    let mut restart = dir.upload();
+    restart.set_digest(0, digest.file_size, digest.last_modified);
+    assert!(matches!(
+        restart.receive_digest(false, &digest).await.unwrap(),
+        DigestCheckResult::NeedConfirm(_)
+    ));
+    assert!(pending.write(block()).await.is_err());
+    assert_eq!(
+        std::fs::read(dir.0.join("file.txt.download")).unwrap(),
+        b"received"
+    );
+    assert!(!path.exists());
+
+    std::fs::write(&path, b"created locally").unwrap();
+    assert!(restart.write(block()).await.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"created locally");
+    std::fs::remove_file(&path).unwrap();
+    restart.write(block()).await.unwrap();
+    restart.finish_receive().await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"received");
+}
+
+#[tokio::test]
+async fn a_conflict_on_the_next_upload_keeps_the_finished_file() {
+    let dir = DownloadDir::new();
+    let mut job = dir.upload();
+    let files = ["first.txt", "second.txt"]
+        .iter()
+        .map(|name| FileEntry {
+            name: name.to_string(),
+            ..Default::default()
+        })
+        .collect();
+    job.set_files(files).unwrap();
+    job.set_digest(0, 8, 1);
+    job.write(block()).await.unwrap();
+    let target = dir.0.join("file.txt");
+    std::fs::create_dir(target.join("second.txt")).unwrap();
+    let next = FileTransferDigest {
+        id: job.id(),
+        file_num: 1,
+        file_size: 8,
+        last_modified: 2,
+        ..Default::default()
+    };
+    assert!(job.set_digest(next.file_num, next.file_size, next.last_modified));
+    assert!(job.receive_digest(false, &next).await.is_err());
+    assert_eq!(
+        std::fs::read(target.join("first.txt")).unwrap(),
+        b"received"
+    );
+    assert!(target.join("second.txt").is_dir());
+}
+
+#[tokio::test]
+async fn resume_prefers_the_known_partial_if_an_old_pair_has_the_same_size_and_time() {
+    let dir = DownloadDir::new();
+    let data = dir.0.join("file.txt.download");
+    let info = dir.0.join("file.txt.digest");
+    let legacy = br#"{"size":8,"modified":32}"#;
+    std::fs::write(&data, b"old").unwrap();
+    std::fs::write(&info, legacy).unwrap();
+    let mut original = dir.upload();
+    original.set_digest(0, 8, 32);
+    original
+        .write(FileTransferBlock {
+            data: b"rec".to_vec().into(),
+            ..block()
+        })
+        .await
+        .unwrap();
+    assert!(original.finish_receive().await.is_err());
+
+    let mut next = dir.job();
+    next.is_resume = true;
+    next.set_digest(0, 8, 32);
+    let digest = FileTransferDigest {
+        id: 1,
+        file_size: 8,
+        last_modified: 32,
+        ..Default::default()
+    };
+    assert!(matches!(
+        next.download_digest(true, &digest).await.unwrap(),
+        DigestCheckResult::NeedConfirm(d) if d.transferred_size == 3
+    ));
+    next.confirm(&approval(0, 3)).await;
+    next.write(FileTransferBlock {
+        data: b"eived".to_vec().into(),
+        ..block()
+    })
+    .await
+    .unwrap();
+    next.finish_receive().await.unwrap();
+    assert_eq!(std::fs::read(dir.0.join("file.txt")).unwrap(), b"received");
+    assert_eq!(std::fs::read(&data).unwrap(), b"old");
+    assert_eq!(std::fs::read(&info).unwrap(), legacy);
+}
+
+#[tokio::test]
+async fn delayed_download_decisions_cannot_discard_a_pending_resume() {
+    for stale in [0, 1] {
+        let dir = DownloadDir::new();
+        let folder = dir.0.join("file.txt");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("second.download"), b"rec").unwrap();
+        std::fs::write(
+            folder.join("second.digest"),
+            br#"{"size":8,"modified":32,"geodomdesk":true}"#,
+        )
+        .unwrap();
+        let mut job = dir.job_with_files(
+            ["first", "second"]
+                .map(|name| FileEntry {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .to_vec(),
+        );
+        job.is_resume = true;
+        let digest = FileTransferDigest {
+            id: 1,
+            file_num: 1,
+            file_size: 8,
+            last_modified: 32,
+            ..Default::default()
+        };
+        job.set_digest(1, 8, 32);
+        job.download_digest(true, &digest).await.unwrap();
+        assert!(job.confirm(&approval(1, 3)).await);
+        assert!(!job.confirm(&approval(stale, 0)).await);
+        job.write(FileTransferBlock {
+            file_num: 1,
+            data: b"eived".to_vec().into(),
+            ..block()
+        })
+        .await
+        .unwrap();
+        job.finish_receive().await.unwrap();
+        assert_eq!(std::fs::read(folder.join("second")).unwrap(), b"received");
+    }
+}
+
+#[tokio::test]
+async fn moving_staging_files_cannot_publish_or_remove_their_replacements() {
+    for cancel in [false, true] {
+        let dir = DownloadDir::new();
+        let mut job = new_upload(&dir).await;
+        job.write(block()).await.unwrap();
+        let data = dir.0.join("file.txt.download");
+        let info = dir.0.join("file.txt.digest");
+        std::fs::rename(&data, dir.0.join("moved")).unwrap();
+        std::fs::rename(&info, dir.0.join("moved.digest")).unwrap();
+        std::fs::write(&data, b"new data").unwrap();
+        std::fs::write(&info, b"my notes").unwrap();
+        if cancel {
+            job.remove_download_file();
+        } else {
+            assert!(job.finish_receive().await.is_err());
+        }
+        assert!(!dir.0.join("file.txt").exists());
+        assert_eq!(std::fs::read(&data).unwrap(), b"new data");
+        assert_eq!(std::fs::read(&info).unwrap(), b"my notes");
+    }
+}
+
+#[tokio::test]
+async fn a_completed_file_survives_disconnect_before_the_next_digest() {
+    let dir = DownloadDir::new();
+    let mut job = new_upload(&dir).await;
+    job.write(block()).await.unwrap();
+    job.write(FileTransferBlock {
+        data: Default::default(),
+        ..block()
+    })
+    .await
+    .unwrap();
+    drop(job);
+    assert_eq!(std::fs::read(dir.0.join("file.txt")).unwrap(), b"received");
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn a_decision_only_applies_to_the_file_checked_before_confirmation() {
+    for partial in [true, false] {
+        let dir = DownloadDir::new();
+        let target = dir.0.join("file.txt");
+        let mut job = dir.job();
+        let original = if partial {
+            job.is_resume = true;
+            std::fs::write(
+                dir.0.join("file.txt.digest"),
+                br#"{"size":8,"modified":32,"geodomdesk":true}"#,
+            )
+            .unwrap();
+            dir.0.join("file.txt.download")
+        } else {
+            target.clone()
+        };
+        std::fs::write(&original, b"rec").unwrap();
+        let digest = FileTransferDigest {
+            id: 1,
+            file_size: 8,
+            last_modified: 32,
+            ..Default::default()
+        };
+        job.set_digest(0, 8, 32);
+        let DigestCheckResult::NeedConfirm(reply) =
+            job.download_digest(true, &digest).await.unwrap()
+        else {
+            panic!("expected an existing file");
+        };
+        std::fs::rename(&original, dir.0.join("old")).unwrap();
+        std::fs::write(&original, b"new").unwrap();
+        job.confirm(&approval(0, reply.transferred_size as u32))
+            .await;
+        let mut next = block();
+        next.data = next.data.slice(reply.transferred_size as usize..);
+        assert!(job.write(next).await.is_err());
+        assert_eq!(std::fs::read(original).unwrap(), b"new");
+    }
+}
+
+#[tokio::test]
+async fn replacing_an_existing_file_leaves_other_hard_links_unchanged() {
+    let dir = DownloadDir::new();
+    let path = dir.0.join("file.txt");
+    let other = dir.0.join("archive");
+    std::fs::write(&path, b"old").unwrap();
+    std::fs::hard_link(&path, &other).unwrap();
+    let mut job = dir.job();
+    job.confirm(&approval(0, 0)).await;
+    job.write(block()).await.unwrap();
+    job.finish_receive().await.unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"received");
+    assert_eq!(std::fs::read(other).unwrap(), b"old");
 }

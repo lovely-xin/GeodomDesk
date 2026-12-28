@@ -98,6 +98,8 @@ jobs:
         with:
           workspaces: source
           prefix-key: geodomdesk-standalone-cli-thin
+          cache-targets: false
+          cache-bin: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/vcpkg-binary-cache

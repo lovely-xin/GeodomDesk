@@ -11,7 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common.dart' show DialogBuilder, OverlayDialogManager, SessionID;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
-import 'package:flutter_hbb/main.dart' show kWindowId;
+import 'package:flutter_hbb/main.dart' show fixedScaleBuilder, kWindowId;
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -156,9 +156,9 @@ class _Canvas extends Fake implements CanvasModel {
 
 class _Display extends Fake implements FfiModel {
   @override
-  bool get isPeerMobile => true;
+  bool isPeerMobile = true;
   @override
-  bool get isPeerAndroid => true;
+  bool get isPeerAndroid => isPeerMobile;
   @override
   bool get touchMode => true;
   @override
@@ -183,7 +183,7 @@ class _Session extends Fake implements FFI {
   @override
   final _Canvas canvasModel = _Canvas();
   @override
-  final FfiModel ffiModel = _Display();
+  final _Display ffiModel = _Display();
   @override
   final String id = 'mouse-test';
   @override
@@ -608,6 +608,57 @@ void main() {
     await tester.pump(const Duration(milliseconds: 90));
     expect(binding.scrolls, 6);
   });
+
+  for (final kind in [PointerDeviceKind.touch, PointerDeviceKind.unknown]) {
+    testWidgets('Android sends one tap and one drag for a full-size $kind',
+        (tester) async {
+      session.ffiModel.isPeerMobile = false;
+      await tester.pumpWidget(Builder(
+        builder: (context) => fixedScaleBuilder(
+          context,
+          RawPointerMouseRegion(
+            inputModel: input,
+            child: RawTouchGestureDetectorRegion(
+              ffi: session,
+              child: const ColoredBox(color: Color(0xff123456)),
+            ),
+          ),
+        ),
+      ));
+
+      const start = Offset(100, 100);
+      Future<void> send(PointerEvent event) =>
+          tester.sendEventToBinding(event.copyWith(size: 1));
+      final cancelled = TestPointer(5, kind);
+      await send(cancelled.down(start));
+      await send(cancelled.cancel());
+      await tester.pump(kDoubleTapTimeout);
+      expect(binding.changes, isEmpty);
+
+      final held = TestPointer(8, mouse);
+      await tester.sendEventToBinding(held.down(start));
+      expect(binding.changes, ['down left']);
+      final tap = TestPointer(6, kind);
+      await send(tap.down(start));
+      expect(binding.changes, ['down left', 'up left']);
+      binding.changes.clear();
+      await tester.sendEventToBinding(held.up());
+      expect(binding.changes, isEmpty);
+      await send(tap.up());
+      await tester.pump(kDoubleTapTimeout);
+      expect(binding.changes, ['down left', 'up left']);
+      expect(session.cursorModel.queued, [start]);
+
+      final finger = TestPointer(7, kind);
+      await send(finger.down(start));
+      await send(finger.move(const Offset(160, 100)));
+      await send(finger.move(const Offset(220, 100)));
+      await tester.pump();
+      expect(binding.changes.last, 'down left');
+      await send(finger.up());
+      expect(binding.changes.skip(2), ['down left', 'up left']);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
 
   testWidgets('a second contact before a mobile pinch never clicks the target',
       (tester) async {

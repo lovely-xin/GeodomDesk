@@ -17,24 +17,12 @@ import '../../common.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/remote_input.dart';
-import '../../models/input_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../utils/image.dart';
 
-final initText = '1' * 1024;
-
-// Workaround for Android (default input method, Microsoft SwiftKey keyboard) when using physical keyboard.
-// When connecting a physical keyboard, `KeyEvent.physicalKey.usbHidUsage` are wrong is using Microsoft SwiftKey keyboard.
-// https://github.com/flutter/flutter/issues/159384
-// https://github.com/flutter/flutter/issues/159383
-void _disableAndroidSoftKeyboard({bool? isKeyboardVisible}) {
-  if (isAndroid) {
-    if (isKeyboardVisible != true) {
-      // `enable_soft_keyboard` will be set to `true` when clicking the keyboard icon, in `openKeyboard()`.
-      gFFI.invokeMethod("enable_soft_keyboard", false);
-    }
-  }
+void _disableAndroidSoftKeyboard() {
+  if (isAndroid) gFFI.invokeMethod("enable_soft_keyboard", false);
 }
 
 class ViewCameraPage extends StatefulWidget {
@@ -60,7 +48,6 @@ class ViewCameraPage extends StatefulWidget {
 class _ViewCameraPageState extends State<ViewCameraPage>
     with WidgetsBindingObserver {
   bool _showBar = !isWebDesktop;
-  bool _showGestureHelp = false;
   final _orientation = RemoteOrientation();
   late final int _sessionEpoch;
   bool get _ownsSession => _sessionEpoch == gFFI.sessionEpoch;
@@ -71,20 +58,11 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   final _blockableOverlayState = BlockableOverlayState();
 
   final keyboardVisibilityController = KeyboardVisibilityController();
-  final FocusNode _mobileFocusNode = FocusNode();
-  final FocusNode _physicalFocusNode = FocusNode();
-  var _showEdit = false; // use soft keyboard
-
-  InputModel get inputModel => gFFI.inputModel;
   SessionID get sessionId => gFFI.sessionId;
-
-  final TextEditingController _textController =
-      TextEditingController(text: initText);
 
   _ViewCameraPageState(String id) {
     initSharedStates(id);
     gFFI.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
-    gFFI.dialogManager.loadMobileActionsOverlayVisible();
   }
 
   @override
@@ -108,7 +86,6 @@ class _ViewCameraPageState extends State<ViewCameraPage>
               onCancel: gFFI.dialogManager.sessionCancel());
     });
     WakelockManager.enable(_uniqueKey);
-    _physicalFocusNode.requestFocus();
     gFFI.inputModel.listenToMouse(true);
     gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
     gFFI.chatModel
@@ -121,8 +98,9 @@ class _ViewCameraPageState extends State<ViewCameraPage>
       if (gFFI.recordingModel.start) {
         showToast(translate('Automatically record outgoing sessions'));
       }
-      _disableAndroidSoftKeyboard(
-          isKeyboardVisible: keyboardVisibilityController.isVisible);
+      if (!keyboardVisibilityController.isVisible) {
+        _disableAndroidSoftKeyboard();
+      }
     });
     WidgetsBinding.instance.addObserver(this);
   }
@@ -132,15 +110,9 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     _orientation.dispose();
     _timerDidChangeMetrics?.cancel();
     WidgetsBinding.instance.removeObserver(this);
-    _textController.dispose();
-    _mobileFocusNode.dispose();
-    _physicalFocusNode.dispose();
     unawaited(closeMobileRemote(widget.id, _uniqueKey, _sessionEpoch));
     super.dispose();
   }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {}
 
   @override
   void didChangeMetrics() {
@@ -166,10 +138,6 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     });
   }
 
-  // to-do: It should be better to use transparent color instead of the bgColor.
-  // But for now, the transparent color will cause the canvas to be white.
-  // I'm sure that the white color is caused by the Overlay widget in BlockableOverlay.
-  // But I don't know why and how to fix it.
   Widget emptyOverlay(Color bgColor) => BlockableOverlay(
         /// the Overlay key will be set with _blockableOverlayState in BlockableOverlay
         /// see override build() in [BlockableOverlay]
@@ -185,309 +153,149 @@ class _ViewCameraPageState extends State<ViewCameraPage>
 
   @override
   Widget build(BuildContext context) {
-    final keyboardIsVisible =
-        keyboardVisibilityController.isVisible && _showEdit;
-    final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
-
     return WillPopScope(
       onWillPop: () async {
         clientClose(sessionId, gFFI);
         return false;
       },
       child: Scaffold(
-          // workaround for https://github.com/rustdesk/rustdesk/issues/3131
-          floatingActionButtonLocation: keyboardIsVisible
-              ? FABLocation(FloatingActionButtonLocation.endFloat, 0, -35)
-              : null,
-          floatingActionButton: !showActionButton
-              ? null
-              : FloatingActionButton(
-                  mini: !keyboardIsVisible,
-                  child: Icon(
-                    (keyboardIsVisible || _showGestureHelp)
-                        ? Icons.expand_more
-                        : Icons.expand_less,
-                    color: Colors.white,
-                  ),
-                  backgroundColor: MyTheme.accent,
-                  onPressed: () {
-                    setState(() {
-                      if (keyboardIsVisible) {
-                        _showEdit = false;
-                        gFFI.invokeMethod("enable_soft_keyboard", false);
-                        _mobileFocusNode.unfocus();
-                        _physicalFocusNode.requestFocus();
-                      } else if (_showGestureHelp) {
-                        _showGestureHelp = false;
-                      } else {
-                        _showBar = !_showBar;
-                      }
-                    });
-                  }),
-          bottomNavigationBar: Obx(() => Stack(
-                alignment: Alignment.bottomCenter,
-                children: [
-                  gFFI.ffiModel.pi.isSet.isTrue &&
-                          gFFI.ffiModel.waitForFirstImage.isTrue
-                      ? emptyOverlay(MyTheme.canvasColor)
-                      : () {
-                          gFFI.ffiModel.tryShowAndroidActionsOverlay();
-                          return Offstage();
-                        }(),
-                  _bottomWidget(),
-                  gFFI.ffiModel.pi.isSet.isFalse
-                      ? emptyOverlay(MyTheme.canvasColor)
-                      : Offstage(),
-                ],
-              )),
-          body: Obx(
-            () => getRawPointerAndKeyBody(Overlay(
-              initialEntries: [
-                OverlayEntry(builder: (context) {
-                  return Container(
-                    color: kColorCanvas,
-                    child: SafeArea(
-                      child: OrientationBuilder(builder: (ctx, orientation) {
-                        _orientation.update(orientation, () {
-                          if (!mounted || !_ownsSession || gFFI.closed) return;
-                          gFFI.dialogManager
-                              .resetMobileActionsOverlay(ffi: gFFI);
-                          gFFI.canvasModel.updateViewStyle();
-                        });
-                        return Container(
-                          color: MyTheme.canvasColor,
-                          child: inputModel.isPhysicalMouse.value
-                              ? getBodyForMobile()
-                              : RawTouchGestureDetectorRegion(
-                                  child: getBodyForMobile(),
-                                  ffi: gFFI,
-                                  isCamera: true,
-                                ),
-                        );
-                      }),
-                    ),
-                  );
-                })
+        floatingActionButton: _showBar
+            ? null
+            : FloatingActionButton(
+                mini: true,
+                backgroundColor: MyTheme.accent,
+                onPressed: () => setState(() => _showBar = true),
+                child: const Icon(Icons.expand_less, color: Colors.white),
+              ),
+        bottomNavigationBar: Obx(() => Stack(
+              alignment: Alignment.bottomCenter,
+              children: [
+                gFFI.ffiModel.pi.isSet.isTrue &&
+                        gFFI.ffiModel.waitForFirstImage.isTrue
+                    ? emptyOverlay(MyTheme.canvasColor)
+                    : const Offstage(),
+                _bottomWidget(),
+                gFFI.ffiModel.pi.isSet.isFalse
+                    ? emptyOverlay(MyTheme.canvasColor)
+                    : Offstage(),
               ],
             )),
-          )),
+        body: cameraViewport(Overlay(
+          initialEntries: [
+            OverlayEntry(builder: (context) {
+              return Container(
+                color: kColorCanvas,
+                child: SafeArea(
+                  child: OrientationBuilder(builder: (ctx, orientation) {
+                    _orientation.update(orientation, () {
+                      if (!mounted || !_ownsSession || gFFI.closed) return;
+                      gFFI.canvasModel.updateViewStyle();
+                    });
+                    return Container(
+                      color: MyTheme.canvasColor,
+                      child: RawTouchGestureDetectorRegion(
+                        ffi: gFFI,
+                        isCamera: true,
+                        child: getBodyForMobile(),
+                      ),
+                    );
+                  }),
+                ),
+              );
+            })
+          ],
+        )),
+      ),
     );
   }
 
-  Widget getRawPointerAndKeyBody(Widget child) {
+  Widget cameraViewport(Widget child) {
     return CameraRawPointerMouseRegion(
-      inputModel: inputModel,
-      // Disable RawKeyFocusScope before the connecting is established.
-      // The "Delete" key on the soft keyboard may be grabbed when inputting the password dialog.
-      child: gFFI.ffiModel.pi.isSet.isTrue
-          ? RawKeyFocusScope(
-              focusNode: _physicalFocusNode,
-              inputModel: inputModel,
-              child: child)
-          : child,
+      inputModel: gFFI.inputModel,
+      child: child,
     );
   }
 
   Widget getBottomAppBar() {
-    return BottomAppBar(
-      elevation: 10,
-      color: MyTheme.accent,
-      child: Row(
-        mainAxisSize: MainAxisSize.max,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: <Widget>[
-          Row(
-              children: <Widget>[
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.clear),
-                      onPressed: () {
-                        clientClose(sessionId, gFFI);
-                      },
-                    ),
-                    if (bind.mainGetBuildinOption(
-                            key: kOptionHideToolbarDisplaySettings) !=
-                        'Y')
-                      IconButton(
-                        color: Colors.white,
-                        icon: Icon(Icons.tv),
-                        onPressed: () {
-                          if (!_ownsSession || gFFI.closed) return;
-                          setState(() => _showEdit = false);
-                          showOptions(context, widget.id, gFFI.dialogManager);
-                        },
-                      )
-                  ] +
-                  (isWeb
-                      ? []
-                      : <Widget>[
-                          futureBuilder(
-                              future: gFFI.invokeMethod(
-                                  "get_value", "KEY_IS_SUPPORT_VOICE_CALL"),
-                              hasData: (isSupportVoiceCall) => IconButton(
-                                    color: Colors.white,
-                                    icon: isAndroid && isSupportVoiceCall
-                                        ? SvgPicture.asset('assets/chat.svg',
-                                            colorFilter: ColorFilter.mode(
-                                                Colors.white, BlendMode.srcIn))
-                                        : Icon(Icons.message),
-                                    onPressed: () =>
-                                        isAndroid && isSupportVoiceCall
-                                            ? showChatOptions(widget.id)
-                                            : onPressedTextChat(widget.id),
-                                  ))
-                        ]) +
-                  [
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.more_vert),
-                      onPressed: () {
-                        setState(() => _showEdit = false);
-                        showActions(widget.id);
-                      },
-                    ),
-                  ]),
-          Obx(() => IconButton(
-                color: Colors.white,
-                icon: Icon(Icons.expand_more),
-                onPressed: gFFI.ffiModel.waitForFirstImage.isTrue
-                    ? null
-                    : () {
-                        setState(() => _showBar = !_showBar);
-                      },
-              )),
-        ],
-      ),
+    return MobileSessionBar(
+      onDisconnect: () => clientClose(sessionId, gFFI),
+      actions: [
+        if (bind.mainGetBuildinOption(key: kOptionHideToolbarDisplaySettings) !=
+            'Y')
+          IconButton(
+            color: Colors.white,
+            tooltip: translate('Display Settings'),
+            icon: const Icon(Icons.tv),
+            onPressed: () {
+              if (!_ownsSession || gFFI.closed) return;
+              showOptions(context, widget.id, gFFI.dialogManager);
+            },
+          ),
+        if (!isWeb)
+          futureBuilder(
+            future: gFFI.invokeMethod("get_value", "KEY_IS_SUPPORT_VOICE_CALL"),
+            hasData: (isSupportVoiceCall) => IconButton(
+              color: Colors.white,
+              tooltip: translate('Chat'),
+              icon: isAndroid && isSupportVoiceCall
+                  ? SvgPicture.asset('assets/chat.svg',
+                      colorFilter:
+                          const ColorFilter.mode(Colors.white, BlendMode.srcIn))
+                  : const Icon(Icons.message),
+              onPressed: () => isAndroid && isSupportVoiceCall
+                  ? showChatOptions(widget.id)
+                  : onPressedTextChat(widget.id),
+            ),
+          ),
+        IconButton(
+          color: Colors.white,
+          tooltip: translate('More'),
+          icon: const Icon(Icons.more_vert),
+          onPressed: showActions,
+        ),
+      ],
+      collapse: Obx(() => IconButton(
+            color: Colors.white,
+            tooltip: translate('Collapse toolbar'),
+            icon: const Icon(Icons.expand_more),
+            onPressed: gFFI.ffiModel.waitForFirstImage.isTrue
+                ? null
+                : () => setState(() => _showBar = false),
+          )),
     );
   }
 
   Widget getBodyForMobile() {
     return Container(
-        color: MyTheme.canvasColor,
-        child: Stack(children: () {
-          final paints = [
-            SizedBox.expand(
-              child: IgnorePointer(
-                child: RepaintBoundary(child: ImagePaint()),
-              ),
-            ),
-            QualityMonitor(gFFI.qualityMonitorModel),
-            SizedBox(
-              width: 0,
-              height: 0,
-              child: !_showEdit
-                  ? Container()
-                  : TextFormField(
-                      textInputAction: TextInputAction.newline,
-                      autocorrect: false,
-                      // Flutter 3.16.9 Android.
-                      // `enableSuggestions` causes secure keyboard to be shown.
-                      // https://github.com/flutter/flutter/issues/139143
-                      // https://github.com/flutter/flutter/issues/146540
-                      // enableSuggestions: false,
-                      autofocus: true,
-                      focusNode: _mobileFocusNode,
-                      maxLines: null,
-                      controller: _textController,
-                      // trick way to make backspace work always
-                      keyboardType: TextInputType.multiline,
-                      // `onChanged` may be called depending on the input method if this widget is wrapped in
-                      // `Focus(onKeyEvent: ..., child: ...)`
-                      // For `Backspace` button in the soft keyboard:
-                      // en/fr input method:
-                      //      1. The button will not trigger `onKeyEvent` if the text field is not empty.
-                      //      2. The button will trigger `onKeyEvent` if the text field is empty.
-                      // ko/zh/ja input method: the button will trigger `onKeyEvent`
-                      //                     and the event will not popup if `KeyEventResult.handled` is returned.
-                      onChanged: null,
-                    ).workaroundFreezeLinuxMint(),
-            ),
-          ];
-          return paints;
-        }()));
+      color: MyTheme.canvasColor,
+      child: Stack(children: [
+        SizedBox.expand(
+          child: IgnorePointer(
+            child: RepaintBoundary(child: ImagePaint()),
+          ),
+        ),
+        QualityMonitor(gFFI.qualityMonitorModel),
+      ]),
+    );
   }
 
-  Widget getBodyForDesktopWithListener() {
-    var paints = <Widget>[ImagePaint()];
-    return Container(
-        color: MyTheme.canvasColor, child: Stack(children: paints));
-  }
-
-  List<TTextMenu> _getMobileActionMenus() {
-    if (gFFI.ffiModel.pi.platform != kPeerPlatformAndroid ||
-        !gFFI.ffiModel.keyboard) {
-      return [];
-    }
-    final enabled = versionCmp(gFFI.ffiModel.pi.version, '1.2.7') >= 0;
-    if (!enabled) return [];
-    return [
-      TTextMenu(
-        child: Text(translate('Back')),
-        onPressed: () => gFFI.inputModel.onMobileBack(),
-      ),
-      TTextMenu(
-        child: Text(translate('Home')),
-        onPressed: () => gFFI.inputModel.onMobileHome(),
-      ),
-      TTextMenu(
-        child: Text(translate('Apps')),
-        onPressed: () => gFFI.inputModel.onMobileApps(),
-      ),
-      TTextMenu(
-        child: Text(translate('Volume up')),
-        onPressed: () => gFFI.inputModel.onMobileVolumeUp(),
-      ),
-      TTextMenu(
-        child: Text(translate('Volume down')),
-        onPressed: () => gFFI.inputModel.onMobileVolumeDown(),
-      ),
-      TTextMenu(
-        child: Text(translate('Power')),
-        onPressed: () => gFFI.inputModel.onMobilePower(),
-      ),
-    ];
-  }
-
-  void showActions(String id) async {
+  Future<void> showActions() async {
     if (!mounted || !_ownsSession || gFFI.closed) return;
     final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
-    final size = MediaQuery.of(context).size;
-    final x = 120.0;
-    final y = size.height;
-    final mobileActionMenus = _getMobileActionMenus();
-    final menus = toolbarControls(context, id, gFFI);
-
-    final List<PopupMenuEntry<int>> more = [
-      ...mobileActionMenus
-          .asMap()
-          .entries
-          .map((e) =>
-              PopupMenuItem<int>(child: e.value.getChild(), value: e.key))
-          .toList(),
-      if (mobileActionMenus.isNotEmpty) PopupMenuDivider(),
-      ...menus
-          .asMap()
-          .entries
-          .map((e) => PopupMenuItem<int>(
-              child: e.value.getChild(),
-              value: e.key + mobileActionMenus.length))
-          .toList(),
-    ];
-    () async {
-      var index = await showMenu(
-        context: context,
-        position: RelativeRect.fromLTRB(x, y, x, y),
-        items: more,
-        elevation: 8,
-      );
-      if (index != null && mounted && active()) {
-        if (index < mobileActionMenus.length) {
-          mobileActionMenus[index].onPressed?.call();
-        } else if (index < mobileActionMenus.length + menus.length) {
-          menus[index - mobileActionMenus.length].onPressed?.call();
-        }
-      }
-    }();
+    final menus = toolbarControls(context, widget.id, gFFI);
+    if (menus.isEmpty) return;
+    final height = MediaQuery.sizeOf(context).height;
+    final index = await showMenu<int>(
+      context: context,
+      position: RelativeRect.fromLTRB(120, height, 120, height),
+      items: [
+        for (final entry in menus.asMap().entries)
+          PopupMenuItem(value: entry.key, child: entry.value.getChild()),
+      ],
+    );
+    if (index != null && mounted && active()) {
+      menus[index].onPressed?.call();
+    }
   }
 
   onPressedTextChat(String id) {
@@ -721,30 +529,12 @@ void showOptions(
       ...displayTogglesList,
     ];
 
-    var popupDialogMenus = List<Widget>.empty(growable: true);
-    if (popupDialogMenus.isNotEmpty) {
-      popupDialogMenus.add(const Divider(color: MyTheme.border));
-    }
-
     return CustomAlertDialog(
       content: Column(
           mainAxisSize: MainAxisSize.min,
-          children: displays + radios + popupDialogMenus + toggles),
+          children: displays + radios + toggles),
     );
   }, clickMaskDismiss: true, backDismiss: true).then((value) {
     if (context.mounted && active()) _disableAndroidSoftKeyboard();
   });
-}
-
-class FABLocation extends FloatingActionButtonLocation {
-  FloatingActionButtonLocation location;
-  double offsetX;
-  double offsetY;
-  FABLocation(this.location, this.offsetX, this.offsetY);
-
-  @override
-  Offset getOffset(ScaffoldPrelayoutGeometry scaffoldGeometry) {
-    final offset = location.getOffset(scaffoldGeometry);
-    return Offset(offset.dx + offsetX, offset.dy + offsetY);
-  }
 }

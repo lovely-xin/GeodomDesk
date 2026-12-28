@@ -759,21 +759,15 @@ typedef DialogBuilder = CustomAlertDialog Function(
     StateSetter setState, void Function([dynamic]) close, BuildContext context);
 
 class Dialog<T> {
-  OverlayEntry? entry;
-  Completer<T?> completer = Completer<T?>();
+  late final OverlayEntry entry;
+  late final InterceptorFunction onBack;
+  final completer = Completer<T?>();
 
-  Dialog();
-
-  void complete(T? res) {
-    try {
-      if (!completer.isCompleted) {
-        completer.complete(res);
-      }
-    } catch (e) {
-      debugPrint("Dialog complete catch error: $e");
-    } finally {
-      entry?.remove();
-    }
+  void complete(T? result) {
+    BackButtonInterceptor.remove(onBack);
+    entry.remove();
+    entry.dispose();
+    completer.complete(result);
   }
 }
 
@@ -844,18 +838,13 @@ class OverlayDialogManager {
   bool get hasAny => _dialogs.isNotEmpty;
 
   void dismissAll() {
-    _dialogs.forEach((key, value) {
-      value.complete(null);
-      BackButtonInterceptor.removeByName(key);
-    });
+    for (final dialog in _dialogs.values) {
+      dialog.complete(null);
+    }
     _dialogs.clear();
   }
 
-  void dismissByTag(String tag) {
-    _dialogs[tag]?.complete(null);
-    _dialogs.remove(tag);
-    BackButtonInterceptor.removeByName(tag);
-  }
+  void dismissByTag(String tag) => _dialogs.remove(tag)?.complete(null);
 
   Future<T?> show<T>(DialogBuilder builder,
       {bool clickMaskDismiss = false,
@@ -872,26 +861,17 @@ class OverlayDialogManager {
           "[OverlayDialogManager] Failed to show dialog, _overlayState is null, call [setOverlayState] first");
     }
 
-    final String dialogTag;
-    if (tag != null) {
-      dialogTag = tag;
-    } else {
-      dialogTag = _tagCount.toString();
-      _tagCount++;
-    }
-
+    final dialogTag = tag ?? (_tagCount++).toString();
+    // Tags are local to one session. Replacing an entry must also retire its
+    // overlay, back handler and pending result.
+    dismissByTag(dialogTag);
     final dialog = Dialog<T>();
     _dialogs[dialogTag] = dialog;
 
-    close([res]) {
+    void close([dynamic result]) {
       if (!identical(_dialogs[dialogTag], dialog)) return;
       _dialogs.remove(dialogTag);
-      try {
-        dialog.complete(res);
-      } catch (e) {
-        debugPrint("Dialog complete catch error: $e");
-      }
-      BackButtonInterceptor.removeByName(dialogTag);
+      dialog.complete(result);
     }
 
     dialog.entry = OverlayEntry(builder: (context) {
@@ -920,13 +900,12 @@ class OverlayDialogManager {
                 );
               })));
     });
-    overlayState.insert(dialog.entry!);
-    BackButtonInterceptor.add((stopDefaultButtonEvent, routeInfo) {
-      if (backDismiss) {
-        close();
-      }
+    dialog.onBack = (_, __) {
+      if (backDismiss) close();
       return true;
-    }, name: dialogTag);
+    };
+    overlayState.insert(dialog.entry);
+    BackButtonInterceptor.add(dialog.onBack, ifNotYetIntercepted: true);
     return dialog.completer.future;
   }
 
@@ -1096,10 +1075,6 @@ void showToast(String text,
   });
 }
 
-// TODO
-// - Remove argument "contentPadding", no need for it, all should look the same.
-// - Remove "required" for argument "content". See simple confirm dialog "delete peer", only title and actions are used. No need to "content: SizedBox.shrink()".
-// - Make dead code alive, transform arguments "onSubmit" and "onCancel" into correspondenting buttons "ConfirmOkButton", "CancelButton".
 class CustomAlertDialog extends StatelessWidget {
   const CustomAlertDialog(
       {Key? key,
@@ -1130,8 +1105,10 @@ class CustomAlertDialog extends StatelessWidget {
       autofocus: true,
       onKeyEvent: (node, key) {
         final focus = FocusManager.instance.primaryFocus;
-        final editor = focus?.context?.findAncestorStateOfType<EditableTextState>();
-        if (editor != null && !editor.widget.controller.value.composing.isCollapsed) {
+        final editor =
+            focus?.context?.findAncestorStateOfType<EditableTextState>();
+        if (editor != null &&
+            !editor.widget.controller.value.composing.isCollapsed) {
           return KeyEventResult.ignored;
         }
         if (key.logicalKey == LogicalKeyboardKey.escape) {
@@ -1148,19 +1125,76 @@ class CustomAlertDialog extends StatelessWidget {
         }
         return KeyEventResult.ignored;
       },
-      child: AlertDialog(
-          scrollable: true,
-          title: title,
-          content: ConstrainedBox(
-            constraints: contentBoxConstraints,
-            child: content,
-          ),
-          actions: actions,
-          titlePadding: titlePadding ?? MyTheme.dialogTitlePadding(),
-          contentPadding:
-              MyTheme.dialogContentPadding(actions: actions is List),
-          actionsPadding: MyTheme.dialogActionsPadding(),
-          buttonPadding: MyTheme.dialogButtonPadding),
+      child: isMobile ? Builder(builder: _dialog) : _dialog(context),
+    );
+  }
+
+  Widget _dialog(BuildContext context) {
+    // A pinned action row can consume the entire viewport above a landscape
+    // keyboard. Keep the editable subtree in place when the buttons move.
+    final media = isMobile ? MediaQuery.of(context) : null;
+    final compact = media != null &&
+        media.size.height - media.viewInsets.vertical - media.padding.vertical <
+            4 * kMinInteractiveDimension;
+    Widget body = ConstrainedBox(
+      constraints: contentBoxConstraints,
+      child: content,
+    );
+    if (isMobile) {
+      body = Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          body,
+          if (compact && actions != null)
+            OverflowBar(
+              alignment: MainAxisAlignment.end,
+              overflowAlignment: OverflowBarAlignment.end,
+              spacing: MyTheme.dialogButtonPadding.horizontal / 2,
+              children: actions!,
+            ),
+        ],
+      );
+    }
+
+    final dialog = AlertDialog(
+      scrollable: true,
+      insetPadding: compact
+          ? const EdgeInsets.symmetric(horizontal: 16, vertical: 4)
+          : null,
+      title: title,
+      content: body,
+      actions: compact ? null : actions,
+      titlePadding: titlePadding ??
+          MyTheme.dialogTitlePadding().copyWith(top: compact ? 8 : null),
+      contentPadding: MyTheme.dialogContentPadding(actions: actions != null)
+          .copyWith(top: compact ? 8 : null),
+      actionsPadding: MyTheme.dialogActionsPadding(),
+      buttonPadding: MyTheme.dialogButtonPadding,
+    );
+    if (!isMobile) return dialog;
+
+    // Rotation may shrink both the viewport and the keyboard. Flutter only
+    // reveals the caret on its own when the keyboard inset grows.
+    double? viewport;
+    return NotificationListener<ScrollMetricsNotification>(
+      onNotification: (change) {
+        final metrics = change.metrics;
+        if (change.depth != 0 ||
+            metrics.axis != Axis.vertical ||
+            viewport == metrics.viewportDimension) {
+          return false;
+        }
+        viewport = metrics.viewportDimension;
+        final field = FocusManager.instance.primaryFocus?.context;
+        if (field != null &&
+            field.findAncestorWidgetOfExactType<CustomAlertDialog>() == this &&
+            field.findAncestorStateOfType<EditableTextState>() != null) {
+          field.findRenderObject()?.showOnScreen();
+        }
+        return false;
+      },
+      child: dialog,
     );
   }
 }
@@ -1384,26 +1418,18 @@ Widget msgboxIcon(String type) {
   return Offstage();
 }
 
-// title should be null
 Widget msgboxContent(String type, String title, String text) {
-  String translateText(String text) {
-    if (text.indexOf('Failed') == 0 && text.indexOf(': ') > 0) {
-      List<String> words = text.split(': ');
-      for (var i = 0; i < words.length; ++i) {
-        words[i] = translate(words[i]);
-      }
-      text = words.join(': ');
-    } else {
-      List<String> words = text.split(' ');
-      if (words.length > 1 && words[0].endsWith('_tip')) {
-        words[0] = translate(words[0]);
-        final rest = text.substring(words[0].length + 1);
-        text = '${words[0]} ${translate(rest)}';
-      } else {
-        text = translate(text);
-      }
+  String translateText(String message) {
+    if (message.startsWith('Failed') && message.contains(': ')) {
+      return message.split(': ').map(translate).join(': ');
     }
-    return text;
+    final split = message.indexOf(' ');
+    if (split > 0 && message.substring(0, split).endsWith('_tip')) {
+      final hint = translate(message.substring(0, split));
+      final detail = translate(message.substring(split + 1));
+      return '$hint $detail';
+    }
+    return translate(message);
   }
 
   return Row(
@@ -1500,52 +1526,6 @@ String readableFileSize(double size) {
     return "${(size / M).toStringAsFixed(2)} MB";
   } else {
     return "${(size / G).toStringAsFixed(2)} GB";
-  }
-}
-
-/// Flutter can't not catch PointerMoveEvent when size is 1
-/// This will happen in Android AccessibilityService Input
-/// android can't init dispatching size yet ,see: https://stackoverflow.com/questions/59960451/android-accessibility-dispatchgesture-is-it-possible-to-specify-pressure-for-a
-/// use this temporary solution until flutter or android fixes the bug
-class AccessibilityListener extends StatelessWidget {
-  final Widget? child;
-  static final offset = 100;
-
-  AccessibilityListener({this.child});
-
-  @override
-  Widget build(BuildContext context) {
-    return Listener(
-        onPointerDown: (evt) {
-          if (evt.size == 1) {
-            GestureBinding.instance.handlePointerEvent(PointerAddedEvent(
-                pointer: evt.pointer + offset, position: evt.position));
-            GestureBinding.instance.handlePointerEvent(PointerDownEvent(
-                pointer: evt.pointer + offset,
-                size: 0.1,
-                position: evt.position));
-          }
-        },
-        onPointerUp: (evt) {
-          if (evt.size == 1) {
-            GestureBinding.instance.handlePointerEvent(PointerUpEvent(
-                pointer: evt.pointer + offset,
-                size: 0.1,
-                position: evt.position));
-            GestureBinding.instance.handlePointerEvent(PointerRemovedEvent(
-                pointer: evt.pointer + offset, position: evt.position));
-          }
-        },
-        onPointerMove: (evt) {
-          if (evt.size == 1) {
-            GestureBinding.instance.handlePointerEvent(PointerMoveEvent(
-                pointer: evt.pointer + offset,
-                size: 0.1,
-                delta: evt.delta,
-                position: evt.position));
-          }
-        },
-        child: child);
   }
 }
 
@@ -3554,13 +3534,13 @@ parseParamScreenRect(Map<String, dynamic> params) {
 get isInputSourceFlutter => stateGlobal.getInputSource() == "Input source 2";
 
 class _CountDownButton extends StatefulWidget {
+  // Each message owns its timer even if the keyboard moves the action row.
   _CountDownButton({
-    Key? key,
     required this.text,
     required this.second,
     required this.onPressed,
     this.submitOnTimeout = false,
-  }) : super(key: key);
+  }) : super(key: GlobalKey());
   final String text;
   final VoidCallback? onPressed;
   final int second;

@@ -9,7 +9,6 @@ import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
-import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
@@ -477,6 +476,7 @@ class DialogTextField extends StatelessWidget {
   final TextEditingController controller;
   final FocusNode? focusNode;
   final TextInputType? keyboardType;
+  final TextInputAction? textInputAction;
   final List<TextInputFormatter>? inputFormatters;
   final int? maxLength;
   final bool autoFocus;
@@ -499,6 +499,7 @@ class DialogTextField extends StatelessWidget {
       this.suffixIcon,
       this.hintText,
       this.keyboardType,
+      this.textInputAction,
       this.inputFormatters,
       this.maxLength,
       required this.title,
@@ -528,6 +529,7 @@ class DialogTextField extends StatelessWidget {
                 autocorrect: !sensitive && !obscureText,
                 enableSuggestions: !sensitive && !obscureText,
                 keyboardType: keyboardType,
+                textInputAction: textInputAction,
                 inputFormatters: inputFormatters,
                 maxLength: maxLength,
               ),
@@ -1077,6 +1079,7 @@ _connectDialog(
           DialogTextField(
             title: translate(DialogTextField.kUsernameTitle),
             controller: osUsernameController,
+            textInputAction: isMobile ? TextInputAction.next : null,
             prefixIcon: DialogTextField.kUsernameIcon,
             errorText: null,
           ),
@@ -1177,144 +1180,37 @@ void showWaitUacDialog(
           ));
 }
 
-// Another username && password dialog?
 void showRequestElevationDialog(
     SessionID sessionId, OverlayDialogManager dialogManager) {
   final active = dialogManager.sessionGuard(sameAttempt: true);
-  RxString groupValue = ''.obs;
-  RxString errUser = ''.obs;
-  RxString errPwd = ''.obs;
-  TextEditingController userController = TextEditingController();
-  TextEditingController pwdController = TextEditingController();
-
-  void onRadioChanged(String? value) {
-    if (value != null) {
-      groupValue.value = value;
-    }
-  }
-
-  // TODO get from theme
-  final double fontSizeNote = 13.00;
-
-  Widget OptionRequestPermissions = Obx(
-    () => Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Radio(
-          visualDensity: VisualDensity(horizontal: -4, vertical: -4),
-          value: '',
-          groupValue: groupValue.value,
-          onChanged: onRadioChanged,
-        ).marginOnly(right: 10),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              InkWell(
-                hoverColor: Colors.transparent,
-                onTap: () => groupValue.value = '',
-                child: Text(
-                  translate('Ask the remote user for authentication'),
-                ),
-              ).marginOnly(bottom: 10),
-              Text(
-                translate('Choose this if the remote account is administrator'),
-                style: TextStyle(fontSize: fontSizeNote),
-              ),
-            ],
-          ).marginOnly(top: 3),
-        ),
-      ],
-    ),
-  );
-
-  Widget OptionCredentials = Obx(
-    () => Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Radio(
-          visualDensity: VisualDensity(horizontal: -4, vertical: -4),
-          value: 'logon',
-          groupValue: groupValue.value,
-          onChanged: onRadioChanged,
-        ).marginOnly(right: 10),
-        Expanded(
-          child: InkWell(
-            hoverColor: Colors.transparent,
-            onTap: () => onRadioChanged('logon'),
-            child: Text(
-              translate('Transmit the username and password of administrator'),
-            ),
-          ).marginOnly(top: 4),
-        ),
-      ],
-    ),
-  );
-
-  Widget UacNote = Container(
-    padding: EdgeInsets.fromLTRB(10, 8, 8, 8),
-    decoration: BoxDecoration(
-      color: MyTheme.currentThemeMode() == ThemeMode.dark
-          ? Color.fromARGB(135, 87, 87, 90)
-          : Colors.grey[100],
-      borderRadius: BorderRadius.circular(8),
-      border: Border.all(color: Colors.grey),
-    ),
-    child: Row(
-      children: [
-        Icon(Icons.info_outline_rounded, size: 20).marginOnly(right: 10),
-        Expanded(
-          child: Text(
-            translate('still_click_uac_tip'),
-            style: TextStyle(
-                fontSize: fontSizeNote, fontWeight: FontWeight.normal),
-          ),
-        )
-      ],
-    ),
-  );
-
-  var content = Obx(
-    () => Column(
-      children: [
-        OptionRequestPermissions.marginOnly(bottom: 15),
-        OptionCredentials,
-        Offstage(
-          offstage: 'logon' != groupValue.value,
-          child: Column(
-            children: [
-              UacNote.marginOnly(bottom: 10),
-              DialogTextField(
-                controller: userController,
-                title: translate('Username'),
-                hintText: translate('elevation_username_tip'),
-                prefixIcon: DialogTextField.kUsernameIcon,
-                errorText: errUser.isEmpty ? null : errUser.value,
-              ),
-              PasswordWidget(
-                controller: pwdController,
-                autoFocus: false,
-                errorText: errPwd.isEmpty ? null : errPwd.value,
-              ),
-            ],
-          ).marginOnly(left: stateGlobal.isPortrait.isFalse ? 35 : 0),
-        ).marginOnly(top: 10),
-      ],
-    ),
-  );
+  final userController = TextEditingController();
+  final pwdController = TextEditingController();
+  var useLogon = false;
+  String? errUser;
+  String? errPwd;
 
   dialogManager.dismissAll();
   dialogManager.show(tag: '$sessionId-request-elevation',
       (setState, close, context) {
+    void select(bool? logon) {
+      if (logon == null || useLogon == logon) return;
+      setState(() {
+        useLogon = logon;
+        errUser = errPwd = null;
+      });
+    }
+
     void submit() {
       if (!active()) return close();
-      if (groupValue.value == 'logon') {
-        if (userController.text.isEmpty) {
-          errUser.value = translate('Empty Username');
-          return;
-        }
-        if (pwdController.text.isEmpty) {
-          errPwd.value = translate('Empty Password');
+      if (useLogon) {
+        if (userController.text.isEmpty || pwdController.text.isEmpty) {
+          setState(() {
+            errUser = userController.text.isEmpty
+                ? translate('Empty Username')
+                : null;
+            errPwd =
+                pwdController.text.isEmpty ? translate('Empty Password') : null;
+          });
           return;
         }
         bind.sessionElevateWithLogon(
@@ -1330,7 +1226,55 @@ void showRequestElevationDialog(
 
     return CustomAlertDialog(
       title: Text(translate('Request Elevation')),
-      content: content,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          RadioListTile<bool>(
+            contentPadding: EdgeInsets.zero,
+            dense: !isMobile,
+            title: Text(translate('Ask the remote user for authentication')),
+            subtitle: Text(translate(
+                'Choose this if the remote account is administrator')),
+            value: false,
+            groupValue: useLogon,
+            onChanged: select,
+          ),
+          RadioListTile<bool>(
+            contentPadding: EdgeInsets.zero,
+            dense: !isMobile,
+            title: Text(translate(
+                'Transmit the username and password of administrator')),
+            value: true,
+            groupValue: useLogon,
+            onChanged: select,
+          ),
+          if (useLogon) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Row(
+                children: [
+                  const Icon(Icons.info_outline_rounded, size: 20),
+                  const SizedBox(width: 10),
+                  Expanded(child: Text(translate('still_click_uac_tip'))),
+                ],
+              ),
+            ),
+            DialogTextField(
+              controller: userController,
+              title: translate('Username'),
+              hintText: translate('elevation_username_tip'),
+              textInputAction: isMobile ? TextInputAction.next : null,
+              prefixIcon: DialogTextField.kUsernameIcon,
+              errorText: errUser,
+            ),
+            PasswordWidget(
+              controller: pwdController,
+              autoFocus: false,
+              errorText: errPwd,
+            ),
+          ],
+        ],
+      ),
       actions: [
         dialogButton(
           'Cancel',
@@ -1347,6 +1291,11 @@ void showRequestElevationDialog(
       onSubmit: submit,
       onCancel: close,
     );
+  }).whenComplete(() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      userController.dispose();
+      pwdController.dispose();
+    });
   });
 }
 

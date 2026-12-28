@@ -2364,24 +2364,6 @@ impl<T: InvokeUiSession> Remote<T> {
                                                 crate::is_support_file_transfer_resume_num(
                                                     peer_ver,
                                                 );
-                                            #[cfg(target_os = "android")]
-                                            let digest_result = if job.is_document() {
-                                                let path = write_path.clone();
-                                                let digest = digest.clone();
-                                                let resume = is_support_resume && job.is_resume;
-                                                tokio::task::spawn_blocking(move || {
-                                                    fs::is_write_need_confirmation(
-                                                        resume, &path, &digest,
-                                                    )
-                                                })
-                                                .await
-                                                .map_err(hbb_common::anyhow::Error::from)
-                                                .and_then(|result| result)
-                                            } else {
-                                                job.download_digest(is_support_resume, &digest)
-                                                    .await
-                                            };
-                                            #[cfg(not(target_os = "android"))]
                                             let digest_result = job
                                                 .download_digest(is_support_resume, &digest)
                                                 .await;

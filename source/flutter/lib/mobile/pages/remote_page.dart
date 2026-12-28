@@ -70,45 +70,6 @@ bool handleMobileLocalKeyEvent(KeyEvent event,
   return false;
 }
 
-/// Keep disconnect and collapse reachable at either end, even when large
-/// controls or a display cutout leave too little space for the middle row.
-class MobileSessionBar extends StatelessWidget {
-  const MobileSessionBar({
-    super.key,
-    required this.onDisconnect,
-    required this.actions,
-    required this.collapse,
-  });
-
-  final VoidCallback onDisconnect;
-  final List<Widget> actions;
-  final Widget collapse;
-
-  @override
-  Widget build(BuildContext context) {
-    return BottomAppBar(
-      elevation: 10,
-      color: MyTheme.accent,
-      padding: EdgeInsets.zero,
-      child: Row(children: [
-        IconButton(
-          color: Colors.white,
-          tooltip: translate('Disconnect'),
-          icon: const Icon(Icons.clear),
-          onPressed: onDisconnect,
-        ),
-        Expanded(
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(children: actions),
-          ),
-        ),
-        collapse,
-      ]),
-    );
-  }
-}
-
 class RemotePage extends StatefulWidget {
   RemotePage(
       {Key? key,
@@ -584,12 +545,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               return Container(
                                 color: MyTheme.canvasColor,
                                 child: withKeyHelpTools(
-                                    inputModel.isPhysicalMouse.value
-                                        ? getBodyForMobile()
-                                        : RawTouchGestureDetectorRegion(
-                                            child: getBodyForMobile(),
-                                            ffi: gFFI,
-                                          )),
+                                  RawTouchGestureDetectorRegion(
+                                    ffi: gFFI,
+                                    child: getBodyForMobile(),
+                                  ),
+                                ),
                               );
                             }),
                           ),
@@ -961,11 +921,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
-  /// aka changeTouchMode
   BottomAppBar getGestureHelp() {
     return BottomAppBar(
         child: SingleChildScrollView(
-            controller: ScrollController(),
+            primary: false,
             padding: EdgeInsets.symmetric(vertical: 10),
             child: GestureHelp(
               touchMode: gFFI.ffiModel.touchMode,

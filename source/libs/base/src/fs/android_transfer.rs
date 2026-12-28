@@ -18,12 +18,19 @@ pub(super) struct DocumentTransfer {
     pub error: Option<String>,
 }
 
+impl DocumentTransfer {
+    pub(super) fn is_writing(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
 #[derive(Debug)]
 struct PendingWrite {
     file: File,
     descriptor: DocumentDescriptor,
     token: Value,
     path: String,
+    remaining: Option<u64>,
 }
 
 impl TransferJob {
@@ -45,7 +52,7 @@ impl TransferJob {
         .then_some(request.file_num);
     }
 
-    fn document_path(&self, file_num: usize) -> ResultType<String> {
+    pub(super) fn document_path(&self, file_num: usize) -> ResultType<String> {
         let DataSource::FilePath(base) = &self.data_source else {
             bail!("Not a document transfer");
         };
@@ -140,13 +147,22 @@ impl TransferJob {
         if self.is_resume {
             bail!("Document transfers must be restarted after interruption");
         }
+        if block.file_num < self.file_num {
+            bail!("Unexpected transfer file number");
+        }
         let path = self.document_path(block.file_num as usize)?;
         if self.document_transfer.pending.as_ref().map(|p| &p.path) != Some(&path) {
             self.finish_document().await?;
+            let remaining = match self.digest.take() {
+                Some((index, digest)) if index == block.file_num => digest.expected_size(),
+                Some(_) => bail!("Unexpected transfer file number"),
+                None => None,
+            };
             // Upload senders handle confirmation when overwrite detection is supported.
-            let overwrite = (!self.is_remote && self.enable_overwrite_detection)
-                || self.document_transfer.confirmed_file.take() == Some(block.file_num);
-            self.document_transfer.pending = Some(begin_write(path, overwrite).await?);
+            let confirmed = self.document_transfer.confirmed_file.take() == Some(block.file_num);
+            let overwrite = self.write_mode.take() != Some(super::receive::WriteMode::Create)
+                && (confirmed || (!self.is_remote && self.enable_overwrite_detection));
+            self.document_transfer.pending = Some(begin_write(path, overwrite, remaining).await?);
             self.file_num = block.file_num;
         }
         let pending = self
@@ -159,11 +175,18 @@ impl TransferJob {
         } else {
             std::borrow::Cow::Borrowed(block.data.as_ref())
         };
+        if let Some(left) = &mut pending.remaining {
+            *left = left
+                .checked_sub(data.len() as u64)
+                .ok_or_else(|| anyhow!("Document exceeds announced size"))?;
+        }
         pending.file.write_all(&data).await?;
         self.finished_size += data.len() as u64;
         self.transferred += block.data.len() as u64;
         if block.data.is_empty() {
             self.finish_document().await?;
+            self.file_num += 1;
+            self.set_file_confirmed(false);
         }
         Ok(())
     }
@@ -191,6 +214,7 @@ impl TransferJob {
             descriptor,
             path,
             token,
+            ..
         } = pending;
         drop(file);
         let result = descriptor.close("Document transfer canceled").await;
@@ -217,7 +241,11 @@ impl TransferJob {
     }
 }
 
-async fn begin_write(path: String, overwrite: bool) -> ResultType<PendingWrite> {
+async fn begin_write(
+    path: String,
+    overwrite: bool,
+    remaining: Option<u64>,
+) -> ResultType<PendingWrite> {
     spawn_blocking(move || {
         let token = android::request(json!({
             "op": "begin", "path": path, "overwrite": overwrite
@@ -229,6 +257,7 @@ async fn begin_write(path: String, overwrite: bool) -> ResultType<PendingWrite> 
             descriptor,
             token,
             path,
+            remaining,
         })
     })
     .await?
@@ -240,8 +269,12 @@ async fn finish_write(pending: PendingWrite) -> ResultType<()> {
         descriptor,
         path,
         token,
+        remaining,
     } = pending;
     let written: ResultType<()> = async {
+        if remaining.is_some_and(|left| left != 0) {
+            bail!("Incomplete document transfer");
+        }
         file.flush().await?;
         file.sync_all().await?;
         Ok(())

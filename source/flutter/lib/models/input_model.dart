@@ -577,7 +577,7 @@ class InputModel {
   bool _pointerInsideImage = false;
 
   // mouse
-  final isPhysicalMouse = false.obs;
+  bool _usingMouse = false;
   int _lastButtons = 0;
   int _pressedMouseButtons = 0;
   int? _mousePointer;
@@ -1829,7 +1829,7 @@ class InputModel {
       if (e.synthesized || e.device != _mouseDevice) return;
       _cancelMouseGesture();
     }
-    if (!isPhysicalMouse.value) isPhysicalMouse.value = true;
+    _usingMouse = true;
     _deliverMouse(e);
   }
 
@@ -2007,6 +2007,7 @@ class InputModel {
   bool shouldIgnoreTouchTap(ui.Offset pos) {
     if (!isIOS) return false;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (_usingMouse && _shouldIgnoreTouchAfterMouse(nowMs)) return true;
     final dt = nowMs - _lastMouseDownTimeMs;
     final distance = (_lastMouseDownPos - pos).distance;
     // If touch tap is within 2000ms and 80px of the last mouse down,
@@ -2064,13 +2065,13 @@ class InputModel {
     // Track mouse down events for duplicate detection on iOS.
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     if (e.kind != ui.PointerDeviceKind.mouse) {
-      if (isPhysicalMouse.value && !_shouldIgnoreTouchAfterMouse(nowMs)) {
+      if (_usingMouse && !_shouldIgnoreTouchAfterMouse(nowMs)) {
         _cancelMouseGesture();
-        isPhysicalMouse.value = false;
+        _usingMouse = false;
       }
       return;
     }
-    if (!isPhysicalMouse.value) isPhysicalMouse.value = true;
+    _usingMouse = true;
     _lastMouseDownTimeMs = nowMs;
     _lastMouseDownPos = e.position;
     _touchDrag?.end();
@@ -2089,7 +2090,7 @@ class InputModel {
     }
     _queryOtherWindowCoords = false;
     _dragWindows.clear();
-    if (isViewOnly || isViewCamera || !keyboardPerm || !isPhysicalMouse.value) {
+    if (isViewOnly || isViewCamera || !keyboardPerm) {
       _cancelMouseGesture();
       return;
     }
@@ -2101,7 +2102,7 @@ class InputModel {
     if (_mousePointer != e.pointer || e.kind != ui.PointerDeviceKind.mouse) {
       return;
     }
-    if (isViewOnly || isViewCamera || !keyboardPerm || !isPhysicalMouse.value) {
+    if (isViewOnly || isViewCamera || !keyboardPerm) {
       _cancelMouseGesture();
       return;
     }

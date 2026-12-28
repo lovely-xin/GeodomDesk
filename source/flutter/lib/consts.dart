@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
@@ -454,11 +455,18 @@ const kRemoteImageQualityCustom = 'custom';
 
 const kIgnoreDpi = true;
 
-const Set<PointerDeviceKind> kTouchBasedDeviceKinds = {
+const _touchDevices = {
   PointerDeviceKind.touch,
   PointerDeviceKind.stylus,
   PointerDeviceKind.invertedStylus,
 };
+
+// Android accessibility gestures use TOOL_TYPE_UNKNOWN. A size of 1 is
+// also valid for a finger, so neither event needs a second synthetic pointer.
+Set<PointerDeviceKind> get kTouchBasedDeviceKinds =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+        ? const {..._touchDevices, PointerDeviceKind.unknown}
+        : _touchDevices;
 
 // Scale custom related constants
 const String kCustomScalePercentKey =

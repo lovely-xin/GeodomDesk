@@ -155,7 +155,8 @@ jobs:
         with:
           workspaces: source
           prefix-key: geodomdesk-bridge
-          cache-on-failure: true
+          cache-targets: false
+          cache-bin: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.bridge-gen.outputs.cache-hit != 'true'
         with:
@@ -279,8 +280,10 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
           workspaces: source
+          # PRs can restore main. Duplicating both desktop targets evicts the Windows engine.
           prefix-key: geodomdesk-windows-thin
-          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/AppData/Local/Pub/Cache
@@ -350,6 +353,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Terminal CLI stream forwarding failed' }
           python -B ../distribution/packaging/run_rust_tests.py --source . --release --features $features --include-audio-resampler
           if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed' }
+          # Hosted Windows runners can create the links used by the filesystem tests.
+          cargo test --locked --release -p base --lib -- --ignored fs::
+          if ($LASTEXITCODE -ne 0) { throw 'Windows file link tests failed' }
           $cli = './flutter/build/windows/x64/runner/Release/geodomdesk-cli.exe'
           $help = (& $cli --help | Out-String)
           if ($LASTEXITCODE -ne 0 -or !$help.Contains('geodomdesk-cli exec')) { throw 'Bundled terminal CLI could not start the main client' }
@@ -457,7 +463,8 @@ jobs:
         with:
           workspaces: source
           prefix-key: geodomdesk-ubuntu-thin
-          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.pub-cache
@@ -545,17 +552,18 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
-          cache-dependency-path: |
-            source/flutter/android/**/*.gradle
-            source/flutter/android/gradle/wrapper/gradle-wrapper.properties
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2
+          key: android-gradle-${{ runner.os }}-${{ hashFiles('source/flutter/android/**/*.gradle*', 'source/flutter/android/gradle/wrapper/gradle-wrapper.properties', 'source/flutter/pubspec.lock') }}
       - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
         id: ndk
         with:
           ndk-version: r28c
           add-to-path: true
       - name: Install Android build dependencies
-        id: android-sdk
         run: |
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends build-essential clang cmake curl gcc-multilib g++-multilib libclang-dev nasm ninja-build pkg-config autoconf automake libtool
@@ -563,18 +571,19 @@ jobs:
           python3 -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> "$GITHUB_PATH"
           echo "ANDROID_NDK_HOME=${{ steps.ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=${{ steps.ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
-          echo "sdk_root=$ANDROID_HOME" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ steps.android-sdk.outputs.sdk_root }}/platforms/android-36
-            ${{ steps.android-sdk.outputs.sdk_root }}/build-tools/36.0.0
-          key: ${{ runner.os }}-android-sdk-36-36.0.0
       - name: Ensure Android SDK platform and build tools
         run: |
-          if [[ ! -d "$ANDROID_HOME/platforms/android-36" || ! -d "$ANDROID_HOME/build-tools/36.0.0" ]]; then
+          android_sdk_ready() {
+            [[ -s "$ANDROID_HOME/platforms/android-36/android.jar" ]] || return 1
+            local tool
+            for tool in aapt aapt2 zipalign apksigner; do
+              [[ -x "$ANDROID_HOME/build-tools/36.0.0/$tool" ]] || return 1
+            done
+          }
+          if ! android_sdk_ready; then
             set +o pipefail
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+            android_sdk_ready || { echo '::error::Android 36 platform or build tools are incomplete.'; exit 1; }
           fi
       - name: Record Android build inputs
         run: PYTHONPATH=../distribution python3 -m release.build_inputs stamp --source . --build-number "$BUILD_NUMBER"
@@ -586,7 +595,8 @@ jobs:
         with:
           workspaces: source
           prefix-key: geodomdesk-android-arm64-thin
-          cache-on-failure: true
+          cache-targets: false
+          cache-bin: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.pub-cache

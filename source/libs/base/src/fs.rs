@@ -394,6 +394,12 @@ pub struct FileDigest {
     pub modified: u64,
 }
 
+impl FileDigest {
+    fn expected_size(&self) -> Option<u64> {
+        (self.size != 0 || self.modified != 0).then_some(self.size)
+    }
+}
+
 #[derive(Default, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferJob {
@@ -418,6 +424,8 @@ pub struct TransferJob {
 
     #[serde(skip)]
     resume_error: Option<String>,
+    #[serde(skip)]
+    pending_eof: Option<i32>,
     #[serde(skip_serializing)]
     data_stream: Option<DataStream>,
     pub total_size: u64,
@@ -432,7 +440,7 @@ pub struct TransferJob {
     #[serde(skip_serializing)]
     digest: Option<(i32, FileDigest)>,
     #[serde(skip)]
-    new_upload: Option<i32>,
+    write_mode: Option<receive::WriteMode>,
     #[serde(skip)]
     download: Option<download::DownloadState>,
     #[serde(skip)]
@@ -718,12 +726,19 @@ impl TransferJob {
         Ok(())
     }
 
-    #[inline]
+    fn is_receiving(&self) -> bool {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.document_transfer.is_writing() {
+            return true;
+        }
+        self.receiver.is_some()
+    }
+
     /// The next digest can arrive while the current file is still open.
     /// Ignore older or repeated requests before they can finish that file.
     pub fn set_digest(&mut self, file_num: i32, size: u64, modified: u64) -> bool {
         if file_num < self.file_num
-            || (file_num == self.file_num && self.receiver.is_some())
+            || (file_num == self.file_num && self.is_receiving())
             || self.digest.as_ref().is_some_and(|(pending, digest)| {
                 file_num < *pending
                     || (file_num == *pending && size == digest.size && modified == digest.modified)
@@ -731,8 +746,13 @@ impl TransferJob {
         {
             return false;
         }
+        if self.digest.is_some() {
+            if let Some(download) = &mut self.download {
+                download.confirmation = None;
+            }
+        }
         self.digest = Some((file_num, FileDigest { size, modified }));
-        self.new_upload = None;
+        self.write_mode = None;
         true
     }
 
@@ -795,6 +815,9 @@ impl TransferJob {
             std::borrow::Cow::Borrowed(block.data.as_ref())
         };
         if self.r#type == JobType::Generic && matches!(self.data_source, DataSource::FilePath(_)) {
+            if block.file_num < self.file_num {
+                bail!("Unexpected transfer file number");
+            }
             if block.file_num != self.file_num || self.receiver.is_none() {
                 self.begin_receive(block.file_num, 0).await?;
             }
@@ -808,6 +831,13 @@ impl TransferJob {
             .await?;
         self.finished_size += data.len() as u64;
         self.transferred += block.data.len() as u64;
+        // Commit at EOF. A disconnect before the next digest must not leave
+        // a completed file behind under its temporary name.
+        if block.data.is_empty() && self.receiver.is_some() {
+            self.finish_receive().await?;
+            self.file_num += 1;
+            self.set_file_confirmed(false);
+        }
         Ok(())
     }
 
@@ -995,6 +1025,11 @@ impl TransferJob {
                 self.data_stream.take();
                 return Ok(None);
             }
+            // Reading EOF advances the local cursor before the block reaches
+            // the receiver. Legacy peers may only acknowledge the whole batch.
+            if self.r#type == JobType::Generic && !self.is_remote {
+                self.pending_eof.get_or_insert(self.file_num);
+            }
             self.file_num += 1;
             self.data_stream = None;
             self.file_confirmed = false;
@@ -1121,6 +1156,14 @@ impl TransferJob {
         if r.id != self.id || self.resume_error.is_some() {
             return false;
         }
+        if self.is_remote
+            && (r.file_num < self.file_num
+                || self.digest.as_ref().is_some_and(|(i, _)| *i != r.file_num)
+                || self.is_receiving()
+                || self.download_confirmation_offset(r.file_num).is_some())
+        {
+            return false;
+        }
         #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() && self.is_remote {
             self.confirm_document(r);
@@ -1134,6 +1177,10 @@ impl TransferJob {
         }
         if self.file_num != r.file_num || self.file_confirmed {
             return false;
+        }
+        // A reply to the next digest confirms receipt of the previous EOF.
+        if self.file_is_waiting && r.union.is_some() {
+            self.pending_eof = None;
         }
         match r.union {
             Some(file_transfer_send_confirm_request::Union::Skip(true)) => {
@@ -1160,20 +1207,23 @@ impl TransferJob {
 
     #[inline]
     pub fn gen_meta(&self) -> TransferJobMeta {
-        // EOF advances the sender past the last entry before the receiver
-        // commits it. A reconnect must not report success or replay the write.
-        let unconfirmed = !self.is_remote
-            && self.r#type == JobType::Generic
+        // Keep the final file until Done, even after a local skip. Restored
+        // downloads awaiting their file list already have the correct cursor.
+        let awaiting_done = self.r#type == JobType::Generic
+            && !self.files.is_empty()
             && self.file_num > 0
             && self.file_num as usize >= self.files.len();
+        let pending = self
+            .pending_eof
+            .or_else(|| awaiting_done.then(|| self.file_num - 1));
         TransferJobMeta {
             id: self.id,
             remote: self.remote.clone(),
             to: self.data_source.to_meta(),
-            file_num: if unconfirmed { self.file_num - 1 } else { self.file_num },
+            file_num: pending.unwrap_or(self.file_num),
             show_hidden: self.show_hidden,
             is_remote: self.is_remote,
-            paused: self.is_last_job || unconfirmed,
+            paused: self.is_last_job || pending.is_some(),
         }
     }
 }
@@ -1511,64 +1561,68 @@ pub fn is_write_need_confirmation(
     file_path: &str,
     digest: &FileTransferDigest,
 ) -> ResultType<DigestCheckResult> {
+    Ok(check_destination(is_resume, Path::new(file_path), digest)?.1)
+}
+
+fn check_destination(
+    resume: bool,
+    path: &Path,
+    digest: &FileTransferDigest,
+) -> ResultType<(receive::WriteMode, DigestCheckResult)> {
+    use receive::WriteMode;
+    let mut reply = FileTransferDigest {
+        id: digest.id,
+        file_num: digest.file_num,
+        ..Default::default()
+    };
     #[cfg(any(target_os = "android", test))]
-    if android::is_path(Path::new(file_path)) {
-        android::validate(file_path)?;
-        if is_resume {
+    if android::is_path(path) {
+        let file_path = get_string(path);
+        android::validate(&file_path)?;
+        if resume {
             bail!("Document transfers must be restarted after interruption");
         }
-        return match android::stat(file_path)? {
-            Some(entry) => Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
-                id: digest.id,
-                file_num: digest.file_num,
-                last_modified: entry.modified_time,
-                file_size: entry.size,
-                is_identical: entry.modified_time != 0
-                    && entry.modified_time == digest.last_modified
-                    && entry.size == digest.file_size,
-                ..Default::default()
-            })),
-            None => Ok(DigestCheckResult::NoSuchFile),
+        let Some(entry) = android::stat(&file_path)? else {
+            return Ok((WriteMode::Create, DigestCheckResult::NoSuchFile));
         };
-    }
-    let path = Path::new(file_path);
-    // A local file may have been created after the transfer was interrupted.
-    // Its replacement needs an explicit decision, even if a partial file matches.
-    let exists = path.try_exists()?;
-    if is_resume && !exists {
-        if let Some(transferred_size) =
-            receive::resume_offset(path, digest.file_size, digest.last_modified)
-        {
-            return Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
-                id: digest.id,
-                file_num: digest.file_num,
-                last_modified: digest.last_modified,
-                file_size: digest.file_size,
-                is_identical: true,
-                transferred_size,
-                ..Default::default()
-            }));
-        }
+        reply.last_modified = entry.modified_time;
+        reply.file_size = entry.size;
+        reply.is_identical = entry.modified_time != 0
+            && entry.modified_time == digest.last_modified
+            && entry.size == digest.file_size;
+        return Ok((WriteMode::Document, DigestCheckResult::NeedConfirm(reply)));
     }
 
-    if exists && path.is_file() {
-        let metadata = std::fs::metadata(path)?;
-        let modified_time = metadata.modified()?;
-        let remote_mt = Duration::from_secs(digest.last_modified);
-        let local_mt = modified_time.duration_since(UNIX_EPOCH)?;
-        // Compare at the whole-second precision of the peer's digest.
-        let is_identical =
-            remote_mt.as_secs() == local_mt.as_secs() && digest.file_size == metadata.len();
-        Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
-            id: digest.id,
-            file_num: digest.file_num,
-            last_modified: local_mt.as_secs(),
-            file_size: metadata.len(),
-            is_identical,
-            ..Default::default()
-        }))
+    // A completed file takes precedence even if a resumable partial exists.
+    match receive::FileStamp::read(path) {
+        Ok(file) => {
+            reply.last_modified = file.modified.duration_since(UNIX_EPOCH)?.as_secs();
+            reply.file_size = file.size;
+            reply.is_identical =
+                reply.last_modified == digest.last_modified && reply.file_size == digest.file_size;
+            return Ok((
+                WriteMode::Replace(file),
+                DigestCheckResult::NeedConfirm(reply),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if let Some((part, offset)) =
+        receive::partial(path, resume, digest.file_size, digest.last_modified)?
+    {
+        if offset > 0 {
+            reply.last_modified = digest.last_modified;
+            reply.file_size = digest.file_size;
+            reply.is_identical = true;
+            reply.transferred_size = offset;
+        }
+        Ok((
+            WriteMode::Restart(part),
+            DigestCheckResult::NeedConfirm(reply),
+        ))
     } else {
-        Ok(DigestCheckResult::NoSuchFile)
+        Ok((WriteMode::Create, DigestCheckResult::NoSuchFile))
     }
 }
 

@@ -1,6 +1,6 @@
 use super::{
-    get_string, is_write_need_confirmation, join_validated_path, validate_file_name_no_traversal,
-    validate_no_symlink_components, DataSource, DigestCheckResult, TransferJob,
+    join_validated_path, validate_file_name_no_traversal, validate_no_symlink_components,
+    DataSource, DigestCheckResult, TransferJob,
 };
 use crate::message_proto::{
     file_transfer_send_confirm_request, FileEntry, FileTransferDigest,
@@ -107,20 +107,8 @@ impl TransferJob {
         can_resume: bool,
         digest: &FileTransferDigest,
     ) -> ResultType<DigestCheckResult> {
-        if self.file_num != digest.file_num && self.data_stream.is_some() {
-            self.finish_receive().await?;
-        }
-        let target = self.download_target(digest.file_num)?;
-        let resume = can_resume && self.is_resume;
-        let result = is_write_need_confirmation(resume, &get_string(&target), digest)?;
-        if matches!(result, DigestCheckResult::NoSuchFile) && super::receive::has_parts(&target)? {
-            return Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
-                id: digest.id,
-                file_num: digest.file_num,
-                ..Default::default()
-            }));
-        }
-        Ok(result)
+        self.receive_digest(can_resume && self.is_resume, digest)
+            .await
     }
 
     pub(super) fn confirm_download(&mut self, request: &FileTransferSendConfirmRequest) {

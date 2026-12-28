@@ -73,16 +73,15 @@ class _IconOP extends StatelessWidget {
   Widget build(BuildContext context) {
     final svgFile =
         kOpSvgList.contains(op.toLowerCase()) ? op.toLowerCase() : 'default';
+    final fallback = SvgPicture.asset('assets/auth-$svgFile.svg', width: 20);
     return Container(
       margin: margin,
       child: icon == null
-          ? SvgPicture.asset(
-              'assets/auth-$svgFile.svg',
-              width: 20,
-            )
+          ? fallback
           : SvgPicture.string(
               icon!,
               width: 20,
+              errorBuilder: (_, __, ___) => fallback,
             ),
     );
   }
@@ -143,12 +142,6 @@ class ButtonOP extends StatelessWidget {
           ))),
     );
   }
-}
-
-class ConfigOP {
-  final String op;
-  final String? icon;
-  ConfigOP({required this.op, required this.icon});
 }
 
 class _OidcAuthController {
@@ -226,7 +219,8 @@ class _OidcAuthController {
     try {
       await bind.mainAccountAuthCancel();
     } catch (error, stackTrace) {
-      debugPrint('Failed to cancel account authentication $error');
+      debugPrint(
+          'Failed to cancel account authentication (${error.runtimeType})');
       debugPrintStack(stackTrace: stackTrace);
     }
   }
@@ -251,7 +245,7 @@ class _OidcAuthController {
 }
 
 class WidgetOP extends StatefulWidget {
-  final ConfigOP config;
+  final OidcProvider config;
   final RxString curOP;
   final Function(Map<String, dynamic>) cbLogin;
   final Future<bool> Function(String) startAuth;
@@ -580,7 +574,7 @@ class _WidgetOPState extends State<WidgetOP> {
 }
 
 class LoginWidgetOP extends StatelessWidget {
-  final List<ConfigOP> ops;
+  final List<OidcProvider> ops;
   final RxString curOP;
   final Function(Map<String, dynamic>) cbLogin;
   final Future<bool> Function(String) startAuth;
@@ -664,6 +658,7 @@ class LoginWidgetUserPass extends StatelessWidget {
             DialogTextField(
                 title: translate(DialogTextField.kUsernameTitle),
                 controller: username,
+                textInputAction: isMobile ? TextInputAction.next : null,
                 focusNode: userFocusNode,
                 prefixIcon: DialogTextField.kUsernameIcon,
                 errorText: usernameMsg),
@@ -752,8 +747,8 @@ Future<bool?> _openLoginDialog() async {
   // Track hover state for the close icon
   bool isCloseHovered = false;
 
-  final loginOptions = [].obs;
-  final loginOptionsError = Rxn<Object>();
+  final loginOptions = <OidcProvider>[].obs;
+  final loginOptionsError = RxnString();
   final loginOptionsInProgress = hideAccountPasswordLogin.obs;
   fetchLoginOptions() async {
     if (!active) return;
@@ -766,7 +761,9 @@ Future<bool?> _openLoginDialog() async {
     } catch (e) {
       if (!active) return;
       debugPrint('Could not load login options: ${e.runtimeType}');
-      loginOptionsError.value = e;
+      loginOptionsError.value = e is RequestException
+          ? "${translate('Invalid login response')} (HTTP ${e.statusCode})"
+          : _loginError(e);
     } finally {
       if (active) loginOptionsInProgress.value = false;
     }
@@ -894,28 +891,25 @@ Future<bool?> _openLoginDialog() async {
           if (error != null) {
             return Column(
               children: [
-                const SizedBox(height: 8.0),
-                // NOT use Offstage to wrap LinearProgressIndicator
-                if (inProgress) const LinearProgressIndicator(),
-                if (!inProgress && error is! RequestException)
-                  Text(
-                    translate('network_error_tip'),
-                    style: const TextStyle(fontSize: 12),
-                    textAlign: TextAlign.center,
+                const SizedBox(height: 8),
+                if (inProgress)
+                  const LinearProgressIndicator()
+                else
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      error,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
                   ),
                 TextButton(
-                  style: TextButton.styleFrom(
-                    foregroundColor: Theme.of(context).colorScheme.primary,
-                  ),
                   onPressed: inProgress ? null : fetchLoginOptions,
                   child: Text(translate('Retry')),
                 ),
-                if (!inProgress)
-                  SelectableText(
-                    error.toString(),
-                    style: const TextStyle(fontSize: 11, color: Colors.red),
-                    textAlign: TextAlign.center,
-                  ),
               ],
             );
           }
@@ -944,9 +938,7 @@ Future<bool?> _openLoginDialog() async {
                   height: 8.0,
                 ),
                 LoginWidgetOP(
-                  ops: loginOptions
-                      .map((e) => ConfigOP(op: e['name'], icon: e['icon']))
-                      .toList(),
+                  ops: loginOptions,
                   curOP: curOP,
                   startAuth: (op) {
                     if (active) setState(() => providerError = passwordMsg = null);

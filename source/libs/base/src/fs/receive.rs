@@ -2,6 +2,7 @@ use super::{
     join_validated_path, validate_no_symlink_components, DataSource, DataStream, FileDigest,
     TransferJob,
 };
+use crate::message_proto::FileTransferDigest;
 use hbb_common::{anyhow::anyhow, bail, ResultType};
 use std::{
     collections::HashSet,
@@ -73,30 +74,42 @@ impl Parts {
         Ok((serde_json::from_slice(&bytes)?, len))
     }
 
-    fn matches(&self, size: u64, modified: u64) -> Option<u64> {
-        let (saved, len) = self.inspect().ok()?;
-        (saved.size == size
-            && saved.modified == modified
-            && len > 0
-            && len <= size
-            && len <= u64::from(u32::MAX))
-        .then_some(len)
-    }
-
-    fn select(path: &Path, digest: &FileDigest, offset: u64) -> ResultType<(Self, bool)> {
-        for parts in Self::candidates(path) {
-            if offset != 0 {
-                if parts.matches(digest.size, digest.modified) == Some(offset) {
-                    return Ok((parts, false));
+    fn for_resume(path: &Path, size: u64, modified: u64) -> Option<(Self, u64)> {
+        let mut owned = None;
+        let mut legacy = None;
+        for (i, parts) in IntoIterator::into_iter(Self::candidates(path)).enumerate() {
+            let Ok((saved, len)) = parts.inspect() else {
+                continue;
+            };
+            if saved.size != size
+                || saved.modified != modified
+                || len == 0
+                || len > size
+                || len > u64::from(u32::MAX)
+            {
+                continue;
+            }
+            if saved.geodomdesk {
+                // Two different prefixes could both pass the size check.
+                if owned.is_some() {
+                    return None;
                 }
-            } else if !parts.data.try_exists()? && !parts.digest.try_exists()? {
-                return Ok((parts, false));
-            } else if matches!(parts.inspect(), Ok((meta, _)) if meta.geodomdesk) {
-                return Ok((parts, true));
+                owned = Some((parts, len));
+            } else if i == 0 {
+                legacy = Some((parts, len));
             }
         }
-        if offset > 0 {
-            bail!("Transfer resume state changed");
+        owned.or(legacy)
+    }
+
+    fn for_new_transfer(path: &Path) -> ResultType<(Self, bool)> {
+        for parts in Self::candidates(path) {
+            if !parts.data.try_exists()? && !parts.digest.try_exists()? {
+                return Ok((parts, false));
+            }
+            if matches!(parts.inspect(), Ok((meta, _)) if meta.geodomdesk) {
+                return Ok((parts, true));
+            }
         }
         bail!("Transfer staging paths are in use. Choose another file name");
     }
@@ -124,10 +137,34 @@ impl Parts {
     }
 }
 
-pub(super) fn resume_offset(path: &Path, size: u64, modified: u64) -> Option<u64> {
-    Parts::candidates(path)
-        .iter()
-        .find_map(|parts| parts.matches(size, modified))
+// Approval to replace a partial file does not extend to a file that
+// arrives at that path while the sender waits for a decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteMode {
+    Create,
+    Restart(FileStamp),
+    Replace(FileStamp),
+    #[cfg(any(target_os = "android", test))]
+    Document,
+}
+
+pub(super) fn partial(
+    path: &Path,
+    resume: bool,
+    size: u64,
+    modified: u64,
+) -> ResultType<Option<(FileStamp, u64)>> {
+    if resume {
+        if let Some((parts, len)) = Parts::for_resume(path, size, modified) {
+            return Ok(Some((FileStamp::read(&parts.data)?, len)));
+        }
+    }
+    let (parts, replace) = Parts::for_new_transfer(path)?;
+    if replace {
+        Ok(Some((FileStamp::read(&parts.data)?, 0)))
+    } else {
+        Ok(None)
+    }
 }
 
 // Uploads and downloads share the same in-process reservation, including
@@ -138,17 +175,22 @@ lazy_static::lazy_static! {
 
 #[derive(Debug)]
 pub(super) struct Target {
-    keys: [PathBuf; 3],
+    _reservation: Reservation,
     path: PathBuf,
     parts: Parts,
+    data_id: FileId,
+    digest_id: FileStamp,
     expected_size: Option<u64>,
-    overwrite: bool,
+    original: Option<FileStamp>,
 }
 
-impl Drop for Target {
+#[derive(Debug)]
+struct Reservation([PathBuf; 3]);
+
+impl Drop for Reservation {
     fn drop(&mut self) {
         let mut active = ACTIVE.lock().unwrap();
-        for key in &self.keys {
+        for key in &self.0 {
             active.remove(key);
         }
     }
@@ -159,14 +201,38 @@ impl Target {
         path: PathBuf,
         digest: &FileDigest,
         offset: u64,
-        overwrite: bool,
+        mode: Option<WriteMode>,
     ) -> ResultType<(Self, File)> {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow!("Missing destination directory"))?;
         fs::create_dir_all(parent)?;
         let dir = fs::canonicalize(parent)?;
-        let (parts, replace) = Parts::select(&path, digest, offset)?;
+        let original = if path.try_exists()? {
+            match mode {
+                Some(WriteMode::Replace(file)) if offset == 0 && file.matches(&path) => Some(file),
+                None if offset == 0 => Some(FileStamp::read(&path)?),
+                _ => bail!("File overwrite requires confirmation"),
+            }
+        } else {
+            None
+        };
+        let (parts, replace) = if offset == 0 {
+            Parts::for_new_transfer(&path)?
+        } else {
+            let (parts, _) = Parts::for_resume(&path, digest.size, digest.modified)
+                .filter(|(_, len)| *len == offset)
+                .ok_or_else(|| anyhow!("Transfer resume state changed"))?;
+            (parts, false)
+        };
+        if let Some(WriteMode::Restart(file)) = mode {
+            // A restart can select an unused pair, leaving a legacy partial intact.
+            if (offset != 0 || replace) && !file.matches(&parts.data) {
+                bail!("Transfer resume state changed");
+            }
+        } else if replace && mode == Some(WriteMode::Create) {
+            bail!("File overwrite requires confirmation");
+        }
         let key = |leaf: &Path| -> ResultType<PathBuf> {
             let key = dir.join(
                 leaf.file_name()
@@ -184,14 +250,7 @@ impl Target {
             }
             active.extend(keys.iter().cloned());
         }
-        let target = Self {
-            keys,
-            path,
-            parts,
-            overwrite,
-            expected_size: (digest.size != 0 || digest.modified != 0).then_some(digest.size),
-        };
-        let parts = &target.parts;
+        let reservation = Reservation(keys);
         let file = if offset == 0 {
             if replace {
                 fs::remove_file(&parts.digest)?;
@@ -200,19 +259,39 @@ impl Target {
             parts.create(digest)?
         } else {
             let mut file = OpenOptions::new().write(true).open(&parts.data)?;
-            validate_resume_file(&file)?;
             if file.metadata()?.len() != offset {
                 bail!("Transfer resume offset changed");
             }
             file.seek(std::io::SeekFrom::Start(offset))?;
             file
         };
+        let data_id = file_id(&file)?;
+        if data_id.links != 1 {
+            bail!("Hard-linked transfer staging file is not allowed");
+        }
+        let target = Self {
+            _reservation: reservation,
+            path,
+            data_id,
+            digest_id: FileStamp::read(&parts.digest)?,
+            parts,
+            original,
+            expected_size: digest.expected_size(),
+        };
         Ok((target, file))
     }
 
     pub(super) fn cancel(&self) {
-        let _ = fs::remove_file(&self.parts.data);
-        let _ = fs::remove_file(&self.parts.digest);
+        if self.data_id.matches(&self.parts.data) {
+            let _ = fs::remove_file(&self.parts.data);
+        }
+        self.remove_digest();
+    }
+
+    fn remove_digest(&self) {
+        if self.digest_id.matches(&self.parts.digest) {
+            cleanup_published_part(&self.parts.digest);
+        }
     }
 
     fn publish(self, file: File, modified: u64) -> ResultType<()> {
@@ -227,8 +306,14 @@ impl Target {
             Some(filetime::FileTime::from_unix_time(modified as _, 0)),
         )?;
         file.sync_all()?;
+        if !self.data_id.matches(&self.parts.data) {
+            bail!("Transfer staging file changed");
+        }
         drop(file);
-        if self.overwrite {
+        if let Some(original) = &self.original {
+            if !original.matches(&self.path) {
+                bail!("Destination changed during transfer");
+            }
             fs::rename(&self.parts.data, &self.path)?;
         } else if let Err(error) = publish_new(&self.parts.data, &self.path) {
             if error.kind() == io::ErrorKind::AlreadyExists {
@@ -236,7 +321,7 @@ impl Target {
             }
             bail!("Could not publish the file without overwriting ({error}). The temporary file was kept.");
         }
-        cleanup_published_part(&self.parts.digest);
+        self.remove_digest();
         Ok(())
     }
 }
@@ -312,15 +397,85 @@ fn publish_new(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_resume_file(file: &File) -> ResultType<()> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        bail!("Transfer staging path is not a regular file");
+// A user may move a partial file or save another file under the same name
+// during a long transfer. Compare file identities before publishing or cleaning up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    device: u64,
+    index: u64,
+    links: u64,
+}
+
+impl FileId {
+    fn matches(&self, path: &Path) -> bool {
+        path_identity(path).is_ok_and(|(id, _)| &id == self)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    id: FileId,
+    pub size: u64,
+    pub modified: std::time::SystemTime,
+}
+
+impl FileStamp {
+    pub(super) fn read(path: &Path) -> io::Result<Self> {
+        let (id, meta) = path_identity(path)?;
+        Ok(Self {
+            id,
+            size: meta.len(),
+            modified: meta.modified()?,
+        })
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        Self::read(path).is_ok_and(|stamp| &stamp == self)
+    }
+}
+
+fn path_identity(path: &Path) -> io::Result<(FileId, fs::Metadata)> {
     #[cfg(unix)]
-    let links = std::os::unix::fs::MetadataExt::nlink(&metadata);
+    {
+        let meta = fs::symlink_metadata(path)?;
+        Ok((regular_file_id(&meta)?, meta))
+    }
     #[cfg(windows)]
-    let links = {
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT;
+        let file = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        Ok((file_id(&file)?, file.metadata()?))
+    }
+}
+
+#[cfg(unix)]
+fn regular_file_id(meta: &fs::Metadata) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a regular file",
+        ));
+    }
+    Ok(FileId {
+        device: meta.dev(),
+        index: meta.ino(),
+        links: meta.nlink(),
+    })
+}
+
+#[cfg(unix)]
+fn file_id(file: &File) -> io::Result<FileId> {
+    regular_file_id(&file.metadata()?)
+}
+
+#[cfg(windows)]
+fn file_id(file: &File) -> io::Result<FileId> {
+    let info = {
         use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
         use winapi::{
             shared::minwindef::FALSE,
@@ -330,27 +485,52 @@ fn validate_resume_file(file: &File) -> ResultType<()> {
         // SAFETY: file stays open and success initializes the entire output.
         unsafe {
             if GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) == FALSE {
-                return Err(std::io::Error::last_os_error().into());
+                return Err(io::Error::last_os_error());
             }
-            u64::from(info.assume_init().nNumberOfLinks)
+            info.assume_init()
         }
     };
-    if links != 1 {
-        bail!("Hard-linked transfer staging file is not allowed");
+    use winapi::um::winnt::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a regular file",
+        ));
     }
-    Ok(())
+    Ok(FileId {
+        device: u64::from(info.dwVolumeSerialNumber),
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        links: u64::from(info.nNumberOfLinks),
+    })
 }
 
 impl TransferJob {
-    /// The sender was told this path was free. Receiving data in response
-    /// does not authorize replacing a file created since that check.
-    pub fn expect_new_upload(&mut self, index: i32) {
-        if matches!(self.digest, Some((pending, _)) if pending == index) {
-            self.new_upload = Some(index);
+    /// Limit the upcoming write to the conflict the peer was actually shown.
+    pub async fn receive_digest(
+        &mut self,
+        resume: bool,
+        digest: &FileTransferDigest,
+    ) -> ResultType<super::DigestCheckResult> {
+        // A conflict on the next file must not discard the previous one.
+        if digest.file_num > self.file_num {
+            self.finish_receive().await?;
+            self.file_num = digest.file_num;
+            self.set_file_confirmed(false);
         }
+        let path = self.receive_path(digest.file_num)?;
+        let digest = digest.clone();
+        let (mode, result) =
+            tokio::task::spawn_blocking(move || super::check_destination(resume, &path, &digest))
+                .await??;
+        self.write_mode = Some(mode);
+        Ok(result)
     }
 
     fn receive_path(&self, index: i32) -> ResultType<PathBuf> {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() {
+            return Ok(self.document_path(index as usize)?.into());
+        }
         if self.is_download() {
             return self.download_target(index);
         }
@@ -388,29 +568,21 @@ impl TransferJob {
         };
         self.finish_receive().await?;
         let confirmation = self.download_confirmation_offset(index);
-        let download = self.is_download();
         let offset = u64::from(confirmation.unwrap_or(offset));
-        // Upload senders decide whether to overwrite. A resume reply only
+        // Upload senders decide whether to overwrite. A resume only
         // authorizes appending to the matching partial file.
-        let overwrite = offset == 0
-            && if download {
-                confirmation == Some(0)
-            } else {
-                self.new_upload != Some(index)
-            };
-        let (target, file) = tokio::task::spawn_blocking(move || {
-            if !overwrite
-                && (path.try_exists()? || (download && confirmation.is_none() && has_parts(&path)?))
-            {
-                bail!("File overwrite requires confirmation");
-            }
-            Target::open(path, &digest, offset, overwrite)
-        })
-        .await??;
+        let mode = if self.is_download() && confirmation.is_none() {
+            Some(WriteMode::Create)
+        } else {
+            self.write_mode
+        };
+        let (target, file) =
+            tokio::task::spawn_blocking(move || Target::open(path, &digest, offset, mode))
+                .await??;
         self.finished_size += offset;
         self.transferred += offset;
         self.digest = None;
-        self.new_upload = None;
+        self.write_mode = None;
         self.file_num = index;
         self.data_stream = Some(DataStream::FileStream(tokio::fs::File::from_std(file)));
         self.receiver = Some(target);
@@ -451,9 +623,4 @@ impl TransferJob {
         let modified = self.files[self.file_num as usize].modified_time;
         tokio::task::spawn_blocking(move || target.publish(file, modified)).await?
     }
-}
-
-pub(super) fn has_parts(path: &Path) -> ResultType<bool> {
-    let [primary, _] = Parts::candidates(path);
-    Ok(primary.data.try_exists()? || primary.digest.try_exists()?)
 }

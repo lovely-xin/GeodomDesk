@@ -10,7 +10,7 @@ import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/common/widgets/peer_tab_page.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/mobile/pages/connection_page.dart';
-import 'package:flutter_hbb/mobile/pages/remote_page.dart' show MobileSessionBar;
+import 'package:flutter_hbb/mobile/remote_session.dart' show MobileSessionBar;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart' show QualityMonitorModel;
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -229,7 +229,7 @@ void main() {
     expect(tester.takeException(), isNull);
   }, variant: android);
 
-  testWidgets('320 dp session toolbar keeps disconnect pinned while scrolling',
+  testWidgets('narrow desktop and camera toolbars keep disconnect and collapse visible',
       (tester) async {
     await preparePreviews(tester, binding);
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -268,6 +268,19 @@ void main() {
     await tester.tap(find.byIcon(Icons.expand_more));
     await tester.tap(close);
     expect(tapped, [5, 6, 0]);
+
+    final camera = MobileSessionBar(
+      onDisconnect: toolbar.onDisconnect,
+      actions: [toolbar.actions[0], ...toolbar.actions.skip(3)],
+      collapse: toolbar.collapse,
+    );
+    await renderFixture(tester, camera, const Size(200, 90), MyTheme.lightTheme);
+    await tester.drag(find.byType(SingleChildScrollView), const Offset(-80, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.more_vert));
+    await tester.tap(find.byIcon(Icons.expand_more));
+    await tester.tap(close);
+    expect(tapped.skip(3), [5, 6, 0]);
     expect(tester.takeException(), isNull);
   }, variant: android);
 

@@ -427,7 +427,7 @@ void _runApp(
         BotToastNavigatorObserver(),
       ],
       builder: (context, child) {
-        child = _keepScaleBuilder(context, child);
+        child = fixedScaleBuilder(context, child);
         child = botToastBuilder(context, child);
         return child;
       },
@@ -478,34 +478,29 @@ class _AppState extends State<App> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.window.onPlatformBrightnessChanged = () {
-      final userPreference = MyTheme.getThemeModePreference();
-      if (userPreference != ThemeMode.system) return;
-      WidgetsBinding.instance.handlePlatformBrightnessChanged();
-      final systemIsDark =
-          WidgetsBinding.instance.platformDispatcher.platformBrightness ==
-              Brightness.dark;
-      final ThemeMode to;
-      if (systemIsDark) {
-        to = ThemeMode.dark;
-      } else {
-        to = ThemeMode.light;
-      }
-      Get.changeThemeMode(to);
-      // Synchronize the window theme of the system.
-      updateSystemWindowTheme();
-      if (desktopType == DesktopType.main) {
-        bind.mainChangeTheme(dark: to.toShortString());
-      }
-    };
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _updateOrientation());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _updateOrientation();
+    });
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  @override
+  void didChangePlatformBrightness() {
+    if (MyTheme.getThemeModePreference() != ThemeMode.system) return;
+    final dark = WidgetsBinding.instance.platformDispatcher.platformBrightness ==
+        Brightness.dark;
+    final mode = dark ? ThemeMode.dark : ThemeMode.light;
+    Get.changeThemeMode(mode);
+    updateSystemWindowTheme();
+    if (desktopType == DesktopType.main) {
+      bind.mainChangeTheme(dark: mode.toShortString());
+    }
   }
 
   @override
@@ -568,16 +563,9 @@ class _AppState extends State<App> with WidgetsBindingObserver {
             BotToastNavigatorObserver(),
           ],
           builder: isAndroid
-              ? (context, child) => AccessibilityListener(
-                    child: MediaQuery(
-                      data: MediaQuery.of(context).copyWith(
-                        textScaler: TextScaler.linear(1.0),
-                      ),
-                      child: child ?? Container(),
-                    ),
-                  )
+              ? fixedScaleBuilder
               : (context, child) {
-                  child = _keepScaleBuilder(context, child);
+                  child = fixedScaleBuilder(context, child);
                   child = botToastBuilder(context, child);
                   if ((isDesktop && desktopType == DesktopType.main) ||
                       isWebDesktop) {
@@ -595,7 +583,7 @@ class _AppState extends State<App> with WidgetsBindingObserver {
   }
 }
 
-Widget _keepScaleBuilder(BuildContext context, Widget? child) {
+Widget fixedScaleBuilder(BuildContext context, Widget? child) {
   return MediaQuery(
     data: MediaQuery.of(context).copyWith(
       textScaler: TextScaler.linear(1.0),
