@@ -1143,19 +1143,19 @@ impl<T: InvokeUiSession> Remote<T> {
                         is_remote,
                         od,
                     );
-                    let requested = peer
-                        .send(&fs::new_send(id, r#type, path, file_num, include_hidden))
-                        .await;
+                    let request = fs::new_send(id, r#type, path, file_num, include_hidden);
                     if r#type == fs::JobType::Printer {
-                        if let Err(err) = requested {
+                        if let Err(err) = peer.send(&request).await {
                             log::error!("Failed to request print job {id}: {err}");
                             return true;
                         }
                         job.printer_name = Some(to);
+                        self.write_jobs.push(job);
                     } else {
-                        allow_err!(requested);
+                        // The watchdog may interrupt the send. Keep the download resumable.
+                        self.write_jobs.push(job);
+                        allow_err!(peer.send(&request).await);
                     }
-                    self.write_jobs.push(job);
                 } else {
                     #[cfg(target_os = "android")]
                     let result = {
@@ -3797,6 +3797,39 @@ mod tests {
         remote.handle_job_status(7, 0, Some("not removed".into()));
         assert!(!remote.remove_jobs.contains_key(&7));
         assert!(remote.receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_download_request_keeps_its_resume_point() {
+        let (mut remote, ..) = remote_and_peer().await;
+        remote.is_connected = true;
+        remote.handler.lc.write().unwrap().conn_type = ConnType::FILE_TRANSFER;
+        let (stream, _unread) = tokio::io::duplex(1);
+        let mut peer = Stream::Tcp(hbb_common::tcp::FramedStream::from(
+            stream,
+            "127.0.0.1:0".parse().unwrap(),
+        ));
+        let request = Data::SendFiles((
+            19,
+            fs::JobType::Generic,
+            "report.pdf".into(),
+            "saved.pdf".into(),
+            0,
+            false,
+            true,
+        ));
+        // Poll once and drop the pending send, as the connection watchdog does.
+        tokio::select! {
+            biased;
+            _ = remote.handle_msg_from_ui(request, &mut peer) => panic!("request should block"),
+            _ = std::future::ready(()) => {}
+        }
+        let saved = remote.transfer_snapshot().unwrap().unwrap();
+        assert_eq!(saved.write_jobs.len(), 1);
+        let job: fs::TransferJobMeta = serde_json::from_str(&saved.write_jobs[0]).unwrap();
+        assert_eq!(job.id, 19);
+        assert_eq!(job.remote, "report.pdf");
+        assert_eq!(job.to, "saved.pdf");
     }
 
     #[tokio::test]
