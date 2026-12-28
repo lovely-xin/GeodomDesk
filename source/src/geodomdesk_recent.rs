@@ -29,6 +29,8 @@ struct Profile {
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     edit_versions: HashMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    edit_versions_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reset_at: Option<u64>,
     removed: bool,
     view_style: String,
@@ -39,6 +41,18 @@ struct Profile {
 }
 
 impl Profile {
+    // Older writers can advance the row without updating its field map.
+    fn edited_at(&self, key: &str) -> Option<u64> {
+        if !self.edited_fields.iter().any(|field| field == key) {
+            return None;
+        }
+        let version = self.edit_versions.get(key).copied().filter(|&v| {
+            v > 0 && v <= self.timestamp
+                && self.edit_versions_at.unwrap_or(self.timestamp) == self.timestamp
+        });
+        Some(version.unwrap_or(self.timestamp))
+    }
+
     fn credential_time(&self) -> u64 {
         self.hash_updated_at.unwrap_or(self.timestamp).min(self.timestamp)
     }
@@ -116,8 +130,8 @@ pub(crate) fn discard_credential_edit(peer: &mut PeerConfig) {
     peer.options.remove(&format!("{EDIT_PREFIX}hash"));
 }
 
-// Internal bridge metadata only. The server receives edit_fields for actual
-// user selections, never the timestamps or passive compatibility changes.
+// Only explicit selections carry an edit time. A compatibility fallback
+// that changes the selected value must not inherit that revision.
 fn edit_time(peer: &PeerConfig, field: &str) -> Option<u64> {
     let key = format!("{EDIT_PREFIX}{field}");
     if matches!(field, "keyboard_mode" | "view_style") {
@@ -241,16 +255,24 @@ struct ExportQuery {
     // individual cloud fields this session. Only file times cross this bridge.
     #[serde(default)]
     reviewed: Option<HashMap<String, u64>>,
+    // Passive writes can be newer than the cloud revision. Only that exact
+    // file can be skipped if a clock correction moves the next visit back.
+    #[serde(default)]
+    unchanged: HashMap<String, u64>,
 }
 
 #[cfg(any(feature = "flutter", test))]
 impl ExportQuery {
     fn needs(&self, id: &str, time: SystemTime) -> bool {
         let revision = millis(time);
+        let urgent = self.urgent.get(id);
+        if urgent.is_none() && self.unchanged.get(id) == Some(&revision) {
+            return false;
+        }
         let known = self.known.get(id);
         device_id(id)
             && (revision > known.copied().unwrap_or(self.floor)
-                || self.urgent.get(id).is_some_and(|&action| revision > action)
+                || urgent.is_some_and(|&action| revision > action)
                 || (known.is_some() && !self.removed.contains_key(id)
                     && self.reviewed.as_ref().is_some_and(|reviewed| {
                         revision > reviewed.get(id).copied().unwrap_or_default()
@@ -473,12 +495,28 @@ type RecentRow = HashMap<&'static str, String>;
 #[cfg(any(feature = "flutter", test))]
 type RecentPath = (String, SystemTime, PathBuf);
 
+struct LocalActivity {
+    modified: u64,
+    visited: u64,
+    alias_at: u64,
+}
+
+impl LocalActivity {
+    fn read(modified: u64, peer: &PeerConfig) -> Self {
+        Self {
+            modified,
+            visited: peer.recent_visit(),
+            alias_at: edit_time(peer, "alias").unwrap_or_default().min(modified),
+        }
+    }
+}
+
 // Keep deletion times until all local pages have been considered. A device
 // can be visited again, but an old file must never undo a newer deletion.
-// A passive visit can retain its mtime while the server keeps an explicit
-// alias edited elsewhere. On that tie the visible alias comes from the server.
+// Each entry holds the row revision, visible data and the most recent
+// explicit alias edit or reset. A settings write alone is not a new visit.
 struct RecentIndex {
-    entries: HashMap<String, (u64, Option<RecentRow>, bool)>,
+    entries: HashMap<String, (u64, Option<RecentRow>, u64)>,
     floor: u64,
 }
 
@@ -496,7 +534,7 @@ impl RecentIndex {
             if pending.get(&peer.id).is_some_and(|&deleted| deleted >= ts) {
                 continue;
             }
-            let slot = entries.entry(peer.id.clone()).or_insert((0, None, false));
+            let slot = entries.entry(peer.id.clone()).or_insert((0, None, 0));
             if ts > slot.0 || (ts == slot.0 && profile.removed) {
                 let row = (!profile.removed).then(|| {
                     HashMap::from([
@@ -507,11 +545,13 @@ impl RecentIndex {
                         ("alias", peer.alias),
                     ])
                 });
-                *slot = (ts, row, profile.edited_fields.iter().any(|v| v == "alias"));
+                let alias_at = profile.edited_at("alias").unwrap_or_default()
+                    .max(profile.reset_at.unwrap_or_default());
+                *slot = (ts, row, alias_at);
             }
         }
         for (id, &removed) in pending {
-            entries.entry(id.clone()).or_insert((removed, None, false));
+            entries.entry(id.clone()).or_insert((removed, None, 0));
         }
         Self { entries, floor }
     }
@@ -535,25 +575,28 @@ impl RecentIndex {
         }
     }
 
-    fn add_local(&mut self, id: String, ts: u64, visited: u64, mut row: RecentRow) {
-        let removed = match self.entries.get(&id) {
-            Some((when, None, _)) => *when,
-            Some(_) => 0,
-            None => self.history_floor(&id),
-        };
-        if removed > 0 && visited <= removed {
+    fn add_local(&mut self, id: String, local: LocalActivity, mut row: RecentRow) {
+        if row.get("platform").is_some_and(String::is_empty) || !self.needs_local(&id, local.modified) {
             return;
         }
-        if !row.get("platform").is_some_and(String::is_empty) && self.needs_local(&id, ts) {
-            if let Some((remote_ts, Some(remote), true)) = self.entries.get(&id) {
-                if *remote_ts == ts {
-                    if let Some(alias) = remote.get("alias") {
-                        row.insert("alias", alias.clone());
+        let floor = self.history_floor(&id);
+        match self.entries.get_mut(&id) {
+            Some((revision, Some(remote), edited)) if local.visited <= *revision => {
+                // Keep cloud order and device details, but show a pending rename
+                // (including clearing the alias) until the server confirms it.
+                let same_visit = local.visited == *revision && local.modified == *revision;
+                if local.alias_at > *edited || (same_visit && *edited == 0) {
+                    if let Some(alias) = row.remove("alias") {
+                        remote.insert("alias", alias);
                     }
                 }
+                return;
             }
-            self.entries.insert(id, (ts, Some(row), false));
+            Some((removed, None, _)) if local.visited <= *removed => return,
+            None if floor > 0 && local.visited <= floor => return,
+            _ => {}
         }
+        self.entries.insert(id, (local.modified, Some(row), local.alias_at));
     }
 
     #[cfg(any(feature = "flutter", test))]
@@ -592,10 +635,10 @@ impl RecentIndex {
 // A cloud-only favorite need not have a local configuration file. Never
 // materialize a file (or a saved credential) just to display its metadata.
 #[cfg(any(feature = "flutter", test))]
-pub(crate) fn favorite_rows(
+fn favorite_rows(
     favorites: &[String],
     local_id: &str,
-    local: Vec<(String, SystemTime, u64, RecentRow)>,
+    local: Vec<(String, LocalActivity, RecentRow)>,
     lan: impl Iterator<Item = RecentRow>,
     cloud: &[AbPeer],
     pending: &HashMap<String, u64>,
@@ -605,10 +648,9 @@ pub(crate) fn favorite_rows(
         .map(String::as_str).filter(|&id| id != local_id).collect();
     let selected = cloud.iter().filter(|peer| wanted.contains(peer.id.as_str())).cloned().collect();
     let mut rows = RecentIndex::new(selected, pending, floor);
-    for (id, modified, visited, row) in local {
-        let ts = millis(modified);
-        if wanted.contains(id.as_str()) && !pending.get(&id).is_some_and(|&removed| removed >= ts) {
-            rows.add_local(id, ts, visited, row);
+    for (id, activity, row) in local {
+        if wanted.contains(id.as_str()) {
+            rows.add_local(id, activity, row);
         }
     }
     for row in lan {
@@ -617,7 +659,7 @@ pub(crate) fn favorite_rows(
             && !row.get("platform").is_some_and(String::is_empty)
         {
             // A LAN-only favorite is independent of compacted recent history.
-            rows.entries.insert(id.clone(), (0, Some(row), false));
+            rows.entries.insert(id.clone(), (0, Some(row), 0));
         }
     }
     rows.finish()
@@ -644,7 +686,9 @@ pub(crate) fn favorite_peers(favorites: &[String], local_id: &str) -> Vec<Recent
     }
     let cloud = cached_account_peers();
     let local = PeerConfig::peers(Some(favorites.to_vec())).into_iter()
-        .map(|(id, time, peer)| (id.clone(), time, peer.recent_visit(), display_row(id, peer))).collect();
+        .map(|(id, time, peer)| {
+            (id.clone(), LocalActivity::read(millis(time), &peer), display_row(id, peer))
+        }).collect();
     favorite_rows(
         favorites, local_id, local, get_lan_peers().into_iter(),
         cloud.as_ref().map(|(_, peers, _)| peers.as_slice()).unwrap_or_default(),
@@ -685,7 +729,8 @@ pub(crate) fn read_pages(
         let (batch, next) = PeerConfig::batch_peers(&paths, from, None);
         for (id, time, peer) in batch {
             if let Some(entries) = &mut index {
-                entries.add_local(id.clone(), millis(time), peer.recent_visit(), display_row(id, peer));
+                let activity = LocalActivity::read(millis(time), &peer);
+                entries.add_local(id.clone(), activity, display_row(id, peer));
             } else {
                 local.push(display_row(id, peer));
             }
@@ -760,7 +805,7 @@ pub(crate) fn cli_peers(
         if !owns_peer(&peer, owner, &legacy_owner) || peer.info.platform.is_empty() {
             continue;
         }
-        let visited = peer.recent_visit();
+        let activity = LocalActivity::read(ts, &peer);
         let row = HashMap::from([
             ("id", id.clone()),
             ("hostname", peer.info.hostname),
@@ -771,7 +816,7 @@ pub(crate) fn cli_peers(
             ),
         ]);
         if let Some(entries) = &mut index {
-            entries.add_local(id, ts, visited, row);
+            entries.add_local(id, activity, row);
         } else {
             recent.push(row);
         }
@@ -917,10 +962,7 @@ fn apply_peer(peer: AbPeer, local_timestamp: u64, forgotten_at: u64, local: &mut
     }
     let apply = |key: &str| {
         let edited = edit_time(local, key).unwrap_or_default();
-        if profile.edited_fields.iter().any(|field| field == key) {
-            let version = profile.edit_versions.get(key).copied()
-                .filter(|&v| v > 0 && v <= profile.timestamp)
-                .unwrap_or(profile.timestamp);
+        if let Some(version) = profile.edited_at(key) {
             return edited <= version;
         }
         // A later passive visit cannot discard an unsent explicit preference.
@@ -959,6 +1001,10 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn activity(modified: u64, visited: u64) -> LocalActivity {
+        LocalActivity { modified, visited, alias_at: 0 }
+    }
+
     fn merge_recent(
         local: Vec<RecentRow>,
         paths: &[RecentPath],
@@ -977,7 +1023,7 @@ mod tests {
             let Some(id) = peer.get("id") else { continue };
             let ts = times.get(id.as_str()).copied().unwrap_or_default();
             if !pending.get(id).is_some_and(|&deleted| deleted >= ts) {
-                index.add_local(id.clone(), ts, ts, peer);
+                index.add_local(id.clone(), activity(ts, ts), peer);
             }
         }
         index.finish()
@@ -1017,8 +1063,7 @@ mod tests {
         for id in ["123456781", "123456777"] {
             entries.add_local(
                 id.into(),
-                28,
-                28,
+                activity(28, 28),
                 HashMap::from([("id", id.into()), ("alias", "Local".into())]),
             );
         }
@@ -1030,13 +1075,65 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_write_cannot_promote_an_old_visit_or_roll_back_device_details() {
+        let id = "123456780";
+        let mut remote_peer = remote(id, 200, false);
+        remote_peer.hostname = "Current".into();
+        remote_peer.platform = "Linux".into();
+        remote_peer.username = "User".into();
+        for visited in [0, 100, 200] {
+            let mut index = RecentIndex::new(
+                vec![remote_peer.clone(), remote("123456781", 250, false)],
+                &HashMap::new(),
+                0,
+            );
+            let old = HashMap::from([
+                ("id", id.to_string()),
+                ("hostname", "Old".into()),
+                ("username", "Other".into()),
+                ("platform", "Windows".into()),
+                ("alias", "Old name".into()),
+            ]);
+            index.add_local(id.into(), activity(300, visited), old);
+            let rows = index.finish();
+            assert_eq!(rows[0]["id"], "123456781");
+            assert_eq!(rows[1]["hostname"], "Current");
+            assert_eq!(rows[1]["platform"], "Linux");
+            assert_eq!(rows[1]["username"], "User");
+            assert_eq!(rows[1]["alias"], "Cloud");
+        }
+    }
+
+    #[test]
+    fn pending_rename_uses_the_alias_revision_without_copying_an_old_profile() {
+        let id = "123456780";
+        let mut cloud = remote(id, 200, false);
+        cloud.geodom_recent = r#"{"timestamp":200,"edited_fields":["alias"],"edit_versions":{"alias":140},"edit_versions_at":200}"#.into();
+        cloud.hostname = "Current".into();
+        for (at, alias, expected) in [(140, "", "Cloud"), (150, "Pending", "Pending"), (150, "", "")] {
+            let mut peer = PeerConfig::default();
+            peer.options.insert(format!("{EDIT_PREFIX}alias"), at.to_string());
+            let row = HashMap::from([("hostname", "Old".into()), ("alias", alias.into())]);
+            let mut index = RecentIndex::new(vec![cloud.clone()], &HashMap::new(), 0);
+            index.add_local(id.into(), LocalActivity::read(300, &peer), row);
+            let rows = index.finish();
+            assert_eq!(rows[0]["hostname"], "Current");
+            assert_eq!(rows[0]["alias"], expected);
+        }
+        // A legacy writer advanced the row without refreshing its field versions.
+        let mut parsed = parse(&cloud.geodom_recent).unwrap();
+        parsed.edit_versions_at = Some(150);
+        assert_eq!(parsed.edited_at("alias"), Some(200));
+    }
+
+    #[test]
     fn server_protected_alias_survives_a_confirmed_passive_visit() {
         let id = "123456780";
         let mut cloud = remote(id, 52, false);
         cloud.geodom_recent = r#"{"timestamp":52,"edited_fields":["alias"]}"#.into();
         for (time, expected) in [(52, "Cloud"), (53, "Local")] {
             let mut index = RecentIndex::new(vec![cloud.clone()], &HashMap::new(), 0);
-            index.add_local(id.into(), time, time, HashMap::from([("alias", "Local".into())]));
+            index.add_local(id.into(), activity(time, time), HashMap::from([("alias", "Local".into())]));
             assert_eq!(index.finish()[0]["alias"], expected);
         }
     }
@@ -1125,13 +1222,13 @@ mod tests {
 
         let row = |id: &str| HashMap::from([("id", id.to_owned())]);
         for (id, time, _) in paths {
-            index.add_local(id.clone(), millis(time), 0, row(&id));
+            index.add_local(id.clone(), activity(millis(time), 0), row(&id));
         }
         let expected = vec![row(other_server), row(ip)];
         assert_eq!(index.finish(), expected);
         let local = ids
             .iter()
-            .map(|id| (id.clone(), at(50), 0, row(id)))
+            .map(|id| (id.clone(), activity(50, 0), row(id)))
             .collect();
         let favorites = favorite_rows(&ids, host, local, std::iter::empty(), &[], &pending, 30);
         assert_eq!(favorites, expected);
@@ -1398,8 +1495,8 @@ mod tests {
             remote("999999999", 100, false),
         ];
         let local = vec![
-            (ids[2].into(), UNIX_EPOCH + Duration::from_millis(45), 39, row(ids[2])),
-            (ids[5].into(), UNIX_EPOCH + Duration::from_millis(60), 60, row(ids[5])),
+            (ids[2].into(), activity(45, 39), row(ids[2])),
+            (ids[5].into(), activity(60, 60), row(ids[5])),
         ];
         let pending = HashMap::from([(ids[4].to_owned(), 70)]);
         let actual = favorite_rows(
@@ -1441,6 +1538,7 @@ mod tests {
             urgent: HashMap::new(),
             removed: HashMap::new(),
             reviewed: None,
+            unchanged: HashMap::new(),
         };
         let at = |ts| UNIX_EPOCH + Duration::from_millis(ts);
         assert!(query.known.keys().all(|id| !query.needs(id, at(30))));
@@ -1448,13 +1546,22 @@ mod tests {
         assert!(query.needs("999999999", at(26)));
         assert!(query.needs("000000000", at(31)));
         assert!(!query.needs("lab:21116", at(31)));
+        query.unchanged.insert("000000000".into(), 40);
+        assert!(!query.needs("000000000", at(40)));
+        assert!(query.needs("000000000", at(35)));
+        assert!(query.needs("000000000", at(41)));
         query.urgent.insert("000000000".into(), 20);
+        assert!(query.needs("000000000", at(40)));
         assert!(query.needs("000000000", at(21)));
         assert!(!query.needs("000000000", at(20)));
         query.urgent.clear();
         query.reviewed = Some(HashMap::from([("000000000".into(), 21)]));
         assert!(!query.needs("000000000", at(21)));
         assert!(query.needs("000000000", at(22)));
+        query.reviewed = Some(HashMap::from([("000000000".into(), 40)]));
+        assert!(query.needs("000000000", at(35)));
+        assert!(!query.needs("000000000", at(40)));
+        query.reviewed = Some(HashMap::from([("000000000".into(), 21)]));
         query.removed.insert("000000000".into(), 30);
         assert!(!query.needs("000000000", at(22)));
     }
@@ -1471,6 +1578,7 @@ mod tests {
             urgent: HashMap::new(),
             removed: HashMap::new(),
             reviewed: None,
+            unchanged: HashMap::new(),
         };
         // Old files carry no visit marker. Preserve their normal first sync.
         assert!(query.permits(id, &peer));
@@ -1488,9 +1596,9 @@ mod tests {
             (vec![], HashMap::new()),
         ] {
             let mut index = RecentIndex::new(cloud, &pending, 60);
-            index.add_local(id.into(), 100, 60, row());
+            index.add_local(id.into(), activity(100, 60), row());
             assert!(index.entries.get(id).is_none_or(|(_, row, _)| row.is_none()));
-            index.add_local(id.into(), 101, 61, row());
+            index.add_local(id.into(), activity(101, 61), row());
             assert_eq!(index.finish(), vec![row()]);
         }
         mark_visited(&mut peer);

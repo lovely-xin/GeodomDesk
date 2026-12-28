@@ -4132,6 +4132,9 @@ fn start_video_thread<F, T>(
                             }
                         }
                         if !current {
+                            if video_queue.request_hidden_frame_replacement() {
+                                session.send(Data::RecoverVideo(display));
+                            }
                             continue;
                         }
                     }
