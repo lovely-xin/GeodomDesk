@@ -12,6 +12,7 @@ GENERATED = (
     "src/bridge_generated.io.rs",
     "flutter/lib/generated_bridge.dart",
     "flutter/lib/generated_bridge.freezed.dart",
+    "flutter/macos/Runner/bridge_generated.h",
     "geodomdesk-build-config.json",
 )
 

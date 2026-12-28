@@ -929,5 +929,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Account changed. Close this tab and reconnect.", "账号已切换。请关闭此标签页后重新连接。"),
         ("Could not save the change. The tunnel rule may return next time.", "未能保存更改。下次连接时，这条隧道规则可能会重新出现。"),
         ("Printer installed. Check the printer settings after your next update.", "打印机已安装。下次升级后，请检查打印机设置。"),
+        ("Could not open the folder. Check permissions and try again.", "无法打开文件夹，请检查访问权限后重试。"),
     ].iter().cloned().collect();
 }

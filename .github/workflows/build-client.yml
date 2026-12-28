@@ -126,9 +126,13 @@ jobs:
           h.update(os.environ['RUST_VERSION'].encode() + b'\0')
           h.update(os.environ['FLUTTER_VERSION'].encode() + b'\0')
           h.update(b'cargo-expand=1.0.95\0flutter_rust_bridge_codegen=1.80.1\0')
-          for p in ['src/flutter_ffi.rs', 'src/ui_interface.rs', 'Cargo.toml', 'Cargo.lock', 'flutter/pubspec.lock']:
+          # cbindgen parses types outside the exported FFI functions too.
+          inputs = ['Cargo.toml', 'Cargo.lock', 'flutter/pubspec.lock']
+          inputs.extend(sorted(p.as_posix() for p in pathlib.Path('src').rglob('*.rs')
+                               if p.name not in ('bridge_generated.rs', 'bridge_generated.io.rs', 'version.rs')))
+          for p in inputs:
               h.update(p.encode() + b'\0')
-              h.update(pathlib.Path(p).read_bytes())
+              h.update(hashlib.sha256(pathlib.Path(p).read_bytes()).digest())
           pubspec = pathlib.Path('flutter/pubspec.yaml').read_bytes()
           pubspec = re.sub(rb'(?m)^version:.*\r?\n', b'', pubspec)
           h.update(b'flutter/pubspec.yaml\0' + pubspec)
@@ -144,6 +148,7 @@ jobs:
             source/src/bridge_generated.io.rs
             source/flutter/lib/generated_bridge.dart
             source/flutter/lib/generated_bridge.freezed.dart
+            source/flutter/macos/Runner/bridge_generated.h
           key: ${{ runner.os }}-bridge-gen-${{ steps.bridge-key.outputs.hash }}
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         if: steps.bridge-gen.outputs.cache-hit != 'true'
@@ -209,6 +214,7 @@ jobs:
             source/src/bridge_generated.io.rs
             source/flutter/lib/generated_bridge.dart
             source/flutter/lib/generated_bridge.freezed.dart
+            source/flutter/macos/Runner/bridge_generated.h
 
   windows_engine:
     if: needs.plan.outputs.windows == 'true'

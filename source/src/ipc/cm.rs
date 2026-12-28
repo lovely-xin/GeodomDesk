@@ -24,7 +24,7 @@ use std::sync::{
 const BLOCKS: usize = 8;
 type Pending = (Data, Option<OwnedSemaphorePermit>);
 
-pub(crate) struct Sender {
+pub(crate) struct ManagerSender {
     tx: mpsc::UnboundedSender<Pending>,
     slots: Arc<Semaphore>,
 }
@@ -34,17 +34,17 @@ pub(crate) struct Pipe {
     pub(crate) incoming: mpsc::Sender<Data>,
 }
 
-pub(crate) fn channel() -> (Sender, Pipe, mpsc::Receiver<Data>) {
+pub(crate) fn channel() -> (ManagerSender, Pipe, mpsc::Receiver<Data>) {
     let (tx, outgoing) = mpsc::unbounded_channel();
     let (incoming, rx) = mpsc::channel(BLOCKS);
-    let sender = Sender {
+    let sender = ManagerSender {
         tx,
         slots: Arc::new(Semaphore::new(BLOCKS)),
     };
     (sender, Pipe { outgoing, incoming }, rx)
 }
 
-impl Sender {
+impl ManagerSender {
     // Only the connection loop submits blocks, at most one per peer packet.
     // Wait before reading the next packet, never inside its handler.
     pub(crate) async fn ready(&self) {

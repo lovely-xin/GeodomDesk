@@ -388,6 +388,8 @@ class DirectoryData {
   DirectoryData(this.directory, this.options);
 }
 
+enum _DirectoryRead { open, replace, back, background }
+
 class FileController {
   final bool isLocal;
   final GetSessionID getSessionID;
@@ -493,7 +495,7 @@ class FileController {
       for (final dir in dirs) {
         if (isAndroid && isLocal) await _restoreWorkspaceHome(dir);
         if (!current()) return true;
-        if (await _openDirectoryPath(dir, isBack: true)) {
+        if (await _openDirectoryPath(dir, mode: _DirectoryRead.background)) {
           final documentRoot = RegExp(r'^/@rustdesk/tree/[^/]+/[^/]+')
               .stringMatch(directory.value.path);
           if (isLocal && documentRoot != null) {
@@ -555,28 +557,46 @@ class FileController {
         sort: order.by, ascending: order.ascending);
   }
 
-  Future<bool> refresh() async {
+  Future<bool> refresh({bool reportErrors = false}) {
     // "." can be both a refresh command and a real remote directory path.
     // Refresh must bypass openDirectory's command dispatch to avoid recursion.
-    return await _openDirectoryPath(directory.value.path, isBack: true);
+    return _openDirectoryPath(directory.value.path,
+        mode:
+            reportErrors ? _DirectoryRead.replace : _DirectoryRead.background);
   }
 
   Future<bool> openDirectory(String path, {bool isBack = false}) async {
     if (!isBack && path == ".") {
-      return await refresh();
+      return refresh(reportErrors: true);
     }
     if (!isBack && path == "..") {
-      return await _goToParentDirectory(isBack: isBack);
+      return _goToParentDirectory();
     }
-    return await _openDirectoryPath(path, isBack: isBack);
+    return _openDirectoryPath(path,
+        mode: isBack ? _DirectoryRead.replace : _DirectoryRead.open);
   }
 
-  Future<bool> _openDirectoryPath(String path, {bool isBack = false}) async {
-    if (!_isPathAllowed(path)) {
-      return false;
+  Future<bool> _openDirectoryPath(String path,
+      {_DirectoryRead mode = _DirectoryRead.open}) async {
+    final current = fileFetcher.sessionGuard();
+    final requestGeneration = ++_directoryRequestGeneration;
+    final requestedPath = path;
+    void reportFailure([Object? error]) {
+      if (mode == _DirectoryRead.background) return;
+      if (error != null &&
+          isAndroid &&
+          isLocal &&
+          AndroidDocuments.isPath(path)) {
+        showToast(error.toString());
+      } else {
+        showToast(translate(
+            'Could not open the folder. Check permissions and try again.'));
+      }
     }
-    if (!isBack) {
-      pushHistory();
+
+    if (!_isPathAllowed(path)) {
+      reportFailure();
+      return false;
     }
     final showHidden = options.value.showHidden;
     final isWindows = options.value.isWindows;
@@ -587,8 +607,6 @@ class FileController {
         path = "$path\\";
       }
     }
-    final current = fileFetcher.sessionGuard();
-    final requestGeneration = ++_directoryRequestGeneration;
     try {
       final fd = await fileFetcher.fetchDirectory(path, isLocal, showHidden);
       if (!current() || requestGeneration != _directoryRequestGeneration) {
@@ -596,16 +614,24 @@ class FileController {
       }
       _format(fd);
       selectedItems.reconcile(fd.entries);
+      // Commit history only after the latest request actually changed the pane.
+      if (mode == _DirectoryRead.open &&
+          directory.value.path.isNotEmpty &&
+          directory.value.path != fd.path) {
+        pushHistory();
+      } else if (mode == _DirectoryRead.back &&
+          history.isNotEmpty &&
+          history.last == requestedPath) {
+        history.removeLast();
+      }
+      if (!isLocal && path.isEmpty) homePath = fd.path;
       directory.value = fd;
       return true;
     } catch (e) {
       if (!current() || requestGeneration != _directoryRequestGeneration) {
         return true;
       }
-      debugPrint("Failed to openDirectory $path: $e");
-      if (isAndroid && isLocal && AndroidDocuments.isPath(path)) {
-        showToast(e.toString());
-      }
+      reportFailure(e);
       return false;
     }
   }
@@ -618,30 +644,24 @@ class FileController {
   }
 
   void goToHomeDirectory() {
-    if (isLocal) {
-      openDirectory(homePath);
-      return;
-    }
-    homePath = "";
-    openDirectory(homePath);
+    openDirectory(isLocal ? homePath : '');
   }
 
   void goBack() {
-    if (history.isEmpty) return;
-    final path = history.removeAt(history.length - 1);
-    if (path.isEmpty) return;
-    if (directory.value.path == path) {
-      goBack();
-      return;
+    while (history.isNotEmpty &&
+        (history.last.isEmpty || history.last == directory.value.path)) {
+      history.removeLast();
     }
-    unawaited(_openDirectoryPath(path, isBack: true).then<void>((_) {}));
+    if (history.isEmpty) return;
+    unawaited(_openDirectoryPath(history.last, mode: _DirectoryRead.back)
+        .then<void>((_) {}));
   }
 
   void goToParentDirectory() {
     unawaited(_goToParentDirectory().then<void>((_) {}));
   }
 
-  Future<bool> _goToParentDirectory({bool isBack = false}) async {
+  Future<bool> _goToParentDirectory() async {
     if (AndroidDocuments.isRoot(directory.value.path)) {
       return false;
     }
@@ -653,9 +673,9 @@ class FileController {
     }
     // specially for C:\, D:\, goto '/'
     if (parent == dirPath && isWindows) {
-      return await _openDirectoryPath('/', isBack: isBack);
+      return _openDirectoryPath('/');
     }
-    return await _openDirectoryPath(parent, isBack: isBack);
+    return _openDirectoryPath(parent);
   }
 
   void initDirAndHome(FileDirectory fd) {

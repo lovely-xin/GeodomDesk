@@ -112,7 +112,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
           continue;
         }
         final destination =
-          PathUtil.join(importDirectory, name, importIsWindows);
+            PathUtil.join(importDirectory, name, importIsWindows);
         var overwrite = false;
         if (await File(destination).exists()) {
           final overwriteResult = await model.showFileConfirmDialog(
@@ -171,8 +171,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
   Future<void> _exportFile(Entry entry) async {
     try {
-      final exported = await _runAndroidDocumentPicker(() => gFFI
-          .invokeMethod(AndroidChannel.kExportFile, {'path': entry.path}));
+      final exported = await _runAndroidDocumentPicker(() =>
+          gFFI.invokeMethod(AndroidChannel.kExportFile, {'path': entry.path}));
       if (exported == true) {
         showToast(translate('Successful'));
       }
@@ -469,7 +469,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
                   if (v == 'workspace' || v == 'choose_folder') {
                     _changeLocalStorage(workspace: v == 'workspace');
                   } else if (v == "refresh") {
-                    currentFileController.refresh();
+                    currentFileController.refresh(reportErrors: true);
                   } else if (v == "import") {
                     _importFiles();
                   } else if (v == "import_folder") {
@@ -534,8 +534,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
                     IconButton(
                       tooltip: translate("Save as"),
                       icon: Icon(Icons.save_alt),
-                      onPressed: () =>
-                          _exportFile(selectedItems.items.single),
+                      onPressed: () => _exportFile(selectedItems.items.single),
                     )
                   else
                     IconButton(

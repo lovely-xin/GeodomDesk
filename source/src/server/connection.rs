@@ -321,7 +321,7 @@ struct Session {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-type CmSender = ipc::cm::Sender;
+type CmSender = ipc::cm::ManagerSender;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 type CmReceiver = mpsc::Receiver<Data>;
 #[cfg(any(target_os = "android", target_os = "ios"))]

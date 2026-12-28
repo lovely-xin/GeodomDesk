@@ -194,6 +194,7 @@ class PackagingTests(unittest.TestCase):
         with tarfile.open(output) as package:
             entries = set(package.getnames())
         expected = set(tracked) | {f"source/{name}" for name in archive_source.GENERATED}
+        self.assertIn("geodomdesk-client/source/flutter/macos/Runner/bridge_generated.h", entries)
         self.assertEqual(entries, {f"geodomdesk-client/{name}" for name in expected})
 
 if __name__ == "__main__":

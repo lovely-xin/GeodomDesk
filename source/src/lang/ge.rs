@@ -908,5 +908,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Account changed. Close this tab and reconnect.", ""),
         ("Could not save the change. The tunnel rule may return next time.", ""),
         ("Printer installed. Check the printer settings after your next update.", ""),
+        ("Could not open the folder. Check permissions and try again.", ""),
     ].iter().cloned().collect();
 }

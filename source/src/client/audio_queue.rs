@@ -44,11 +44,11 @@ struct Queue {
 }
 
 pub(crate) struct MediaSender(Arc<Queue>);
-pub(super) struct Receiver(Arc<Queue>);
+pub(super) struct MediaReceiver(Arc<Queue>);
 
-pub(super) fn channel() -> (MediaSender, Receiver) {
+pub(super) fn channel() -> (MediaSender, MediaReceiver) {
     let queue = Arc::new(Queue::default());
-    (MediaSender(queue.clone()), Receiver(queue))
+    (MediaSender(queue.clone()), MediaReceiver(queue))
 }
 
 impl MediaSender {
@@ -82,7 +82,7 @@ impl Drop for MediaSender {
     }
 }
 
-impl Receiver {
+impl MediaReceiver {
     pub(super) fn receive(
         &self,
         interval: Option<Duration>,

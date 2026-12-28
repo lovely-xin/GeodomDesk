@@ -156,7 +156,7 @@ impl AudioHandler {
 
     pub(super) fn receive_audio(
         &mut self,
-        receiver: &super::audio_queue::Receiver,
+        receiver: &super::audio_queue::MediaReceiver,
     ) -> Result<MediaData, mpsc::RecvError> {
         receive_with_recovery(receiver, RECOVERY_INTERVAL, || {
             self.recover_playback_with(Instant::now(), Self::restart_playback);
@@ -165,7 +165,7 @@ impl AudioHandler {
 }
 
 pub(super) fn receive_with_recovery(
-    receiver: &super::audio_queue::Receiver,
+    receiver: &super::audio_queue::MediaReceiver,
     interval: Duration,
     mut recover: impl FnMut(),
 ) -> Result<MediaData, mpsc::RecvError> {

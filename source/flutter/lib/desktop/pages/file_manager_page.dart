@@ -682,7 +682,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                   left: 3,
                 ),
                 onPressed: () {
-                  controller.refresh();
+                  controller.refresh(reportErrors: true);
                 },
                 child: SvgPicture.asset(
                   "assets/refresh.svg",

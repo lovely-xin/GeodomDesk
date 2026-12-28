@@ -658,13 +658,17 @@ def stage_libdrmtap_into_deb(so_path):
     system2(f'ln -sf "{so_basename}" tmpdeb/usr/lib/geodomdesk/libdrmtap.so.0')
 
 
+def build_linux_bundle():
+    system2('flutter pub get --enforce-lockfile')
+    system2('flutter build linux --release --no-pub')
+
+
 def build_flutter_deb(version, features):
     if not skip_cargo:
         system2(f'cargo build --locked --features {features} --lib --release')
         ffi_bindgen_function_refactor()
     os.chdir('flutter')
-    system2('flutter pub get --enforce-lockfile')
-    system2('flutter build linux --release --no-pub')
+    build_linux_bundle()
     system2('mkdir -p tmpdeb/usr/bin/')
     system2('mkdir -p tmpdeb/usr/share/rustdesk')
     system2('mkdir -p tmpdeb/usr/share/rustdesk/files/systemd/')
@@ -860,7 +864,7 @@ def build_arch_manjaro(version, features, flutter):
             system2(f'cargo build --locked --features {features} --lib --release')
         ffi_bindgen_function_refactor()
         os.chdir('flutter')
-        system2('flutter build linux --release')
+        build_linux_bundle()
         system2(f'strip {flutter_build_dir}/lib/librustdesk.so')
         if 'drm' in features.split(','):
             drmtap = os.path.abspath(build_libdrmtap_so())

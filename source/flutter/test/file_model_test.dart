@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter_hbb/common.dart' show OverlayDialogManager;
+import 'package:flutter/material.dart' show MaterialApp, Scaffold, Text;
+import 'package:flutter_hbb/common.dart'
+    show MyTheme, OverlayDialogManager, globalKey;
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -175,6 +177,22 @@ class _DirectoryBinding extends _FileBinding {
       name == 'remote_dir' ? '/home/documents' : '';
 }
 
+class _NavigationBinding extends _DirectoryBinding {
+  @override
+  String translate(
+          {required String name, required String locale, dynamic hint}) =>
+      '[$name]';
+}
+
+Future<void> _showFileManagerOverlay(WidgetTester tester) async {
+  platformFFI.setBindingForTesting(_NavigationBinding());
+  await tester.pumpWidget(MaterialApp(
+    navigatorKey: globalKey,
+    theme: MyTheme.lightTheme,
+    home: const Scaffold(),
+  ));
+}
+
 class _DeletingController extends FileController {
   @override
   OverlayDialogManager? get dialogManager => null;
@@ -210,10 +228,13 @@ class _DeletingController extends FileController {
   }
 
   @override
-  Future<bool> refresh() async => true;
+  Future<bool> refresh({bool reportErrors = false}) async => true;
 }
 
 void main() {
+  final folderError = find
+      .text('[Could not open the folder. Check permissions and try again.]');
+
   for (final scenario in ['completion', 'reconnect', 'dispatch reconnect']) {
     testWidgets('SAF retry after $scenario', (tester) async {
       const path = '/@rustdesk/tree/grant/root';
@@ -577,6 +598,87 @@ void main() {
     expect(controller.directory.value.path, '/home/user');
   });
 
+  testWidgets('shared navigation failure shows one localized, private message',
+      (tester) async {
+    await _showFileManagerOverlay(tester);
+    final fetcher = FileFetcher(
+      () => _sessionId,
+      readRemoteDirectory: (_, __, ___) async {},
+    );
+    final controller = _createController(fetcher);
+    controller.directory.value = _directory('/start');
+    final first = controller.openDirectory('/private');
+    final second = controller.openDirectory('/private');
+    await tester.pump();
+    fetcher.tryCompleteRemoteTaskWithError('denied /private', path: '/private');
+    expect(await first, isTrue);
+    expect(await second, isFalse);
+    await tester.pump();
+    expect(folderError, findsOneWidget);
+    expect(find.textContaining('/private'), findsNothing);
+    expect(controller.directory.value.path, '/start');
+    expect(controller.history, isEmpty);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('startup, refresh and expired session failures stay silent',
+      (tester) async {
+    await _showFileManagerOverlay(tester);
+    late final FileFetcher fetcher;
+    fetcher =
+        FileFetcher(() => _sessionId, readRemoteDirectory: (_, path, __) async {
+      if (path.isEmpty) {
+        fetcher.tryCompleteTask(_directoryJson('/home'), 'false');
+      } else if (path != '/old-session') {
+        fetcher.tryCompleteRemoteTaskWithError('denied', path: path);
+      }
+    });
+    final controller = _createController(fetcher);
+    await controller.onReady();
+    expect(controller.directory.value.path, '/home');
+    expect(await controller.refresh(), isFalse);
+    final old = controller.openDirectory('/old-session');
+    await tester.pump();
+    fetcher.beginRemoteSession();
+    await old;
+    await tester.pump();
+    expect(find.byType(Text), findsNothing);
+    expect(controller.history, isEmpty);
+    expect(await controller.refresh(reportErrors: true), isFalse);
+    await tester.pump();
+    expect(folderError, findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('back keeps its target until a retry succeeds', (tester) async {
+    await _showFileManagerOverlay(tester);
+    final fetcher = FileFetcher(
+      () => _sessionId,
+      readRemoteDirectory: (_, __, ___) async {},
+    );
+    final controller = _createController(fetcher);
+    controller.directory.value = _directory('/start');
+    final next = controller.openDirectory('/next');
+    fetcher.tryCompleteTask(_directoryJson('/next'), 'false');
+    expect(await next, isTrue);
+    expect(controller.history, ['/start']);
+
+    controller.goBack();
+    fetcher.tryCompleteRemoteTaskWithError('denied', path: '/start');
+    await tester.pumpAndSettle();
+    expect(folderError, findsOneWidget);
+    expect(controller.directory.value.path, '/next');
+    expect(controller.history, ['/start']);
+    await tester.pump(const Duration(seconds: 3));
+
+    controller.goBack();
+    fetcher.tryCompleteTask(_directoryJson('/start'), 'false');
+    await tester.pump();
+    expect(controller.directory.value.path, '/start');
+    expect(controller.history, isEmpty);
+    expect(find.byType(Text), findsNothing);
+  });
+
   test('a read error completes the sole pending request', () async {
     final fileFetcher = FileFetcher(
       () => _sessionId,
@@ -717,5 +819,6 @@ void main() {
     expect(await stale, isTrue);
 
     expect(controller.directory.value.path, '/latest');
+    expect(controller.history, ['/initial']);
   });
 }
