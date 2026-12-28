@@ -57,6 +57,7 @@ LIB_FILTERS = [
     "platform::linux::xrandr_tests::",
     "platform::windows::update::",
     "platform::windows::tests::service_",
+    "platform::windows::tests::logon_name_",
     "platform::windows::tests::sas_",
     "platform::windows::tests::default_printer_",
     "server::connection::linux_terminal::tests::",

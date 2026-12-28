@@ -310,6 +310,7 @@ class FfiModel with ChangeNotifier {
 
   clear() {
     _pi = PeerInfo();
+    _viewOnly = false;
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
     _secure = null;
@@ -1909,18 +1910,11 @@ class FfiModel with ChangeNotifier {
 
   void setViewOnly(String id, bool value) {
     if (versionCmp(_pi.version, '1.2.0') < 0) return;
-    // tmp fix for https://github.com/rustdesk/rustdesk/pull/3706#issuecomment-1481242389
-    // because below rx not used in mobile version, so not initialized, below code will cause crash
-    // current our flutter code quality is fucking shit now. !!!!!!!!!!!!!!!!
-    try {
-      if (value) {
-        ShowRemoteCursorState.find(id).value = value;
-      } else {
-        ShowRemoteCursorState.find(id).value = bind.sessionGetToggleOptionSync(
-            sessionId: sessionId, arg: 'show-remote-cursor');
-      }
-    } catch (e) {
-      //
+    // The cursor toggle may be absent before the view mounts or after it closes.
+    if (Get.isRegistered<RxBool>(tag: ShowRemoteCursorState.tag(id))) {
+      ShowRemoteCursorState.find(id).value = value ||
+          bind.sessionGetToggleOptionSync(
+              sessionId: sessionId, arg: 'show-remote-cursor');
     }
     if (_viewOnly != value) {
       _viewOnly = value;
@@ -2899,20 +2893,16 @@ class CanvasModel with ChangeNotifier {
   }
 
   void performEdgeScroll(Vector2 delta) {
-    var (scrollPixel, max) = getScrollInfo();
+    final (current, max) = getScrollInfo();
+    final next = (current + delta)..clamp(Vector2.zero(), max);
+    if (next == current) {
+      if (delta.length2 > 0) _edgeScrollFallbackState?.stop();
+      return;
+    }
 
-    scrollPixel += delta;
-
-    scrollPixel.clamp(Vector2.zero(), max);
-
-    var scrollPixelPercent = scrollPixel.clone();
-
-    scrollPixelPercent.divide(max);
-    scrollPixelPercent.scale(100.0);
-
-    setScrollPercent(scrollPixelPercent.x, scrollPixelPercent.y);
-    pushScrollPositionToUI(scrollPixel.x, scrollPixel.y);
-
+    pushScrollPositionToUI(next.x, next.y);
+    // Pointer mapping uses the fraction of the full image, including the viewport.
+    updateScrollPercent();
     notifyListeners();
   }
 

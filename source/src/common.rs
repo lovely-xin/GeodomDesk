@@ -54,6 +54,8 @@ pub type NotifyMessageBox = fn(String, String, String, String) -> dyn Future<Out
 // the executable name of the portable version
 pub const PORTABLE_APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
 
+pub(crate) const PRINT_JOB_EXPIRED: &str = "The print job expired. Please print again.";
+
 pub const PLATFORM_WINDOWS: &str = "Windows";
 pub const PLATFORM_LINUX: &str = "Linux";
 pub const PLATFORM_MACOS: &str = "Mac OS";
@@ -202,7 +204,7 @@ pub fn is_support_file_paste_if_macos(ver: &str) -> bool {
 
 #[inline]
 pub fn is_support_screenshot(ver: &str) -> bool {
-    is_support_multi_ui_session_num(hbb_common::get_version_number(ver))
+    is_support_screenshot_num(hbb_common::get_version_number(ver))
 }
 
 #[inline]
@@ -2905,6 +2907,12 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[test]
+    fn screenshot_support_starts_at_1_4_even_for_multi_window_peers() {
+        assert!(!is_support_screenshot("1.3.9"));
+        assert!(is_support_screenshot("1.4.0"));
+    }
 
     #[test]
     fn relay_uuid_rejects_control_bytes_but_not_other_id_formats() {

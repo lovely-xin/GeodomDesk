@@ -113,6 +113,16 @@ impl State {
         *self.failure_phase.lock().unwrap_or_else(|p| p.into_inner()) = Some(phase);
     }
 
+    async fn retry_accept(&self, error: &std::io::Error) -> bool {
+        if !is_transient_accept_error(error) {
+            self.fail("listen", error.to_string());
+            return false;
+        }
+        self.set_error(error.to_string());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        true
+    }
+
     fn set_transport(&self, direct: bool, transport: &'static str, multiplexed: bool) {
         self.direct.store(direct, Ordering::Relaxed);
         *self
@@ -856,14 +866,11 @@ impl Managed {
                     }=>{
                         let (socket,_)=match accepted {
                             Ok(value)=>value,
-                            Err(error) if is_transient_accept_error(&error)=>{
-                                status.set_error(error.to_string());
-                                tokio::time::sleep(Duration::from_millis(50)).await;
+Err(error) => {
+                                if !status.retry_accept(&error).await {
+                                    break;
+                                }
                                 continue;
-                            }
-                            Err(error)=>{
-                                status.set_error(error.to_string());
-                                break;
                             }
                         };
                         let _ = socket.set_nodelay(true);
@@ -1082,14 +1089,11 @@ impl Managed {
                     accepted=control.accept()=>{
                         let (socket,_)=match accepted {
                             Ok(value)=>value,
-                            Err(error) if is_transient_accept_error(&error)=>{
-                                status.set_error(error.to_string());
-                                tokio::time::sleep(Duration::from_millis(50)).await;
+Err(error) => {
+                                if !status.retry_accept(&error).await {
+                                    break;
+                                }
                                 continue;
-                            }
-                            Err(error)=>{
-                                status.set_error(error.to_string());
-                                break;
                             }
                         };
                         if controls.len()>=8 {drop(socket);continue;}
@@ -1434,6 +1438,17 @@ mod tests {
         assert_eq!(*owner.state.failure_phase.lock().unwrap(), Some("account_auth"));
         owner.live.token_override = Some("first".into());
         assert!(!owner.current());
+    }
+
+    #[tokio::test]
+    async fn only_a_fatal_listener_error_marks_the_tunnel_failed() {
+        let state = State::default();
+        assert!(state.retry_accept(&std::io::ErrorKind::ConnectionAborted.into()).await);
+        assert_eq!(*state.failure_phase.lock().unwrap(), None);
+        let error = std::io::Error::new(std::io::ErrorKind::InvalidInput, "listener closed");
+        assert!(!state.retry_accept(&error).await);
+        assert_eq!(*state.failure_phase.lock().unwrap(), Some("listen"));
+        assert_eq!(control_record(1).public(&state)["last_error"], "listener closed");
     }
 
     #[test]

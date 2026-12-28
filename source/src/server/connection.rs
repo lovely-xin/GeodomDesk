@@ -88,6 +88,7 @@ const ID_WHITELIST_FAILURE_DECAY_MINUTES: i32 = 10;
 /// credential prompt still unanswered. The controller reconnects on its own and the prompt
 /// comes back. A connection that says nothing at all goes at the 30 s idle timeout already.
 const LOGIN_GRACE: Duration = Duration::from_secs(180);
+const PRINT_JOB_TTL: Duration = Duration::from_secs(60);
 /// Connections between accept and authorization, across every transport: the resource bound.
 /// At this many a further arrival is refused and the oldest is told to go, one at a time.
 const MAX_UNAUTHORIZED_CONNS: usize = 64;
@@ -1415,6 +1416,9 @@ impl Connection<'_> {
                 _ = second_timer.tick() => {
                     #[cfg(windows)]
                     conn.portable_check();
+                    // A dismissed request gets no reply, even on a long-lived desktop.
+                    #[cfg(all(windows, feature = "flutter"))]
+                    conn.printer_data.retain(|(created, _, _)| created.elapsed() < PRINT_JOB_TTL);
                     #[cfg(windows)]
                     if let Some((impl_key, _)) = conn.privacy_preparation.as_ref() {
                         let impl_key = impl_key.clone();
@@ -4015,6 +4019,7 @@ impl Connection<'_> {
                                             .iter()
                                             .position(|(_, p, _)| *p == path)
                                             .map(|index| self.printer_data.remove(index))
+                                            .filter(|(created, _, _)| created.elapsed() < PRINT_JOB_TTL)
                                         {
                                             let data_source = fs::DataSource::MemoryCursor(
                                                 std::io::Cursor::new(data),
@@ -4032,7 +4037,8 @@ impl Connection<'_> {
                                             )
                                             .await;
                                         } else {
-                                            // Ignore this message if the printer data is not found
+                                            self.send(fs::new_error(id, crate::common::PRINT_JOB_EXPIRED, -1))
+                                                .await;
                                             return true;
                                         }
                                     }
@@ -6618,13 +6624,11 @@ impl Connection<'_> {
 
     #[cfg(all(target_os = "windows", feature = "flutter"))]
     async fn send_printer_request(&mut self, data: Vec<u8>) {
-        // This path is only used to identify the printer job.
-        let path = format!("RustDesk://FsJob//Printer/{}", get_time());
+        // Several print jobs can arrive during the same clock tick.
+        let path = format!("RustDesk://FsJob//Printer/{}", uuid::Uuid::new_v4());
 
         let msg = fs::new_send(0, fs::JobType::Printer, path.clone(), 1, false);
         self.send(msg).await;
-        self.printer_data
-            .retain(|(t, _, _)| t.elapsed().as_secs() < 60);
         self.printer_data.push((Instant::now(), path, data));
     }
 
@@ -6725,7 +6729,16 @@ impl Connection<'_> {
             }));
             return Ok(());
         }
-        let result = self.ensure_terminal_service(&user_token).and_then(|()| {
+        // A resize can arrive before Open. Subscribing here would stop the
+        // existing viewer even if the reconnect never opens a terminal.
+        let ready = if action.has_open() {
+            self.ensure_terminal_service(&user_token)
+        } else if self.terminal_service_id.is_empty() {
+            return Ok(());
+        } else {
+            Ok(())
+        };
+        let result = ready.and_then(|()| {
             let mut proxy = terminal_service::TerminalServiceProxy::new(
                 self.terminal_service_id.clone(),
                 Some(self.terminal_persistent),

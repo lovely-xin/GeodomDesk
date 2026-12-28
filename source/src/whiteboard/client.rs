@@ -28,7 +28,7 @@ lazy_static! {
 
 type Event = (String, CustomEvent);
 
-struct Sender {
+struct WhiteboardSender {
     events: mpsc::UnboundedSender<Event>,
     moved: Arc<Notify>,
     // Dropping the last view must also interrupt an outstanding IPC write.
@@ -38,7 +38,7 @@ struct Sender {
 #[derive(Default)]
 struct Whiteboard {
     conns: HashMap<String, Conn>,
-    tx: Option<Sender>,
+    tx: Option<WhiteboardSender>,
     // One worker owns startup, IPC and shutdown, even while there is no sender.
     worker_active: bool,
     retry_if_failed: bool,
@@ -64,7 +64,7 @@ impl super::Cursor {
 }
 
 impl Conn {
-    fn flush(&mut self, key: &str, tx: &Sender) {
+    fn flush(&mut self, key: &str, tx: &WhiteboardSender) {
         if let Some(event) = self.pending.take() {
             allow_err!(tx.events.send((key.to_owned(), event)));
         }
@@ -113,7 +113,7 @@ impl Whiteboard {
         if self.conns.values().any(|conn| conn.pending.is_some()) {
             moved.notify_one();
         }
-        self.tx = Some(Sender {
+        self.tx = Some(WhiteboardSender {
             events,
             moved: moved.clone(),
             _stop: stop,

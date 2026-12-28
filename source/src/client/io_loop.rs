@@ -1700,6 +1700,9 @@ impl<T: InvokeUiSession> Remote<T> {
         msg_out.set_file_action(file_action);
         allow_err!(peer.send(&msg_out).await);
         if let Some(job) = fs::remove_job(id, &mut self.write_jobs) {
+            if job.r#type == fs::JobType::Printer {
+                self.handler.printer_names.write().unwrap().remove(&id);
+            }
             #[cfg(target_os = "android")]
             let mut job = job;
             #[cfg(target_os = "android")]
@@ -2465,6 +2468,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                     self.handle_job_status(d.id, d.file_num, err);
                                 }
                                 fs::JobType::Printer => {
+                                    #[cfg(windows)]
+                                    let printer_name = self.handler.printer_names.write().unwrap().remove(&d.id);
                                     if let Some(err) = err {
                                         log::error!("Receive print job failed, error {err}");
                                     } else {
@@ -2474,12 +2479,6 @@ impl<T: InvokeUiSession> Remote<T> {
                                         );
                                         #[cfg(target_os = "windows")]
                                         if let Some(data) = printer_data {
-                                            let printer_name = self
-                                                .handler
-                                                .printer_names
-                                                .write()
-                                                .unwrap()
-                                                .remove(&d.id);
                                             // Spawn a new thread to handle the print job.
                                             // Or print job will block the ui thread.
                                             std::thread::spawn(move || {
@@ -2529,7 +2528,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                     self.handle_job_status(e.id, e.file_num, Some(e.error));
                                 }
                                 fs::JobType::Printer => {
-                                    log::error!("Printer job error: {}", e.error);
+                                    self.handler.printer_names.write().unwrap().remove(&e.id);
+                                    if e.error == crate::common::PRINT_JOB_EXPIRED {
+                                        self.handler.msgbox("custom-error", "Printer", &e.error, "");
+                                    } else {
+                                        log::error!("Printer job error: {}", e.error);
+                                    }
                                 }
                             }
                         }
@@ -3689,6 +3693,34 @@ mod tests {
         assert!(session.connection_round_state.lock().unwrap().set_connected(round));
         let remote = Remote::new(session, receiver, sender, round);
         (remote, peer.unwrap(), far)
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_expired_prints_release_the_job_and_destination() {
+        let (mut remote, mut peer, _far) = remote_and_peer().await;
+        for id in [11, 12] {
+            remote.handler.printer_names.write().unwrap().insert(id, "fixture".into());
+            remote.write_jobs.push(fs::TransferJob::new_write(
+                id,
+                fs::JobType::Printer,
+                format!("RustDesk://FsJob//Printer/{id}"),
+                fs::DataSource::MemoryCursor(std::io::Cursor::new(Vec::new())),
+                1,
+                false,
+                true,
+                false,
+            ));
+        }
+        let expired = fs::new_error(11, crate::common::PRINT_JOB_EXPIRED, -1);
+        let bytes = expired.write_to_bytes().unwrap();
+        assert!(remote.handle_msg_from_peer(&bytes, &mut peer).await);
+        assert_eq!(remote.write_jobs.len(), 1);
+        assert!(!remote.handler.printer_names.read().unwrap().contains_key(&11));
+        assert!(remote.handler.printer_names.read().unwrap().contains_key(&12));
+
+        remote.cancel_transfer_job(12, &mut peer).await;
+        assert!(remote.write_jobs.is_empty());
+        assert!(remote.handler.printer_names.read().unwrap().is_empty());
     }
 
     #[tokio::test]

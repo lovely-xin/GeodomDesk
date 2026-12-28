@@ -2666,16 +2666,23 @@ pub fn send_message_to_hnwd(
     return true;
 }
 
+// Both Win32 logon APIs require a null domain pointer for a UPN.
+fn logon_name(user: &str) -> (Vec<u16>, Option<Vec<u16>>) {
+    match user.split_once('\\') {
+        Some((domain, name)) => (wide_string(name), Some(wide_string(domain))),
+        None if user.contains('@') => (wide_string(user), None),
+        None => (wide_string(user), Some(wide_string("."))),
+    }
+}
+
 pub fn get_logon_user_token(user: &str, pwd: &str) -> ResultType<HANDLE> {
-    let user_split = user.split("\\").collect::<Vec<&str>>();
-    let wuser = wide_string(user_split.get(1).unwrap_or(&user));
-    let wpc = wide_string(user_split.get(0).unwrap_or(&""));
+    let (wuser, domain) = logon_name(user);
     let wpwd = wide_string(pwd);
     let mut ph_token: HANDLE = std::ptr::null_mut();
     let res = unsafe {
         LogonUserW(
             wuser.as_ptr(),
-            wpc.as_ptr(),
+            domain.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
             wpwd.as_ptr(),
             LOGON32_LOGON_INTERACTIVE,
             LOGON32_PROVIDER_DEFAULT,
@@ -2683,21 +2690,12 @@ pub fn get_logon_user_token(user: &str, pwd: &str) -> ResultType<HANDLE> {
         )
     };
     if res == FALSE {
-        bail!(
-            "Failed to log on user {}: {}",
-            user,
-            std::io::Error::last_os_error()
-        );
-    } else {
-        if ph_token.is_null() {
-            bail!(
-                "Failed to log on user {}: {}",
-                user,
-                std::io::Error::last_os_error()
-            );
-        }
-        Ok(ph_token)
+        return Err(io::Error::last_os_error().into());
     }
+    if ph_token.is_null() {
+        bail!("LogonUserW returned no token");
+    }
+    Ok(ph_token)
 }
 
 // Ensure the token returned is a primary token.
@@ -2854,9 +2852,7 @@ pub fn create_process_with_logon(user: &str, pwd: &str, exe: &str, arg: &str) ->
     ]);
 
     unsafe {
-        let user_split = user.split("\\").collect::<Vec<&str>>();
-        let wuser = wide_string(user_split.get(1).unwrap_or(&user));
-        let wpc = wide_string(user_split.get(0).unwrap_or(&""));
+        let (wuser, domain) = logon_name(user);
         let wpwd = wide_string(pwd);
         let cmd = if arg.is_empty() {
             format!("\"{}\"", exe)
@@ -2874,7 +2870,7 @@ pub fn create_process_with_logon(user: &str, pwd: &str, exe: &str, arg: &str) ->
         if FALSE
             == CreateProcessWithLogonW(
                 wuser.as_ptr(),
-                wpc.as_ptr(),
+                domain.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
                 wpwd.as_ptr(),
                 LOGON_WITH_PROFILE,
                 wexe.as_ptr(),
@@ -2895,6 +2891,8 @@ pub fn create_process_with_logon(user: &str, pwd: &str, exe: &str, arg: &str) ->
                 io::Error::from_raw_os_error(last_error as _)
             );
         }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
     }
     return Ok(());
 }
@@ -4488,6 +4486,18 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logon_name_preserves_explicit_domains_and_uses_null_for_upn() {
+        for (input, name, domain) in [
+            ("operator", "operator", Some(".")),
+            (r".\operator", "operator", Some(".")),
+            (r"DOMAIN\operator", "operator", Some("DOMAIN")),
+            ("operator@example.test", "operator@example.test", None),
+        ] {
+            assert_eq!(logon_name(input), (wide_string(name), domain.map(wide_string)));
+        }
+    }
 
     #[tokio::test]
     async fn service_retries_a_session_switch_when_the_last_tunnel_closes() {

@@ -1480,14 +1480,14 @@ Future<void> showSetOSPassword(FFI ffi, {required bool login}) async {
   await ffi.dialogManager.show((setState, close, context) {
     submit() {
       if (!canInput()) return close();
-      var text = controller.text.trim();
+      final text = controller.text;
       bind.sessionPeerOption(
           sessionId: sessionId, name: 'os-password', value: text);
       bind.sessionPeerOption(
           sessionId: sessionId,
           name: 'auto-login',
           value: autoLogin ? 'Y' : '');
-      if (text != '' && login) {
+      if (text.isNotEmpty && login) {
         bind.sessionInputOsPassword(sessionId: sessionId, value: text);
       }
       close();
@@ -2153,29 +2153,58 @@ void change2fa({Function()? callback}) async {
   final secretRegex = RegExp(r'secret=([^&]+)');
   final secret = secretRegex.firstMatch(new2fa)?.group(1);
   String? errorText;
+  var active = true;
+  var verifying = false;
   final controller = TextEditingController();
   gFFI.dialogManager.show((setState, close, context) {
-    onVerify() async {
-      if (await bind.mainVerify2Fa(code: controller.text.trim())) {
-        callback?.call();
-        close();
-      } else {
-        errorText = translate('wrong-2fa-code');
-      }
+    late final Dialog2FaField codeField;
+
+    void dismiss() {
+      active = false;
+      close();
     }
 
-    final codeField = Dialog2FaField(
+    void onVerify() async {
+      if (!active || verifying || !codeField.isReady) return;
+      final code = controller.text;
+      setState(() {
+        verifying = true;
+        errorText = null;
+      });
+      var failure = 'wrong-2fa-code';
+      bool verified;
+      try {
+        verified = await bind.mainVerify2Fa(code: code);
+      } catch (_) {
+        verified = false;
+        failure = 'Failed';
+      }
+      if (!active) return;
+      if (verified) {
+        dismiss();
+        callback?.call();
+        return;
+      }
+      // A correction typed during verification still gets one automatic check.
+      final changed = controller.text != code;
+      setState(() {
+        verifying = false;
+        errorText = changed ? null : translate(failure);
+      });
+      if (changed) onVerify();
+    }
+
+    codeField = Dialog2FaField(
       controller: controller,
       errorText: errorText,
-      onChanged: () => setState(() => errorText = null),
-      title: translate('Verification code'),
-      readyCallback: () {
-        onVerify();
-        setState(() {});
+      onChanged: () {
+        if (active) setState(() => errorText = null);
       },
+      title: translate('Verification code'),
+      readyCallback: onVerify,
     );
 
-    getOnSubmit() => codeField.isReady ? onVerify : null;
+    final submit = !verifying && codeField.isReady ? onVerify : null;
 
     return CustomAlertDialog(
       title: Text(translate("enable-2fa-title")),
@@ -2198,14 +2227,19 @@ void change2fa({Function()? callback}) async {
           SelectableText(secret ?? '', style: TextStyle(fontSize: 12))
               .marginOnly(bottom: 12),
           Row(children: [Expanded(child: codeField)]),
+          if (verifying) const LinearProgressIndicator(),
         ],
       ),
       actions: [
-        dialogButton("Cancel", onPressed: close, isOutline: true),
-        dialogButton("OK", onPressed: getOnSubmit()),
+        dialogButton("Cancel", onPressed: dismiss, isOutline: true),
+        dialogButton("OK", onPressed: submit),
       ],
-      onCancel: close,
+      onSubmit: submit,
+      onCancel: dismiss,
     );
+  }).whenComplete(() {
+    active = false;
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
   });
 }
 

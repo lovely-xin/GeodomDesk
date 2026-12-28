@@ -644,6 +644,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Install {} Printer", "安裝 {} 印表機"),
         ("Outgoing Print Jobs", "傳出的列印任務"),
         ("Incoming Print Jobs", "傳入的列印任務"),
+        ("The print job expired. Please print again.", "列印工作已過期，請重新列印。"),
         ("Incoming Print Job", "傳入的列印任務"),
         ("use-the-default-printer-tip", "使用預設的印表機"),
         ("use-the-selected-printer-tip", "使用選取的印表機"),

@@ -1282,7 +1282,7 @@ pub fn handle_pointer_(evt: &PointerDeviceEvent, conn: i32) {
         Some(TouchEvent(evt)) => match &evt.union {
             Some(ScaleUpdate(_scale_evt)) => {
                 #[cfg(target_os = "windows")]
-                handle_scale(_scale_evt.scale);
+                ENIGO.lock().unwrap().zoom_by_wheel(_scale_evt.scale);
             }
             _ => {}
         },
@@ -1551,18 +1551,6 @@ pub fn handle_mouse_show_cursor_(evt: &MouseEvent, conn: i32, username: String, 
             }
         }
         _ => {}
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn handle_scale(scale: i32) {
-    let mut en = ENIGO.lock().unwrap();
-    if scale == 0 {
-        en.key_up(Key::Control);
-    } else {
-        if en.key_down(Key::Control).is_ok() {
-            en.mouse_scroll_y(scale);
-        }
     }
 }
 

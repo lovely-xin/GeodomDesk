@@ -1000,6 +1000,8 @@ impl TerminalServiceProxy {
     pub fn handle_action(&mut self, action: &TerminalAction) -> Result<Option<TerminalResponse>> {
         let service = match get_service(&self.service_id) {
             Some(s) => s,
+            // A tab can resize or close before its saved service has been reopened.
+            None if action.has_resize() || action.has_close() => return Ok(None),
             None => {
                 let mut response = TerminalResponse::new();
                 let mut error = TerminalError::new();
@@ -2374,6 +2376,35 @@ mod tests {
             assert!(Instant::now() < deadline, "exited shell retained");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn reconnect_resize_before_open_leaves_the_current_terminal_running() {
+        let id = super::generate_service_id();
+        let mut proxy = super::TerminalServiceProxy::new(id.clone(), Some(false), None);
+        let mut action = super::TerminalAction::new();
+        action.set_resize(super::ResizeTerminal {
+            terminal_id: 1,
+            rows: 30,
+            cols: 90,
+            ..Default::default()
+        });
+        assert!(proxy.handle_action(&action).unwrap().is_none());
+        assert!(super::get_service(&id).is_none());
+
+        let owner = super::subscribe(id, false, false).unwrap();
+        let mut session = super::TerminalSession::new(1, 24, 80);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        session.output_rx = Some(rx);
+        session.state = super::SessionState::Active {
+            pending_buffer: None,
+            sigwinch: super::SigwinchPhase::Idle,
+        };
+        add_session(&owner, session);
+        assert!(proxy.handle_action(&action).unwrap().is_none());
+        drop(proxy);
+        tx.send(b"active".to_vec()).unwrap();
+        assert_eq!(&owner.read_outputs()[0].data().data[..], b"active");
     }
 
     #[test]

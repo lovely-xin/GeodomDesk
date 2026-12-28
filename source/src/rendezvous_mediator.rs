@@ -1041,6 +1041,10 @@ impl RendezvousMediator {
         msg_out.set_relay_response(rr);
         sign_reply(&mut msg_out, &reply_challenge)?;
         socket.send(&msg_out).await?;
+        // The session uses its own relay stream, not this one-shot reply socket.
+        drop(socket);
+        drop(msg_out);
+
         let preconnected_relay = match preconnect_task {
             Some(task) => task.await.ok(),
             None => None,

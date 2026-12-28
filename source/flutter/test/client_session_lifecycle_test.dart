@@ -10,6 +10,7 @@ import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:vector_math/vector_math.dart' show Vector2;
 
 import 'fixtures/client_binding.dart';
 
@@ -18,7 +19,8 @@ class _ViewerBinding extends ClientBinding {
   bool viewOnly = false;
 
   @override
-  int versionToNumber({required String v, dynamic hint}) => 1;
+  int versionToNumber({required String v, dynamic hint}) =>
+      v == '1.1.9' ? 0 : 1;
 
   @override
   bool sessionGetToggleOptionSync(
@@ -143,6 +145,46 @@ void main() {
     model.updatePermission({'keyboard': 'false'}, id);
     await ready();
     expect(model.keyboard, isFalse);
+  });
+
+  test('an older peer does not inherit view-only mode from another device', () {
+    final view = FFI(null);
+    final model = view.ffiModel;
+    model.pi.version = '1.4.0';
+    model.setViewOnly('previous', true);
+    expect(model.viewOnly, isTrue);
+
+    model.clear();
+    model.pi.version = '1.1.9';
+    model.setViewOnly('current', false);
+    expect(model.viewOnly, isFalse);
+    expect(view.inputModel.canControlPointer, isTrue);
+  });
+
+  testWidgets('edge scrolling keeps pointer coordinates valid at the boundary',
+      (tester) async {
+    final canvas = FFI(null).canvasModel;
+    await tester.pumpWidget(Directionality(
+      textDirection: TextDirection.ltr,
+      child: SingleChildScrollView(
+        controller: canvas.scrollVertical,
+        child: const SizedBox(height: 1800),
+      ),
+    ));
+    canvas.scrollVertical.addListener(canvas.updateScrollPercent);
+    canvas.performEdgeScroll(Vector2(0, 1600));
+    expect(canvas.scrollY, closeTo(1200 / 1800, 1e-6));
+
+    var notifications = 0;
+    canvas.addListener(() => notifications++);
+    canvas.performEdgeScroll(Vector2(0, 10));
+    expect(canvas.scrollX, 0);
+    expect(canvas.scrollY, closeTo(1200 / 1800, 1e-6));
+    expect(notifications, 0);
+
+    canvas.performEdgeScroll(Vector2(0, -300));
+    expect(canvas.scrollY, closeTo(900 / 1800, 1e-6));
+    expect(notifications, 1);
   });
 
   test('mobile reuse starts a fresh diagnostic round', () {
