@@ -9,6 +9,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/platform_model.dart' show bind;
 
 /// must keep the order
 // ignore: constant_identifier_names
@@ -399,8 +400,7 @@ class RustDeskMultiWindowManager {
         if (error.code == '-1' &&
             (error.message == 'target window not found.' ||
                 error.message == 'failed to find target window. $windowId')) {
-          _terminalWindows.remove(windowId);
-          _activeWindows.remove(windowId);
+          _forgetClosedWindow(_terminalWindows, windowId);
         }
         debugPrint('Terminal window $windowId is no longer available.');
       } on MissingPluginException {
@@ -485,6 +485,23 @@ class RustDeskMultiWindowManager {
     await Future.wait(WindowType.values.map((e) => _closeWindows(e)));
   }
 
+  // Only the main engine knows when a subwindow has actually gone away.
+  // A hidden engine may still receive theme changes or host a new tab.
+  void _forgetClosedWindow(List<int> windows, int id) {
+    if (!windows.remove(id)) return;
+    _activeWindows.remove(id);
+    _inactiveWindows.remove(id);
+    unawaited(_stopWindowEvents(id));
+  }
+
+  Future<void> _stopWindowEvents(int id) async {
+    try {
+      await bind.stopGlobalEventStream(appType: subWindowEventChannel(id));
+    } catch (error) {
+      debugPrint('Could not release window $id events: ${error.runtimeType}');
+    }
+  }
+
   // A hidden terminal must finish its channel reply before its engine closes.
   // A simultaneous application exit joins the same close request.
   Future<void> _closeSubWindow(List<int> windows, int id) =>
@@ -493,9 +510,7 @@ class RustDeskMultiWindowManager {
           final window = WindowController.fromWindowId(id);
           await window.setPreventClose(false);
           await window.close();
-          windows.remove(id);
-          _activeWindows.remove(id);
-          _inactiveWindows.remove(id);
+          _forgetClosedWindow(windows, id);
         } catch (error) {
           debugPrint('Could not close window $id: ${error.runtimeType}');
         } finally {

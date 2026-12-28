@@ -1,27 +1,24 @@
 use super::CustomEvent;
 use crate::ipc::{new_listener, Connection, Data};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-use hbb_common::tokio::sync::mpsc::unbounded_channel;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-use hbb_common::ResultType;
 use hbb_common::{
     allow_err, log,
-    tokio::{self, sync::mpsc::UnboundedReceiver},
+    tokio::{self, sync::oneshot, task::JoinSet},
+    ResultType,
 };
-use lazy_static::lazy_static;
-use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use tao::event_loop::EventLoopProxy;
 #[cfg(target_os = "linux")]
 use winit::event_loop::EventLoopProxy;
 
-lazy_static! {
-    pub(super) static ref EVENT_PROXY: RwLock<Option<EventLoopProxy<(String, CustomEvent)>>> =
-        RwLock::new(None);
-}
+type Proxy = EventLoopProxy<(String, CustomEvent)>;
 
+// Pace short click animations and coalesce pointer bursts at the same cadence.
+pub(super) const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const RIPPLE_DURATION: Duration = Duration::from_millis(500);
 #[cfg(target_os = "macos")]
 type RippleFloat = f64;
@@ -33,88 +30,104 @@ pub use super::linux::run;
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub fn run() {
-    let (tx_exit, rx_exit) = unbounded_channel();
-    std::thread::spawn(move || {
-        start_ipc(rx_exit);
-    });
     if let Err(e) = super::create_event_loop() {
         log::error!("Failed to create event loop: {}", e);
-        tx_exit.send(()).ok();
-        return;
     }
+}
+
+// Start accepting clients only after their events, including an early Exit,
+// have somewhere to go. Dropping the sender closes IPC with the window.
+pub(super) fn serve(proxy: Proxy) -> oneshot::Sender<()> {
+    let (stop, closed) = oneshot::channel();
+    std::thread::spawn(move || start_ipc(proxy, closed));
+    stop
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub(super) async fn start_ipc(mut rx_exit: UnboundedReceiver<()>) {
-    match new_listener("_whiteboard").await {
-        Ok(mut incoming) => loop {
-            tokio::select! {
-                _ = rx_exit.recv() => {
-                    log::info!("Exiting IPC");
-                    break;
-                }
-                res = incoming.next() => match res {
-                    Some(result) => match result {
-                        Ok(stream) => {
-                            log::debug!("Got new connection");
-                            tokio::spawn(handle_new_stream(Connection::new(stream)));
-                        }
-                        Err(err) => {
-                            log::error!("Couldn't get whiteboard client: {:?}", err);
-                        }
-                    },
-                    None => {
-                        log::error!("Failed to get whiteboard client");
-                    }
-                }
-            }
-        },
-        Err(err) => {
-            log::error!("Failed to start whiteboard ipc server: {}", err);
-        }
+async fn start_ipc(proxy: Proxy, closed: oneshot::Receiver<()>) {
+    tokio::select! {
+        _ = closed => return,
+        result = accept_clients(&proxy) => allow_err!(result),
     }
+    let _ = proxy.send_event((String::new(), CustomEvent::Exit));
 }
 
-async fn handle_new_stream(mut conn: Connection) {
+async fn accept_clients(proxy: &Proxy) -> ResultType<()> {
+    let mut incoming = new_listener("_whiteboard").await?;
+    let mut clients = JoinSet::new();
+    let mut next_id = 0u64;
     loop {
         tokio::select! {
-            res = conn.next() => {
-                match res {
-                    Err(err) => {
-                        log::info!("whiteboard ipc connection closed: {}", err);
-                        break;
+            // Accept a queued replacement before retiring the last viewer.
+            biased;
+            next = incoming.next() => {
+                match next {
+                    Some(Ok(stream)) => {
+                        next_id += 1;
+                        clients.spawn(handle_new_stream(Connection::new(stream), proxy.clone(), next_id));
                     }
-                    Ok(Some(data)) => {
-                        match data {
-                            Data::Whiteboard((k, evt)) => {
-                                if matches!(evt, CustomEvent::Exit) {
-                                    log::info!("whiteboard ipc connection closed");
-                                    break;
-                                } else {
-                                    EVENT_PROXY.read().unwrap().as_ref().map(|ep| {
-                                        allow_err!(ep.send_event((k, evt)));
-                                    });
-                                }
-                            }
-                            _ => {}
+                    Some(Err(err)) => {
+                        log::warn!("Whiteboard accept failed: {err}");
+                        while clients.try_join_next().is_some() {}
+                        if clients.is_empty() {
+                            break;
                         }
+                        // Existing streams keep running while the listener recovers.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    Ok(None) => {
-                        log::info!("whiteboard ipc connection closed");
-                        break;
-                    }
+                    None => break,
                 }
+            }
+            _ = clients.join_next(), if !clients.is_empty() => {
+                if clients.is_empty() {
+                    break;
+                }
+            }
+            // The controller can quit after spawning us but before connecting.
+            _ = tokio::time::sleep(Duration::from_secs(30)), if clients.is_empty() => break,
+        }
+    }
+    // A closed listener must not abort already connected viewers.
+    while clients.join_next().await.is_some() {}
+    Ok(())
+}
+
+async fn handle_new_stream(mut conn: Connection, proxy: Proxy, id: u64) {
+    // Cursor IDs are local to a controller. Its late EOF must not clear
+    // the same ID on another stream, including a replacement connection.
+    let mut visible = HashSet::new();
+    loop {
+        match conn.next().await {
+            Ok(Some(Data::Whiteboard((_, CustomEvent::Exit)))) | Ok(None) => break,
+            Ok(Some(Data::Whiteboard((key, event)))) => {
+                let key = format!("{id}:{key}");
+                if matches!(event, CustomEvent::Clear) {
+                    visible.remove(&key);
+                } else if !visible.contains(&key) {
+                    visible.insert(key.clone());
+                }
+                if proxy.send_event((key, event)).is_err() {
+                    return;
+                }
+            }
+            Ok(Some(_)) => {}
+            Err(err) => {
+                log::info!("Whiteboard IPC connection closed: {err}");
+                break;
             }
         }
     }
-    EVENT_PROXY.read().unwrap().as_ref().map(|ep| {
-        allow_err!(ep.send_event(("".to_string(), CustomEvent::Exit)));
-    });
+    for key in visible {
+        let _ = proxy.send_event((key, CustomEvent::Clear));
+    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(super) fn get_displays_rect() -> ResultType<(i32, i32, u32, u32)> {
     let displays = crate::server::display_service::try_get_displays()?;
+    if displays.is_empty() {
+        hbb_common::bail!("No display for whiteboard");
+    }
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_x = i32::MIN;

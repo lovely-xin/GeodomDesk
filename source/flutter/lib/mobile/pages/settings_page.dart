@@ -1391,7 +1391,7 @@ class __DisplayPageState extends State<_DisplayPage> {
                 key,
                 b ? 'Y' : defaultOptionNo,
               );
-              setState(() {});
+              if (mounted) setState(() {});
             },
     );
   }

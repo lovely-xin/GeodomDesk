@@ -1656,8 +1656,8 @@ fn parse_json_header_entries(header: &str) -> ResultType<Vec<HeaderEntry>> {
 
 /// Returns (status_code, body_text). Separating status so the wrapper can decide on fallback.
 async fn post_request_http(url: &str, body: &str, header: &str) -> ResultType<(u16, String)> {
-    let response = send_verified_http(url, |client| {
-        let mut request = client.post(url).timeout(std::time::Duration::from_secs(12));
+    let response = send_verified_http(url, reqwest::Method::POST, |builder| {
+        let mut request = builder.timeout(std::time::Duration::from_secs(12));
         for entry in parse_simple_header(header) {
             request = request.header(entry.name, entry.value);
         }
@@ -1715,16 +1715,38 @@ async fn with_tcp_proxy_fallback(
     result
 }
 
-pub async fn post_request(url: String, body: String, header: &str) -> ResultType<String> {
+async fn post_with_policy(
+    url: &str,
+    body: &str,
+    header: &str,
+    replay: Replay,
+) -> ResultType<(u16, String)> {
     with_tcp_proxy_fallback(
-        &url,
+        url,
         "POST",
-        Replay::BeforeSend,
-        post_request_http(&url, &body, header),
-        post_request_via_tcp_proxy_status(&url, &body, header),
+        replay,
+        post_request_http(url, body, header),
+        post_request_via_tcp_proxy_status(url, body, header),
     )
     .await
-    .map(|(_, text)| text)
+}
+
+pub async fn post_request(url: String, body: String, header: &str) -> ResultType<String> {
+    let (status, text) = post_with_policy(&url, &body, header, Replay::BeforeSend).await?;
+    if (300..400).contains(&status) {
+        bail!("Unexpected API redirect (HTTP {status})");
+    }
+    Ok(text)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub(crate) async fn post_mutation_sync(
+    url: &str,
+    body: &str,
+    header: &str,
+) -> ResultType<(u16, String)> {
+    post_with_policy(url, body, header, Replay::BeforeSend).await
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -1818,14 +1840,7 @@ pub async fn post_request_with_status(
     body: String,
     header: &str,
 ) -> ResultType<(u16, String)> {
-    with_tcp_proxy_fallback(
-        &url,
-        "POST",
-        Replay::Idempotent,
-        post_request_http(&url, &body, header),
-        post_request_via_tcp_proxy_status(&url, &body, header),
-    )
-    .await
+    post_with_policy(&url, &body, header, Replay::Idempotent).await
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1849,9 +1864,8 @@ async fn http_request_http(
         _ => bail!("The HTTP request method is not supported"),
     };
     let headers = parse_json_header_entries(header)?;
-    let response = send_verified_http(url, |client| {
-        let mut request = client.request(method.clone(), url)
-            .timeout(std::time::Duration::from_secs(12));
+    let response = send_verified_http(url, method, |builder| {
+        let mut request = builder.timeout(std::time::Duration::from_secs(12));
         for header in &headers {
             request = request.header(header.name.as_str(), header.value.as_str());
         }
@@ -3112,6 +3126,32 @@ mod tests {
             "not a url",
             "https://admin.example.com"
         ));
+    }
+
+    #[tokio::test]
+    async fn api_writes_do_not_follow_redirects_or_report_the_next_pages_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        for code in [302, 307, 308] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/api/write", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                for status in [code, 200] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 {status} Test\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            let (status, _) = post_request_http(&url, "", "").await.unwrap();
+            server.abort();
+            assert_eq!(status, code);
+        }
     }
 
     #[test]

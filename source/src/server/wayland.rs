@@ -202,14 +202,20 @@ mod tests {
 
     #[test]
     fn a_display_has_one_owner_and_survives_a_late_clear() {
-        struct TestStream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct TestStream(Arc<AtomicUsize>);
         impl TraitCapturer for TestStream {
+            fn reset_frame_comparison(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+
             fn frame(&mut self, _: Duration) -> io::Result<Frame<'_>> {
                 Err(io::ErrorKind::WouldBlock.into())
             }
         }
 
-        let stream: PipeWireStream = Box::new(TestStream);
+        let resets = Arc::new(AtomicUsize::new(0));
+        let stream: PipeWireStream = Box::new(TestStream(resets.clone()));
         let slot = Arc::new(Mutex::new(Some(stream)));
         let mut cache = DisplayCache {
             active: 1,
@@ -221,8 +227,10 @@ mod tests {
         cache.clear_if_idle();
         assert!(cache.snapshot().is_some());
         assert!(DisplayStream::take(&slot).is_err());
+        assert_eq!(resets.load(Ordering::Relaxed), 1);
         drop(source);
         assert!(DisplayStream::take(&slot).is_ok());
+        assert_eq!(resets.load(Ordering::Relaxed), 2);
         cache.active = 0;
         cache.clear_if_idle();
         assert!(cache.snapshot().is_none());
@@ -304,7 +312,13 @@ struct DisplayStream {
 
 impl DisplayStream {
     fn take(slot: &StreamSlot) -> ResultType<Self> {
-        let capture = slot.lock().unwrap().take().context("Display is already capturing")?;
+        let mut capture = slot
+            .lock()
+            .unwrap()
+            .take()
+            .context("Display is already capturing")?;
+        // A fresh encoder has no reference frame, even if this display stayed still.
+        capture.reset_frame_comparison();
         Ok(Self {
             slot: slot.clone(),
             capture: Some(capture),

@@ -29,7 +29,7 @@ use windows::{
 const FILE_ATTRIBUTE_REPARSE_POINT_U32: u32 = 0x400;
 
 #[inline]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+pub(super) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_U32) != 0
 }
 

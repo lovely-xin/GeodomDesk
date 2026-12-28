@@ -1172,17 +1172,56 @@ pub(crate) fn desktop_ipc_runtime(
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+fn has_cli_tunnel_records(dir: &std::path::Path) -> std::io::Result<bool> {
+    if !dir.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "No private client configuration directory",
+        ));
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        if entry?.path().extension().and_then(|ext| ext.to_str()) == Some("json") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod cli_tunnel_record_probe_tests {
+    use super::has_cli_tunnel_records;
+
+    #[test]
+    fn distinguishes_missing_and_unreadable_directories() {
+        assert!(has_cli_tunnel_records(std::path::Path::new("")).is_err());
+        let dir = std::env::temp_dir().join(format!("geodomdesk-tunnels-{}", uuid::Uuid::new_v4()));
+        assert!(!has_cli_tunnel_records(&dir).unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!has_cli_tunnel_records(&dir).unwrap());
+        let row = dir.join("test.json");
+        std::fs::write(&row, b"{}").unwrap();
+        assert!(has_cli_tunnel_records(&dir).unwrap());
+        assert!(has_cli_tunnel_records(&row).is_err());
+        std::fs::remove_file(row).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
+
 pub fn main_list_cli_tunnels(id: String) -> String {
     #[cfg(any(windows, target_os = "linux"))]
     {
         let dir = hbb_common::config::Config::path("cli-tunnels");
-        let has_records = std::fs::read_dir(&dir).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
-            })
-        });
-        if !has_records {
-            return "[]".to_owned();
+        // A read error invalidates the last snapshot, but does not prove closure.
+        match has_cli_tunnel_records(&dir) {
+            Ok(false) => return "[]".to_owned(),
+            Ok(true) => {}
+            Err(error) => return serde_json::json!({"error": error.to_string()}).to_string(),
         }
         // FRB 1.x runs ordinary functions on its worker pool and returns a Dart Future.
         return match desktop_ipc_runtime()

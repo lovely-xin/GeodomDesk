@@ -43,46 +43,43 @@ impl KcpPacketHeader {
         self.dst_session_id.into()
     }
 
+    fn flags(&self) -> KcpPacketHeaderFlags {
+        KcpPacketHeaderFlags::from_bits_retain(self.flag)
+    }
+
+    fn set_flag(&mut self, flag: KcpPacketHeaderFlags, enabled: bool) -> &mut Self {
+        let mut flags = self.flags();
+        flags.set(flag, enabled);
+        self.flag = flags.bits();
+        self
+    }
+
     pub fn is_syn(&self) -> bool {
-        KcpPacketHeaderFlags::from_bits(self.flag)
-            .unwrap()
-            .contains(KcpPacketHeaderFlags::SYN)
+        self.flags().contains(KcpPacketHeaderFlags::SYN)
     }
 
     pub fn is_ack(&self) -> bool {
-        KcpPacketHeaderFlags::from_bits(self.flag)
-            .unwrap()
-            .contains(KcpPacketHeaderFlags::ACK)
+        self.flags().contains(KcpPacketHeaderFlags::ACK)
     }
 
     pub fn is_fin(&self) -> bool {
-        KcpPacketHeaderFlags::from_bits(self.flag)
-            .unwrap()
-            .contains(KcpPacketHeaderFlags::FIN)
+        self.flags().contains(KcpPacketHeaderFlags::FIN)
     }
 
     pub fn is_data(&self) -> bool {
-        KcpPacketHeaderFlags::from_bits(self.flag)
-            .unwrap()
-            .contains(KcpPacketHeaderFlags::DATA)
+        self.flags().contains(KcpPacketHeaderFlags::DATA)
     }
 
     pub fn is_rst(&self) -> bool {
-        KcpPacketHeaderFlags::from_bits(self.flag)
-            .unwrap()
-            .contains(KcpPacketHeaderFlags::RST)
+        self.flags().contains(KcpPacketHeaderFlags::RST)
     }
 
     pub fn is_ping(&self) -> bool {
-        KcpPacketHeaderFlags::from_bits(self.flag)
-            .unwrap()
-            .contains(KcpPacketHeaderFlags::PING)
+        self.flags().contains(KcpPacketHeaderFlags::PING)
     }
 
     pub fn is_pong(&self) -> bool {
-        KcpPacketHeaderFlags::from_bits(self.flag)
-            .unwrap()
-            .contains(KcpPacketHeaderFlags::PONG)
+        self.flags().contains(KcpPacketHeaderFlags::PONG)
     }
 
     pub fn set_conv(&mut self, conv: u32) -> &mut Self {
@@ -101,80 +98,31 @@ impl KcpPacketHeader {
     }
 
     pub fn set_syn(&mut self, syn: bool) -> &mut Self {
-        let mut flags = KcpPacketHeaderFlags::from_bits(self.flag).unwrap();
-        if syn {
-            flags.insert(KcpPacketHeaderFlags::SYN);
-        } else {
-            flags.remove(KcpPacketHeaderFlags::SYN);
-        }
-        self.flag = flags.bits();
-        self
+        self.set_flag(KcpPacketHeaderFlags::SYN, syn)
     }
 
     pub fn set_ack(&mut self, ack: bool) -> &mut Self {
-        let mut flags = KcpPacketHeaderFlags::from_bits(self.flag).unwrap();
-        if ack {
-            flags.insert(KcpPacketHeaderFlags::ACK);
-        } else {
-            flags.remove(KcpPacketHeaderFlags::ACK);
-        }
-        self.flag = flags.bits();
-        self
+        self.set_flag(KcpPacketHeaderFlags::ACK, ack)
     }
 
     pub fn set_fin(&mut self, fin: bool) -> &mut Self {
-        let mut flags = KcpPacketHeaderFlags::from_bits(self.flag).unwrap();
-        if fin {
-            flags.insert(KcpPacketHeaderFlags::FIN);
-        } else {
-            flags.remove(KcpPacketHeaderFlags::FIN);
-        }
-        self.flag = flags.bits();
-        self
+        self.set_flag(KcpPacketHeaderFlags::FIN, fin)
     }
 
     pub fn set_data(&mut self, data: bool) -> &mut Self {
-        let mut flags = KcpPacketHeaderFlags::from_bits(self.flag).unwrap();
-        if data {
-            flags.insert(KcpPacketHeaderFlags::DATA);
-        } else {
-            flags.remove(KcpPacketHeaderFlags::DATA);
-        }
-        self.flag = flags.bits();
-        self
+        self.set_flag(KcpPacketHeaderFlags::DATA, data)
     }
 
     pub fn set_rst(&mut self, rst: bool) -> &mut Self {
-        let mut flags = KcpPacketHeaderFlags::from_bits(self.flag).unwrap();
-        if rst {
-            flags.insert(KcpPacketHeaderFlags::RST);
-        } else {
-            flags.remove(KcpPacketHeaderFlags::RST);
-        }
-        self.flag = flags.bits();
-        self
+        self.set_flag(KcpPacketHeaderFlags::RST, rst)
     }
 
     pub fn set_ping(&mut self, ping: bool) -> &mut Self {
-        let mut flags = KcpPacketHeaderFlags::from_bits(self.flag).unwrap();
-        if ping {
-            flags.insert(KcpPacketHeaderFlags::PING);
-        } else {
-            flags.remove(KcpPacketHeaderFlags::PING);
-        }
-        self.flag = flags.bits();
-        self
+        self.set_flag(KcpPacketHeaderFlags::PING, ping)
     }
 
     pub fn set_pong(&mut self, pong: bool) -> &mut Self {
-        let mut flags = KcpPacketHeaderFlags::from_bits(self.flag).unwrap();
-        if pong {
-            flags.insert(KcpPacketHeaderFlags::PONG);
-        } else {
-            flags.remove(KcpPacketHeaderFlags::PONG);
-        }
-        self.flag = flags.bits();
-        self
+        self.set_flag(KcpPacketHeaderFlags::PONG, pong)
     }
 }
 
@@ -184,7 +132,7 @@ impl std::fmt::Debug for KcpPacketHeader {
             .field("conv", &self.conv())
             .field("src_session_id", &self.src_session_id())
             .field("dst_session_id", &self.dst_session_id())
-            .field("flag", &KcpPacketHeaderFlags::from_bits(self.flag).unwrap())
+            .field("flag", &self.flags())
             .finish()
     }
 }
@@ -235,10 +183,7 @@ impl From<KcpPacket> for Bytes {
 
 impl KcpPacket {
     pub fn new(body_size: usize) -> Self {
-        // Size to the request, not to capacity(): the allocator may hand back more
-        // than was asked for, and resizing to that made every control packet
-        // (ping, SYN-ACK, RST, FIN - all built with body_size 0) trail whatever
-        // slack the allocation happened to carry, as zero payload on the wire.
+        // Control packets must not transmit spare allocator capacity.
         let len = std::mem::size_of::<KcpPacketHeader>() + body_size;
         let mut inner = BytesMut::with_capacity(len);
         inner.resize(len, 0);
@@ -284,18 +229,12 @@ mod tests {
 
     const HEADER_LEN: usize = std::mem::size_of::<KcpPacketHeader>();
 
-    // Every accessor parses the fixed-size prefix and slices past it, so a packet
-    // shorter than the header would panic - and rustdesk builds with panic='abort',
-    // making that a process kill rather than a task failure. Nothing may construct
-    // one. This pins the invariant at all four construction sites, including the
-    // From<BytesMut> that turns arbitrary network bytes into a packet.
+    // Even Debug reads the header. A bad prefix would abort release builds.
     fn assert_accessors_are_safe(mut p: KcpPacket) {
         assert!(p.len() >= HEADER_LEN, "packet shorter than its header");
         let _ = p.header().conv();
         let _ = p.mut_header().set_syn(true);
         let _ = p.payload();
-        // Debug walks the same unwrap paths (header(), from_bits) and runs on
-        // trace-level packet logging, so it is part of the no-abort surface.
         let _ = format!("{p:?}");
     }
 
@@ -311,10 +250,6 @@ mod tests {
 
     #[test]
     fn new_sizes_to_the_request() {
-        // new() sizes to the request rather than to capacity(), which the allocator
-        // is free to round up. Note this test cannot prove that on its own: every
-        // BytesMut::with_capacity(n) measured here returns capacity exactly n, so
-        // both spellings agree today. The point is not to depend on that.
         for body in [0usize, 1, 7, 64, 1200] {
             let p = KcpPacket::new(body);
             assert_eq!(p.len(), HEADER_LEN + body, "body_size {body}");
@@ -345,24 +280,26 @@ mod tests {
     }
 
     #[test]
-    fn every_flag_byte_parses() {
-        // header() unwraps from_bits(); the bitflags `_ = !0` arm is what makes
-        // that infallible for attacker-chosen bytes. Drop the arm and this fails.
-        // flag is the second-to-last header field (only rsv: u8 follows), so its
-        // offset tracks the layout instead of hardcoding 12: a field inserted
-        // before it would silently retarget a literal offset at some other byte
-        // and turn this test into a no-op.
+    fn flags_round_trip_without_changing_other_bits() {
         let flag_offset = HEADER_LEN - 2;
         for flag in 0u8..=255 {
             let mut bytes = BytesMut::from(&[0u8; HEADER_LEN][..]);
             bytes[flag_offset] = flag;
-            let p = KcpPacket::from(bytes);
-            let h = p.header();
-            // Proves the byte written above really is the flag field: if the
-            // offset ever misses it, SYN reads back wrong for half the values.
+            let mut p = KcpPacket::from(bytes);
+            let h = p.mut_header();
             assert_eq!(h.is_syn(), flag & 0b1 != 0);
-            let _ = (h.is_ack(), h.is_fin(), h.is_data(), h.is_rst());
-            let _ = (h.is_ping(), h.is_pong());
+            assert_eq!(h.is_ack(), flag & 2 != 0);
+            assert_eq!(h.is_fin(), flag & 4 != 0);
+            assert_eq!(h.is_data(), flag & 8 != 0);
+            assert_eq!(h.is_rst(), flag & 16 != 0);
+            assert_eq!(h.is_ping(), flag & 32 != 0);
+            assert_eq!(h.is_pong(), flag & 64 != 0);
+
+            // Toggling one bit must preserve every other flag, including reserved bits.
+            h.set_ack(true);
+            assert_eq!(h.flag, flag | 2);
+            h.set_ack(false);
+            assert_eq!(h.flag, flag & !2);
         }
     }
 }

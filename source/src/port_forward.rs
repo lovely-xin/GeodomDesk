@@ -78,6 +78,35 @@ fn rdp_display_name(lc: &LoginConfigHandler, id: &str) -> String {
     }
 }
 
+// Login temporarily owns the listener's UI receiver. Keep at most one
+// additional window request for this login, including its confirmation dialog.
+#[derive(Default)]
+struct LoginEvents {
+    close: bool,
+    new_rdp: bool,
+}
+
+impl LoginEvents {
+    fn observe(&mut self, event: Data) {
+        match event {
+            Data::NewRDP => self.new_rdp = true,
+            Data::Close | Data::RejectInsecureConnection => self.close = true,
+            _ => {}
+        }
+    }
+
+    fn finish_rdp(&mut self, receiver: &mut mpsc::UnboundedReceiver<Data>, authorized: bool) -> bool {
+        // PeerInfo can win select! with a click or Close already queued.
+        // Limit the drain to the events waiting at the end of this login.
+        for _ in 0..receiver.len() {
+            let Ok(event) = receiver.try_recv() else { break };
+            self.observe(event);
+        }
+        self.close |= receiver.is_closed();
+        std::mem::take(&mut self.new_rdp) && authorized && !self.close
+    }
+}
+
 pub async fn listen(
     id: String,
     password: String,
@@ -93,8 +122,9 @@ pub async fn listen(
     let addr = listener.local_addr()?;
     log::info!("listening on port {:?}", addr);
     let is_rdp = port == 0;
+    let listen_port = addr.port();
     if is_rdp {
-        run_rdp(addr.port(), &lc, &id, &interface);
+        run_rdp(listen_port, &lc, &id, &interface);
     }
     let mut ui_receiver = ui_receiver;
     // Removing a mapping drops both its tunnel and any non-multiplexed sessions.
@@ -138,11 +168,16 @@ pub async fn listen(
                     Claim::Legacy => false,
                 };
                 let mut forward = Framed::new(forward, BytesCodec::new());
-                let mut close = false;
+                let mut events = LoginEvents::default();
                 let result = connect_and_login(
                     &id, &password, &mut ui_receiver, interface.clone(), &mut forward,
-                    key, &token, is_rdp, &mut close, &remote_host, remote_port, probe,
+                    key, &token, is_rdp, &mut events, &remote_host, remote_port, probe,
                 ).await;
+                let new_rdp = is_rdp
+                    && events.finish_rdp(&mut ui_receiver, matches!(&result, Ok(Some(_))));
+                if events.close {
+                    break;
+                }
                 match result {
                     Ok(Some(outcome)) if outcome.mux => {
                         let handle = tunnel.set_muxed_with_guard(
@@ -163,7 +198,6 @@ pub async fn listen(
                             run_legacy(&mut raw, outcome, forward, addr, interface.clone());
                         }
                     }
-                    _ if close => break,
                     other => {
                         if probe {
                             tunnel.set_failed();
@@ -173,10 +207,14 @@ pub async fn listen(
                         }
                     }
                 }
+                if new_rdp {
+                    run_rdp(listen_port, &lc, &id, &interface);
+                }
             }
             d = ui_receiver.recv() => match d {
                 Some(Data::Close) | None => break,
-                Some(Data::NewRDP) if is_rdp => run_rdp(addr.port(), &lc, &id, &interface),
+                Some(Data::RejectInsecureConnection) if is_rdp => break,
+                Some(Data::NewRDP) if is_rdp => run_rdp(listen_port, &lc, &id, &interface),
                 _ => {}
             },
             result = raw.join_next(), if !raw.is_empty() => {
@@ -277,7 +315,7 @@ async fn connect_and_login(
     key: &str,
     token: &str,
     is_rdp: bool,
-    close_port_forward: &mut bool,
+    events: &mut LoginEvents,
     remote_host: &str,
     remote_port: i32,
     probe: bool,
@@ -293,8 +331,10 @@ async fn connect_and_login(
         &interface.get_lch().read().unwrap(), stream.is_secured(), pk.as_deref())?;
     interface.update_direct(Some(direct));
     if !stream.is_secured() && !crate::common::is_direct_ip_access(id) {
-        if !confirm_insecure_connection(&interface, ui_receiver).await {
-            *close_port_forward = true;
+        if !confirm_insecure_connection_with_events(&interface, ui_receiver, |d| events.observe(d))
+            .await
+        {
+            events.close = true;
             return Ok(None);
         }
     }
@@ -358,15 +398,19 @@ async fn connect_and_login(
                         Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, probe, &mut trust, &mut stream).await,
                         None => pending_login = Some(login),
                     },
-                    // The Close is the listener's, which never sees it once the login has
-                    // taken it: end the login and have the listener stop.
-                    Some(Data::Close) | None => {
-                        *close_port_forward = true;
-                        return Ok(None);
-                    }
                     Some(Data::Message(msg)) => {
                         let msg = trust.outgoing(msg);
                         allow_err!(stream.send(&msg).await);
+                    }
+                    Some(Data::Close) | None => {
+                        events.close = true;
+                        return Ok(None);
+                    }
+                    Some(event) if is_rdp => {
+                        events.observe(event);
+                        if events.close {
+                            return Ok(None);
+                        }
                     }
                     _ => {}
                 }
@@ -540,6 +584,41 @@ mod login_tests {
             lc: Arc::new(RwLock::new(lc)),
             pause: Duration::ZERO,
         }
+    }
+
+    #[tokio::test]
+    async fn rdp_clicks_during_confirmation_and_login_resume_once_after_success() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut events = LoginEvents::default();
+        assert!(tx.send(Data::NewRDP).is_ok());
+        assert!(tx.send(Data::ContinueInsecureConnection).is_ok());
+        assert!(confirm_insecure_connection_with_events(&window(), &mut rx, |d| events.observe(d)).await);
+        assert!(events.new_rdp);
+        events.observe(Data::NewRDP);
+        assert!(tx.send(Data::NewRDP).is_ok());
+        assert!(events.finish_rdp(&mut rx, true));
+        assert!(!events.finish_rdp(&mut rx, true));
+    }
+
+    #[test]
+    fn rdp_clicks_do_not_survive_failed_login_close_or_rejection() {
+        for stop in [Data::Close, Data::RejectInsecureConnection] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut events = LoginEvents::default();
+            events.observe(Data::NewRDP);
+            assert!(tx.send(stop).is_ok());
+            assert!(!events.finish_rdp(&mut rx, true));
+            assert!(events.close);
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut events = LoginEvents::default();
+        assert!(tx.send(Data::NewRDP).is_ok());
+        assert!(!events.finish_rdp(&mut rx, false));
+        assert!(!events.finish_rdp(&mut rx, true));
+        events.observe(Data::NewRDP);
+        drop(tx);
+        assert!(!events.finish_rdp(&mut rx, true));
+        assert!(events.close);
     }
 
     /// (our end, the peer's end) of one connection.

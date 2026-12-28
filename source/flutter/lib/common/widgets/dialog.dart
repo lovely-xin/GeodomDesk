@@ -1865,18 +1865,40 @@ void deleteConfirmDialog(Function onSubmit, String title) async {
 
 void editAbTagDialog(
     List<dynamic> currentTags, Function(List<dynamic>) onSubmit) {
+  final model = gFFI.abModel;
+  final book = model.current;
+  final tags = List.of(model.currentAbTags);
+  final selectedTag = List<dynamic>.of(currentTags).obs;
+  var closed = false;
   var isInProgress = false;
-
-  final tags = List.of(gFFI.abModel.currentAbTags);
-  var selectedTag = currentTags.obs;
+  String? error;
 
   gFFI.dialogManager.show((setState, close, context) {
     submit() async {
+      if (closed || isInProgress) return;
+      if (!book.sessionActive) return close();
+      if (!model.isCurrentBook(book) || !book.canWrite()) {
+        setState(() => error = translate('push_ab_failed_tip'));
+        return;
+      }
       setState(() {
         isInProgress = true;
+        error = null;
       });
-      await onSubmit(selectedTag);
-      close();
+      // Multi-selection handles its own failure toast. A single-peer save
+      // returns false to keep this draft open for a retry.
+      bool saved;
+      try {
+        saved = await onSubmit(selectedTag.toList()) != false;
+      } catch (_) {
+        saved = false;
+      }
+      if (closed) return;
+      if (saved || !book.sessionActive) return close();
+      setState(() {
+        isInProgress = false;
+        error = translate('push_ab_failed_tip');
+      });
     }
 
     return CustomAlertDialog(
@@ -1892,6 +1914,7 @@ void editAbTagDialog(
                       name: e,
                       tags: selectedTag,
                       onTap: () {
+                        if (isInProgress || closed) return;
                         if (selectedTag.contains(e)) {
                           selectedTag.remove(e);
                         } else {
@@ -1902,18 +1925,20 @@ void editAbTagDialog(
                   .toList(growable: false),
             ),
           ),
-          // NOT use Offstage to wrap LinearProgressIndicator
+          if (error != null)
+            Text(error!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error)),
           if (isInProgress) const LinearProgressIndicator(),
         ],
       ),
       actions: [
         dialogButton("Cancel", onPressed: close, isOutline: true),
-        dialogButton("OK", onPressed: submit),
+        dialogButton("OK", onPressed: isInProgress ? null : submit),
       ],
       onSubmit: submit,
       onCancel: close,
     );
-  });
+  }).whenComplete(() => closed = true);
 }
 
 void editAbPeerNoteDialog(String id) {
@@ -2191,23 +2216,27 @@ void enter2FaDialog(
   final RxBool trustThisDevice = false.obs;
   final cancelSession = dialogManager.sessionCancel();
   final active = dialogManager.sessionGuard(sameAttempt: true);
+  var closed = false;
 
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
+    late final Dialog2FaField codeField;
+
     cancel() {
+      if (closed) return;
+      closed = true;
       close();
       cancelSession();
     }
 
     submit() {
-      if (!active()) return;
+      if (closed || !active() || !codeField.isReady) return;
+      closed = true;
       gFFI.send2FA(sessionId, controller.text.trim(), trustThisDevice.value);
       close();
       dialogManager.showLoading(translate('Logging in...'),
           onCancel: cancelSession);
     }
-
-    late Dialog2FaField codeField;
 
     codeField = Dialog2FaField(
       controller: controller,
@@ -2249,6 +2278,9 @@ void enter2FaDialog(
         ],
         onSubmit: submit,
         onCancel: cancel);
+  }).whenComplete(() {
+    closed = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
   });
 }
 

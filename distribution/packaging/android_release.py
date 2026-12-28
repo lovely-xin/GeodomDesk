@@ -1,4 +1,4 @@
-"""Prepare private Gradle signing input and validate the final Android release APK."""
+"""Prepare private Gradle signing input and validate Android ARM64 packages."""
 
 import argparse
 import base64
@@ -31,14 +31,16 @@ def prepare(source, keystore):
     print("Private Android release signing configured")
 
 
-def verify_identity(config, apk, tools):
+def verify_identity(config, apk, tools, *, debug=False):
     if not tools.is_absolute():
         raise ValueError("Android build tools path must be absolute")
     certificate = subprocess.check_output(
         [str(tools / "apksigner"), "verify", "--print-certs", str(apk)], text=True, timeout=90
     )
     fingerprints = re.findall(r"certificate SHA-256 digest: ([0-9a-f]+)", certificate)
-    if set(fingerprints) != {config["android_certificate_sha256"]}:
+    if not fingerprints:
+        raise ValueError("Missing Android signing certificate")
+    if not debug and set(fingerprints) != {config["android_certificate_sha256"]}:
         raise ValueError("The APK does not use the permanent GeodomDesk signing certificate")
     badging = subprocess.check_output([str(tools / "aapt"), "dump", "badging", str(apk)],
                                       text=True, timeout=60)
@@ -54,27 +56,31 @@ def verify_identity(config, apk, tools):
         raise ValueError("The Android entry point does not match the native JNI namespace")
 
 
-def verify(source, apk):
+def verify(source, apk, *, debug=False):
     config = json.loads((source / "geodomdesk-build-config.json").read_text())
     tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
-    verify_identity(config, apk, tools)
+    verify_identity(config, apk, tools, debug=debug)
+    required = ["librustdesk.so", "libflutter.so"]
+    if not debug:
+        required.append("libapp.so")
     with zipfile.ZipFile(apk) as archive:
-        for name in ["librustdesk.so", "libflutter.so", "libapp.so"]:
+        for name in required:
             if archive.getinfo("lib/arm64-v8a/" + name).file_size < 1024 * 1024:
                 raise ValueError("Incomplete Android ARM64 native payload")
         if any(name.startswith("lib/") and name.endswith(".so") and not name.startswith("lib/arm64-v8a/")
                for name in archive.namelist()):
             raise ValueError("Unexpected ABI in the ARM64 APK")
-    print("Verified signed GeodomDesk Android ARM64 " + config["release_id"])
+    variant = "debug" if debug else "release"
+    print(f"Verified GeodomDesk Android ARM64 {variant} {config['release_id']}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["prepare", "verify"])
+    parser.add_argument("action", choices=["prepare", "verify", "verify-debug"])
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--file", type=Path, required=True)
     args = parser.parse_args()
     if args.action == "prepare":
         prepare(args.source.resolve(), args.file.resolve())
     else:
-        verify(args.source.resolve(), args.file.resolve())
+        verify(args.source.resolve(), args.file.resolve(), debug=args.action == "verify-debug")

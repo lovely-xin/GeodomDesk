@@ -378,7 +378,7 @@ class RelativeMouseModel {
     }
 
     if (value) {
-      if ((isDesktop && _disposed) || !keyboardPerm() || isViewCamera()) {
+      if (_disposed || !keyboardPerm() || isViewCamera()) {
         return false;
       }
       if (enabled.value || _enablePending) return true;
@@ -1011,6 +1011,13 @@ class RelativeMouseModel {
     _performCleanupCore();
     enabled.value = false;
     onDisabled?.call();
+  }
+
+  // Mobile keeps this model and its callbacks across session changes.
+  void resetForReuse() {
+    cancelRelativeMouseMode();
+    _imageWidgetSize = null;
+    _lastToggle = null;
   }
 
   bool _disposed = false;

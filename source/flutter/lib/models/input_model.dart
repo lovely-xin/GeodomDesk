@@ -1778,6 +1778,14 @@ class InputModel {
     _cancelMouseGesture();
   }
 
+  void endSessionInput() {
+    endPointerInput();
+    if (!isMobile) return;
+    _relativeMouse.resetForReuse();
+    _mobileDeltaRemainderX = _mobileDeltaRemainderY = 0;
+    if (id.isNotEmpty) stateGlobal.relativeMouseModeState.remove(id);
+  }
+
   void disposeRelativeMouseMode() {
     endPointerInput();
     _relativeMouse.dispose();
@@ -2613,16 +2621,22 @@ class InputModel {
 
   void onMobileHome() => tap(MouseButtons.wheel);
   Future<void> onMobileApps() async {
+    final session = parent.target?.sessionEpoch;
+    if (session == null) return;
     sendMouse('down', MouseButtons.wheel);
     await Future.delayed(const Duration(milliseconds: 500));
+    if (parent.target?.sessionEpoch != session) return;
     sendMouse('up', MouseButtons.wheel);
   }
 
   // Simulate a key press event.
   // `usbHidUsage` is the USB HID usage code of the key.
   Future<void> tapHidKey(int usbHidUsage) async {
+    final session = parent.target?.sessionEpoch;
+    if (session == null) return;
     newKeyboardMode(kKeyFlutterKey, usbHidUsage, true, false);
-    await Future.delayed(Duration(milliseconds: 100));
+    await Future.delayed(const Duration(milliseconds: 100));
+    if (parent.target?.sessionEpoch != session) return;
     newKeyboardMode(kKeyFlutterKey, usbHidUsage, false, false);
   }
 

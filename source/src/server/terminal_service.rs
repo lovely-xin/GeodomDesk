@@ -3,7 +3,7 @@ use hbb_common::{
     anyhow::{anyhow, Context, Result},
     compress,
 };
-use portable_pty::{Child, CommandBuilder, PtySize};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
@@ -32,6 +32,9 @@ const MAX_OUTPUT_BUFFER_SIZE: usize = 1024 * 1024; // 1MB per terminal
 const MAX_BUFFER_LINES: usize = 10000;
 const MAX_SERVICES: usize = 100; // Maximum number of persistent terminal services
 const SERVICE_IDLE_TIMEOUT: Duration = Duration::from_secs(3600); // 1 hour idle timeout
+const SERVICE_CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
+// Bound the final drain if a descendant keeps the PTY open after shell exit.
+const PTY_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
 const CHANNEL_BUFFER_SIZE: usize = 500; // Channel buffer size. Max per-message size ~4KB (reader buffer), so worst case ~500*4KB ≈ 2MB/terminal. Increased from 100 to reduce data loss during disconnects.
 const COMPRESS_THRESHOLD: usize = 512; // Compress terminal data larger than this
                                        // Default max bytes for reconnection buffer replay.
@@ -236,6 +239,19 @@ fn subscribe(
     })
 }
 
+/// An open PTY may still be running after its last viewer disconnects.
+/// Treat a busy registry as active instead of blocking the maintenance IPC.
+pub(crate) fn has_terminal_work() -> bool {
+    let Ok(services) = TERMINAL_SERVICES.try_lock() else {
+        return true;
+    };
+    services.values().any(|service| {
+        service.try_lock().map_or(true, |state| {
+            !state.sessions.is_empty() || !state.subscriptions.is_empty()
+        })
+    }) || TERMINAL_TASKS.try_lock().map_or(true, |tasks| !tasks.is_empty())
+}
+
 /// List all active terminal services
 pub fn list_services() -> Vec<ServiceMetadata> {
     let services = TERMINAL_SERVICES.lock().unwrap().clone();
@@ -277,11 +293,7 @@ pub fn cleanup_inactive_services() {
             let Ok(mut terminal) = session.try_lock() else {
                 return true;
             };
-            if terminal
-                .child
-                .as_mut()
-                .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
-            {
+            if terminal.detached_exit_ready() {
                 retired.push(session.clone());
                 return false;
             }
@@ -338,7 +350,7 @@ fn ensure_cleanup_task() {
             let mut last_service_cleanup = Instant::now();
             loop {
                 check_zombie_terminals();
-                if last_service_cleanup.elapsed() > Duration::from_secs(300) {
+                if last_service_cleanup.elapsed() > SERVICE_CLEANUP_INTERVAL {
                     cleanup_inactive_services();
                     last_service_cleanup = Instant::now();
                 }
@@ -712,8 +724,10 @@ fn try_send_output(
 pub struct TerminalSession {
     pub created_at: Instant,
     last_activity: Instant,
-    pty_pair: Option<portable_pty::PtyPair>,
+    pty_master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn Child + std::marker::Send + Sync>>,
+    // A reaped shell can still have output in the PTY or the reader thread.
+    child_exit: Option<(i32, Instant)>,
     #[cfg(unix)]
     stop_io: Option<std::os::unix::net::UnixStream>,
     input_tx: Option<SyncSender<Vec<u8>>>,
@@ -728,8 +742,6 @@ pub struct TerminalSession {
     pid: u32,
     rows: u16,
     cols: u16,
-    // Track if we've already sent the closed message
-    closed_message_sent: bool,
     // Session state machine for reconnection handling
     state: SessionState,
     // Helper mode: PTY is managed by helper process, communication via message protocol
@@ -738,6 +750,8 @@ pub struct TerminalSession {
     // Handle to helper process for termination when session closes
     #[cfg(target_os = "windows")]
     helper_process_handle: Option<SendableHandle>,
+    #[cfg(any(target_os = "windows", test))]
+    helper_exit_seen: Option<Instant>,
 }
 
 impl TerminalSession {
@@ -745,8 +759,9 @@ impl TerminalSession {
         Self {
             created_at: Instant::now(),
             last_activity: Instant::now(),
-            pty_pair: None,
+            pty_master: None,
             child: None,
+            child_exit: None,
             #[cfg(unix)]
             stop_io: None,
             input_tx: None,
@@ -759,17 +774,62 @@ impl TerminalSession {
             pid: 0,
             rows,
             cols,
-            closed_message_sent: false,
             state: SessionState::Closed,
             #[cfg(target_os = "windows")]
             is_helper_mode: false,
             #[cfg(target_os = "windows")]
             helper_process_handle: None,
+            #[cfg(any(target_os = "windows", test))]
+            helper_exit_seen: None,
         }
     }
 
     fn update_activity(&mut self) {
         self.last_activity = Instant::now();
+    }
+
+    fn poll_child_exit(&mut self) -> Option<(i32, Instant)> {
+        if let Some(child) = &mut self.child {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.child_exit = Some((status.exit_code() as i32, Instant::now()));
+                    self.child = None;
+                    // Stop the writer immediately. The direct reader drains until
+                    // EOF or until stop() cancels its I/O and drops output_rx.
+                    self.exiting.store(true, Ordering::Release);
+                    self.input_tx = None;
+                }
+                Ok(None) => {}
+                Err(e) => log::warn!("Terminal child {} wait error: {}", self.pid, e),
+            }
+        }
+        self.child_exit
+    }
+
+    fn detached_exit_ready(&mut self) -> bool {
+        #[cfg(target_os = "windows")]
+        if self.is_helper_mode {
+            // Only a signalled process handle proves exit. A quiet terminal
+            // or a broken pipe alone says nothing about the shell's lifetime.
+            let exited = self
+                .helper_process_handle
+                .as_ref()
+                .is_some_and(|h| !is_helper_process_running(h.as_raw()));
+            return self.helper_exit_ready(exited, Instant::now());
+        }
+        self.poll_child_exit().is_some()
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn helper_exit_ready(&mut self, exited: bool, now: Instant) -> bool {
+        if !exited || !self.reader_thread.as_ref().is_some_and(|r| r.is_finished()) {
+            return false;
+        }
+        // Wake the writer, but leave the final output available for a reconnect
+        // for one cleanup interval measured from observed exit, not last input.
+        self.input_tx = None;
+        let seen = self.helper_exit_seen.get_or_insert(now);
+        now.saturating_duration_since(*seen) >= SERVICE_CLEANUP_INTERVAL
     }
 
     fn stop(&mut self) {
@@ -802,7 +862,7 @@ impl TerminalSession {
             }
         }
         // On Windows closing the pseudoconsole breaks its pipe reads.
-        self.pty_pair = None;
+        self.pty_master = None;
         for thread in [self.reader_thread.take(), self.writer_thread.take()]
             .into_iter()
             .flatten()
@@ -1183,7 +1243,9 @@ impl TerminalServiceProxy {
             .context("Failed to spawn command")?;
         session.pid = child.process_id().unwrap_or_default();
         session.child = Some(child);
-        session.pty_pair = Some(pty_pair);
+        // Keeping our own slave open prevents Unix readers from seeing EOF.
+        drop(pty_pair.slave);
+        session.pty_master = Some(pty_pair.master);
 
         // Create channels for input/output
         let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
@@ -1211,9 +1273,9 @@ impl TerminalServiceProxy {
             log::debug!("Terminal {} writer thread exiting", terminal_id);
         });
 
-        let exiting = session.exiting.clone();
         // Spawn reader thread
         let terminal_id = open.terminal_id;
+        let stopping = session.exiting.clone();
         let reader_thread = thread::spawn(move || {
             let mut reader = reader;
             let mut buf = vec![0u8; 4096];
@@ -1223,26 +1285,8 @@ impl TerminalServiceProxy {
             let mut last_drop_warn = Instant::now() - Duration::from_secs(6);
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) => {
-                        // EOF
-                        // This branch can be reached when the child process exits on macOS.
-                        // But not on Linux and Windows in my tests.
-                        if let Some(data) = utf8_chunks.finish() {
-                            let _ = try_send_output(
-                                &output_tx,
-                                data,
-                                terminal_id,
-                                "",
-                                &mut drop_count,
-                                &mut last_drop_warn,
-                            );
-                        }
-                        break;
-                    }
+                    Ok(0) => break,
                     Ok(n) => {
-                        if exiting.load(Ordering::SeqCst) {
-                            break;
-                        }
                         let Some(data) = utf8_chunks.push_chunk(buf[..n].to_vec()) else {
                             continue;
                         };
@@ -1265,11 +1309,26 @@ impl TerminalServiceProxy {
                         }
                     }
 
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        log::error!("Terminal {} read error: {}", terminal_id, e);
+                        stopping.store(true, Ordering::Release);
+                        if e.kind() != std::io::ErrorKind::BrokenPipe {
+                            log::error!("Terminal {} read error: {}", terminal_id, e);
+                        }
                         break;
                     }
                 }
+            }
+            // A closed ConPTY pipe can report BrokenPipe instead of Ok(0).
+            if let Some(data) = utf8_chunks.finish() {
+                let _ = try_send_output(
+                    &output_tx,
+                    data,
+                    terminal_id,
+                    "",
+                    &mut drop_count,
+                    &mut last_drop_warn,
+                );
             }
             log::debug!("Terminal {} reader thread exiting", terminal_id);
         });
@@ -1508,7 +1567,7 @@ impl TerminalServiceProxy {
         });
 
         // In helper mode, we don't have pty_pair or child - helper manages those
-        session.pty_pair = None;
+        session.pty_master = None;
         session.child = None;
         session.input_tx = Some(input_tx);
         session.output_rx = Some(output_rx);
@@ -1595,8 +1654,8 @@ impl TerminalServiceProxy {
 
     /// Resize PTY directly (used for non-helper mode)
     fn resize_pty(session: &TerminalSession, resize: &ResizeTerminal) -> Result<()> {
-        if let Some(pty_pair) = &session.pty_pair {
-            pty_pair.master.resize(PtySize {
+        if let Some(master) = &session.pty_master {
+            master.resize(PtySize {
                 rows: resize.rows as u16,
                 cols: resize.cols as u16,
                 pixel_width: 0,
@@ -1654,7 +1713,9 @@ impl TerminalServiceProxy {
         // Always close and remove the terminal
         if let Some(session_arc) = service.sessions.remove(&close.terminal_id) {
             let mut session = session_arc.lock().unwrap();
-            let exit_code = if let Some(mut child) = session.child.take() {
+            let exit_code = if let Some((code, _)) = session.poll_child_exit() {
+                code
+            } else if let Some(mut child) = session.child.take() {
                 child.kill()?;
                 add_to_reaper(child);
                 -1 // -1 indicates forced termination
@@ -1681,7 +1742,7 @@ impl TerminalServiceProxy {
         terminal_id: i32,
         rows: u16,
         cols: u16,
-        pty_pair: &Option<portable_pty::PtyPair>,
+        pty_master: &Option<Box<dyn MasterPty + Send>>,
         input_tx: &Option<SyncSender<Vec<u8>>>,
         _is_helper_mode: bool,
         action: &SigwinchAction,
@@ -1739,8 +1800,8 @@ impl TerminalServiceProxy {
                 let _ = (input_tx, phase_name);
                 false
             }
-        } else if let Some(pty_pair) = pty_pair {
-            if let Err(e) = pty_pair.master.resize(PtySize {
+        } else if let Some(master) = pty_master {
+            if let Err(e) = master.resize(PtySize {
                 rows: target_rows,
                 cols,
                 pixel_width: 0,
@@ -1806,42 +1867,39 @@ impl TerminalServiceProxy {
         let mut closed_terminals = Vec::new();
 
         // Process each session with its own lock
-        for (terminal_id, session_arc) in sessions {
+        for (terminal_id, session_arc) in &sessions {
+            let terminal_id = *terminal_id;
+            // ConPTY releases its output pipe when the master is dropped.
+            // Do that outside the session lock while the reader can still drain.
+            let _closing_master;
             if let Ok(mut session) = session_arc.try_lock() {
                 // A newer subscription may have reset this session since the snapshot.
                 if current.is_some_and(|active| !active.load(Ordering::Acquire)) {
-                    break;
+                    return Vec::new();
                 }
-                // Check if the session has ended (reader thread finished or child exited).
-                // On Linux, the PTY reader thread may not return EOF when the shell exits
-                // (the cloned master fd keeps the read side open), so we also poll the child
-                // process via try_wait() as a fallback detection mechanism.
-                let mut should_send_closed = false;
-                if !session.closed_message_sent {
-                    if let Some(thread) = &session.reader_thread {
-                        if thread.is_finished() {
-                            should_send_closed = true;
-                        }
+                // A reconnect subscribes before OpenTerminal. Buffer the tail
+                // until that request can replay it, then send the close last.
+                if matches!(session.state, SessionState::Active { .. }) {
+                    let reader_done = session
+                        .reader_thread
+                        .as_ref()
+                        .is_some_and(|r| r.is_finished());
+                    let close = if let Some((_, seen)) = session.poll_child_exit() {
+                        // Do not cancel a read between the final PTY write and
+                        // its delivery to output_rx. Never wait in the poller.
+                        _closing_master = session.pty_master.take();
+                        reader_done
+                            || session.reader_thread.is_none()
+                            || seen.elapsed() >= PTY_DRAIN_TIMEOUT
+                    } else {
+                        // A live Unix child may redirect all its descriptors.
+                        // Only helper EOF or a failed reader can close on its own.
+                        reader_done
+                            && (session.child.is_none() || session.exiting.load(Ordering::Acquire))
+                    };
+                    if close {
+                        closed_terminals.push((terminal_id, session_arc));
                     }
-                    if !should_send_closed {
-                        if let Some(child) = &mut session.child {
-                            match child.try_wait() {
-                                Ok(Some(_)) => {
-                                    should_send_closed = true;
-                                }
-                                Ok(None) => {} // still running
-                                Err(e) => {
-                                    log::warn!("Terminal {} child wait error: {}", terminal_id, e);
-                                }
-                            }
-                        }
-                    }
-                    if should_send_closed {
-                        session.closed_message_sent = true;
-                    }
-                }
-                if should_send_closed {
-                    closed_terminals.push((terminal_id, session_arc.clone()));
                 }
 
                 // Always drain the output channel regardless of session state.
@@ -1852,8 +1910,9 @@ impl TerminalServiceProxy {
                 let mut has_activity = false;
                 let mut received_data = Vec::new();
                 if let Some(output_rx) = &session.output_rx {
-                    // Try to read all available data
-                    while let Ok(data) = output_rx.try_recv() {
+                    // A descendant can keep writing after shell exit. Drain at
+                    // most a full queue per poll so other sessions still run.
+                    for data in output_rx.try_iter().take(CHANNEL_BUFFER_SIZE) {
                         has_activity = true;
                         received_data.push(data);
                     }
@@ -1934,7 +1993,7 @@ impl TerminalServiceProxy {
                         terminal_id,
                         session.rows,
                         session.cols,
-                        &session.pty_pair,
+                        &session.pty_master,
                         &session.input_tx,
                         is_helper,
                         &action,
@@ -1968,26 +2027,15 @@ impl TerminalServiceProxy {
             }
         }
 
-        // A close/reopen can reuse the numeric id while we drain output.
-        // Remove only the instance whose reader or child actually exited.
+        if !Self::retire_exited(service, current, &mut closed_terminals) {
+            return Vec::new();
+        }
         for (terminal_id, closed_session) in closed_terminals {
-            let mut owner = service.lock().unwrap();
-            if !owner
-                .sessions
-                .get(&terminal_id)
-                .is_some_and(|s| Arc::ptr_eq(s, &closed_session))
-            {
-                continue;
-            }
-            owner.sessions.remove(&terminal_id);
-            drop(owner);
             let exit_code = closed_session
                 .lock()
                 .unwrap()
-                .child
-                .as_mut()
-                .and_then(|child| child.try_wait().ok().flatten())
-                .map_or(0, |status| status.exit_code() as i32);
+                .child_exit
+                .map_or(0, |(code, _)| code);
             let mut response = TerminalResponse::new();
             let mut closed = TerminalClosed::new();
             closed.terminal_id = terminal_id;
@@ -1997,6 +2045,38 @@ impl TerminalServiceProxy {
         }
 
         responses
+    }
+
+    fn retire_exited(
+        service: &Mutex<PersistentTerminalService>,
+        current: Option<&AtomicBool>,
+        exited: &mut Vec<(i32, &Arc<Mutex<TerminalSession>>)>,
+    ) -> bool {
+        let is_current = || current.map_or(true, |active| active.load(Ordering::Acquire));
+        if exited.is_empty() {
+            return is_current();
+        }
+        // A reconnect reuses the Arc. Check ownership under the same lock
+        // as subscribe before committing any exits from this polling cycle.
+        let mut owner = service.lock().unwrap();
+        if !is_current() {
+            return false;
+        }
+        // Removal commits the close exactly once. The snapshot keeps each
+        // terminal alive until the service lock is released, even on ID reuse.
+        exited.retain(|(id, session)| {
+            if owner
+                .sessions
+                .get(id)
+                .is_some_and(|s| Arc::ptr_eq(s, session))
+            {
+                owner.sessions.remove(id);
+                true
+            } else {
+                false
+            }
+        });
+        true
     }
 
     /// Forget a detached, non-persistent service. The worker unregisters
@@ -2054,6 +2134,209 @@ mod tests {
         service.sessions.insert(1, Arc::new(Mutex::new(session)));
     }
 
+    // Hold the final read back until the test has polled the exited process.
+    fn delayed_reader() -> (super::TerminalSession, std::sync::mpsc::Sender<Vec<u8>>) {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let mut session = super::TerminalSession::new(1, 24, 80);
+        session.state = super::SessionState::Active {
+            pending_buffer: None,
+            sigwinch: super::SigwinchPhase::Idle,
+        };
+        let (release, wait) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
+        session.output_rx = Some(rx);
+        session.reader_thread = Some(thread::spawn(move || {
+            if let Ok(tail) = wait.recv_timeout(Duration::from_secs(3)) {
+                let _ = tx.try_send(tail);
+            }
+        }));
+        (session, release)
+    }
+
+    fn wait_for_reader(session: &super::TerminalSession) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let reader = session.reader_thread.as_ref().unwrap();
+        while !reader.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_child_exit_waits_for_reader_tail_and_keeps_status() {
+        use std::{
+            process::Command,
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let owner = super::subscribe(super::generate_service_id(), false, false).unwrap();
+        let mut child = Command::new("/bin/false").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let (mut session, release) = delayed_reader();
+        let (input, rx) = mpsc::sync_channel(1);
+        session.child = Some(Box::new(child));
+        session.input_tx = Some(input);
+        add_session(&owner, session);
+        let snapshot = owner.service.lock().unwrap().sessions[&1].clone();
+        assert!(owner.read_outputs().is_empty());
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        release.send(b"tail".to_vec()).unwrap();
+        wait_for_reader(&snapshot.lock().unwrap());
+        let output = owner.read_outputs();
+        assert_eq!(output.len(), 2);
+        assert_eq!(&output[0].data().data[..], b"tail");
+        assert_eq!(output[1].closed().terminal_id, 1);
+        assert_eq!(output[1].closed().exit_code, 1);
+        assert!(owner.read_outputs().is_empty());
+    }
+
+    #[test]
+    fn inherited_pty_does_not_hold_exited_session_forever() {
+        let owner = super::subscribe(super::generate_service_id(), false, false).unwrap();
+        let (mut session, release) = delayed_reader();
+        session.child_exit = Some((7, std::time::Instant::now() - super::PTY_DRAIN_TIMEOUT));
+        add_session(&owner, session);
+        let snapshot = owner.service.lock().unwrap().sessions[&1].clone();
+        let output = owner.read_outputs();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].closed().exit_code, 7);
+        assert!(owner.service.lock().unwrap().sessions.is_empty());
+        drop(release);
+        drop(snapshot);
+    }
+
+    #[test]
+    fn explicit_close_during_drain_preserves_status_and_closes_once() {
+        let id = super::generate_service_id();
+        let owner = super::subscribe(id.clone(), false, false).unwrap();
+        let (mut session, release) = delayed_reader();
+        session.child_exit = Some((9, std::time::Instant::now()));
+        add_session(&owner, session);
+        let snapshot = owner.service.lock().unwrap().sessions[&1].clone();
+        let proxy = super::TerminalServiceProxy::new(id, Some(false), None);
+        let mut close = super::CloseTerminal::new();
+        close.terminal_id = 1;
+        let response = proxy
+            .handle_close(&mut owner.service.lock().unwrap(), &close)
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.closed().exit_code, 9);
+        drop(release);
+        drop(snapshot);
+        assert!(owner.read_outputs().is_empty());
+    }
+
+    #[test]
+    fn a_detached_shell_prevents_an_idle_update() {
+        let id = super::generate_service_id();
+        let owner = super::subscribe(id.clone(), true, false).unwrap();
+        add_session(&owner, super::TerminalSession::new(1, 24, 80));
+        drop(owner);
+        let idle = crate::updater::has_no_active_conns();
+        drop(super::subscribe(id, false, false).unwrap());
+        assert!(!idle);
+    }
+
+    #[test]
+    fn detached_helper_requires_exit_and_reader_completion_before_replay_grace() {
+        use std::{sync::mpsc, thread, time::Instant};
+
+        let now = Instant::now();
+        let (input, _rx) = mpsc::sync_channel(1);
+        let mut session = super::TerminalSession::new(1, 24, 80);
+        session.input_tx = Some(input);
+        let (done, wait) = mpsc::channel();
+        session.reader_thread = Some(thread::spawn(move || {
+            let _ = wait.recv();
+        }));
+        assert!(!session.helper_exit_ready(true, now));
+        assert!(session.input_tx.is_some());
+        done.send(()).unwrap();
+        wait_for_reader(&session);
+        let later = now + super::SERVICE_IDLE_TIMEOUT * 2;
+        assert!(!session.helper_exit_ready(false, later));
+        assert!(session.input_tx.is_some());
+        assert!(!session.helper_exit_ready(true, later));
+        assert!(session.input_tx.is_none());
+        assert!(session.helper_exit_ready(true, later + super::SERVICE_CLEANUP_INTERVAL));
+    }
+
+    #[test]
+    fn reconnect_replays_exited_terminal_tail_before_closed() {
+        use std::{sync::mpsc, thread};
+
+        let id = super::generate_service_id();
+        let owner = super::subscribe(id.clone(), false, false).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut session = super::TerminalSession::new(1, 24, 80);
+        session.output_rx = Some(rx);
+        session.reader_thread = Some(thread::spawn(move || {
+            tx.send(b"tail".to_vec()).unwrap();
+        }));
+        wait_for_reader(&session);
+        add_session(&owner, session);
+        assert!(owner.read_outputs().is_empty());
+        let proxy = super::TerminalServiceProxy::new(id, Some(false), None);
+        let mut open = super::OpenTerminal::new();
+        open.terminal_id = 1;
+        let mut service = owner.service.lock().unwrap();
+        assert!(service.sessions.contains_key(&1));
+        proxy.handle_open(&mut service, &open).unwrap();
+        drop(service);
+        let output = owner.read_outputs();
+        assert_eq!(output.len(), 2);
+        assert_eq!(&output[0].data().data[..], b"tail");
+        assert_eq!(output[1].closed().terminal_id, 1);
+        assert!(owner.read_outputs().is_empty());
+    }
+
+    #[test]
+    fn reconnect_between_exit_detection_and_removal_keeps_the_tail() {
+        let id = super::generate_service_id();
+        let old = super::subscribe(id.clone(), false, false).unwrap();
+        let mut session = super::TerminalSession::new(1, 24, 80);
+        session.state = super::SessionState::Active {
+            pending_buffer: None,
+            sigwinch: super::SigwinchPhase::Idle,
+        };
+        session.output_buffer.append(b"last line");
+        session.reader_thread = Some(std::thread::spawn(|| {}));
+        wait_for_reader(&session);
+        add_session(&old, session);
+
+        // Pause the old poll after it observed EOF and buffered the last bytes.
+        let snapshot = old.service.lock().unwrap().sessions[&1].clone();
+        let mut exits = vec![(1, &snapshot)];
+        let new = super::subscribe(id.clone(), false, false).unwrap();
+        assert!(!super::TerminalServiceProxy::retire_exited(
+            &old.service,
+            Some(&old.current),
+            &mut exits,
+        ));
+        let proxy = super::TerminalServiceProxy::new(id, Some(false), None);
+        let mut open = super::OpenTerminal::new();
+        open.terminal_id = 1;
+        let mut service = new.service.lock().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&service.sessions[&1], &snapshot));
+        proxy.handle_open(&mut service, &open).unwrap();
+        drop(service);
+
+        assert!(old.read_outputs().is_empty());
+        let output = new.read_outputs();
+        assert_eq!(output.len(), 2);
+        assert_eq!(&output[0].data().data[..], b"last line");
+        assert_eq!(output[1].closed().terminal_id, 1);
+        assert!(new.read_outputs().is_empty());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn cleanup_reaps_a_detached_shell_only_after_exit() {
@@ -2071,7 +2354,15 @@ mod tests {
         let input = child.stdin.take().unwrap();
         let mut session = super::TerminalSession::new(1, 24, 80);
         session.child = Some(Box::new(child));
+        // The reader may see EOF before a redirected process actually exits.
+        session.state = super::SessionState::Active {
+            pending_buffer: None,
+            sigwinch: super::SigwinchPhase::Idle,
+        };
+        session.reader_thread = Some(std::thread::spawn(|| {}));
+        wait_for_reader(&session);
         add_session(&owner, session);
+        assert!(owner.read_outputs().is_empty());
         drop(owner);
         super::cleanup_inactive_services();
         assert!(super::get_service(&id).is_some());

@@ -13,7 +13,6 @@ use hbb_common::{
     config::{self, Config},
     libc::{c_int, wchar_t},
     log, sleep,
-    sysinfo::{Pid, System},
     timeout, tokio,
 };
 use std::{
@@ -104,6 +103,9 @@ pub(crate) mod installer_files;
 mod installer_handoff;
 mod installer_shell;
 pub(crate) mod keyboard;
+mod update;
+pub use update::update_me;
+pub(crate) use update::UPDATE_CHILD_ARG;
 mod verified_update;
 mod msi_registry;
 pub(crate) use acl::current_process_user_sid_string;
@@ -669,12 +671,14 @@ async fn service_session_to_start(
 
 #[tokio::main(flavor = "current_thread")]
 async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
+    // The SCM handler must return promptly, even while IPC is starting.
+    let (stop, mut shutdown) = tokio::sync::mpsc::channel(1);
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         log::info!("Got service control event: {:?}", control_event);
         match control_event {
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
-                send_close(crate::POSTFIX_SERVICE).ok();
+                let _ = stop.try_send(());
                 ServiceControlHandlerResult::NoError
             }
             _ => ServiceControlHandlerResult::NotImplemented,
@@ -684,30 +688,34 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     // Register system service event handler
     let status_handle = service_control_handler::register(crate::get_app_name(), event_handler)?;
 
-    let next_status = ServiceStatus {
-        // Should match the one from system service registry
+    let mut status = ServiceStatus {
         service_type: SERVICE_TYPE,
-        // The new state
         current_state: ServiceState::Running,
-        // Accept stop events when running
         controls_accepted: ServiceControlAccept::STOP,
-        // Used to report an error when starting or stopping only, otherwise must be zero
         exit_code: ServiceExitCode::Win32(0),
-        // Only used for pending states, otherwise must be zero
         checkpoint: 0,
-        // Only used for pending states, otherwise must be zero
         wait_hint: Duration::default(),
         process_id: None,
     };
-
-    // Tell the system that the service is running now
-    status_handle.set_service_status(next_status)?;
+    let mut incoming = match ipc::new_listener(crate::POSTFIX_SERVICE).await {
+        Ok(incoming) => incoming,
+        Err(error) => {
+            status.current_state = ServiceState::Stopped;
+            status.controls_accepted = ServiceControlAccept::empty();
+            status.exit_code = ServiceExitCode::ServiceSpecific(1);
+            allow_err!(status_handle.set_service_status(status));
+            return Err(error);
+        }
+    };
+    status_handle.set_service_status(status.clone())?;
 
     let mut session_id = u32::MAX;
     let mut h_process: HANDLE = NULL;
-    let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
     loop {
+        if shutdown.try_recv().is_ok() {
+            break;
+        }
         let mut exit_code = 0;
         if !h_process.is_null()
             && unsafe { GetExitCodeProcess(h_process, &mut exit_code) } == TRUE
@@ -744,7 +752,12 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
             }
         }
 
-        if let Ok(Some(Ok(stream))) = timeout(super::SERVICE_INTERVAL, incoming.next()).await {
+        let next = tokio::select! {
+            biased;
+            _ = shutdown.recv() => break,
+            result = timeout(super::SERVICE_INTERVAL, incoming.next()) => result,
+        };
+        if let Ok(Some(Ok(stream))) = next {
             let mut stream = ipc::Connection::new(stream);
             // Recompute after awaiting incoming.next() to avoid stale authorization.
             let expected_active_session_id =
@@ -766,20 +779,21 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         }
     }
 
+    status.current_state = ServiceState::StopPending;
+    status.controls_accepted = ServiceControlAccept::empty();
+    status.checkpoint = 1;
+    status.wait_hint = Duration::from_secs(5);
+    allow_err!(status_handle.set_service_status(status.clone()));
+    drop(incoming);
     if !h_process.is_null() {
         send_close_async("").await.ok();
         unsafe { CloseHandle(h_process) };
     }
 
-    status_handle.set_service_status(ServiceStatus {
-        service_type: SERVICE_TYPE,
-        current_state: ServiceState::Stopped,
-        controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
-        process_id: None,
-    })?;
+    status.current_state = ServiceState::Stopped;
+    status.checkpoint = 0;
+    status.wait_hint = Duration::default();
+    status_handle.set_service_status(status)?;
 
     Ok(())
 }
@@ -891,12 +905,10 @@ pub fn run_exe_in_session(
             io::Error::last_os_error()
         );
     }
+    // LaunchProcessWin transfers the process handle, but callers of this
+    // detached launcher receive no Child to reap.
+    unsafe { CloseHandle(h) };
     Ok(None)
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn send_close(postfix: &str) -> ResultType<()> {
-    send_close_async(postfix).await
 }
 
 async fn send_close_async(postfix: &str) -> ResultType<()> {
@@ -3314,260 +3326,6 @@ fn get_directory_size_kb(path: &str) -> u64 {
     total_size / 1024
 }
 
-fn update_payload_commands(
-    src_exe: &str,
-    exe: &str,
-    path: &str,
-    is_msi: bool,
-    restore_service: Option<&str>,
-    reg_cmd: &str,
-) -> ResultType<String> {
-    let restore_service_cmd = restore_service
-        .map(|name| {
-            format!(
-                "sc start {name}\n\
-                 if not \"%errorlevel%\"==\"0\" if not \"%errorlevel%\"==\"{ERROR_SERVICE_ALREADY_RUNNING}\" exit /b %errorlevel%"
-            )
-        })
-        .unwrap_or_default();
-    // Publish the new version only after copying the files and restarting
-    // the service, if it was running before this update.
-    Ok(format!(
-        "{copy_exe}\n{rename_exe}\n{remove_meta_toml}\n{restore_service_cmd}\n{reg_cmd}",
-        copy_exe = copy_exe_cmd(src_exe, exe, path)?,
-        rename_exe = rename_exe_cmd(src_exe, path)?,
-        remove_meta_toml = remove_meta_toml_cmd(is_msi, path),
-    ))
-}
-
-pub fn update_me(debug: bool) -> ResultType<()> {
-    let app_name = crate::get_app_name();
-    let src_exe = std::env::current_exe()?.to_string_lossy().to_string();
-    let (subkey, path, _, exe) = get_install_info();
-    let is_installed = std::fs::metadata(&exe).is_ok();
-    if !is_installed {
-        bail!("{} is not installed.", &app_name);
-    }
-    let is_msi = is_msi_installed().ok();
-    let reg_msi_key = get_reg_msi_key(&subkey, is_msi)?;
-
-    let app_exe_name = &format!("{}.exe", &app_name);
-    // NOTE: The pids below are matched by command line, which can silently come
-    // back empty even while the processes are running:
-    // - a 32-bit build cannot read the command line of a 64-bit process, so it
-    //   shells out to `wmic` instead (#11638), and `wmic` is no longer installed
-    //   by default since Windows 11 24H2;
-    // - a non-elevated process cannot read the command line of an elevated one.
-    // The `taskkill` in the commands below matches by image name and is not
-    // affected, but `*_sessions` are then empty, so `_restore_session_guard`
-    // silently restores nothing and the update leaves the user without a tray
-    // icon and main window until the app is launched again. Reading the command
-    // line through `NtQueryInformationProcess` instead would fix the queries for
-    // every caller.
-    let main_window_pids =
-        crate::platform::get_pids_of_process_with_args::<_, &str>(&app_exe_name, &[]);
-    let main_window_sessions = main_window_pids
-        .iter()
-        .map(|pid| get_session_id_of_process(pid.as_u32()))
-        .flatten()
-        .collect::<Vec<_>>();
-    kill_process_by_pids(&app_exe_name, main_window_pids)?;
-    let tray_pids = crate::platform::get_pids_of_process_with_args(&app_exe_name, &["--tray"]);
-    let tray_sessions = tray_pids
-        .iter()
-        .map(|pid| get_session_id_of_process(pid.as_u32()))
-        .flatten()
-        .collect::<Vec<_>>();
-    kill_process_by_pids(&app_exe_name, tray_pids)?;
-    let is_service_running = is_self_service_running();
-
-    let mut version_major = "0";
-    let mut version_minor = "0";
-    let mut version_build = "0";
-    let versions: Vec<&str> = crate::VERSION.split(".").collect();
-    if versions.len() > 0 {
-        version_major = versions[0];
-    }
-    if versions.len() > 1 {
-        version_minor = versions[1];
-    }
-    if versions.len() > 2 {
-        version_build = versions[2];
-    }
-    let version = crate::VERSION.replace("-", ".");
-    let size = get_directory_size_kb(&path);
-    let build_date = crate::BUILD_DATE;
-    // Use the icon in the previous installation directory if possible.
-    let display_icon = get_custom_icon("", &exe).unwrap_or(exe.to_string());
-
-    fn get_reg_cmd(
-        subkey: &str,
-        is_msi: Option<bool>,
-        display_icon: &str,
-        version: &str,
-        build_date: &str,
-        version_major: &str,
-        version_minor: &str,
-        version_build: &str,
-        size: u64,
-    ) -> String {
-        let reg_display_icon = if is_msi.unwrap_or(false) {
-            "".to_string()
-        } else {
-            format!(
-                "reg add {} /f /v DisplayIcon /t REG_SZ /d \"{}\"",
-                subkey, display_icon
-            )
-        };
-        format!(
-            "
-{reg_display_icon}
-reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
-reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
-reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
-reg add {subkey} /f /v VersionMajor /t REG_DWORD /d {version_major}
-reg add {subkey} /f /v VersionMinor /t REG_DWORD /d {version_minor}
-reg add {subkey} /f /v VersionBuild /t REG_DWORD /d {version_build}
-reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
-        "
-        )
-    }
-
-    let reg_cmd = {
-        let reg_cmd_main = get_reg_cmd(
-            &subkey,
-            is_msi,
-            &display_icon,
-            &version,
-            &build_date,
-            &version_major,
-            &version_minor,
-            &version_build,
-            size,
-        );
-        let reg_cmd_msi = if let Some(reg_msi_key) = &reg_msi_key {
-            // This is best-effort: failure may leave a stale version in the Windows app list,
-            // but should not interrupt the update.
-            format!("reg add {reg_msi_key} /f /v DisplayVersion /t REG_SZ /d \"{version}\"")
-        } else {
-            "".to_owned()
-        };
-        format!("{}{}", reg_cmd_main, reg_cmd_msi)
-    };
-
-    let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
-    let payload = update_payload_commands(
-        &src_exe,
-        &exe,
-        &path,
-        is_msi.unwrap_or(true),
-        is_service_running.then_some(app_name.as_str()),
-        &reg_cmd,
-    )?;
-
-    // No need to check the install option here, `is_rd_printer_installed` rarely fails.
-    let is_printer_installed = remote_printer::is_rd_printer_installed(&app_name).unwrap_or(false);
-    // Do nothing if the printer is not installed or failed to query if the printer is installed.
-    let (uninstall_printer_cmd, install_printer_cmd) = if is_printer_installed {
-        (
-            format!("\"{}\" --uninstall-remote-printer", &src_exe),
-            format!("\"{}\" --install-remote-printer", &src_exe),
-        )
-    } else {
-        ("".to_owned(), "".to_owned())
-    };
-
-    // We do not try to remove all files in the old version.
-    // Because I don't know whether additional files will be installed here after installation, such as drivers.
-    // Just copy files to the installation directory works fine.
-    //if exist \"{path}\" rd /s /q \"{path}\"
-    // md \"{path}\"
-    //
-    // We need `taskkill` because:
-    // 1. There may be some other processes like `rustdesk --connect` are running.
-    // 2. Sometimes, the main window and the tray icon are showing
-    // while I cannot find them by `tasklist` or the methods above.
-    // There's should be 4 processes running: service, server, tray and main window.
-    // But only 2 processes are shown in the tasklist.
-    let cmds = format!(
-        "
-chcp 65001
-sc stop {app_name}
-taskkill /F /IM {app_name}.exe{filter}
-{payload}
-{uninstall_printer_cmd}
-{install_printer_cmd}
-{sleep}
-    ",
-        app_name = app_name,
-        sleep = if debug { "timeout 300" } else { "" },
-    );
-
-    let _restore_session_guard = crate::common::SimpleCallOnReturn {
-        b: true,
-        f: Box::new(move || {
-            let is_root = is_root();
-            if tray_sessions.is_empty() {
-                log::info!("No tray process found.");
-            } else {
-                log::info!(
-                    "Try to restore the tray process..., sessions: {:?}",
-                    &tray_sessions
-                );
-                // When not running as root, only spawn once since run_exe_direct
-                // doesn't target specific sessions.
-                let mut spawned_non_root_tray = false;
-                for s in tray_sessions.clone().into_iter() {
-                    if s != 0 {
-                        // We need to check if is_root here because if `update_me()` is called from
-                        // the main window running with administrator permission,
-                        // `run_exe_in_session()` will fail with error 1314 ("A required privilege is
-                        // not held by the client").
-                        //
-                        // This issue primarily affects the MSI-installed version running in Administrator
-                        // session during testing, but we check permissions here to be safe.
-                        if is_root {
-                            allow_err!(run_exe_in_session(&exe, vec!["--tray"], s, true));
-                        } else if !spawned_non_root_tray {
-                            // Only spawn once for non-root since run_exe_direct doesn't take session parameter
-                            allow_err!(run_exe_direct(&exe, vec!["--tray"], false));
-                            spawned_non_root_tray = true;
-                        }
-                    }
-                }
-            }
-            if main_window_sessions.is_empty() {
-                log::info!("No main window process found.");
-            } else {
-                log::info!("Try to restore the main window process...");
-                std::thread::sleep(std::time::Duration::from_millis(2000));
-                // When not running as root, only spawn once since run_exe_direct
-                // doesn't target specific sessions.
-                let mut spawned_non_root_main = false;
-                for s in main_window_sessions.clone().into_iter() {
-                    if s != 0 {
-                        if is_root {
-                            allow_err!(run_exe_in_session(&exe, vec![], s, true));
-                        } else if !spawned_non_root_main {
-                            // Only spawn once for non-root since run_exe_direct doesn't take session parameter
-                            allow_err!(run_exe_direct(&exe, vec![], false));
-                            spawned_non_root_main = true;
-                        }
-                    }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(300));
-        }),
-    };
-
-    run_cmds(cmds, debug, "update")?;
-
-    std::thread::sleep(std::time::Duration::from_millis(2000));
-    log::info!("Update completed.");
-
-    Ok(())
-}
-
 fn normalize_msi_product_code(value: &str) -> Option<String> {
     let value = value.trim().trim_matches('"');
     let value = value.strip_prefix('{')?.strip_suffix('}')?;
@@ -3709,27 +3467,6 @@ fn get_reg_msi_key(subkey: &str, is_msi: Option<bool>) -> ResultType<Option<Stri
         return Ok(None);
     };
     Ok(Some(get_msi_uninstall_subkey(&product_code)?))
-}
-
-// Double confirm the process name
-fn kill_process_by_pids(name: &str, pids: Vec<Pid>) -> ResultType<()> {
-    let name = name.to_lowercase();
-    let s = System::new_all();
-    // No need to check all names of `pids` first, and kill them then.
-    // It's rare case that they're not matched.
-    for pid in pids {
-        if let Some(process) = s.process(pid) {
-            if process.name().to_lowercase() != name {
-                bail!("Failed to kill the process, the names are mismatched.");
-            }
-            if !process.kill() {
-                bail!("Failed to kill the process");
-            }
-        } else {
-            bail!("Failed to kill the process, the pid is not found");
-        }
-    }
-    Ok(())
 }
 
 // Don't launch tray app when running with `\qn`.

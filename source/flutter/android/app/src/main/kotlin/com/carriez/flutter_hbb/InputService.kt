@@ -99,6 +99,7 @@ class InputService : AccessibilityService() {
     private var mouseX = 0
     private var mouseY = 0
     private val inputHandler = Handler(Looper.getMainLooper())
+    @Volatile private var inputGeneration = 0L
     private var longPressTask: Runnable? = null
     private var recentActionTask: Runnable? = null
     // 100(tap timeout) + 400(long press timeout)
@@ -116,10 +117,11 @@ class InputService : AccessibilityService() {
     // Pointer events arrive on native threads. Serialize the delayed actions
     // with those events and unbind, without queuing every mouse move on the UI.
     private fun postInput(delay: Long, action: (Runnable) -> Unit): Runnable {
+        val generation = inputGeneration
         val task = object : Runnable {
             override fun run() {
                 synchronized(this@InputService) {
-                    if (ctx === this@InputService) action(this)
+                    if (ctx === this@InputService && generation == inputGeneration) action(this)
                 }
             }
         }
@@ -462,6 +464,7 @@ class InputService : AccessibilityService() {
 
     @RequiresApi(Build.VERSION_CODES.N)
     fun onKeyEvent(data: ByteArray) {
+        val generation = inputGeneration
         if (ctx !== this) return
         val key = KeyEvent.parseFrom(data)
         val text = when {
@@ -492,10 +495,11 @@ class InputService : AccessibilityService() {
         }
 
         inputHandler.post {
-            if (ctx !== this) return@post
+            if (ctx !== this || generation != inputGeneration) return@post
             val nodes = possibleAccessibiltyNodes()
             try {
                 for (node in nodes) {
+                    if (generation != inputGeneration) break
                     if (!trySendKeyEvent(event, node, text)) continue
                     if (up != null) trySendKeyEvent(up, node, null)
                     break
@@ -701,18 +705,26 @@ class InputService : AccessibilityService() {
         Log.d(logTag, "onServiceConnected!")
     }
 
+    // The accessibility service outlives a desktop session. A task may already
+    // have left the main queue and be waiting for this lock when we disconnect.
+    @Synchronized
+    internal fun cancelPendingInput() {
+        inputGeneration++
+        inputHandler.removeCallbacksAndMessages(null)
+        longPressTask = null
+        recentActionTask = null
+        wheelActionsQueue.clear()
+        isWheelActionsPolling = false
+        leftIsDown = false
+        mouseX = 0
+        mouseY = 0
+        stroke = null
+        touchPath.reset()
+    }
+
     private fun releaseInput() {
         synchronized(this) {
-            inputHandler.removeCallbacksAndMessages(null)
-            longPressTask = null
-            recentActionTask = null
-            wheelActionsQueue.clear()
-            isWheelActionsPolling = false
-            leftIsDown = false
-            mouseX = 0
-            mouseY = 0
-            stroke = null
-            touchPath.reset()
+            cancelPendingInput()
             fakeEditTextForTextStateCalculation = null
             if (ctx !== this) return
             ctx = null

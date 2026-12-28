@@ -25,6 +25,14 @@ const _native = MethodChannel('mixin.one/flutter_multi_window');
 const _messages = MethodChannel('mixin.one/flutter_multi_window_channel');
 
 class _DesktopBinding extends ClientBinding {
+  final stoppedEvents = <String>[];
+
+  @override
+  Future<void> stopGlobalEventStream(
+      {required String appType, dynamic hint}) async {
+    stoppedEvents.add(appType);
+  }
+
   final sessions = <(String, bool, String)>[];
   final savedPrefs = <String>[];
   final positions = <String, LastWindowPosition>{};
@@ -96,6 +104,7 @@ class _DesktopBinding extends ClientBinding {
       '{"info":{"hostname":""}}';
 
   bool currentProfile = true;
+  String cliSnapshot = '[]';
   final rules = <List<Object>>[];
   final edits = <int>[];
   @override
@@ -128,7 +137,7 @@ class _DesktopBinding extends ClientBinding {
 
   @override
   Future<String> mainListCliTunnels({required String id, dynamic hint}) async =>
-      '[]';
+      cliSnapshot;
   @override
   String mainGetLocalOption({required String key, dynamic hint}) =>
       key == kOptionEnableConfirmClosingTabs && !confirm ? 'N' : '';
@@ -294,6 +303,8 @@ void main() {
     await closing;
     expect(calls.map((item) => item.arguments), ids);
     expect(rustDeskWinManager.getActiveWindows(), {ids[1]});
+    expect(binding.stoppedEvents,
+        [subWindowEventChannel(ids.first), subWindowEventChannel(ids.last)]);
     expect(binding.positions.keys, ['peer_0', 'peer_1', 'peer_2']);
     expect(binding.positions.values.map((pos) => pos.width), everyElement(900));
 
@@ -303,6 +314,20 @@ void main() {
     await retry;
     expect(calls.map((item) => item.arguments), [...ids, ids[1]]);
     expect(rustDeskWinManager.getActiveWindows(), isEmpty);
+    expect(binding.stoppedEvents.last, subWindowEventChannel(ids[1]));
+    expect(binding.stoppedEvents.toSet(), ids.map(subWindowEventChannel).toSet());
+  });
+
+  testWidgets('hiding a reusable remote window keeps its global events',
+      (tester) async {
+    final id = nextId;
+    await rustDeskWinManager.moveTabToNewWindow(
+        1, 'peer_A', 'session_A', WindowType.RemoteDesktop);
+    await rustDeskWinManager.unregisterActiveWindow(id);
+    await tester.pump(Duration.zero);
+    expect(binding.stoppedEvents, isEmpty);
+    await rustDeskWinManager.registerActiveWindow(id);
+    expect(binding.stoppedEvents, isEmpty);
   });
 
   testWidgets('each hidden terminal retires once while main stays open',
@@ -361,6 +386,7 @@ void main() {
     final next = await rustDeskWinManager.newTerminal('peer_A');
     expect(next.windowId, isNot(previous.windowId));
     await tester.pump(Duration.zero);
+    expect(binding.stoppedEvents, [subWindowEventChannel(previous.windowId)]);
     expect(native.where((c) => c.method == 'close'), hasLength(1));
     expect(rustDeskWinManager.getActiveWindows(), {next.windowId});
     messenger.setMockMethodCallHandler(_messages, (call) async {
@@ -374,6 +400,10 @@ void main() {
           code: '-1', message: 'target window channel not found.');
     });
     final fresh = await rustDeskWinManager.newTerminal('peer_C');
+    expect(binding.stoppedEvents, [
+      subWindowEventChannel(previous.windowId),
+      subWindowEventChannel(next.windowId),
+    ]);
     expect(rustDeskWinManager.getActiveWindows(),
         {another.windowId, fresh.windowId});
   });
@@ -445,9 +475,14 @@ void main() {
         reason: 'no folder was loaded before cancellation');
     expect(native.map((c) => c.method), isNot(contains('close')));
     await _deliver(tester, kWindowEventNewFileTransfer, params);
-    expect(binding.sessions, hasLength(2));
+    await _deliver(tester, kWindowEventNewFileTransfer, params);
+    expect(tabs.length, 1);
+    expect(binding.sessions, hasLength(1),
+        reason: 'the previous transfer still owns the native connection');
     binding.closing!.complete();
     await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    expect(binding.sessions, hasLength(2));
     expect(tabs.length, 1);
     expect(native.map((c) => c.method), isNot(contains('close')));
     final close =
@@ -460,6 +495,101 @@ void main() {
     expect(binding.closed, hasLength(2));
     expect(binding.closed.toSet(), hasLength(2));
     expect(tester.takeException(), isNull);
+  });
+
+  for (final failure in ['timeout', 'bridge error']) {
+    testWidgets('file close $failure only holds its own peer until manual retry',
+        (tester) async {
+      desktopType = DesktopType.fileTransfer;
+      kWindowType = WindowType.FileTransfer;
+      await tester.binding.setSurfaceSize(const Size(1680, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const params = {'windowId': 42, 'id': 'files'};
+      await mount(tester, const FileManagerTabPage(params: params));
+      final tabs = Get.find<DesktopTabController>();
+      binding.closing = Completer<void>();
+      tabs.closeBy('files');
+      await tester.pump();
+      await _deliver(tester, kWindowEventNewFileTransfer, {...params, 'id': 'other'});
+      expect(binding.sessions.map((item) => item.$1), ['files', 'other']);
+      final old = binding.closed.single;
+      await _deliver(tester, kWindowEventNewFileTransfer, params);
+      if (failure == 'timeout') {
+        await tester.pump(const Duration(seconds: 4));
+      } else {
+        binding.closing!.completeError(StateError('close failed'));
+        await tester.pump();
+      }
+      await tester.pump();
+      expect(find.text('Could not start this session. Close the previous window and try again.'),
+          findsOneWidget);
+      if (failure == 'timeout') {
+        // Closing the error page cannot clear an outstanding native release.
+        tabs.closeBy('files');
+        await tester.pump();
+        await _deliver(tester, kWindowEventNewFileTransfer, params);
+        expect(binding.sessions, hasLength(2));
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pump();
+        expect(find.widgetWithText(OutlinedButton, 'Retry'), findsOneWidget);
+        binding.closing!.complete();
+      }
+      binding.closing = null;
+      await tester.pump();
+      expect(binding.sessions, hasLength(2));
+      expect(native.map((c) => c.method), isNot(contains('close')));
+      tabs.closeBy('files');
+      await tester.pump();
+      await _deliver(tester, kWindowEventNewFileTransfer, params);
+      expect(binding.sessions.map((item) => item.$1), ['files', 'other', 'files']);
+      expect(binding.closed, [old, if (failure == 'bridge error') old]);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+    });
+  }
+
+  testWidgets('file window can close while a peer still owns its connection',
+      (tester) async {
+    desktopType = DesktopType.fileTransfer;
+    kWindowType = WindowType.FileTransfer;
+    await tester.binding.setSurfaceSize(const Size(1680, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    const original = 'files/r@first.invalid?mode=1';
+    const replacement = 'files@first.invalid?mode=2';
+    const other = 'files@second.invalid';
+    const params = {'windowId': 42, 'id': original};
+    await mount(tester, const FileManagerTabPage(params: params));
+    final tabs = Get.find<DesktopTabController>();
+    binding.closing = Completer<void>();
+    final close =
+        tester.widget<DesktopTab>(find.byType(DesktopTab)).onWindowCloseButton!;
+    final result = close();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 4));
+    expect(await result, isTrue);
+    expect(tabs.pendingWindowClose, isNull);
+    final old = binding.closed.single;
+    Future<void> open(String id) =>
+        _deliver(tester, kWindowEventNewFileTransfer, {...params, 'id': id});
+    await open(other);
+    await open(replacement);
+    await open(original);
+    expect(tabs.length, 2);
+    expect(tabs.state.value.selectedTabInfo.key, replacement);
+    expect(binding.sessions.map((s) => s.$1), [original, other]);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump();
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Retry'));
+    await tester.pump();
+    expect(binding.closed, [old]);
+    expect(binding.sessions, hasLength(2));
+    binding.closing!.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(binding.sessions.map((s) => s.$1), [original, other, replacement]);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+    expect(binding.closed.toSet(), hasLength(3));
   });
 
   testWidgets('a previous account can stop its displayed tunnel but cannot add one',
@@ -496,6 +626,42 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 1));
     expect(binding.closed, hasLength(1));
+  });
+
+  testWidgets('a CLI read failure invalidates the last observed listener',
+      (tester) async {
+    desktopType = DesktopType.portForward;
+    kWindowType = WindowType.PortForward;
+    binding.cliSnapshot = jsonEncode([
+      {
+        'tunnel_id': 'first',
+        'state': 'active',
+        'local_port': 31001,
+        'remote_host': 'example.invalid',
+        'remote_port': 80,
+      }
+    ]);
+    await mount(
+        tester,
+        const PortForwardTabPage(params: {
+          'windowId': 42,
+          'id': 'peer_A',
+          'isRDP': false,
+        }));
+    expect(find.text('CLI · Active'), findsOneWidget);
+    binding.cliSnapshot = '{"error":"directory unavailable"}';
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.text('CLI · Active'), findsNothing);
+    expect(find.text('CLI · Status unavailable'), findsOneWidget);
+    expect(find.text('example.invalid'), findsOneWidget);
+    binding.cliSnapshot = '[]';
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump();
+    expect(find.text('example.invalid'), findsNothing);
+    expect(find.text('CLI tunnel status unavailable'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
   });
 
   testWidgets('same-peer forwarding reselects the tab without switching modes',

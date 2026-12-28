@@ -273,8 +273,7 @@ impl Drop for FrameReceipt {
     }
 }
 
-// A native viewer releases the receipt on dequeue. Track the actual flush
-// separately without changing the protocol or the number of in-flight frames.
+// Record the AV1 flush even when an ACK window owns the capture receipt.
 pub(super) struct FrameWrite {
     owner: Arc<VideoFrameController>,
     generation: u64,
@@ -510,7 +509,7 @@ impl VideoFrameController {
         self.qos.lock().unwrap().allow_idle_quality()
     }
 
-    fn wait(&self, timeout: Duration) -> bool {
+    pub(super) fn wait(&self, timeout: Duration) -> bool {
         let (pending, _) = self
             .ready
             .wait_timeout_while(self.pending.lock().unwrap(), timeout, |p| {

@@ -704,7 +704,7 @@ String formatDurationToTime(Duration duration) {
 }
 
 closeConnection({String? id}) {
-  if (isAndroid || isIOS) {
+  if (isMobile) {
     final context = globalKey.currentContext;
     if (context == null || id != null && id != gFFI.id) return;
     // The remote page restores system bars on disposal. A stalled platform

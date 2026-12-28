@@ -33,6 +33,7 @@ fn configured_proxy() -> ResultType<Option<reqwest::Proxy>> {
 
 #[derive(Clone, Copy)]
 enum Redirects {
+    Manual,
     SameOrigin,
     Download,
 }
@@ -43,13 +44,16 @@ impl Redirects {
             return false;
         }
         match self {
-            // A 307 or 308 can replay the entire request body, including a password.
+            Self::Manual => false,
             Self::SameOrigin => from.origin() == to.origin(),
             Self::Download => to.scheme() == "https",
         }
     }
 
     fn policy(self) -> reqwest::redirect::Policy {
+        if matches!(self, Self::Manual) {
+            return reqwest::redirect::Policy::none();
+        }
         reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("Too many redirects");
@@ -94,11 +98,15 @@ fn create_http_client(tls_type: TlsType, redirects: Redirects) -> ResultType<Syn
 }
 
 pub fn create_http_client_async(tls_type: TlsType) -> ResultType<AsyncClient> {
-    build_http_client!(AsyncClient::builder().read_timeout(HTTP_READ_TIMEOUT), tls_type, Redirects::SameOrigin)
+    async_client(tls_type, Redirects::SameOrigin)
 }
 
 pub(crate) fn create_download_client(tls_type: TlsType) -> ResultType<AsyncClient> {
-    build_http_client!(AsyncClient::builder().read_timeout(HTTP_READ_TIMEOUT), tls_type, Redirects::Download)
+    async_client(tls_type, Redirects::Download)
+}
+
+fn async_client(tls_type: TlsType, redirects: Redirects) -> ResultType<AsyncClient> {
+    build_http_client!(AsyncClient::builder().read_timeout(HTTP_READ_TIMEOUT), tls_type, redirects)
 }
 
 pub fn get_url_for_tls<'a>(url: &'a str, proxy_conf: &'a Option<Socks5Server>) -> &'a str {
@@ -150,7 +158,8 @@ pub(crate) fn needs_api_proxy(url: &url::Url) -> bool {
 
 pub(crate) async fn send_verified_http(
     url: &str,
-    request: impl Fn(AsyncClient) -> reqwest::RequestBuilder,
+    method: reqwest::Method,
+    prepare: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
 ) -> ResultType<reqwest::Response> {
     let url_parts = url::Url::parse(url)?;
     if !matches!(url_parts.scheme(), "http" | "https") || needs_api_proxy(&url_parts) {
@@ -159,11 +168,21 @@ pub(crate) async fn send_verified_http(
     let proxy = Config::get_socks();
     let tls_url = get_url_for_tls(url, &proxy);
     let backend = verified_backend(tls_url).unwrap_or(TlsType::Rustls);
-    let (backend, response) = match request(create_http_client_async(backend)?).send().await {
+    // A 302 can mask a failed write and a 307/308 can replay it.
+    let redirects = if method == reqwest::Method::GET {
+        Redirects::SameOrigin
+    } else {
+        Redirects::Manual
+    };
+    let request = |tls| -> ResultType<_> {
+        let client = async_client(tls, redirects)?;
+        Ok(prepare(client.request(method.clone(), url)))
+    };
+    let (backend, response) = match request(backend)?.send().await {
         Ok(response) => (backend, response),
         Err(error) if tls_backend_retry(&error) => match alternate_tls_backend(backend) {
             Some(fallback) => {
-                let response = request(create_http_client_async(fallback)?)
+                let response = request(fallback)?
                     .send()
                     .await
                     .map_err(reqwest::Error::without_url)?;

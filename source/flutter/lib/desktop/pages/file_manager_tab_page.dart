@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_hbb/desktop/pages/desktop_session_release.dart';
 import 'package:flutter_hbb/desktop/pages/file_manager_page.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
@@ -25,29 +26,37 @@ class FileManagerTabPage extends StatefulWidget {
 
 class _FileManagerTabPageState extends State<FileManagerTabPage> {
   late final DesktopTabController tabController;
-  final _pages = <String, GlobalKey<FileManagerPageState>>{};
+  final _pages = <String, ({String id, GlobalKey<FileManagerPageState> key})>{};
+  final _releases = DesktopSessionReleases<String>();
 
   void _openTab(Map<String, dynamic> params) {
     final String id = params['id'];
-    if (tabController.jumpToByKey(id)) return;
+    final peer = desktopSessionPeer(id);
+    final existing = _pages[peer];
+    if (existing != null) {
+      tabController.jumpToByKey(existing.id);
+      return;
+    }
     final key = GlobalKey<FileManagerPageState>();
-    _pages[id] = key;
+    _pages[peer] = (id: id, key: key);
+    final page = FileManagerPage(
+      key: key,
+      id: id,
+      password: params['password'],
+      loginMethod: params['loginMethod'] ?? '',
+      isSharedPassword: params['isSharedPassword'],
+      tabController: tabController,
+      forceRelay: params['forceRelay'],
+      connToken: params['connToken'],
+    );
     tabController.add(TabInfo(
       key: id,
       label: id,
       selectedIcon: Icons.file_copy_sharp,
       unselectedIcon: Icons.file_copy_outlined,
       onTabCloseButton: () => tabController.closeBy(id),
-      page: FileManagerPage(
-        key: key,
-        id: id,
-        password: params['password'],
-        loginMethod: params['loginMethod'] ?? '',
-        isSharedPassword: params['isSharedPassword'],
-        tabController: tabController,
-        forceRelay: params['forceRelay'],
-        connToken: params['connToken'],
-      ),
+      page: _releases.afterRelease(peer, page,
+          isCurrent: () => _pages[peer]?.key == key),
     ));
   }
 
@@ -60,7 +69,7 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
       WindowController.fromWindowId(windowId())
           .setTitle(getWindowNameWithId(id));
     };
-    tabController.onRemoved = (_, id) => _closeTab(id);
+    tabController.onRemoved = (_, id) => _closeTab(desktopSessionPeer(id));
     _openTab(widget.params);
     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
       if (!mounted) return;
@@ -113,29 +122,21 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
 
   // A minimized window may not draw another frame. Start closing native
   // sessions when tabs are removed, even if dispose has not run yet.
-  Future<void> _release(Iterable<String> ids) async {
-    final pending = tabController.pendingWindowClose;
-    final closes = <Future<void>>[if (pending != null) pending];
-    for (final id in ids) {
-      final page = _pages.remove(id)?.currentState;
-      if (page != null) closes.add(page.closeSession());
+  Future<void> _release(Iterable<String> peers) {
+    final closes = <Future<void>>[];
+    for (final peer in peers) {
+      final page = _pages.remove(peer)?.key.currentState;
+      if (page == null) continue;
+      closes.add(_releases.track(peer, page.sessionId, page.closeSession()));
     }
-    final close = Future.wait(closes).then<void>((_) {}).timeout(
-          const Duration(seconds: 3),
-          onTimeout: () =>
-              debugPrint('File transfer window cleanup timed out.'),
-        );
-    tabController.pendingWindowClose = close;
-    await close;
-    if (identical(tabController.pendingWindowClose, close)) {
-      tabController.pendingWindowClose = null;
-    }
+    return _releases.waitForWindow(tabController, closes);
   }
 
-  Future<void> _closeTab(String id) async {
+  Future<void> _closeTab(String peer) async {
     final last = tabController.length == 0;
-    await _release([id]);
-    if (last && mounted && tabController.length == 0) {
+    await _release([peer]);
+    if (last && mounted && tabController.length == 0 &&
+        tabController.pendingWindowClose == null) {
       await WindowController.fromWindowId(windowId()).close();
     }
   }

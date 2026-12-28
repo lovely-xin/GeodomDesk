@@ -1,5 +1,5 @@
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use crate::clipboard::{clipboard_listener, update_clipboard, ClipboardSide};
+use crate::clipboard::{clipboard_listener, update_session_clipboard, ClipboardSide};
 use super::voice_call::VoiceCall;
 use crate::{
     client::{
@@ -615,6 +615,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                 }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                self.revoke_clipboard_writes();
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 if self.voice_call.close()
                     && self
@@ -710,9 +712,10 @@ impl<T: InvokeUiSession> Remote<T> {
             Client::try_stop_clipboard();
         }
 
-        // The Windows object is bound to the retired connection ID even after a retry.
+        // Windows and Linux FUSE check the owning connection ID even when
+        // the next round has already registered its clipboard.
         #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-        if cfg!(target_os = "windows") || _set_disconnected_ok {
+        if cfg!(any(target_os = "windows", target_os = "linux")) || _set_disconnected_ok {
             self.clear_file_clipboard();
         }
     }
@@ -726,6 +729,31 @@ impl<T: InvokeUiSession> Remote<T> {
 
     fn can_exchange_text_clipboard(&self) -> bool {
         self.is_connected && self.handler.is_text_clipboard_required() && self.is_active_round()
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn revoke_clipboard_writes(&self) {
+        let mut state = self.handler.connection_round_state.lock().unwrap();
+        if state.is_current_connected(self.round) {
+            state.clipboard_writes.revoke();
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn receive_clipboard(&mut self, items: Vec<Clipboard>) {
+        let ticket = {
+            let mut state = self.handler.connection_round_state.lock().unwrap();
+            if !state.is_current_connected(self.round) {
+                return;
+            }
+            state.clipboard_writes.ticket()
+        };
+        // A local toggle can race the original receive check. Read it after
+        // taking the ticket, without holding the round lock.
+        if self.handler.is_text_clipboard_required() {
+            self.initial_clipboard_pending = false;
+            update_session_clipboard(items, ClipboardSide::Client, ticket);
+        }
     }
 
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -897,6 +925,8 @@ impl<T: InvokeUiSession> Remote<T> {
         };
         match data {
             Data::Close => {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                self.revoke_clipboard_writes();
                 self.send_close_reason(peer, "").await;
                 if peer.is_webrtc() {
                     // Stop accepting local clipboard events during the final drain.
@@ -2142,10 +2172,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             crate::flutter::send_clipboard_msg_to_other_sessions(msg, session_id);
                         }
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        {
-                            self.initial_clipboard_pending = false;
-                            update_clipboard(vec![cb], ClipboardSide::Client);
-                        }
+                        self.receive_clipboard(vec![cb]);
                         #[cfg(target_os = "ios")]
                         {
                             let content = if cb.compress {
@@ -2175,10 +2202,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             crate::flutter::send_clipboard_msg_to_other_sessions(msg, session_id);
                         }
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        {
-                            self.initial_clipboard_pending = false;
-                            update_clipboard(_mcb.clipboards, ClipboardSide::Client);
-                        }
+                        self.receive_clipboard(_mcb.clipboards);
                         #[cfg(target_os = "ios")]
                         {
                             if let Some(cb) = _mcb
@@ -2526,6 +2550,13 @@ impl<T: InvokeUiSession> Remote<T> {
                             return false;
                         }
                         log::info!("Change permission {:?} -> {}", p.permission, p.enabled);
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        if !p.enabled && matches!(
+                            p.permission.enum_value(),
+                            Ok(Permission::Keyboard | Permission::Clipboard)
+                        ) {
+                            self.revoke_clipboard_writes();
+                        }
                         // https://github.com/rustdesk/rustdesk/issues/3703#issuecomment-1474734754
                         match p.permission.enum_value() {
                             Ok(Permission::Keyboard) => {

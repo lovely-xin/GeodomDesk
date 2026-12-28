@@ -896,7 +896,8 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
 
     // Thread: Read from input pipe, parse messages, write data to PTY or handle control commands
     let exiting_clone = exiting.clone();
-    let pty_master_clone = pty_master.clone();
+    // A blocked input read must not keep the pseudoconsole open after shell exit.
+    let pty_master_weak = Arc::downgrade(&pty_master);
     let input_thread = thread::spawn(move || {
         let mut input_pipe = input_pipe;
         let mut header_buf = [0u8; MSG_HEADER_SIZE];
@@ -972,14 +973,17 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
                         let rows = u16::from_le_bytes([payload_buf[0], payload_buf[1]]);
                         let cols = u16::from_le_bytes([payload_buf[2], payload_buf[3]]);
                         log::debug!("Resize: {}x{}", cols, rows);
-                        if let Ok(master) = pty_master_clone.lock() {
+                        let Some(pty_master) = pty_master_weak.upgrade() else {
+                            break;
+                        };
+                        if let Ok(master) = pty_master.lock() {
                             let _ = master.resize(PtySize {
                                 rows,
                                 cols,
                                 pixel_width: 0,
                                 pixel_height: 0,
                             });
-                        }
+                        };
                     }
                 }
                 _ => {
@@ -993,14 +997,10 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     });
 
     // Thread: Read from PTY, write to output pipe
-    let exiting_clone = exiting.clone();
     let output_thread = thread::spawn(move || {
         let mut output_pipe = output_pipe;
         let mut buf = vec![0u8; 4096];
         loop {
-            if exiting_clone.load(Ordering::SeqCst) {
-                break;
-            }
             match pty_reader.read(&mut buf) {
                 Ok(0) => {
                     log::debug!("PTY EOF");
@@ -1029,17 +1029,17 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     });
 
     // Wait for child process to exit
-    let exit_status = child.wait();
+    let exit_status = child.wait().context("Failed to wait for shell")?;
     log::info!("Shell exited: {:?}", exit_status);
 
     exiting.store(true, Ordering::SeqCst);
 
-    // Wait for threads
-    let _ = input_thread.join();
-    let _ = output_thread.join();
-
-    // pty_master will be dropped here, releasing PTY resources
+    // Closing the pseudoconsole lets the output worker drain through EOF.
+    // The input worker can still be waiting for the next named-pipe header.
+    // This dedicated helper exits after output drains; never wait for a key.
     drop(pty_master);
+    drop(input_thread);
+    let _ = output_thread.join();
 
     log::info!("Terminal helper exiting");
     Ok(())

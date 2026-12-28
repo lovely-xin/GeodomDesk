@@ -307,13 +307,13 @@ class MainService : Service() {
             if (SCREEN_INFO.width == w && SCREEN_INFO.height == h &&
                 SCREEN_INFO.scale == scale && SCREEN_INFO.dpi == dpi) return
             val restart = isStart
-        if (restart) stopCapture()
+            if (restart) pauseCapture()
             SCREEN_INFO.width = w
             SCREEN_INFO.height = h
             SCREEN_INFO.scale = scale
             SCREEN_INFO.dpi = dpi
             FFI.refreshScreen()
-        if (restart) startCapture()
+            if (restart) startCapture()
 
         }
     }
@@ -461,7 +461,7 @@ class MainService : Service() {
             return
         }
         if (wasCapturing) {
-            stopCapture()
+            pauseCapture()
         }
         captureRestartPending = restartCapture
         virtualDisplay?.release()
@@ -528,6 +528,12 @@ class MainService : Service() {
 
     @Synchronized
     fun stopCapture() {
+        InputService.ctx?.cancelPendingInput()
+        pauseCapture()
+    }
+
+    // Rotation and replacement of a live projection keep the same input session.
+    private fun pauseCapture() {
         Log.d(logTag, "Stop Capture")
         captureRestartPending = false
         _isStart = false

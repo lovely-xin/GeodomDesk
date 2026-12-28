@@ -1,5 +1,5 @@
 use super::{
-    server::{Ripple, EVENT_PROXY},
+    server::{serve, Ripple, FRAME_INTERVAL},
     win_linux::{create_font_face, draw_text},
     Cursor, CustomEvent,
 };
@@ -8,7 +8,7 @@ use softbuffer::{Context, Surface};
 use std::{collections::HashMap, num::NonZeroU32, sync::Arc, time::Instant};
 use tao::{
     dpi::{PhysicalPosition, PhysicalSize},
-    event::{Event, WindowEvent},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     platform::windows::WindowBuilderExtWindows,
     window::WindowBuilder,
@@ -33,8 +33,10 @@ pub(super) fn create_event_loop() -> ResultType<()> {
         .with_decorations(false);
 
     let mut final_size = None;
+    let mut overlay_origin = (0., 0.);
     if let Ok((x, y, w, h)) = super::server::get_displays_rect() {
         if w > 0 && h > 0 {
+            overlay_origin = (x as f32, y as f32);
             final_size = Some(PhysicalSize::new(w, h));
             window_builder = window_builder
                 .with_position(PhysicalPosition::new(x, y))
@@ -60,24 +62,21 @@ pub(super) fn create_event_loop() -> ResultType<()> {
         anyhow!(e.to_string())
     })?;
 
-    let proxy = event_loop.create_proxy();
-    EVENT_PROXY.write().unwrap().replace(proxy);
-    let _call_on_ret = crate::common::SimpleCallOnReturn {
-        b: true,
-        f: Box::new(move || {
-            let _ = EVENT_PROXY.write().unwrap().take();
-        }),
-    };
+    let _ipc = serve(event_loop.create_proxy());
 
     let mut ripples: Vec<Ripple> = Vec::new();
     let mut last_cursors: HashMap<String, Cursor> = HashMap::new();
     let mut resized = final_size.is_none();
+    let mut retry_pending = false;
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Poll;
-
         match event {
+            Event::NewEvents(StartCause::Init | StartCause::ResumeTimeReached { .. }) => {
+                *control_flow = ControlFlow::Wait;
+                window.request_redraw();
+            }
             Event::WindowEvent { event, .. } => match event {
+                WindowEvent::Resized(_) => window.request_redraw(),
                 WindowEvent::CloseRequested => {
                     *control_flow = ControlFlow::Exit;
                 }
@@ -89,8 +88,18 @@ pub(super) fn create_event_loop() -> ResultType<()> {
                         window.set_inner_size(size);
                     }
                     resized = true;
+                    *control_flow = ControlFlow::WaitUntil(Instant::now() + FRAME_INTERVAL);
                     return;
                 }
+                Ripple::retain_active(&mut ripples);
+                // A failed final clear has no later animation frame to repair it.
+                // Arm one retry for early returns and cancel it after present.
+                retry_pending = ripples.is_empty() && !retry_pending;
+                *control_flow = if !ripples.is_empty() || retry_pending {
+                    ControlFlow::WaitUntil(Instant::now() + FRAME_INTERVAL)
+                } else {
+                    ControlFlow::Wait
+                };
 
                 let (width, height) = {
                     let size = window.inner_size();
@@ -123,7 +132,6 @@ pub(super) fn create_event_loop() -> ResultType<()> {
                 };
                 pixmap.fill(Color::TRANSPARENT);
 
-                Ripple::retain_active(&mut ripples);
                 for ripple in &ripples {
                     let (radius, alpha) = ripple.get_radius_alpha();
 
@@ -204,12 +212,14 @@ pub(super) fn create_event_loop() -> ResultType<()> {
                     log::error!("Failed to present surface: {}", e);
                     return;
                 }
-            }
-            Event::MainEventsCleared => {
-                window.request_redraw();
+                if retry_pending {
+                    retry_pending = false;
+                    *control_flow = ControlFlow::Wait;
+                }
             }
             Event::UserEvent((k, evt)) => match evt {
                 CustomEvent::Cursor(cursor) => {
+                    let cursor = cursor.into_overlay(overlay_origin);
                     if cursor.btns != 0 {
                         ripples.push(Ripple {
                             x: cursor.x,
@@ -218,11 +228,16 @@ pub(super) fn create_event_loop() -> ResultType<()> {
                         });
                     }
                     last_cursors.insert(k, cursor);
+                    window.request_redraw();
+                }
+                CustomEvent::Clear => {
+                    if last_cursors.remove(&k).is_some() {
+                        window.request_redraw();
+                    }
                 }
                 CustomEvent::Exit => {
                     *control_flow = ControlFlow::Exit;
                 }
-                _ => {}
             },
             _ => (),
         }

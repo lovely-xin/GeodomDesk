@@ -1266,8 +1266,6 @@ async fn handle(data: Data, stream: &mut Connection) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Data::HasNoActiveConns(None) => {
             let idle = crate::updater::has_no_active_conns();
-            #[cfg(target_os = "linux")]
-            let idle = idle && crate::terminal_service::get_terminal_session_count(true) == 0;
             allow_err!(stream.send(&Data::HasNoActiveConns(Some(idle))).await);
         }
         #[cfg(all(

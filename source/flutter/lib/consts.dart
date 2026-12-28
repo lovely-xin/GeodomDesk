@@ -54,6 +54,10 @@ const String kAppTypeDesktopViewCamera = "view camera";
 const String kAppTypeDesktopPortForward = "port forward";
 const String kAppTypeDesktopTerminal = "terminal";
 
+// The native multi-window plugin assigns each new engine a process-wide ID.
+// A hidden window keeps its engine and its event stream across tab changes.
+String subWindowEventChannel(int windowId) => 'window,$windowId';
+
 const String kWindowMainWindowOnTop = "main_window_on_top";
 const String kWindowRefreshCurrentUser = "refresh_current_user";
 const String kWindowGetScreenList = "get_screen_list";

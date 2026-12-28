@@ -632,7 +632,42 @@ const MOUSE_MOVE_PROTECTION_TIMEOUT: Duration = Duration::from_millis(1_000);
 // Actual diff of (x,y) is (1,1) here. But 5 may be tolerant.
 const MOUSE_ACTIVE_DISTANCE: i32 = 5;
 
-static RECORD_CURSOR_POS_RUNNING: AtomicBool = AtomicBool::new(false);
+// Cursor sampling lifecycle. A reconnect can reuse a worker that has not
+// observed the stop request yet. Only an idle sampler needs a new thread.
+#[derive(Default)]
+struct CursorSampler(std::sync::atomic::AtomicU8);
+
+impl CursorSampler {
+    const IDLE: u8 = 0;
+    const RUNNING: u8 = 1;
+    const STOPPING: u8 = 2;
+
+    fn claim_worker(&self) -> bool {
+        self.0.swap(Self::RUNNING, Ordering::SeqCst) == Self::IDLE
+    }
+
+    fn request_stop(&self) {
+        let _ = self.0.compare_exchange(
+            Self::RUNNING,
+            Self::STOPPING,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn retire(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::STOPPING,
+                Self::IDLE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+}
+
+static CURSOR_SAMPLER: CursorSampler = CursorSampler(std::sync::atomic::AtomicU8::new(0));
 
 // https://github.com/rustdesk/rustdesk/issues/9729
 // We need to do some special handling for macOS when using the legacy mode.
@@ -655,16 +690,20 @@ fn set_last_legacy_mode(v: bool) {
 }
 
 pub fn try_start_record_cursor_pos() -> Option<thread::JoinHandle<()>> {
-    if RECORD_CURSOR_POS_RUNNING.load(Ordering::SeqCst) {
+    if !CURSOR_SAMPLER.claim_worker() {
         return None;
     }
 
-    RECORD_CURSOR_POS_RUNNING.store(true, Ordering::SeqCst);
     let handle = thread::spawn(|| {
         let interval = time::Duration::from_millis(33);
         loop {
-            if !RECORD_CURSOR_POS_RUNNING.load(Ordering::SeqCst) {
-                break;
+            if CURSOR_SAMPLER.0.load(Ordering::SeqCst) == CursorSampler::STOPPING {
+                // Reset before the next worker can publish its first sample.
+                let mut latest = LATEST_SYS_CURSOR_POS.lock().unwrap();
+                if CURSOR_SAMPLER.retire() {
+                    *latest = (None, (INVALID_CURSOR_POS, INVALID_CURSOR_POS));
+                    break;
+                }
             }
 
             let now = time::Instant::now();
@@ -676,22 +715,16 @@ pub fn try_start_record_cursor_pos() -> Option<thread::JoinHandle<()>> {
                 thread::sleep(interval - elapsed);
             }
         }
-        update_last_cursor_pos(INVALID_CURSOR_POS, INVALID_CURSOR_POS);
     });
     Some(handle)
 }
 
 pub fn try_stop_record_cursor_pos() {
-    let remote_count = AUTHED_CONNS
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|c| c.conn_type == AuthConnType::Remote)
-        .count();
-    if remote_count > 0 {
-        return;
+    // Keep new registrations out until the stop request is visible.
+    let active = AUTHED_CONNS.lock().unwrap();
+    if !active.iter().any(|c| c.conn_type == AuthConnType::Remote) {
+        CURSOR_SAMPLER.request_stop();
     }
-    RECORD_CURSOR_POS_RUNNING.store(false, Ordering::SeqCst);
 }
 
 // mac key input must be run in main thread, otherwise crash on >= osx 10.15
@@ -2855,5 +2888,25 @@ mod modifier_tests {
             [false, true, true, true]
         );
         assert_eq!(expected_modifiers(&[], -1, std::iter::empty()), [false; 4]);
+    }
+}
+
+// Cursor sampling tests use local state and never query a real pointer.
+#[cfg(test)]
+mod cursor_sampler_tests {
+    use super::CursorSampler;
+
+    #[test]
+    fn reconnect_before_stop_reuses_worker_then_allows_a_clean_restart() {
+        let sampler = CursorSampler::default();
+        sampler.request_stop();
+        assert!(sampler.claim_worker());
+        assert!(!sampler.claim_worker());
+        sampler.request_stop();
+        assert!(!sampler.claim_worker());
+        assert!(!sampler.retire());
+        sampler.request_stop();
+        assert!(sampler.retire());
+        assert!(sampler.claim_worker());
     }
 }

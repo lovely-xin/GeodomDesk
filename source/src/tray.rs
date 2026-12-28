@@ -5,8 +5,8 @@ use crate::ipc::Data;
 use hbb_common::tokio;
 use hbb_common::{allow_err, log};
 use base::config::keys;
-#[cfg(windows)]
-use std::time::Duration;
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -25,6 +25,20 @@ pub fn start_tray() {
     allow_err!(linux::run());
     #[cfg(not(target_os = "linux"))]
     allow_err!(make_tray());
+}
+
+#[cfg(any(windows, test))]
+fn is_repeat_tray_click(previous: Option<Instant>, now: Instant) -> bool {
+    previous.is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(1))
+}
+
+#[cfg(test)]
+#[test]
+fn first_tray_click_opens_immediately_and_only_repeats_are_filtered() {
+    let first = Instant::now();
+    assert!(!is_repeat_tray_click(None, first));
+    assert!(is_repeat_tray_click(Some(first), first + Duration::from_millis(999)));
+    assert!(!is_repeat_tray_click(Some(first), first + Duration::from_secs(1)));
 }
 
 fn make_tray() -> hbb_common::ResultType<()> {
@@ -143,7 +157,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
         start_query_session_count(ipc_sender);
     });
     #[cfg(windows)]
-    let mut last_click = std::time::Instant::now();
+    let mut last_click = None;
     #[cfg(target_os = "macos")]
     {
         use tao::platform::macos::EventLoopExtMacOS;
@@ -257,12 +271,10 @@ fn make_tray() -> hbb_common::ResultType<()> {
                 } => {
                     if button == tray_icon::MouseButton::Left
                         && button_state == tray_icon::MouseButtonState::Up
+                        && !is_repeat_tray_click(last_click, Instant::now())
                     {
-                        if last_click.elapsed() < std::time::Duration::from_secs(1) {
-                            return;
-                        }
                         open_func();
-                        last_click = std::time::Instant::now();
+                        last_click = Some(Instant::now());
                     }
                 }
                 _ => {}

@@ -17,7 +17,6 @@ import 'package:flutter_hbb/web/dummy.dart'
     if (dart.library.html) 'package:flutter_hbb/web/terminal_font.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:xterm/xterm.dart';
-import '../../desktop/pages/terminal_connection_manager.dart';
 import '../../consts.dart';
 
 const _terminalBackgroundOpacity = 1.0;
@@ -100,8 +99,11 @@ class _TerminalPageState extends State<TerminalPage>
         canConfigurePermission: _canConfigureTerminalClipboardPermission,
       );
 
-  late FFI _ffi;
-  late TerminalModel _terminalModel;
+  late final FFI _ffi;
+  late final int _epoch;
+  late final TerminalModel _terminalModel;
+
+  bool get _ownsSession => _epoch == _ffi.sessionEpoch;
   double? _cellHeight;
   double _sysKeyboardHeight = 0;
   Timer? _keyboardDebounce;
@@ -137,20 +139,19 @@ class _TerminalPageState extends State<TerminalPage>
       loadLocalTerminalFontIfNeeded();
     }
 
-    debugPrint(
-        '[TerminalPage] Initializing terminal ${widget.terminalId} for peer ${widget.id}');
-
-    // Use shared FFI instance from connection manager
-    _ffi = TerminalConnectionManager.getConnection(
-      peerId: widget.id,
+    // Native mobile pages share one session ID, including during navigation
+    // transitions. Use the same registration and cancel target as other pages.
+    _ffi = isMobile ? gFFI : FFI(null);
+    _ffi.start(
+      widget.id,
+      isTerminal: true,
       loginMethod: widget.loginMethod,
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
       connToken: widget.connToken,
     );
-
-    // Create terminal model with specific terminal ID
+    _epoch = _ffi.sessionEpoch;
     _terminalModel = TerminalModel(_ffi, widget.terminalId);
     if (_canHandleTerminalClipboardWriteRequest) {
       _terminalModel.onClipboardWriteBlocked =
@@ -158,21 +159,13 @@ class _TerminalPageState extends State<TerminalPage>
       _terminalModel.onClipboardWriteSucceeded =
           _handleTerminalClipboardWriteSucceeded;
     }
-    debugPrint(
-        '[TerminalPage] Terminal model created for terminal ${widget.terminalId}');
-
     _terminalModel.onResizeExternal = (w, h, pw, ph) {
       _cellHeight = ph * 1.0;
     };
 
-    // Register this terminal model with FFI for event routing
     _ffi.registerTerminalModel(widget.terminalId, _terminalModel);
-
-    // Auto-close connection when shell exits
     _terminalModel.onClosed = () {
-      if (mounted) {
-        closeConnection(id: widget.id);
-      }
+      if (mounted && _ownsSession) closeConnection(id: widget.id);
     };
 
     // Web desktop users have full hardware keyboard access, so the on-screen
@@ -193,7 +186,7 @@ class _TerminalPageState extends State<TerminalPage>
         bind.mainGetLocalOption(key: kOptionShowTerminalCtrlKeys) == 'Y';
     // Initialize terminal connection
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || !_ownsSession || _ffi.closed) return;
       _ffi.dialogManager
           .showLoading(translate('Connecting...'),
               onCancel: _ffi.dialogManager.sessionCancel());
@@ -274,6 +267,8 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   bool get _canWriteTerminalClipboard =>
+      mounted &&
+      _ownsSession &&
       _canHandleTerminalClipboardWriteRequest &&
       !_ffi.closed &&
       _ffi.ffiModel.permissions['clipboard'] != false;
@@ -337,15 +332,15 @@ class _TerminalPageState extends State<TerminalPage>
 
   @override
   void dispose() {
-    // Unregister terminal model from FFI
-    _ffi.unregisterTerminalModel(widget.terminalId);
-    _terminalModel.dispose();
+    if (_ownsSession) {
+      _ffi.dialogManager.dismissAll();
+      unawaited(_ffi.close());
+    }
     _keyboardDebounce?.cancel();
     _terminalClipboardNotice.clear();
     _terminalClipboardNoticeController?.close();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
-    TerminalConnectionManager.releaseConnection(widget.id);
   }
 
   @override
@@ -413,12 +408,21 @@ class _TerminalPageState extends State<TerminalPage>
     return KeyEventResult.handled;
   }
 
+  void _confirmClose() {
+    if (!_ownsSession) return;
+    if (_ffi.closed) {
+      closeConnection(id: widget.id);
+    } else {
+      clientClose(sessionId, _ffi);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
     return WillPopScope(
       onWillPop: () async {
-        clientClose(sessionId, _ffi);
+        _confirmClose();
         return false; // Prevent default back behavior
       },
       child: buildBody(),
@@ -512,7 +516,7 @@ class _TerminalPageState extends State<TerminalPage>
                     ..onEnd = (details) {
                       // Check if swipe started from left edge and moved right
                       if (_swipeStartX < edgeThreshold && (_swipeCurrentX - _swipeStartX) > swipeThreshold) {
-                        clientClose(sessionId, _ffi);
+                        _confirmClose();
                       }
                       _swipeStartX = 0;
                       _swipeCurrentX = 0;
@@ -559,7 +563,7 @@ class _TerminalPageState extends State<TerminalPage>
               child: InkWell(
                 customBorder: const CircleBorder(),
                 onTap: () {
-                  clientClose(sessionId, _ffi);
+                  _confirmClose();
                 },
                 child: Tooltip(
                   message: translate('Close'),
@@ -586,66 +590,17 @@ class _TerminalPageState extends State<TerminalPage>
       child: Container(
         key: _keyboardKey,
         color: Theme.of(context).scaffoldBackgroundColor,
-        padding: EdgeInsets.zero,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            // Row 1 follows the latest reviewed PR layout.
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: _buildKeyboardKeyButtons(terminalKeyboardRow1Keys),
-            ),
-            // Row 2 ends with the full-width Row3 collapse/expand toggle.
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                ..._buildKeyboardKeyButtons(terminalKeyboardRow2Keys),
-                const SizedBox(width: terminalKeyboardKeySpacing),
-                _buildCollapseButton(),
-              ],
-            ),
-            // Row 3 restores paging keys and trailing alignment placeholders.
-            if (_row3Expanded)
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  ..._buildKeyboardKeyButtons(terminalKeyboardRow3Keys),
-                  for (var i = 0;
-                      i < terminalKeyboardRow3TrailingPlaceholderCount;
-                      i++) ...[
-                    const SizedBox(width: terminalKeyboardKeySpacing),
-                    const SizedBox(width: terminalKeyboardKeyWidth),
-                  ],
-                ],
-              ),
-          ],
+        child: TerminalExtraKeys(
+          expanded: _row3Expanded,
+          ctrlLocked: _ctrlLocked,
+          altLocked: _altLocked,
+          onToggle: _toggleRow3Expanded,
+          onKey: _sendKeyToTerminal,
         ),
       ),
     );
   }
 
-  // Ctrl toggle button with highlighted locked state
-  Widget _buildCtrlKeyButton() {
-    return _buildModifierToggleButton(
-      text: 'Ctrl',
-      semanticsLabel: 'Ctrl',
-      isLocked: _ctrlLocked,
-      onPressed: () => setState(() => _ctrlLocked = !_ctrlLocked),
-    );
-  }
-
-  // Alt toggle button with highlighted locked state
-  Widget _buildAltKeyButton() {
-    return _buildModifierToggleButton(
-      text: 'Alt',
-      semanticsLabel: 'Alt',
-      isLocked: _altLocked,
-      onPressed: () => setState(() => _altLocked = !_altLocked),
-    );
-  }
-
-  // Collapse/expand toggle button for Row3
   void _toggleRow3Expanded() {
     final willExpand = !_row3Expanded;
     final shouldClearModifiers = shouldClearTerminalModifiersWhenRow3Collapses(
@@ -673,91 +628,16 @@ class _TerminalPageState extends State<TerminalPage>
     });
   }
 
-  Widget _buildCollapseButton() {
-    return Semantics(
-      label: translate('Show terminal extra keys'),
-      toggled: _row3Expanded,
-      child: ElevatedButton(
-        onPressed: _toggleRow3Expanded,
-        child: Text(_row3Expanded ? '∧' : '∨'),
-        style: ElevatedButton.styleFrom(
-          minimumSize: const Size(terminalKeyboardKeyWidth, 32),
-          padding: EdgeInsets.zero,
-          textStyle: const TextStyle(fontSize: 12),
-          backgroundColor:
-              Theme.of(context).colorScheme.surfaceContainerHighest,
-          foregroundColor: Theme.of(context).colorScheme.onSurfaceVariant,
-        ),
-      ),
-    );
-  }
-
-  /// Builds a fixed-width key sequence with the reviewed 2dp spacing.
-  List<Widget> _buildKeyboardKeyButtons(List<String> labels) {
-    return [
-      for (var i = 0; i < labels.length; i++) ...[
-        _buildKeyButton(labels[i]),
-        if (i < labels.length - 1)
-          const SizedBox(width: terminalKeyboardKeySpacing),
-      ],
-    ];
-  }
-
-  /// Build a modifier toggle button (Ctrl/Alt) with one-shot behavior.
-  /// When [isLocked] is true, the button highlights in blue and the next
-  /// single-character input is mapped to its modified equivalent.
-  Widget _buildModifierToggleButton({
-    required String text,
-    required String semanticsLabel,
-    required bool isLocked,
-    required VoidCallback onPressed,
-  }) {
-    return Semantics(
-      // Ctrl and Alt are technical key names and intentionally stay unchanged.
-      label: semanticsLabel,
-      toggled: isLocked,
-      child: ElevatedButton(
-        onPressed: onPressed,
-        child: Text(text),
-        style: ElevatedButton.styleFrom(
-          minimumSize: const Size(terminalKeyboardKeyWidth, 32),
-          padding: EdgeInsets.zero,
-          textStyle: const TextStyle(fontSize: 12),
-          backgroundColor: isLocked
-              ? Colors.blue
-              : Theme.of(context).colorScheme.surfaceContainerHighest,
-          foregroundColor: isLocked
-              ? Colors.white
-              : Theme.of(context).colorScheme.onSurfaceVariant,
-        ),
-      ),
-    );
-  }
-
-  Widget _buildKeyButton(String label) {
-    if (label == 'Ctrl') return _buildCtrlKeyButton();
-    if (label == 'Alt') return _buildAltKeyButton();
-
-    return ElevatedButton(
-      onPressed: () {
-        _sendKeyToTerminal(label);
-      },
-      child: Text(label),
-      style: ElevatedButton.styleFrom(
-        minimumSize: const Size(terminalKeyboardKeyWidth, 32),
-        padding: EdgeInsets.zero,
-        textStyle: const TextStyle(fontSize: 12),
-        backgroundColor:
-            Theme.of(context).colorScheme.surfaceContainerHighest,
-        foregroundColor: Theme.of(context).colorScheme.onSurfaceVariant,
-      ),
-    );
-  }
-
   void _sendKeyToTerminal(String key) {
     String send;
 
     switch (key) {
+      case 'Ctrl':
+        setState(() => _ctrlLocked = !_ctrlLocked);
+        return;
+      case 'Alt':
+        setState(() => _altLocked = !_altLocked);
+        return;
       case 'Esc':
         send = '\x1B';
         break;
@@ -815,4 +695,86 @@ class _TerminalPageState extends State<TerminalPage>
 
   @override
   bool get wantKeepAlive => true;
+}
+
+class TerminalExtraKeys extends StatelessWidget {
+  const TerminalExtraKeys({
+    super.key,
+    required this.expanded,
+    required this.ctrlLocked,
+    required this.altLocked,
+    required this.onToggle,
+    required this.onKey,
+  });
+
+  final bool expanded;
+  final bool ctrlLocked;
+  final bool altLocked;
+  final VoidCallback onToggle;
+  final ValueChanged<String> onKey;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    Widget button(String label, VoidCallback action, {bool active = false}) =>
+        ElevatedButton(
+          onPressed: action,
+          style: ElevatedButton.styleFrom(
+            minimumSize: const Size(0, 32),
+            padding: EdgeInsets.zero,
+            textStyle: const TextStyle(fontSize: 12),
+            backgroundColor: active ? Colors.blue : colors.surfaceContainerHighest,
+            foregroundColor: active ? Colors.white : colors.onSurfaceVariant,
+          ),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(label, maxLines: 1, softWrap: false),
+          ),
+        );
+
+    Widget keyButton(String label) {
+      final locked = switch (label) {
+        'Ctrl' => ctrlLocked,
+        'Alt' => altLocked,
+        _ => null,
+      };
+      final key = button(label, () => onKey(label), active: locked == true);
+      return locked == null ? key : Semantics(toggled: locked, child: key);
+    }
+
+    // Keep full-size keys on wider screens. On narrow screens only the
+    // column widths shrink, so the last key stays visible and tappable.
+    final columns = terminalKeyboardRow1Keys.length;
+    Widget row(List<Widget> keys) => SizedBox(
+          width: columns * terminalKeyboardKeyWidth +
+              (columns - 1) * terminalKeyboardKeySpacing,
+          child: Row(children: [
+            for (final (index, key) in keys.indexed) ...[
+              if (index > 0) const SizedBox(width: terminalKeyboardKeySpacing),
+              Expanded(child: key),
+            ],
+          ]),
+        );
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        row(terminalKeyboardRow1Keys.map(keyButton).toList()),
+        row([
+          ...terminalKeyboardRow2Keys.map(keyButton),
+          Semantics(
+            label: translate('Show terminal extra keys'),
+            toggled: expanded,
+            child: button(expanded ? '∧' : '∨', onToggle),
+          ),
+        ]),
+        if (expanded)
+          row([
+            ...terminalKeyboardRow3Keys.map(keyButton),
+            for (var i = 0; i < terminalKeyboardRow3TrailingPlaceholderCount; i++)
+              const SizedBox.shrink(),
+          ]),
+      ],
+    );
+  }
 }

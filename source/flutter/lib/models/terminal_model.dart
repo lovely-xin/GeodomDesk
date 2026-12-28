@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
@@ -68,7 +69,14 @@ class TerminalModel with ChangeNotifier {
   /// Callback to clear Alt lock after a key is pressed (one-shot mode).
   void Function()? clearAltLock;
 
-  final _inputBuffer = <String>[];
+  // Bound both many tiny key events and a backlog of large pastes. An idle
+  // open terminal can still send a single paste without buffering or splitting it.
+  static const _maxPendingInputs = 4096;
+  static const _maxPendingChars = 4 * 1024 * 1024;
+  final _inputBuffer = Queue<(String, Completer<void>?)>();
+  int _pendingInputChars = 0;
+  bool _sendingInput = false;
+  bool _inputOverflow = false;
 
   // Buffer for output data received before terminal view has valid dimensions.
   // This prevents NaN errors when writing to terminal before layout is complete.
@@ -137,25 +145,30 @@ class TerminalModel with ChangeNotifier {
   /// Both normal input and paste use this transport path after their source-
   /// specific preprocessing has completed.
   Future<void> _sendInputPayload(String data) async {
-    // Clipboard reads and native sends may complete after the terminal page has
-    // closed. Never send or re-buffer input once this model is disposed.
-    if (_disposed) return;
-
-    if (_terminalOpened) {
-      // Send user input to remote terminal
-      try {
-        await bind.sessionSendTerminalInput(
-          sessionId: parent.sessionId,
-          terminalId: terminalId,
-          data: data,
+    if (_disposed || data.isEmpty) return;
+    if ((!_terminalOpened || _sendingInput) &&
+        (_inputOverflow ||
+            _inputBuffer.length >= _maxPendingInputs ||
+            _pendingInputChars + data.length > _maxPendingChars)) {
+      // Reject the whole payload and any following Enter until the backlog clears.
+      if (!_inputOverflow) {
+        _inputOverflow = true;
+        _writeToTerminal(
+          '\r\nTerminal input queue full. New input was not sent.\r\n',
+          suppressTerminalOutput: true,
         );
-      } catch (e) {
-        debugPrint('[TerminalModel] Error sending terminal input: $e');
       }
-    } else {
-      debugPrint('[TerminalModel] Terminal not opened yet, buffering input');
-      _inputBuffer.add(data);
+      return;
     }
+
+    // Before open there is no send to await. Once open, a caller waiting on
+    // a paste must wait for its own payload even if another key is in flight.
+    final sent = _terminalOpened && _sendingInput ? Completer<void>() : null;
+    _inputBuffer.addLast((data, sent));
+    _pendingInputChars += data.length;
+    if (!_terminalOpened) return;
+    if (sent != null) return sent.future;
+    return _processBufferedInputAsync();
   }
 
   TerminalModel(this.parent, [this.terminalId = 0]) : id = parent.id {
@@ -288,6 +301,8 @@ class TerminalModel with ChangeNotifier {
 
   Future<void> closeTerminal() async {
     if (_terminalOpened) {
+      _terminalOpened = false;
+      _clearBufferedInput();
       try {
         await bind
             .sessionCloseTerminal(
@@ -306,7 +321,6 @@ class TerminalModel with ChangeNotifier {
         debugPrint('[TerminalModel] Error calling sessionCloseTerminal: $e');
         // Continue with cleanup even if close fails
       }
-      _terminalOpened = false;
       if (!_disposed) notifyListeners();
     }
   }
@@ -388,6 +402,7 @@ class TerminalModel with ChangeNotifier {
   }
 
   void handleTerminalResponse(Map<String, dynamic> evt) {
+    if (_disposed) return;
     final String? type = evt['type'];
     final int evtTerminalId = getTerminalIdFromEvt(evt);
 
@@ -442,11 +457,10 @@ class TerminalModel with ChangeNotifier {
       }
 
       // Process any buffered input
-      _processBufferedInputAsync().then((_) {
-        notifyListeners();
-      }).catchError((e) {
+      _processBufferedInputAsync().catchError((e) {
         debugPrint('[TerminalModel] Error processing buffered input: $e');
-        notifyListeners();
+      }).then((_) {
+        if (!_disposed && _terminalOpened) notifyListeners();
       });
 
       final persistentSessions =
@@ -469,20 +483,46 @@ class TerminalModel with ChangeNotifier {
   }
 
   Future<void> _processBufferedInputAsync() async {
-    final buffer = List<String>.from(_inputBuffer);
-    _inputBuffer.clear();
-
-    for (final data in buffer) {
-      try {
-        await bind.sessionSendTerminalInput(
-          sessionId: parent.sessionId,
-          terminalId: terminalId,
-          data: data,
-        );
-      } catch (e) {
-        debugPrint('[TerminalModel] Error sending buffered input: $e');
+    if (_sendingInput) return;
+    _sendingInput = true;
+    try {
+      // Input arriving during an await joins the tail, even across 'opened'.
+      while (!_disposed && _terminalOpened && _inputBuffer.isNotEmpty) {
+        final (data, sent) = _inputBuffer.removeFirst();
+        _pendingInputChars -= data.length;
+        try {
+          await bind.sessionSendTerminalInput(
+            sessionId: parent.sessionId,
+            terminalId: terminalId,
+            data: data,
+          );
+        } catch (_) {
+          // A queued Enter could otherwise execute a partial command. Keep
+          // bridge errors and user input out of the terminal escape parser.
+          _clearBufferedInput();
+          if (!_disposed && _terminalOpened) {
+            _writeToTerminal(
+              '\r\nTerminal input failed. Pending input was discarded.\r\n',
+              suppressTerminalOutput: true,
+            );
+          }
+          return;
+        } finally {
+          sent?.complete();
+        }
       }
+    } finally {
+      _sendingInput = false;
+      _inputOverflow = false;
     }
+  }
+
+  void _clearBufferedInput() {
+    while (_inputBuffer.isNotEmpty) {
+      _inputBuffer.removeFirst().$2?.complete();
+    }
+    _pendingInputChars = 0;
+    _inputOverflow = false;
   }
 
   void _handleTerminalData(Map<String, dynamic> evt) {
@@ -612,6 +652,7 @@ class TerminalModel with ChangeNotifier {
     final int exitCode = getExitCodeFromEvt(evt);
     _writeToTerminal('\r\nTerminal closed with exit code: $exitCode\r\n');
     _terminalOpened = false;
+    _clearBufferedInput();
     notifyListeners();
     // Auto-close the tab/page
     onClosed?.call();
@@ -637,7 +678,7 @@ class TerminalModel with ChangeNotifier {
     onClipboardWriteBlocked = null;
     onClipboardWriteSucceeded = null;
     // Clear buffers to free memory
-    _inputBuffer.clear();
+    _clearBufferedInput();
     _pendingOutputChunks.clear();
     _pendingOutputSuppressFlags.clear();
     _pendingOutputSize = 0;

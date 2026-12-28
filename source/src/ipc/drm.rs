@@ -257,6 +257,21 @@ static DRM_DISPLAY_CACHE: std::sync::Mutex<Vec<DrmDisplayInfo>> = std::sync::Mut
 /// Bumped only when a change altered `DRM_DISPLAY_CACHE`; Release orders it after the cache write.
 static DRM_DISPLAY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn drm_display_update(
+    seen: &mut u64,
+    generation: &std::sync::atomic::AtomicU64,
+    cache: &std::sync::Mutex<Vec<DrmDisplayInfo>>,
+) -> Option<Vec<DrmDisplayInfo>> {
+    let current = generation.load(Ordering::Acquire);
+    if current == *seen {
+        return None;
+    }
+    *seen = current;
+    // The consumer does not publish its handshake list into its live display
+    // cache. Even an identical or now-empty list can be a required update.
+    Some(cache.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
 /// The whole-hertz refresh of every driven CRTC the last enumeration saw, by (device, crtc), for
 /// a producer whose library cannot read the exact one: it then needs no connector probe of its own.
 static DRM_WHOLE_HZ: std::sync::Mutex<std::collections::BTreeMap<(String, u32), u32>> =
@@ -981,6 +996,9 @@ async fn handle_drm_conn(stream: Connection) -> ResultType<()> {
     let worker_gate = frames_gated.clone();
     let demand_fps = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let worker_demand = demand_fps.clone();
+    // A hotplug can finish while the worker enumerates or the consumer opens
+    // its renderer before DrmStart. Observe changes from before both steps.
+    let mut seen_gen = DRM_DISPLAY_GENERATION.load(Ordering::Acquire);
     std::thread::Builder::new()
         .name("drm-capture".into())
         .spawn(move || {
@@ -1039,7 +1057,6 @@ async fn handle_drm_conn(stream: Connection) -> ResultType<()> {
         return Ok(());
     }
 
-    let mut seen_gen = DRM_DISPLAY_GENERATION.load(Ordering::Acquire);
     const DRM_FRAME_CREDIT: i32 = 2;
     let mut credit: i32 = DRM_FRAME_CREDIT;
     let mut demand: u8 = 0;
@@ -1096,14 +1113,9 @@ async fn handle_drm_conn(stream: Connection) -> ResultType<()> {
             log::warn!("drm: _drm peer no longer matches the active session (or it is unknown); closing");
             break;
         }
-        let gen = DRM_DISPLAY_GENERATION.load(Ordering::Acquire);
-        if gen != seen_gen {
-            seen_gen = gen;
-            let fresh = DRM_DISPLAY_CACHE
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            // Send even an EMPTY list, or the consumer keeps advertising removed displays.
+        if let Some(fresh) =
+            drm_display_update(&mut seen_gen, &DRM_DISPLAY_GENERATION, &DRM_DISPLAY_CACHE)
+        {
             conn.send_msg(&Data::DrmDisplaysChanged(fresh), None).await?;
         }
         let mut latest_frame: Option<DrmProducerMsg> = held_frame.take();
@@ -1873,6 +1885,37 @@ impl DrmConn {
 mod drm_pacing_tests {
     use super::*;
     use hbb_common::tokio;
+
+    #[test]
+    fn hotplug_during_handshake_reaches_first_poll_once() {
+        use std::sync::{atomic::AtomicU64, Mutex};
+        let monitor = |id| DrmDisplayInfo {
+            name: format!("DP-{id}"),
+            crtc_id: id,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            active: true,
+            render_node: String::new(),
+            device: String::new(),
+            plane_transposed: false,
+            primary_rotation: None,
+        };
+        let generation = AtomicU64::new(1);
+        let cache = Mutex::new(vec![monitor(1)]);
+        let mut seen = generation.load(Ordering::Acquire);
+        // The client has received DP-1 and is preparing its renderer.
+        cache.lock().unwrap().push(monitor(2));
+        generation.fetch_add(1, Ordering::Release);
+        let mut poll = || drm_display_update(&mut seen, &generation, &cache);
+        assert_eq!(poll(), Some(vec![monitor(1), monitor(2)]));
+        assert_eq!(poll(), None);
+        cache.lock().unwrap().clear();
+        generation.fetch_add(1, Ordering::Release);
+        assert_eq!(poll(), Some(vec![]));
+        assert_eq!(poll(), None);
+    }
 
     /// An ack is one credit, as an older producer counts it, and a new one reads the demand from it.
     #[tokio::test]

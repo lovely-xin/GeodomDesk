@@ -177,7 +177,9 @@ class AbModel {
   var _syncFromRecentLock = false;
   Timer? _syncTimer;
   var _cacheLoadOnceFlag = false;
-  var _pulledOnce = false;
+  bool get _contentReady =>
+      current.initialized &&
+      (addressbooks[_personalAddressBookName]?.initialized ?? true);
   var listInitialized = false;
   var _maxPeerOneAb = 0;
 
@@ -228,7 +230,6 @@ class AbModel {
     _labels.clear();
     _currentName.value = '';
     _listPullError.value = '';
-    _pulledOnce = false;
     _cacheLoadOnceFlag = false;
     _syncAllFromRecent = true;
     _maxPeerOneAb = 0;
@@ -282,7 +283,9 @@ class AbModel {
     final session = _useSession();
     if (bind.isDisableAb() || !gFFI.userModel.isLogin ||
         gFFI.userModel.networkError.isNotEmpty) return;
-    if (!session.current || _pulling == session || (force == null && _pulledOnce)) {
+    if (!session.current ||
+        _pulling == session ||
+        (force == null && listInitialized && _contentReady)) {
       return;
     }
     _pulling = session;
@@ -303,11 +306,9 @@ class AbModel {
       }
       _callbackPeerUpdate();
       _saveCache();
-      _pulledOnce = current.initialized && (personal?.initialized ?? true);
       _refreshTab();
     } catch (err) {
       if (!session.current) return;
-      _pulledOnce = false;
       if (!quiet) {
         _listPullError.value =
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
@@ -472,8 +473,9 @@ class AbModel {
     return errMsg;
   }
 
-  Future<bool> _changeBook(Future<bool> Function(BaseAb) change) async {
-    final book = current;
+  Future<bool> _changeBook(Future<bool> Function(BaseAb) change,
+      {BaseAb? target}) async {
+    final book = target ?? current;
     if (!book.sessionActive || !book.canWrite()) return false;
     final saved = await change(book);
     // Legacy edits are optimistic whole-book writes. After a failed POST,
@@ -506,20 +508,89 @@ class AbModel {
     return true;
   }
 
-  Future<bool> changePersonalHashPassword(String id, String hash) async {
-    var ret = false;
-    final personalAb = addressbooks[_personalAddressBookName];
-    if (personalAb != null) {
-      ret = await personalAb.changePersonalHashPassword(id, hash);
-      await personalAb.pullAb(quiet: true);
-    } else {
-      final legacyAb = addressbooks[_legacyAddressBookName];
-      if (legacyAb != null) {
-        ret = await legacyAb.changePersonalHashPassword(id, hash);
+  BaseAb? get _ownBook =>
+      addressbooks[_personalAddressBookName] ?? addressbooks[_legacyAddressBookName];
+
+  bool get _bookOnline =>
+      gFFI.userModel.isLogin &&
+      gFFI.userModel.networkError.isEmpty &&
+      !bind.isDisableAb();
+
+  bool _canReloadLegacy(BaseAb book) =>
+      book.isLegacy() &&
+      listInitialized &&
+      !book.initialized &&
+      !book.abPulling &&
+      _pulling == null;
+
+  bool canForgetBookPassword(BaseAb book) =>
+      isCurrentBook(book) &&
+      identical(book, _ownBook) &&
+      _bookOnline &&
+      (book.canWrite() || _canReloadLegacy(book));
+
+  // Older servers store recent credentials in the personal book. After a
+  // failed upload the local copy is gone, but the same menu must allow retry.
+  bool hasRecentBookPassword(String id) {
+    if (recentDevices.supported.value) return false;
+    final book = _ownBook;
+    return book != null &&
+        book.sessionActive &&
+        book.peers.any((p) => p.id == id && p.hash.isNotEmpty);
+  }
+
+  // During a legacy POST the row already looks cleared. A repeated click must
+  // join the original operation instead of reporting a local-only success.
+  final _legacyForgets =
+      <(BaseAb, String, bool), Future<({bool local, bool book})>>{};
+
+  Future<({bool local, bool book})> forgetPeerPassword(String id,
+      {required bool fromBook}) {
+    final book = _ownBook;
+    Future<({bool local, bool book})> forget() async {
+      const cancelled = (local: false, book: false);
+      var saved = true;
+      if (fromBook || hasRecentBookPassword(id)) {
+        if (book == null) return cancelled;
+        final account = gFFI.userModel.accountKey;
+        bool current() =>
+            book.sessionActive &&
+            identical(_ownBook, book) &&
+            gFFI.userModel.accountKey == account &&
+            (!fromBook || isCurrentBook(book));
+        if (!current()) return cancelled;
+        // After both a failed POST and a failed readback the displayed rows
+        // are useful for retry, but never for a whole-book write.
+        if (_bookOnline && _canReloadLegacy(book)) {
+          await book.pullAb(quiet: true);
+          if (!current()) return cancelled;
+        }
+        if (fromBook || !recentDevices.supported.value) {
+          if (!_bookOnline || !book.canWrite()) {
+            if (fromBook) return cancelled;
+            saved = false;
+          } else {
+            saved = await changePersonalHashPassword(id, '');
+            if (!current()) return cancelled;
+          }
+        }
       }
+      final local = await recentDevices.forgetCredential(id, sync: !fromBook);
+      return (local: local, book: saved);
     }
-    _saveCache();
-    return ret;
+
+    if (book == null || !book.isLegacy() || !book.sessionActive) return forget();
+    final key = (book, id, fromBook);
+    return _legacyForgets.putIfAbsent(key, () => forget().whenComplete(() {
+          _legacyForgets.remove(key);
+        }));
+  }
+
+  Future<bool> changePersonalHashPassword(String id, String hash) async {
+    final book = _ownBook;
+    if (book == null) return false;
+    return _changeBook((ab) => ab.changePersonalHashPassword(id, hash),
+        target: book);
   }
 
   Future<bool> changeSharedPassword(
@@ -664,11 +735,9 @@ class AbModel {
 // #region cache
   void _saveCache() {
     final session = _session;
-    if (session == null || !session.current || !current.initialized ||
-        addressbooks[_personalAddressBookName]?.initialized == false) return;
+    if (session == null || !session.current || !_contentReady) return;
     unawaited(_cacheWrites.run(() async {
-      if (!session.current || !current.initialized ||
-          addressbooks[_personalAddressBookName]?.initialized == false) return;
+      if (!session.current || !_contentReady) return;
       try {
         await bind.mainSaveAb(json: jsonEncode({
           'access_token': session.token,
@@ -1302,18 +1371,17 @@ class LegacyAb extends BaseAb {
   @override
   Future<bool> changePersonalHashPassword(String id, String hash) async {
     if (!canWrite()) return false;
-    bool changed = false;
-    final it = peers.where((element) => element.id == id);
-    if (it.isNotEmpty) {
-      if (it.first.hash != hash) {
-        it.first.hash = hash;
-        changed = true;
-      }
+    final peer = peers.firstWhereOrNull((p) => p.id == id);
+    if (peer == null || peer.hash == hash) return true;
+    final previous = peer.hash;
+    peer.hash = hash;
+    if (await pushAb(toastIfSucc: false, toastIfFail: false)) return true;
+    // Preserve retry state if the readback also fails. A refresh replaces the row.
+    if (peer.hash == hash) {
+      peer.hash = previous;
+      peers.refresh();
     }
-    if (changed) {
-      return await pushAb(toastIfSucc: false, toastIfFail: false);
-    }
-    return true;
+    return false;
   }
 
   @override

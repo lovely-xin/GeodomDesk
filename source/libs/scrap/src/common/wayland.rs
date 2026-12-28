@@ -40,6 +40,10 @@ impl Capturer {
 }
 
 impl TraitCapturer for Capturer {
+    fn reset_frame_comparison(&mut self) {
+        self.1.reset_frame_comparison();
+    }
+
     fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
         match self.1.capture(timeout.as_millis() as _).map_err(map_err)? {
             PixelProvider::BGR0(w, h, x) => Ok(Frame::PixelBuffer(PixelBuffer::new(

@@ -7,7 +7,7 @@ use super::{input_service::*, *};
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::clipboard::try_empty_clipboard_files;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use crate::clipboard::{update_clipboard, ClipboardSide};
+use crate::clipboard::{update_session_clipboard, ClipboardSide, ClipboardWrites};
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use crate::clipboard_file::*;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -437,6 +437,8 @@ pub struct Connection<'a> {
     trusted_device: Option<crate::trusted_devices::host::Attempt>,
     keyboard: bool,
     clipboard: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    clipboard_writes: ClipboardWrites,
     audio: bool,
     file: bool,
     restart: bool,
@@ -705,6 +707,8 @@ impl Connection<'_> {
             unauthorized_id: Some(unauthorized),
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
             clipboard: Self::permission(keys::OPTION_ENABLE_CLIPBOARD, &control_permissions),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            clipboard_writes: Default::default(),
             audio: Self::permission(keys::OPTION_ENABLE_AUDIO, &control_permissions),
             // to-do: make sure is the option correct here
             file: Self::permission(keys::OPTION_ENABLE_FILE_TRANSFER, &control_permissions),
@@ -972,6 +976,10 @@ impl Connection<'_> {
                                 }
                             } else if &name == "clipboard" {
                                 conn.clipboard = enabled;
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                if !enabled {
+                                    conn.clipboard_writes.revoke();
+                                }
                                 conn.send_permission(Permission::Clipboard, enabled).await;
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
                                     s.write().unwrap().subscribe(
@@ -1249,8 +1257,7 @@ impl Connection<'_> {
                             }
                         }
                     }
-                    media_writes.track_av1(&value, receipt.as_ref());
-                    let value = conn.video_receipts.prepare(value, receipt, now);
+                    let value = media_writes.prepare(&mut conn.video_receipts, value, receipt, now);
                     if let Err(err) = media_writes.start(conn.stream, &value, now, sample).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
@@ -1353,10 +1360,14 @@ impl Connection<'_> {
                         }
                         Some(message::Union::MultiClipboards(_multi_clipboards)) => {
                             #[cfg(not(target_os = "ios"))]
-                            if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
-                                if let Err(err) = conn.stream.send(&msg_out).await {
-                                    conn.on_close(&err.to_string(), false).await;
-                                    break;
+                            if let crate::clipboard::ClipboardDelivery::Legacy(text) =
+                                crate::clipboard::clipboard_delivery(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards)
+                            {
+                                if let Some(msg_out) = text {
+                                    if let Err(err) = conn.stream.send(&msg_out).await {
+                                        conn.on_close(&err.to_string(), false).await;
+                                        break;
+                                    }
                                 }
                                 continue;
                             }
@@ -1467,6 +1478,8 @@ impl Connection<'_> {
             }
         }
 
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        conn.clipboard_writes.revoke();
         #[cfg(feature = "unix-file-copy-paste")]
         {
             conn.try_empty_file_clipboard();
@@ -1491,8 +1504,6 @@ impl Connection<'_> {
         if let Some(s) = conn.server.upgrade() {
             let mut s = s.write().unwrap();
             s.remove_connection(&conn.inner);
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            try_stop_record_cursor_pos();
         }
         conn.on_close("End", true).await;
         conn.port_forward_mux.take();
@@ -3677,7 +3688,7 @@ impl Connection<'_> {
                 Some(message::Union::Clipboard(cb)) => {
                     if self.should_handle_text_clipboard_message() && self.clipboard_enabled() {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        update_clipboard(vec![cb], ClipboardSide::Host);
+                        update_session_clipboard(vec![cb], ClipboardSide::Host, self.clipboard_writes.ticket());
                         // ios as the controlled side is actually not supported for now.
                         // The following code is only used to preserve the logic of handling text clipboard on mobile.
                         #[cfg(target_os = "ios")]
@@ -3705,7 +3716,7 @@ impl Connection<'_> {
                 Some(message::Union::MultiClipboards(_mcb)) => {
                     if self.should_handle_text_clipboard_message() && self.clipboard_enabled() {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        update_clipboard(_mcb.clipboards, ClipboardSide::Host);
+                        update_session_clipboard(_mcb.clipboards, ClipboardSide::Host, self.clipboard_writes.ticket());
                         #[cfg(target_os = "android")]
                         crate::clipboard::handle_msg_multi_clipboards(_mcb);
                     }
@@ -5274,6 +5285,10 @@ impl Connection<'_> {
         if let Ok(q) = o.disable_clipboard.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_clipboard = q == BoolOption::Yes;
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if self.disable_clipboard {
+                    self.clipboard_writes.revoke();
+                }
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,
@@ -5635,6 +5650,8 @@ impl Connection<'_> {
             return;
         }
         self.closed = true;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.clipboard_writes.revoke();
         #[cfg(any(windows, target_os = "linux"))]
         if let Some(task) = self.terminal_exec_task.take() {
             // Drop the process-group guard / signal the Windows worker before
@@ -7271,6 +7288,11 @@ mod raii {
                 .filter(|c| c.conn_type == AuthConnType::Remote)
                 .count();
             if remote_count == 0 {
+                // The connection loop still owns its Remote entry until this drop.
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if self.1 == AuthConnType::Remote {
+                    try_stop_record_cursor_pos();
+                }
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 {
                     *WALLPAPER_REMOVER.lock().unwrap() = None;

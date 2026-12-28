@@ -238,6 +238,16 @@ impl PunchPool {
 /// One of a pool's places, given back on drop.
 pub(crate) struct PunchSlot(&'static PunchPool);
 
+impl PunchSlot {
+    // A live session owns the accepted stream, never the one-shot listener or its slot.
+    pub(crate) async fn accept_once(
+        self,
+        listener: tokio::net::TcpListener,
+    ) -> ResultType<(tokio::net::TcpStream, SocketAddr)> {
+        Ok(hbb_common::timeout(CONNECT_TIMEOUT, listener.accept()).await??)
+    }
+}
+
 impl Drop for PunchSlot {
     fn drop(&mut self) {
         self.0.places.fetch_sub(1, Ordering::AcqRel);
@@ -1169,13 +1179,9 @@ impl RendezvousMediator {
         socket.send(&msg_out).await?;
         if let Some(listener) = listener {
             drop(socket);
-            match hbb_common::timeout(CONNECT_TIMEOUT, listener.accept()).await {
-                Ok(Ok((stream, addr))) => {
-                    drop(slot);
-                    accept_punched_connection(server, stream, addr, meta).await;
-                }
-                Ok(Err(err)) => log::debug!("Scoped LAN accept failed: {err}"),
-                Err(_) => log::debug!("Scoped LAN accept timed out"),
+            match slot.accept_once(listener).await {
+                Ok((stream, addr)) => accept_punched_connection(server, stream, addr, meta).await,
+                Err(err) => log::debug!("Scoped LAN accept failed: {err}"),
             }
         } else {
             crate::accept_connection(server.clone(), socket, peer_addr, true, meta, slot).await;
@@ -1675,8 +1681,7 @@ impl RendezvousMediator {
             let server = server.clone();
             let meta = meta.clone();
             tokio::spawn(async move {
-                if let Ok(Ok((stream, addr))) = hbb_common::timeout(CONNECT_TIMEOUT, listener.accept()).await {
-                    drop(slot);
+                if let Ok((stream, addr)) = slot.accept_once(listener).await {
                     accept_punched_connection(server, stream, addr, meta).await;
                 }
             });
@@ -2129,7 +2134,8 @@ async fn punch_tcp_until_connected(
     };
     // Accepting in a loop, not once: a transient `accept` error must not spend the whole window
     // the controller still has to arrive in.
-    let accept = async {
+    // Let the race own the listener so either outcome releases it before serving.
+    let accept = async move {
         loop {
             let left = until.saturating_duration_since(Instant::now()).as_millis() as u64;
             if left == 0 {
@@ -2415,6 +2421,24 @@ mod tests {
         assert!(!server.read().unwrap().session_stop().is_cancelled());
         MANUAL_RESTARTED.store(false, Ordering::SeqCst);
         SHOULD_EXIT.store(false, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn accepted_session_outlives_both_listener_and_slot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        static POOL: super::PunchPool = super::PunchPool::new(1);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slot = POOL.take().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (mut accepted, _) = slot.accept_once(listener).await.unwrap();
+
+        assert!(POOL.take().is_some());
+        assert!(TcpStream::connect(addr).await.is_err());
+        client.write_all(b"x").await.unwrap();
+        assert_eq!(accepted.read_u8().await.unwrap(), b'x');
     }
 
     // The places are the bound and they come back on drop: a punch past the limit is declined

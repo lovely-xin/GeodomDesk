@@ -124,13 +124,15 @@ impl VideoReceipts {
     pub(in crate::server) fn prepare(
         &mut self,
         mut msg: Arc<Message>,
-        receipt: Option<FrameReceipt>,
+        receipt: &mut Option<FrameReceipt>,
         now: Instant,
     ) -> Arc<Message> {
         if !self.required {
             return msg;
         }
-        let Some(receipt) = receipt else { return msg };
+        let Some(receipt) = receipt.take() else {
+            return msg;
+        };
         let Some(message::Union::VideoFrame(frame)) = &msg.union else {
             return msg;
         };
@@ -244,7 +246,7 @@ mod tests {
             ..Default::default()
         });
         let receipt = c.receipt(c.begin([5].into_iter()), 5);
-        let result = v.prepare(Arc::new(msg), Some(receipt), now);
+        let result = v.prepare(Arc::new(msg), &mut Some(receipt), now);
         let packet = result.write_to_bytes().unwrap();
         let saved = Message::parse_from_bytes(&packet).unwrap();
         saved.video_frame().receipt.as_ref().cloned()
@@ -310,7 +312,7 @@ mod tests {
         let (generation, _) = controller.begin_frame([1, 2].into_iter(), &delta);
         let sent = slow.prepare(
             Arc::new(delta.clone()),
-            Some(controller.receipt(generation, 2)),
+            &mut Some(controller.receipt(generation, 2)),
             start,
         );
         let stale = sent.video_frame().receipt.as_ref().unwrap().clone();
@@ -338,7 +340,7 @@ mod tests {
         assert!(skipped.is_empty());
         let repair = slow.prepare(
             Arc::new(key),
-            Some(controller.receipt(generation, 2)),
+            &mut Some(controller.receipt(generation, 2)),
             expired,
         );
         drop(controller.receipt(generation, 1));

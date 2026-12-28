@@ -1,3 +1,4 @@
+import 'dart:async' show Timer;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -20,7 +21,11 @@ import 'package:texture_rgba_renderer/texture_rgba_renderer.dart'
 class DisplayTexture {
   final void Function(int) _register;
   final Future<void> Function(int) _release;
-  late final Future<void> ready;
+  late Future<void> _ready;
+  Future<void> get ready => _ready;
+  Future<void> Function()? _retry;
+  Timer? _retryTimer;
+  bool _reportedError = false;
   Future<void>? _closing;
   int? _id;
   bool _attached = false;
@@ -34,14 +39,27 @@ class DisplayTexture {
     required Future<void> Function(int) release,
   })  : _register = register,
         _release = release {
-    ready = _open(create, handle, publish);
+    _ready = _open(create, handle, publish);
+  }
+
+  // Refreshes can arrive in bursts. Only an exhausted renderer may retry,
+  // once per burst and only when a display update requests it.
+  void _retryIfFailed() {
+    final retry = _retry;
+    if (retry == null || _closed) return;
+    _retry = null;
+    _retryTimer = Timer(const Duration(milliseconds: 500), () {
+      _retryTimer = null;
+      if (!_closed) _ready = retry();
+    });
   }
 
   Future<void> _open(Future<int?> Function() create,
-      Future<int?> Function(int) handle, void Function(int) publish) async {
+      Future<int?> Function(int) handle, void Function(int) publish,
+      {int attempts = 2}) async {
     // A plugin can briefly be unavailable while a display is switching.
     // Release an incomplete allocation before reusing the texture key.
-    for (var attempt = 0; attempt < 2 && !_closed; attempt++) {
+    for (var attempt = 0; attempt < attempts && !_closed; attempt++) {
       try {
         final id = await create();
         if (id != null && id >= 0) {
@@ -57,7 +75,10 @@ class DisplayTexture {
           }
         }
       } catch (error) {
-        debugPrint('Failed to initialize display texture: $error');
+        if (!_reportedError) {
+          _reportedError = true;
+          debugPrint('Failed to initialize display texture: $error');
+        }
       }
       if (_closed || _attached) return;
       final failed = _id;
@@ -70,16 +91,19 @@ class DisplayTexture {
           return;
         }
       }
-      if (attempt == 0 && !_closed) {
+      if (attempt + 1 < attempts && !_closed) {
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
     }
+    if (!_closed) _retry = () => _open(create, handle, publish, attempts: 1);
   }
 
   Future<void> close(bool detach) => _closing ??= _close(detach);
 
   Future<void> _close(bool detach) async {
     _closed = true;
+    _retryTimer?.cancel();
+    _retry = null;
     try {
       // A tab transfer keeps the session and its new renderer alive.
       if (detach && _attached) {
@@ -228,7 +252,11 @@ class TextureModel {
     for (var i = 0; i < (all ? count : 1); i++) {
       final display = all ? i : curDisplay;
       ensureControl(display);
-      _textures.putIfAbsent(display, () => createTextures(ffi, display));
+      final textures =
+          _textures.putIfAbsent(display, () => createTextures(ffi, display));
+      for (final texture in textures) {
+        texture._retryIfFailed();
+      }
     }
     _textures.removeWhere((display, textures) {
       if (all ? display < count : display == curDisplay) return false;

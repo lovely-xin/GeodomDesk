@@ -354,18 +354,7 @@ pub mod unix_file_clip {
 
                 log::debug!("parsing file descriptors");
                 match fuse::init_fuse_context(side == ClipboardSide::Client) {
-                    Ok(()) => match fuse::format_data_response_to_urls(
-                        side == ClipboardSide::Client,
-                        format_data,
-                        conn_id,
-                    ) {
-                        Ok(files) => {
-                            update_clipboard_files(files, side);
-                        }
-                        Err(e) => {
-                            log::error!("failed to parse file descriptors: {:?}", e);
-                        }
-                    },
+                    Ok(()) => update_clipboard_files(format_data, side, conn_id),
                     Err(e) => {
                         log::error!("failed to initialize clipboard FUSE context: {:?}", e);
                     }

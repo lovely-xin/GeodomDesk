@@ -39,8 +39,14 @@ pub(crate) const APP_TYPE_CM: &str = "main";
 
 #[cfg(target_os = "macos")]
 const CORE_MAIN_EXIT_SUCCESS: i32 = 0;
-#[cfg(target_os = "macos")]
-const CORE_MAIN_EXIT_FAILURE: i32 = 1;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn exit_failed_command(err: hbb_common::anyhow::Error) -> ! {
+    // Both native runners interpret a missing UI request as a successful command.
+    eprintln!("Command failed: {err}");
+    log::error!("Command failed: {err}");
+    crate::common::global_clean();
+    std::process::exit(1);
+}
 
 // Do not remove the following constants.
 // Uncomment them when they are used.
@@ -162,12 +168,7 @@ pub extern "C" fn rustdesk_core_main() -> bool {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     match crate::core_main::core_main() {
         Some(crate::core_main::CoreMainAction::StartUi(_)) => return true,
-        Some(crate::core_main::CoreMainAction::ExitFailure(err)) => {
-            eprintln!("Command failed: {err}");
-            log::error!("Command failed: {err}");
-            #[cfg(target_os = "macos")]
-            std::process::exit(CORE_MAIN_EXIT_FAILURE);
-        }
+        Some(crate::core_main::CoreMainAction::ExitFailure(err)) => exit_failed_command(err),
         None => {
             #[cfg(target_os = "macos")]
             std::process::exit(CORE_MAIN_EXIT_SUCCESS);
@@ -193,9 +194,7 @@ pub extern "C" fn rustdesk_core_main_args(args_len: *mut c_int) -> *mut *mut c_c
             Some(crate::core_main::CoreMainAction::StartUi(args)) => {
                 return rust_args_to_c_args(args, args_len);
             }
-            Some(crate::core_main::CoreMainAction::ExitFailure(err)) => {
-                log::error!("Command failed: {err}");
-            }
+            Some(crate::core_main::CoreMainAction::ExitFailure(err)) => exit_failed_command(err),
             None => {}
         }
         return std::ptr::null_mut() as _;
@@ -1891,12 +1890,15 @@ fn send_clipboard_msg_impl(msg: Message, _is_file: bool, except_session_id: Opti
             // Check if the client supports multi clipboards
             if let Some(message::Union::MultiClipboards(multi_clipboards)) = &msg.union {
                 let info = s.ui_handler.peer_info.read().unwrap();
-                if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(
+                use crate::clipboard::{clipboard_delivery, ClipboardDelivery};
+                if let ClipboardDelivery::Legacy(text) = clipboard_delivery(
                     &info.version,
                     &info.platform,
                     multi_clipboards,
                 ) {
-                    let _ = sender.send(Data::Message(msg_out));
+                    if let Some(msg_out) = text {
+                        let _ = sender.send(Data::Message(msg_out));
+                    }
                     continue;
                 }
             }
@@ -2261,6 +2263,17 @@ pub fn push_session_event(session_id: &SessionID, name: &str, event: Vec<(&str, 
 
 #[inline]
 pub fn push_global_event(channel: &str, event: String) -> Option<bool> {
+    if channel.starts_with("window,") {
+        // A native window can disappear while its asynchronous registration
+        // is still queued. Prune a dead port on the next broadcast, atomically
+        // with respect to replacement of the same channel.
+        let mut streams = GLOBAL_EVENT_STREAM.write().unwrap();
+        let sent = streams.get(channel)?.add(event);
+        if !sent {
+            streams.remove(channel);
+        }
+        return Some(sent);
+    }
     Some(GLOBAL_EVENT_STREAM.read().unwrap().get(channel)?.add(event))
 }
 
@@ -2275,23 +2288,19 @@ pub fn get_global_event_channels() -> Vec<String> {
 }
 
 pub fn start_global_event_stream(s: StreamSink<String>, app_type: String) -> ResultType<()> {
-    let app_type_values = app_type.split(",").collect::<Vec<&str>>();
-    let mut lock = GLOBAL_EVENT_STREAM.write().unwrap();
-    if !lock.contains_key(app_type_values[0]) {
-        lock.insert(app_type_values[0].to_string(), s);
-    } else {
-        if let Some(_) = lock.insert(app_type.clone(), s) {
-            log::warn!(
-                "Global event stream of type {} is started before, but now removed",
-                app_type
-            );
-        }
+    // Register and retire by the exact same key, including the window ID.
+    let old = GLOBAL_EVENT_STREAM.write().unwrap().insert(app_type, s);
+    if let Some(old) = old {
+        old.close();
     }
     Ok(())
 }
 
 pub fn stop_global_event_stream(app_type: String) {
-    let _ = GLOBAL_EVENT_STREAM.write().unwrap().remove(&app_type);
+    let removed = GLOBAL_EVENT_STREAM.write().unwrap().remove(&app_type);
+    if let Some(stream) = removed {
+        stream.close();
+    }
 }
 
 #[inline]

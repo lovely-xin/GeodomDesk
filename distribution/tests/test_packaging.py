@@ -68,13 +68,6 @@ class PackagingTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="geodomdesk-package-test-")
         self.root = Path(self.temp.name)
-        self.config = {
-            "host": "www.qcjcpt.com",
-            "relay": "",
-            "api": "",
-            "websocket_port": 21114,
-            "key": "AKJROlsG4WAI103ADqoVrBs4Nb7+6dpbHYVO+MVd81Y=",
-        }
 
     def tearDown(self):
         self.temp.cleanup()

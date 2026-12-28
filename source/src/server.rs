@@ -185,21 +185,10 @@ async fn accept_connection_(
     // see "Only one usage of each socket address is normally permitted" on windows sometimes,
     let listener = new_listener(local_addr, true).await?;
     log::info!("Server listening on: {}", &listener.local_addr()?);
-    if let Ok((stream, addr)) = timeout(CONNECT_TIMEOUT, listener.accept()).await? {
-        // The peer is in: the place goes back before the session runs, as every punch's does.
-        drop(slot);
-        stream.set_nodelay(true).ok();
-        let stream_addr = stream.local_addr()?;
-        create_tcp_connection(
-            server,
-            Stream::from(stream, stream_addr),
-            addr,
-            secure,
-            meta,
-        )
-        .await?;
-    }
-    Ok(())
+    let (stream, addr) = slot.accept_once(listener).await?;
+    stream.set_nodelay(true).ok();
+    let stream_addr = stream.local_addr()?;
+    create_tcp_connection(server, Stream::from(stream, stream_addr), addr, secure, meta).await
 }
 
 pub async fn create_tcp_connection(

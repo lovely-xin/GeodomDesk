@@ -2979,6 +2979,7 @@ class CanvasModel with ChangeNotifier {
     _y = 0;
     _scale = 1.0;
     _locked = false;
+    isMobileCanvasChanged = false;
     _lastViewStyle = ViewStyle.defaultViewStyle();
     _lastCustomScale = null;
     _timerMobileFocusCanvasCursor?.cancel();
@@ -4050,6 +4051,8 @@ class CursorModel with ChangeNotifier {
     _y = -10000;
     _image = null;
     _firstUpdateMouseTime = null;
+    _keyHelpToolsRect = null;
+    _lastKeyboardIsVisible = false;
     gotMouseControl = true;
     disposeImages();
 
@@ -4444,7 +4447,10 @@ class FFI {
       // A replacement can mount while the old page is still animating out.
       // Capture its connection type before this start changes the models.
       if (_registration.ready) unawaited(_registration.close(_sessionEpoch));
-      inputModel.endPointerInput();
+      if (!closed) dialogManager.dismissAll();
+      _clearTerminalModels();
+      inputModel.endSessionInput();
+      canvasModel.clear();
       imageModel.disposeImage();
       imageModel.callbacksOnFirstImage.clear();
       cursorModel.clear();
@@ -4763,7 +4769,8 @@ class FFI {
   }
 
   /// Close the remote session.
-  Future<void> close({bool closeSession = true}) async {
+  Future<void> close(
+      {bool closeSession = true, bool requireNativeClose = false}) async {
     final epoch = _sessionEpoch;
     closed = true;
     // Start the mobile close before awaiting canvas or platform cleanup.
@@ -4771,17 +4778,13 @@ class FFI {
         isMobile && closeSession ? _registration.close(epoch) : null;
     if (!closeSession) _registration.detach(epoch);
     ffiModel._resetAttempt(resetBackoff: true);
-    inputModel.endPointerInput();
+    inputModel.endSessionInput();
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }
     chatModel.onVoiceCallClosed('');
     chatModel.close();
-    // Close all terminal models
-    for (final model in _terminalModels.values) {
-      model.dispose();
-    }
-    _terminalModels.clear();
+    _clearTerminalModels();
     if (imageModel.image != null && !isWebDesktop) {
       await setCanvasConfig(
           sessionId,
@@ -4801,11 +4804,14 @@ class FFI {
     ffiModel.clear();
     canvasModel.clear();
     inputModel.resetModifiers();
-    // Dispose relative mouse mode resources to ensure cursor is restored
-    inputModel.disposeRelativeMouseMode();
+    // The mobile FFI keeps the input model for the next page.
+    if (!isMobile) inputModel.disposeRelativeMouseMode();
     inputModel.disposeSideButtonTracking();
     if (closeSession) {
       final didClose = await (mobileClose ?? _registration.close(epoch));
+      if (!didClose && requireNativeClose) {
+        throw StateError('Native session close failed.');
+      }
       if (!didClose) debugPrint('Native session close failed.');
       if (epoch != _sessionEpoch) return;
     }
@@ -4826,7 +4832,13 @@ class FFI {
     return await platformFFI.invokeMethodWithResult<T>(method, arguments);
   }
 
-  // Terminal model management
+  void _clearTerminalModels() {
+    for (final model in _terminalModels.values) {
+      model.dispose();
+    }
+    _terminalModels.clear();
+  }
+
   void registerTerminalModel(int terminalId, TerminalModel model) {
     debugPrint('[FFI] Registering terminal model for terminal $terminalId');
     _terminalModels[terminalId] = model;

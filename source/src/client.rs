@@ -1861,12 +1861,7 @@ impl Client {
         #[cfg(not(target_os = "android"))]
         clipboard_listener::unsubscribe(Self::CLIENT_CLIPBOARD_NAME);
         #[cfg(all(feature = "unix-file-copy-paste", target_os = "linux"))]
-        if let Err(e) = crate::clipboard::try_empty_clipboard_files_sync(
-            crate::clipboard::ClipboardSide::Client,
-            0,
-        ) {
-            log::error!("Failed to empty client clipboard files: {}", e);
-        }
+        crate::clipboard::try_empty_clipboard_files(crate::clipboard::ClipboardSide::Client, 0);
         #[cfg(all(feature = "unix-file-copy-paste", target_os = "linux"))]
         clipboard::platform::unix::fuse::uninit_fuse_context(true);
     }
@@ -2080,12 +2075,15 @@ impl ClientClipboardHandler {
             let pi = ctx.cfg.lc.read().unwrap().peer_info.clone();
             if let Some(pi) = pi.as_ref() {
                 if let Some(message::Union::MultiClipboards(multi_clipboards)) = &msg.union {
-                    if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(
+                    use crate::clipboard::{clipboard_delivery, ClipboardDelivery};
+                    if let ClipboardDelivery::Legacy(text) = clipboard_delivery(
                         &pi.version,
                         &pi.platform,
                         multi_clipboards,
                     ) {
-                        let _ = ctx.tx.send(Data::Message(msg_out));
+                        if let Some(msg_out) = text {
+                            let _ = ctx.tx.send(Data::Message(msg_out));
+                        }
                         return;
                     }
                 }
@@ -5097,6 +5095,14 @@ pub async fn confirm_insecure_connection(
     interface: &impl Interface,
     receiver: &mut UnboundedReceiver<Data>,
 ) -> bool {
+    confirm_insecure_connection_with_events(interface, receiver, |_| {}).await
+}
+
+pub(crate) async fn confirm_insecure_connection_with_events(
+    interface: &impl Interface,
+    receiver: &mut UnboundedReceiver<Data>,
+    mut on_other: impl FnMut(Data),
+) -> bool {
     interface.msgbox(
         "insecure-connection-nocancel-hasclose",
         "Insecure Connection",
@@ -5108,7 +5114,7 @@ pub async fn confirm_insecure_connection(
             Data::ContinueInsecureConnection => return true,
             Data::RejectInsecureConnection => return false,
             Data::Close => return false,
-            _ => {}
+            other => on_other(other),
         }
     }
     false

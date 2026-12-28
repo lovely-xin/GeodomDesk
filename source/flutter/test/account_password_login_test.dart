@@ -832,6 +832,163 @@ void main() {
     expect(book.canWrite(), isTrue);
   });
 
+  const forgetId = '123456789';
+  String legacyCredential(String hash) => response({
+        'data': jsonEncode({
+          'peers': [
+            {'id': forgetId, 'hash': hash}
+          ]
+        })
+      });
+  String postedHash() =>
+      jsonDecode(jsonDecode(binding.requestBodies.last!)['data'])['peers']
+          .single['hash'];
+
+  Future<void> failLegacyForget(WidgetTester tester,
+      {bool fromBook = false}) async {
+    await startBooks();
+    final books = gFFI.abModel;
+    final pull = books.pullAb(force: ForcePullAb.listAndCurrent, quiet: false);
+    await bookResponse(tester, 'personal', {}, status: 404);
+    binding.requests.last.complete(legacyCredential('previous'));
+    await tester.pump();
+    await pull;
+
+    expect(books.hasRecentBookPassword(forgetId), isTrue);
+    final forget = books.forgetPeerPassword(forgetId, fromBook: fromBook);
+    await tester.pump();
+    expect(postedHash(), '');
+    expect(books.forgetPeerPassword(forgetId, fromBook: fromBook), same(forget));
+    binding.requests.last.complete(response({'error': 'busy'}, status: 503));
+    await tester.pump();
+    expect(binding.requests, hasLength(4));
+    expect(binding.requestBodies.last, isNull);
+    binding.requests.last.complete(response({}, status: 503));
+    await tester.pump();
+    expect(await forget, (local: true, book: false));
+    expect(binding.deviceActions, ['forget']);
+    expect(books.hasRecentBookPassword(forgetId), isTrue);
+    expect(books.currentAbPeers.single.hash, 'previous');
+    expect(books.current.canWrite(), isFalse);
+    expect(books.canForgetBookPassword(books.current), isTrue);
+    expect(binding.writes, ['save-ab']);
+  }
+
+  testWidgets('a rejected legacy forget refreshes on the next menu action',
+      (tester) async {
+    await failLegacyForget(tester);
+    final books = gFFI.abModel;
+    final retry = books.forgetPeerPassword(forgetId, fromBook: false);
+    await tester.pump();
+    expect(binding.requests, hasLength(5));
+    expect(binding.requestBodies.last, isNull);
+    expect(books.forgetPeerPassword(forgetId, fromBook: false), same(retry));
+    binding.requests.last.complete(legacyCredential('previous'));
+    await tester.pump();
+    expect(binding.requests, hasLength(6));
+    expect(postedHash(), '');
+    binding.requests.last.complete(response({}));
+    await tester.pump();
+    expect(await retry, (local: true, book: true));
+    expect(books.hasRecentBookPassword(forgetId), isFalse);
+    expect(books.currentAbPeers.single.hash, isEmpty);
+    final cache = jsonDecode(binding.cachedAb)['ab_entries'].single;
+    expect(cache['peers'].single['hash'], isEmpty);
+    expect(binding.requests, hasLength(6));
+    expect(binding.deviceActions, ['forget', 'forget']);
+  });
+
+  testWidgets('legacy retry leaves a credential already cleared by the server alone',
+      (tester) async {
+    await failLegacyForget(tester, fromBook: true);
+    final books = gFFI.abModel;
+    final retry = books.forgetPeerPassword(forgetId, fromBook: true);
+    await tester.pump();
+    expect(binding.requestBodies.last, isNull);
+    binding.requests.last.complete(legacyCredential(''));
+    await tester.pump();
+    expect(await retry, (local: true, book: true));
+    expect(books.currentAbPeers.single.hash, isEmpty);
+    expect(binding.requests, hasLength(5), reason: 'no second whole-book POST');
+  });
+
+  for (final change in ['account', 'book']) {
+    testWidgets('legacy forget retry stops when the $change changes',
+        (tester) async {
+      await failLegacyForget(tester);
+      final books = gFFI.abModel;
+      final previous = books.current;
+      final retry = books.forgetPeerPassword(forgetId, fromBook: false);
+      await tester.pump();
+      expect(binding.requests, hasLength(5));
+      expect(binding.requestBodies.last, isNull);
+      if (change == 'account') {
+        binding.token = 'next';
+        books.discardStaleSession();
+      } else {
+        books.addressbooks[previous.name()] = LegacyAb();
+      }
+      binding.requests.last.complete(legacyCredential('previous'));
+      await tester.pump();
+      expect(await retry, (local: false, book: false));
+      expect(books.canForgetBookPassword(previous), isFalse);
+      expect(binding.requests, hasLength(5));
+      expect(binding.deviceActions, ['forget']);
+      expect(binding.writes, ['save-ab']);
+    });
+  }
+
+  testWidgets('an offline or failed legacy refresh never authorizes a write',
+      (tester) async {
+    await failLegacyForget(tester, fromBook: true);
+    final books = gFFI.abModel;
+    gFFI.userModel.networkError.value = 'offline';
+    expect(books.canForgetBookPassword(books.current), isFalse);
+    expect(await books.forgetPeerPassword(forgetId, fromBook: true),
+        (local: false, book: false));
+    expect(binding.requests, hasLength(4));
+    gFFI.userModel.networkError.value = '';
+    final retry = books.forgetPeerPassword(forgetId, fromBook: true);
+    await tester.pump();
+    expect(binding.requestBodies.last, isNull);
+    binding.requests.last.complete(response({}, status: 503));
+    await tester.pump();
+    expect(await retry, (local: false, book: false));
+    expect(books.current.canWrite(), isFalse);
+    expect(books.currentAbPeers.single.hash, 'previous');
+    expect(binding.requests, hasLength(5));
+    expect(binding.deviceActions, ['forget']);
+    expect(binding.writes, ['save-ab']);
+  });
+
+  testWidgets('local passwords and separate recents never edit the book',
+      (tester) async {
+    await startBooks();
+    final books = gFFI.abModel;
+    const id = '123456789';
+    expect(await books.forgetPeerPassword(id, fromBook: false),
+        (local: true, book: true));
+    expect(binding.requests, isEmpty);
+    final pull = books.pullAb(force: ForcePullAb.listAndCurrent, quiet: false);
+    await bookResponse(tester, 'personal', {}, status: 404);
+    binding.requests.last.complete(response({
+      'data': jsonEncode({
+        'peers': [
+          {'id': id, 'hash': 'previous'}
+        ]
+      })
+    }));
+    await tester.pump();
+    await pull;
+    books.recentDevices.supported.value = true;
+    expect(books.hasRecentBookPassword(id), isFalse);
+    expect(await books.forgetPeerPassword(id, fromBook: false),
+        (local: true, book: true));
+    expect(books.currentAbPeers.single.hash, 'previous');
+    expect(binding.requests, hasLength(2));
+    expect(binding.deviceActions, ['forget', 'forget']);
+  });
+
   testWidgets('offline legacy cache stays visible only to its own session',
       (tester) async {
     await startBooks();
@@ -1571,6 +1728,137 @@ void main() {
       ]);
       expect(binding.options[pending], '{}');
     }
+  });
+
+  testWidgets('an offline delete never removes a device restored elsewhere',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = '123456789';
+    const pending = 'geodom-recent-sync-removals';
+    for (final reset in [200, 240]) {
+      binding.options[pending] = jsonEncode({id: 200});
+      // No visit on this client, even if a stale settings write touched the file.
+      binding.recentRows = jsonEncode([
+        if (reset > 200)
+          {
+            ...localRow(id, 320, edits: {'alias': 180}),
+            'geodom_visited_at': '180',
+          }
+      ]);
+      final restored = [
+        {
+          'id': id,
+          'alias': 'Restored elsewhere',
+          'geodom_recent': jsonEncode({'timestamp': 300, 'reset_at': reset}),
+        }
+      ];
+      recent.schedule(force: true);
+      await snapshot(tester, restored);
+      expect(binding.requestPaths, isNot(contains('/api/recent/peer')));
+      expect(binding.options[pending], '{}');
+      final cache = jsonDecode(binding.options['geodom-recent-cache']!);
+      expect(cache['peers'].single['alias'], 'Restored elsewhere');
+      expect(recent.syncing.value, isFalse);
+      // The local file can still have a newer mtime after queue confirmation.
+      recent.schedule(force: true);
+      await snapshot(tester, restored);
+      expect(binding.requestPaths, isNot(contains('/api/recent/peer')));
+      expect(recent.syncing.value, isFalse);
+      if (reset > 200) {
+        binding.recentRows = jsonEncode([
+          {...localRow(id, 350), 'geodom_visited_at': '340'}
+        ]);
+        recent.schedule(force: true);
+        await snapshot(tester, restored);
+        // Skip the stale file in subsequent native batches, but a newer
+        // connection must still be eligible with the actual cloud base.
+        expect(binding.recentQueries.last['known'][id], 320);
+        final visit = await acknowledge(tester);
+        expect(visit['platform'], 'Linux');
+        expect(jsonDecode(visit['geodom_recent'])['base_revision'], 300);
+        await snapshot(tester, [visit]);
+        expect(recent.syncing.value, isFalse);
+      }
+    }
+  });
+
+  testWidgets('only a new rename can edit a restored device without a new visit',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = '123456789';
+    binding.recentRows = jsonEncode([
+      {
+        ...localRow(id, 350, edits: {'alias': 340, 'view_style': 180}),
+        'geodom_visited_at': '180',
+      },
+    ]);
+    recent.schedule(force: true);
+    await snapshot(tester, [
+      {
+        'id': id,
+        'alias': 'Restored elsewhere',
+        'geodom_recent': jsonEncode({'timestamp': 300, 'reset_at': 240}),
+      }
+    ]);
+    final update = await acknowledge(tester);
+    expect(update['alias'], '本机别名');
+    expect(update.containsKey('platform'), isFalse);
+    expect(update.containsKey('hash'), isFalse);
+    expect(jsonDecode(update['geodom_recent']), {
+      'timestamp': 350,
+      'base_revision': 300,
+      'edit_fields': ['alias'],
+      'edit_times': {'alias': 340},
+    });
+    await snapshot(tester, [
+      {
+        ...update,
+        'geodom_recent': jsonEncode({'timestamp': 350, 'reset_at': 240}),
+      }
+    ]);
+    expect(recent.syncing.value, isFalse);
+  });
+
+  testWidgets('a newer row alone cannot acknowledge a pending delete',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = '123456789';
+    const pending = 'geodom-recent-sync-removals';
+    binding.options[pending] = jsonEncode({id: 200});
+    final newer = localRow(id, 300);
+    final olderReset = {
+      'id': id,
+      'geodom_recent': jsonEncode({'timestamp': 310, 'reset_at': 199}),
+    };
+    recent.schedule(force: true);
+    await snapshot(tester, [newer]);
+    final first = jsonDecode((await acknowledge(tester))['geodom_recent']);
+    expect(first['removed'], isTrue);
+    expect(first['base_revision'], 300);
+    await snapshot(tester, [olderReset]);
+    expect(jsonDecode(binding.options[pending]!), {id: 200});
+
+    recent.schedule(force: true);
+    await snapshot(tester, [olderReset]);
+    final retry = jsonDecode((await acknowledge(tester))['geodom_recent']);
+    expect(retry['removed'], isTrue);
+    expect(retry['base_revision'], 310);
+    // The other client reconnects before we can read back the deletion.
+    final deletedAt = retry['timestamp'] as int;
+    await snapshot(tester, [
+      {
+        'id': id,
+        'geodom_recent': jsonEncode({
+          'timestamp': deletedAt + 1,
+          'reset_at': deletedAt,
+        }),
+      }
+    ]);
+    expect(binding.options[pending], '{}');
+    expect(recent.syncing.value, isFalse);
   });
 
   testWidgets('a stale settings write cannot cancel a pending removal',

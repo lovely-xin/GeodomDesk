@@ -25,6 +25,10 @@ LIB_FILTERS = [
     "client::login_method::tests::",
     "client::clipboard_worker_exit",
     "clipboard::clipboard_listener::recoverable_",
+    "clipboard::writes::tests::",
+    "clipboard::proto::legacy_clipboard_delivery_",
+    "clipboard::proto::tests::",
+    "clipboard::rgba_tests::",
     "clipboard_file::tests::",
     "client::connection_diagnostics::",
     "client::transport_race::",
@@ -51,7 +55,7 @@ LIB_FILTERS = [
     "platform::gtk_sudo::tests::",
     "platform::linux::terminal::tests::",
     "platform::linux::xrandr_tests::",
-    "platform::windows::installer_handoff::tests::update_",
+    "platform::windows::update::",
     "platform::windows::tests::service_",
     "platform::windows::tests::sas_",
     "platform::windows::tests::default_printer_",
@@ -64,6 +68,7 @@ LIB_FILTERS = [
     "geodomdesk_update::tests::",
     "updater::",
     "flutter::sessions::tests::",
+    "flutter_ffi::cli_tunnel_record_probe_tests::",
     "flutter::display_target_tests::",
     "flutter::rgba_slot::tests::",
     "server::connection::test::session_scope_",
@@ -73,6 +78,7 @@ LIB_FILTERS = [
     "server::uinput::service::session_tests::",
     "platform::linux::desktop::tests::",
     "tray::linux::tests::",
+    "tray::first_tray_click_opens_immediately_and_only_repeats_are_filtered",
     "port_forward::",
     "rendezvous_mediator::tests::",
     "rendezvous_mediator::direct_access_never_wraps_an_invalid_port",
@@ -81,6 +87,10 @@ LIB_FILTERS = [
     "server::display_service::",
     "server::service::pending_viewers_",
     "server::input_service::modifier_tests::",
+    "server::input_service::cursor_shape_tests::",
+    "server::input_service::peer_abs_sample_tests::",
+    "server::input_service::cursor_sampler_tests::",
+    "whiteboard::client::whiteboard_lifecycle_tests::",
     "server::video_service::",
     "server::video_qos::",
     "client::adaptive_video::",
@@ -176,7 +186,7 @@ def main(argv=None):
         if sys.platform.startswith("linux"):
             media_filters.append("camera::linux_primary_camera_keeps_the_enumerated_name_and_device_together")
             if "drm" in features:
-                media_filters.append("drmtap_dl::tests::")
+                media_filters.extend(["drmtap_dl::tests::", "wayland::pipewire::"])
         if "hwcodec" in features:
             media_filters.append("hwcodec::rgb_tests::")
         media_features = sorted(features & {"drm", "hwcodec", "linux-pkg-config"})

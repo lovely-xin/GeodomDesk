@@ -36,6 +36,82 @@ fn finish_macos_update(result: hbb_common::ResultType<()>) -> Option<CoreMainAct
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn assign_device(args: &[String]) -> hbb_common::ResultType<()> {
+    if config::Config::no_register_device() {
+        hbb_common::bail!("Cannot assign an unregistrable device!");
+    }
+    if !crate::platform::is_installed() || !is_root() {
+        hbb_common::bail!("Installation and administrative privileges required!");
+    }
+    let (header, mut body) = assignment_options(args)?;
+    body["id"] = serde_json::json!(crate::ipc::get_id());
+    body["uuid"] = serde_json::json!(crate::encode64(hbb_common::get_uuid()));
+    let url = crate::ui_interface::get_api_server() + "/api/devices/cli";
+    let (status, text) = crate::common::post_mutation_sync(&url, &body.to_string(), &header)?;
+    println!("{}", assignment_response(status, &text)?);
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn assignment_options(args: &[String]) -> hbb_common::ResultType<(String, serde_json::Value)> {
+    const OPTIONS: &[&str] = &[
+        "token",
+        "user_name",
+        "strategy_name",
+        "address_book_name",
+        "address_book_tag",
+        "address_book_alias",
+        "address_book_password",
+        "address_book_note",
+        "device_group_name",
+        "note",
+        "device_username",
+        "device_name",
+    ];
+    let option = |s: &str| {
+        let name = s.strip_prefix("--")?;
+        OPTIONS.iter().copied().find(|&key| key == name)
+    };
+    let mut fields = std::collections::BTreeMap::new();
+    let mut pairs = args.iter();
+    while let Some(flag) = pairs.next() {
+        let Some(name) = option(flag) else {
+            hbb_common::bail!("Unknown --assign option");
+        };
+        let Some(value) = pairs.next().filter(|s| option(s).is_none()) else {
+            hbb_common::bail!("Missing value for {flag}");
+        };
+        if fields.insert(name, value.as_str()).is_some() {
+            hbb_common::bail!("Duplicate {flag}");
+        }
+    }
+    let Some(token) = fields.remove("token") else {
+        hbb_common::bail!("--token is required!");
+    };
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        hbb_common::bail!("Invalid assignment token");
+    }
+    if !fields.contains_key("address_book_name") {
+        fields.retain(|name, _| !name.starts_with("address_book_"));
+    }
+    if fields.is_empty() {
+        hbb_common::bail!(
+            "Specify --user_name, --strategy_name, --address_book_name, --device_group_name, \
+             --note, --device_username or --device_name"
+        );
+    }
+    Ok((format!("Authorization: Bearer {token}"), serde_json::json!(fields)))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn assignment_response(status: u16, text: &str) -> hbb_common::ResultType<&str> {
+    if !(200..300).contains(&status) {
+        hbb_common::bail!("Device assignment failed (HTTP {status})");
+    }
+    Ok(if text.is_empty() { "Done!" } else { text })
+}
+
 /// shared by flutter and sciter main function
 ///
 /// [Note]
@@ -89,45 +165,46 @@ pub fn core_main() -> Option<CoreMainAction> {
     }
     let mut args = Vec::new();
     let mut flutter_args = Vec::new();
-    let mut i = 0;
     let mut _is_elevate = false;
     let mut _is_run_as_system = false;
     let mut _is_quick_support = false;
     let mut _is_flutter_invoke_new_connection = false;
     let mut no_server = false;
-    let mut arg_exe = Default::default();
-    for arg in std::env::args() {
-        if i == 0 {
-            arg_exe = arg;
-        } else if i > 0 {
-            #[cfg(feature = "flutter")]
-            if [
-                "--connect",
-                "--play",
-                "--file-transfer",
-                "--view-camera",
-                "--port-forward",
-                "--terminal",
-                "--terminal-admin",
-                "--rdp",
-            ]
-            .contains(&arg.as_str())
-            {
-                _is_flutter_invoke_new_connection = true;
-            }
-            if arg == "--elevate" {
-                _is_elevate = true;
-            } else if arg == "--run-as-system" {
-                _is_run_as_system = true;
-            } else if arg == "--quick_support" {
-                _is_quick_support = true;
-            } else if arg == "--no-server" {
-                no_server = true;
-            } else {
-                args.push(arg);
-            }
+    let mut command_line = std::env::args();
+    let arg_exe = command_line.next().unwrap_or_default();
+    for arg in command_line.by_ref() {
+        // Leave assignment values (including --connect or --noinstall) for
+        // the assignment parser. The launcher must not act on them.
+        if args.is_empty() && arg == "--assign" {
+            args.push(arg);
+            break;
         }
-        i += 1;
+        #[cfg(feature = "flutter")]
+        if [
+            "--connect",
+            "--play",
+            "--file-transfer",
+            "--view-camera",
+            "--port-forward",
+            "--terminal",
+            "--terminal-admin",
+            "--rdp",
+        ]
+        .contains(&arg.as_str())
+        {
+            _is_flutter_invoke_new_connection = true;
+        }
+        if arg == "--elevate" {
+            _is_elevate = true;
+        } else if arg == "--run-as-system" {
+            _is_run_as_system = true;
+        } else if arg == "--quick_support" {
+            _is_quick_support = true;
+        } else if arg == "--no-server" {
+            no_server = true;
+        } else {
+            args.push(arg);
+        }
     }
     #[cfg(target_os = "linux")]
     if args.is_empty() && crate::check_process("--server", false) {
@@ -283,21 +360,18 @@ pub fn core_main() -> Option<CoreMainAction> {
                     return None;
                 }
 
-                let text = match platform::update_me(false) {
-                    Ok(_) => "Updated successfully!".to_string(),
-                    Err(err) => {
-                        log::error!("Update failed: {err}");
-                        "Update failed!".to_string()
-                    }
-                };
-                Toast::new(Toast::POWERSHELL_APP_ID)
-                    .title(&config::APP_NAME.read().unwrap())
-                    .text1(&translate(text))
-                    .sound(Some(Sound::Default))
-                    .duration(Duration::Short)
-                    .show()
-                    .ok();
-                return None;
+                let result = platform::update_me(false);
+                if !args.iter().any(|arg| arg == platform::UPDATE_CHILD_ARG) {
+                    let text = if result.is_ok() { "Updated successfully!" } else { "Update failed!" };
+                    Toast::new(Toast::POWERSHELL_APP_ID)
+                        .title(&config::APP_NAME.read().unwrap())
+                        .text1(&translate(text.to_owned()))
+                        .sound(Some(Sound::Default))
+                        .duration(Duration::Short)
+                        .show()
+                        .ok();
+                }
+                return result.err().map(CoreMainAction::ExitFailure);
             } else if args[0] == "--after-install" {
                 if let Err(err) = platform::run_after_install() {
                     log::error!("Failed to after-install: {}", err);
@@ -547,110 +621,9 @@ pub fn core_main() -> Option<CoreMainAction> {
             }
             return None;
         } else if args[0] == "--assign" {
-            if config::Config::no_register_device() {
-                println!("Cannot assign an unregistrable device!");
-            } else if crate::platform::is_installed() && is_root() {
-                let max = args.len() - 1;
-                let pos = args.iter().position(|x| x == "--token").unwrap_or(max);
-                if pos < max {
-                    let token = args[pos + 1].to_owned();
-                    let id = crate::ipc::get_id();
-                    let uuid = crate::encode64(hbb_common::get_uuid());
-                    let get_value = |c: &str| {
-                        let pos = args.iter().position(|x| x == c).unwrap_or(max);
-                        if pos < max {
-                            Some(args[pos + 1].to_owned())
-                        } else {
-                            None
-                        }
-                    };
-                    let user_name = get_value("--user_name");
-                    let strategy_name = get_value("--strategy_name");
-                    let address_book_name = get_value("--address_book_name");
-                    let address_book_tag = get_value("--address_book_tag");
-                    let address_book_alias = get_value("--address_book_alias");
-                    let address_book_password = get_value("--address_book_password");
-                    let address_book_note = get_value("--address_book_note");
-                    let device_group_name = get_value("--device_group_name");
-                    let note = get_value("--note");
-                    let device_username = get_value("--device_username");
-                    let device_name = get_value("--device_name");
-                    let mut body = serde_json::json!({
-                        "id": id,
-                        "uuid": uuid,
-                    });
-                    let header = "Authorization: Bearer ".to_owned() + &token;
-                    if user_name.is_none()
-                        && strategy_name.is_none()
-                        && address_book_name.is_none()
-                        && device_group_name.is_none()
-                        && note.is_none()
-                        && device_username.is_none()
-                        && device_name.is_none()
-                    {
-                        println!(
-                            r#"At least one of the following options is required:
-  --user_name
-  --strategy_name
-  --address_book_name
-  --device_group_name
-  --note
-  --device_username
-  --device_name"#
-                        );
-                    } else {
-                        if let Some(name) = user_name {
-                            body["user_name"] = serde_json::json!(name);
-                        }
-                        if let Some(name) = strategy_name {
-                            body["strategy_name"] = serde_json::json!(name);
-                        }
-                        if let Some(name) = address_book_name {
-                            body["address_book_name"] = serde_json::json!(name);
-                            if let Some(name) = address_book_tag {
-                                body["address_book_tag"] = serde_json::json!(name);
-                            }
-                            if let Some(name) = address_book_alias {
-                                body["address_book_alias"] = serde_json::json!(name);
-                            }
-                            if let Some(name) = address_book_password {
-                                body["address_book_password"] = serde_json::json!(name);
-                            }
-                            if let Some(name) = address_book_note {
-                                body["address_book_note"] = serde_json::json!(name);
-                            }
-                        }
-                        if let Some(name) = device_group_name {
-                            body["device_group_name"] = serde_json::json!(name);
-                        }
-                        if let Some(name) = note {
-                            body["note"] = serde_json::json!(name);
-                        }
-                        if let Some(name) = device_username {
-                            body["device_username"] = serde_json::json!(name);
-                        }
-                        if let Some(name) = device_name {
-                            body["device_name"] = serde_json::json!(name);
-                        }
-                        let url = crate::ui_interface::get_api_server() + "/api/devices/cli";
-                        match crate::post_request_sync(url, body.to_string(), &header) {
-                            Err(err) => println!("{}", err),
-                            Ok(text) => {
-                                if text.is_empty() {
-                                    println!("Done!");
-                                } else {
-                                    println!("{}", text);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    println!("--token is required!");
-                }
-            } else {
-                println!("Installation and administrative privileges required!");
-            }
-            return None;
+            return assign_device(&command_line.collect::<Vec<_>>())
+                .err()
+                .map(CoreMainAction::ExitFailure);
         } else if args[0] == "--deploy" {
             if config::Config::no_register_device() {
                 println!("Cannot deploy an unregistrable device!");
@@ -906,6 +879,51 @@ fn is_quick_support_exe(exe: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::connection_uri;
+
+    #[test]
+    fn assignment_requires_complete_pairs_before_sending_any_changes() {
+        let parse = |options: &[&str]| {
+            let args = options.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            super::assignment_options(&args)
+        };
+        for args in [
+            &["--token", "fixture", "--note", "--device_name", "office"][..],
+            &["--token", "fixture", "--note", "office", "--device_name"],
+            &["--token", "--note", "office", "--device_name", "name"],
+            &["--token", "fixture", "--note", "a", "--note", "b"],
+            &["--token", "fixture", "--note", "a", "--unknown", "b"],
+        ] {
+            assert!(parse(args).is_err());
+        }
+        let (_, fields) = parse(&["--note", "", "--token", "--example"]).unwrap();
+        assert_eq!(fields, serde_json::json!({"note": ""}));
+        let (_, fields) = parse(&["--token", "--noinstall", "--note", "--connect"]).unwrap();
+        assert_eq!(fields["note"], "--connect");
+    }
+
+    #[test]
+    fn assignment_keeps_book_details_scoped_and_requires_http_success() {
+        let args = "--token fixture --note clinic --address_book_tag tag --address_book_name book"
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let (header, fields) = super::assignment_options(&args).unwrap();
+        assert_eq!(header, "Authorization: Bearer fixture");
+        assert_eq!(
+            fields,
+            serde_json::json!({"note":"clinic","address_book_tag":"tag","address_book_name":"book"})
+        );
+        let (_, fields) = super::assignment_options(&args[..6]).unwrap();
+        assert_eq!(fields, serde_json::json!({"note":"clinic"}));
+        assert!(super::assignment_options(&args[2..]).is_err());
+        assert!(super::assignment_options(&args[..2]).is_err());
+        assert_eq!(super::assignment_response(204, "").unwrap(), "Done!");
+        assert_eq!(super::assignment_response(200, "ok").unwrap(), "ok");
+        for status in [301, 401, 404, 409, 500, 503] {
+            assert!(super::assignment_response(status, "").is_err());
+            assert!(super::assignment_response(status, "sensitive detail").is_err());
+        }
+    }
 
     #[test]
     fn connection_arguments_round_trip_alongside_an_escaped_device_query() {

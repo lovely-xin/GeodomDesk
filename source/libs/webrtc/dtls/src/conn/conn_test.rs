@@ -137,7 +137,7 @@ async fn close_releases_reader_after_a_failed_or_stalled_alert() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(3), ca.close())
             .await
             .expect("DTLS close stalled")?;
-        assert!(ca.reader_close_tx.lock().await.is_none());
+        assert_reader_stopped(&ca).await;
         ca.close().await?;
         cb.close().await?;
     }
@@ -187,66 +187,33 @@ async fn test_routine_leak_on_close() -> Result<()> {
 
 #[tokio::test]
 async fn test_sequence_number_overflow_on_application_data() -> Result<()> {
-    /*env_logger::Builder::new()
-    .format(|buf, record| {
-        writeln!(
-            buf,
-            "{}:{} [{}] {} - {}",
-            record.file().unwrap_or("unknown"),
-            record.line().unwrap_or(0),
-            record.level(),
-            chrono::Local::now().format("%H:%M:%S.%6f"),
-            record.args()
-        )
-    })
-    .filter(None, LevelFilter::Trace)
-    .init();*/
-
     let (ca, cb) = build_pipe().await?;
+    ca.state.local_sequence_number.lock().await[1] = MAX_SEQUENCE_NUMBER;
 
-    {
-        let mut lsn = ca.state.local_sequence_number.lock().await;
-        lsn[1] = MAX_SEQUENCE_NUMBER;
-    }
+    let timeout = Some(Duration::from_secs(5));
+    let last = [0xFA; 100];
+    assert_eq!(ca.write(&last, timeout).await?, last.len());
+    let mut received = [0; 1024];
+    let count = cb.read(&mut received, timeout).await?;
+    assert_eq!(&received[..count], &last[..]);
+    assert!(matches!(
+        ca.write(&last, timeout).await,
+        Err(Error::ErrSequenceNumberOverflow)
+    ));
 
-    let buf_a = vec![0xFA; 100];
-    let n_a = ca.write(&buf_a, Some(Duration::from_secs(5))).await?;
-    assert_eq!(n_a, 100);
+    // The final alert uses the same exhausted sequence space.
+    ca.close().await?;
+    assert_reader_stopped(&ca).await;
+    cb.close().await
+}
 
-    let mut buf_b = vec![0; 1024];
-    let n_b = cb.read(&mut buf_b, Some(Duration::from_secs(5))).await?;
-    assert_eq!(n_a, 100);
-    assert_eq!(&buf_a[..], &buf_b[0..n_b]);
-
-    let result = ca.write(&buf_a, Some(Duration::from_secs(5))).await;
-    if let Err(err) = result {
-        assert_eq!(
-            err.to_string(),
-            Error::ErrSequenceNumberOverflow.to_string()
-        );
-    } else {
-        panic!("Expected error but it is OK");
-    }
-
-    cb.close().await?;
-
-    if let Err(err) = ca.close().await {
-        assert_eq!(
-            err.to_string(),
-            Error::ErrSequenceNumberOverflow.to_string()
-        );
-    } else {
-        panic!("Expected error but it is OK");
-    }
-
-    {
-        drop(ca);
-        drop(cb);
-    }
-
-    tokio::time::sleep(Duration::from_millis(1)).await;
-
-    Ok(())
+async fn assert_reader_stopped(conn: &DTLSConn) {
+    assert!(conn.reader_close_tx.lock().await.is_none());
+    let mut rx = conn.decrypted_rx.lock().await;
+    let remaining = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("DTLS reader still running after close");
+    assert!(remaining.is_none());
 }
 
 #[tokio::test]

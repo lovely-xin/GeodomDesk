@@ -366,7 +366,9 @@ jobs:
           $cached = Join-Path $env:RUNNER_TEMP 'topmost-helper-cache/WindowInjection.dll'
           if (!(Test-Path -LiteralPath $cached)) {
             git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow ../topmost-helper
-            git -C ../topmost-helper checkout ecd8d6a139eee76845ea66423fb739af450fda90
+            if ($LASTEXITCODE -ne 0) { throw 'Privacy helper download failed' }
+            git -C ../topmost-helper checkout --detach ecd8d6a139eee76845ea66423fb739af450fda90
+            if ($LASTEXITCODE -ne 0) { throw 'Privacy helper revision unavailable' }
             $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.Component.MSBuild -property installationPath
             & "$vs\MSBuild\Current\Bin\MSBuild.exe" ../topmost-helper/WindowInjection/WindowInjection.vcxproj -p:Configuration=Release -p:Platform=x64 -p:TargetVersion=Windows10 -p:PlatformToolset=v143
             if ($LASTEXITCODE -ne 0) { throw 'Privacy helper build failed' }
@@ -430,7 +432,7 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends build-essential clang cmake curl git lld libayatana-appindicator3-dev libasound2-dev libclang-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev libx11-dev xauth xvfb libpulse-dev libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libxfixes-dev libxtst-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-dev meson libdrm-dev libegl1-mesa-dev libgles2-mesa-dev libwayland-dev wayland-protocols libdbus-1-dev libpam0g-dev nasm ninja-build pkg-config unzip xz-utils libssl-dev autoconf automake libtool
+          sudo apt-get install -y --no-install-recommends build-essential clang cmake curl git lld libayatana-appindicator3-dev libasound2-dev libclang-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base libgtk-3-dev libx11-dev xauth xvfb libpulse-dev libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libxfixes-dev libxtst-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-dev meson libdrm-dev libegl1-mesa-dev libgles2-mesa-dev libwayland-dev wayland-protocols libdbus-1-dev libpam0g-dev nasm ninja-build pkg-config unzip xz-utils libssl-dev autoconf automake libtool
           python3 -m pip install cmake==4.3.0 -r ../distribution/requirements.txt
           python3 -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> "$GITHUB_PATH"
       - name: Test Linux texture handoff
@@ -639,14 +641,7 @@ jobs:
         working-directory: source/flutter
         run: |
           apk=build/app/outputs/flutter-apk/app-debug.apk
-          tools="$ANDROID_HOME/build-tools/36.0.0"
-          "$tools/apksigner" verify "$apk"
-          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/android-badging.txt"
-          grep -F "package: name='cn.geodom.geodomdesk' versionCode='$BUILD_NUMBER' versionName='$VERSION'" "$RUNNER_TEMP/android-badging.txt"
-          grep -F "launchable-activity: name='com.carriez.flutter_hbb.MainActivity'" "$RUNNER_TEMP/android-badging.txt"
-          "$tools/aapt" list "$apk" > "$RUNNER_TEMP/android-files.txt"
-          grep -Fx 'lib/arm64-v8a/librustdesk.so' "$RUNNER_TEMP/android-files.txt"
-          grep -Fx 'lib/arm64-v8a/libflutter.so' "$RUNNER_TEMP/android-files.txt"
+          python3 ../../distribution/packaging/android_release.py verify-debug --source .. --file "$apk"
           mkdir -p ../../android-artifact
           cp "$apk" ../../android-artifact/geodomdesk-debug.apk
           cp ../geodomdesk-build-config.json ../../android-artifact/

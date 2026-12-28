@@ -111,6 +111,8 @@ pub struct ConnectionRoundState {
     last_login: Option<u32>,
     state: ConnectionState,
     cancel: CancellationToken,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) clipboard_writes: crate::clipboard::ClipboardWrites,
 }
 
 impl ConnectionRoundState {
@@ -123,11 +125,17 @@ impl ConnectionRoundState {
         {
             return None;
         }
-        self.cancel.cancel();
+        self.cancel_round();
         self.cancel = CancellationToken::new();
         self.round = self.round.wrapping_add(1);
         self.state = ConnectionState::Connecting;
         Some((self.round, self.cancel.clone()))
+    }
+
+    fn cancel_round(&mut self) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.clipboard_writes.revoke();
+        self.cancel.cancel();
     }
 
     pub(crate) fn set_connected(&mut self, round: u32) -> bool {
@@ -145,6 +153,8 @@ impl ConnectionRoundState {
         if self.round != round {
             false
         } else {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            self.clipboard_writes.revoke();
             self.state = ConnectionState::Disconnected;
             true
         }
@@ -184,6 +194,8 @@ impl Default for ConnectionRoundState {
             last_login: None,
             state: ConnectionState::Idle,
             cancel: CancellationToken::new(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            clipboard_writes: Default::default(),
         }
     }
 }
@@ -300,6 +312,28 @@ mod round_tests {
         assert!(cancel.is_cancelled());
         assert!(!state.set_connected(first));
         assert!(state.begin(false).is_none());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn clipboard_tickets_follow_reconnect_disconnect_and_close() {
+        let mut state = ConnectionRoundState::default();
+        let (first, _) = state.begin(true).unwrap();
+        assert!(state.set_connected(first));
+        let stale = state.clipboard_writes.ticket();
+        let (second, _) = state.begin(false).unwrap();
+        assert_eq!(stale.strong_count(), 0);
+        assert!(state.set_connected(second));
+        let current = state.clipboard_writes.ticket();
+        assert!(!state.set_disconnected(first));
+        assert_eq!(current.strong_count(), 1);
+        assert!(state.set_disconnected(second));
+        assert_eq!(current.strong_count(), 0);
+        let (third, _) = state.begin(false).unwrap();
+        assert!(state.set_connected(third));
+        let closing = state.clipboard_writes.ticket();
+        state.cancel_round();
+        assert_eq!(closing.strong_count(), 0);
     }
 
     #[test]
@@ -576,6 +610,10 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn toggle_option(&self, name: String) {
         let msg = self.lc.write().unwrap().toggle_option(name.clone());
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if matches!(name.as_str(), "disable-clipboard" | "view-only") {
+            self.connection_round_state.lock().unwrap().clipboard_writes.revoke();
+        }
         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
         if name == keys::OPTION_ENABLE_FILE_COPY_PASTE {
             self.send(Data::ToggleClipboardFile);
@@ -1675,8 +1713,8 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn close(&self) {
-        let state = self.connection_round_state.lock().unwrap();
-        state.cancel.cancel();
+        let mut state = self.connection_round_state.lock().unwrap();
+        state.cancel_round();
         if let Some(sender) = self.sender.write().unwrap().take() {
             sender.send(Data::Close).ok();
         }

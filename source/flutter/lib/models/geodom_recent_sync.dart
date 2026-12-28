@@ -35,6 +35,18 @@ class RecentPeerSnapshot {
 
   RecentPeerSnapshot._(this.peers, this.historyFloor, this.version);
 
+  // Another client may have reconnected after this deletion. A newer row
+  // alone could just be a rename, so only trust its recorded deletion time.
+  bool _coversRemoval(String id, int at) {
+    final peer = peers[id];
+    if (peer == null) return historyFloor >= at;
+    final revision = revisions[id]!;
+    if (revision <= 0 || revision < at) return false;
+    if (removals.containsKey(id)) return true;
+    final reset = (jsonDecode(peer.geodomRecent) as Map)['reset_at'];
+    return reset is int && reset >= at && reset < revision;
+  }
+
   static Future<RecentPeerSnapshot?> read(
       Future<dynamic> Function(Map<String, String>) fetchPage,
       {RecentPeerSnapshot? previous}) async {
@@ -130,6 +142,9 @@ class GeodomRecentSync with WidgetsBindingObserver {
   // File timestamps only. A new session checks older files for offline edits,
   // then leaves unchanged profiles encrypted during the regular poll.
   final _reviewed = <String, int>{};
+  // A settings write may have a newer mtime than a restored cloud row. Skip
+  // that file only until either the local file or the cloud revision changes.
+  final _staleVisits = <String, ({int file, int cloud})>{};
   final _rejected = <(String, String), ({int revision, DateTime retry})>{};
   bool _running = false;
   bool _probing = false;
@@ -144,6 +159,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
     _savedFor = null;
     _rejected.clear();
     _reviewed.clear();
+    _staleVisits.clear();
     _confirmed = null;
     _legacyState = null;
   }
@@ -584,7 +600,11 @@ class GeodomRecentSync with WidgetsBindingObserver {
 
       final known = initialList.revisions;
       _reviewed.removeWhere((id, _) => !known.containsKey(id));
-      final skip = <String, int>{};
+      _staleVisits.removeWhere((id, row) => known[id] != row.cloud);
+      final skip = <String, int>{
+        if (_supportsRevisions)
+          for (final entry in _staleVisits.entries) entry.key: entry.value.file,
+      };
       for (final entry in _rejected.entries) {
         final (action, id) = entry.key;
         if (action == 'update' && (_supportsRevisions ||
@@ -636,29 +656,19 @@ class GeodomRecentSync with WidgetsBindingObserver {
 
       for (final entry in deletes) {
         final remote = saved[entry.key];
-        final localTime = local[entry.key]?.visited ?? 0;
-        if (localTime > entry.value) {
+        final revisiting = (local[entry.key]?.visited ?? 0) > entry.value;
+        if ((remote == null && !revisiting) ||
+            initialList._coversRemoval(entry.key, entry.value)) {
+          acknowledged[entry.key] = entry.value;
+          continue;
+        }
+        if (revisiting) {
           // A successful reconnect supersedes the removal, but the previous
           // credential and preferences still have to be cleared on the server.
-          final reset = remote == null ? initialList.historyFloor :
-              _isRemoved(remote.geodomRecent) ? _timestamp(remote.geodomRecent) :
-              (jsonDecode(remote.geodomRecent) as Map)['reset_at'] as int? ?? 0;
-          if (reset >= entry.value) {
-            acknowledged[entry.key] = entry.value;
-          } else {
-            revisited[entry.key] = entry.value;
-          }
+          revisited[entry.key] = entry.value;
           continue;
         }
-        if (remote == null) {
-          acknowledged[entry.key] = entry.value;
-          continue;
-        }
-        final remoteRevision = _timestamp(remote.geodomRecent);
-        if (_isRemoved(remote.geodomRecent) && remoteRevision >= entry.value) {
-          acknowledged[entry.key] = entry.value;
-          continue;
-        }
+        final remoteRevision = known[entry.key]!;
         final now = DateTime.now().millisecondsSinceEpoch;
         if (remoteRevision >= now + 299000) continue;
         final revision = remoteRevision >= entry.value
@@ -809,13 +819,21 @@ class GeodomRecentSync with WidgetsBindingObserver {
           final bootstrap = previous == null && replacing == null && initialList.historyFloor == 0 &&
               !forgotten.containsKey(peer.id);
           final credentialAt = _credentialRevision(previous, initialList.historyFloor);
+          final reset = remote['reset_at'];
+          final restored = _supportsRevisions && reset is int && reset > 0 &&
+              reset < previousTime && record.visited <= reset;
           final changed = savedAt > (forgotten[peer.id] ?? 0) && savedAt > (replacing ?? 0) &&
-              savedAt > credentialAt;
+              savedAt > credentialAt && (!restored || savedAt > reset);
           final sendHash = (bootstrap || changed) && _savedCredential(peer.hash);
-          final rebase = timestamp <= previousTime;
+          // Only a real visit after the reset may resend full device details.
+          // Still apply explicit field edits made after that reset.
+          final rebase = timestamp <= previousTime || restored;
           if (rebase && replacing == null && (!_supportsRevisions || previous == null ||
               (fields.isEmpty && !sendHash))) {
             if (_supportsRevisions) _reviewed[peer.id] = timestamp;
+            if (restored && timestamp > previousTime) {
+              _staleVisits[peer.id] = (file: timestamp, cloud: previousTime);
+            }
             continue;
           }
           if (changes >= 32) {
@@ -827,7 +845,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
           final source = jsonDecode(peer.geodomRecent) as Map<String, dynamic>;
           final profile = rebase
               ? <String, dynamic>{
-                  'timestamp': previousTime + 1,
+                  'timestamp': timestamp > previousTime ? timestamp : previousTime + 1,
                   for (final key in fields)
                     if (key != 'alias' && source.containsKey(key)) key: source[key],
                 }
@@ -880,13 +898,13 @@ class GeodomRecentSync with WidgetsBindingObserver {
         final peer = latest[id];
         if (revisited.containsKey(id)) {
           if (peer == null) return true;
-          if (_isRemoved(peer.geodomRecent)) return _timestamp(peer.geodomRecent) < at;
-          if (!_supportsRevisions) return _timestamp(peer.geodomRecent) < local[id]!.timestamp;
-          final reset = (jsonDecode(peer.geodomRecent) as Map)['reset_at'];
-          return reset is! int || reset < at;
+          if (!_supportsRevisions && !latestList.removals.containsKey(id)) {
+            return _timestamp(peer.geodomRecent) < local[id]!.timestamp;
+          }
+        } else if (!verifyRemoved.contains(id) || peer == null) {
+          return false;
         }
-        if (!verifyRemoved.contains(id)) return false;
-        return peer != null && !_isRemoved(peer.geodomRecent);
+        return !latestList._coversRemoval(id, at);
       });
       cleared.removeWhere(
           (id, _) => verifyCleared.contains(id) && latest[id]?.hash.isNotEmpty == true);

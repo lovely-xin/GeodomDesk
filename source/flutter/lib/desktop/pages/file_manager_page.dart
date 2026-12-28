@@ -66,8 +66,9 @@ class FileManagerPageState extends State<FileManagerPage>
   final _uniqueKey = UniqueKey();
 
   late final FFI _ffi;
-  Future<void>? _closing;
+  Future<bool>? _closing;
 
+  SessionID get sessionId => _ffi.sessionId;
   FileModel get model => _ffi.fileModel;
   JobController get jobController => model.jobController;
 
@@ -105,9 +106,11 @@ class FileManagerPageState extends State<FileManagerPage>
     WidgetsBinding.instance.addObserver(this);
   }
 
-  Future<void> closeSession() => _closing ??= _closeSession();
+  Future<bool> closeSession() => _closing ??= _closeSession();
 
-  Future<void> _closeSession() async {
+  Future<bool> _closeSession() async {
+    // Ignore late events while the old UUID is still saving its directories.
+    _ffi.closed = true;
     WakelockManager.disable(_uniqueKey);
     try {
       await model.close().timeout(const Duration(seconds: 1));
@@ -115,9 +118,11 @@ class FileManagerPageState extends State<FileManagerPage>
       debugPrint('Could not save file session preferences.');
     }
     try {
-      await _ffi.close();
+      await _ffi.close(requireNativeClose: true);
+      return true;
     } catch (_) {
       debugPrint('Could not close the file session.');
+      return false;
     }
   }
 
@@ -411,6 +416,8 @@ class _FileManagerViewState extends State<FileManagerView> {
   final _searchText = "".obs;
   final _breadCrumbScroller = ScrollController();
   final _keyboardNode = FocusNode();
+  // Drives can receive navigation focus but never enter the transfer selection.
+  final _focusedDrive = Rxn<Entry>();
   final _listSearchBuffer = TimeoutStringBuffer();
   final _nameColWidth = 0.0.obs;
   final _modifiedColWidth = 0.0.obs;
@@ -438,6 +445,10 @@ class _FileManagerViewState extends State<FileManagerView> {
     var path = controller.directory.value.path;
     _directoryChanges = controller.directory.listen((dir) {
       if (!mounted) return;
+      final drive = _focusedDrive.value;
+      if (drive != null && (path != dir.path || !dir.entries.contains(drive))) {
+        _focusedDrive.value = null;
+      }
       if (path != dir.path) {
         path = dir.path;
         _searchText.value = '';
@@ -906,14 +917,13 @@ class _FileManagerViewState extends State<FileManagerView> {
       ),
       MenuEntryButton(
           childBuilder: (style) => Text(translate("Select All"), style: style),
-          proc: () =>
-              setState(() => selectedItems.selectAll(_filteredEntries())),
+          proc: _selectAll,
           padding: kDesktopMenuPadding,
           dismissOnClicked: true),
       MenuEntryButton(
           childBuilder: (style) =>
               Text(translate("Unselect All"), style: style),
-          proc: () => selectedItems.clear(),
+          proc: () => _setNavigation(const []),
           padding: kDesktopMenuPadding,
           dismissOnClicked: true)
     ];
@@ -958,13 +968,13 @@ class _FileManagerViewState extends State<FileManagerView> {
     final rightClickEntry = Rx<Entry?>(null);
     void search(String prefix, {bool next = false}) {
       final entries = _filteredEntries();
-      final selected = selectedItems.items;
+      final selected = _navigationItems;
       final start =
           next && selected.isNotEmpty ? entries.indexOf(selected.last) + 1 : 0;
       bool matches(Entry entry) => entry.name.toLowerCase().startsWith(prefix);
       var index = entries.indexWhere(matches, start);
       if (index < 0 && start > 0) index = entries.indexWhere(matches);
-      selectedItems.clear();
+      _setNavigation(index == -1 ? const [] : [entries[index]]);
       if (index == -1) return;
       final position = scrollController.position;
       final offset = index * kDesktopFileTransferRowHeight;
@@ -975,7 +985,6 @@ class _FileManagerViewState extends State<FileManagerView> {
             .clamp(position.minScrollExtent, position.maxScrollExtent)
             .toDouble());
       }
-      selectedItems.add(entries[index]);
     }
 
     return ListSearchActionListener(
@@ -995,6 +1004,7 @@ class _FileManagerViewState extends State<FileManagerView> {
           var secondaryPosition = RelativeRect.fromLTRB(0, 0, 0, 0);
           onTap() {
             _keyboardNode.requestFocus();
+            _focusedDrive.value = null;
             final items = selectedItems;
             // handle double click
             if (!entry.isFile && _checkDoubleClick(entry)) {
@@ -1045,7 +1055,7 @@ class _FileManagerViewState extends State<FileManagerView> {
             padding: EdgeInsets.symmetric(vertical: 1),
             child: Obx(() => Container(
                 decoration: BoxDecoration(
-                  color: selectedItems.items.contains(entry)
+                  color: _highlighted(entry)
                       ? MyTheme.button
                       : Theme.of(context).cardColor,
                   borderRadius: BorderRadius.all(
@@ -1096,8 +1106,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                                         Expanded(
                                             child: Text(entry.name.nonBreaking,
                                                 style: TextStyle(
-                                                    color: selectedItems.items
-                                                            .contains(entry)
+                                                    color: _highlighted(entry)
                                                         ? Colors.white
                                                         : null),
                                                 overflow:
@@ -1124,8 +1133,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
                                           fontSize: 12,
-                                          color: selectedItems.items
-                                                  .contains(entry)
+                                          color: _highlighted(entry)
                                               ? Colors.white70
                                               : MyTheme.darkGray,
                                         ),
@@ -1151,10 +1159,9 @@ class _FileManagerViewState extends State<FileManagerView> {
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                         fontSize: 10,
-                                        color:
-                                            selectedItems.items.contains(entry)
-                                                ? Colors.white70
-                                                : MyTheme.darkGray),
+                                        color: _highlighted(entry)
+                                            ? Colors.white70
+                                            : MyTheme.darkGray),
                                   ),
                                 ),
                                 onTap: onTap,
@@ -1198,7 +1205,7 @@ class _FileManagerViewState extends State<FileManagerView> {
 
   void onSearchText(String text) {
     if (_searchText.value == text) return;
-    selectedItems.clear();
+    _setNavigation(const []);
     _searchText.value = text;
   }
 
@@ -1220,7 +1227,7 @@ class _FileManagerViewState extends State<FileManagerView> {
     return {
       SingleActivator(LogicalKeyboardKey.keyA,
           meta: isMacOS,
-          control: !isMacOS): () => selectedItems.selectAll(_filteredEntries()),
+          control: !isMacOS): _selectAll,
       const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
           _moveSelectionByKey(-1, false),
       const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
@@ -1254,11 +1261,33 @@ class _FileManagerViewState extends State<FileManagerView> {
     };
   }
 
+  List<Entry> get _navigationItems {
+    final drive = _focusedDrive.value;
+    return drive == null ? selectedItems.items : [drive];
+  }
+
+  bool _highlighted(Entry entry) => entry.isDrive
+      ? identical(_focusedDrive.value, entry)
+      : selectedItems.items.contains(entry);
+
+  void _setNavigation(List<Entry> entries) {
+    selectedItems.selectAll(entries);
+    _focusedDrive.value =
+        entries.isNotEmpty && selectedItems.items.isEmpty ? entries.last : null;
+  }
+
+  void _selectAll() {
+    _focusedDrive.value = null;
+    selectedItems.selectAll(_filteredEntries());
+  }
+
   void _openSelectedDirectory() {
-    final items = selectedItems.items;
+    final items = _navigationItems;
     if (items.length != 1 || items.first.isFile) return;
-    controller.openDirectory(items.first.path);
-    selectedItems.clear();
+    final entry = items.first;
+    if (entry.isDrive && !_filteredEntries().contains(entry)) return;
+    controller.openDirectory(entry.path);
+    _setNavigation(const []);
   }
 
   List<Entry> _filteredEntries() {
@@ -1268,7 +1297,7 @@ class _FileManagerViewState extends State<FileManagerView> {
 
   int _pageDelta(bool down) {
     final entries = _filteredEntries();
-    final items = selectedItems.items;
+    final items = _navigationItems;
     final index = items.isEmpty ? -1 : entries.indexOf(items.last);
     final position = _fileListScrollController.position;
     final first = (position.pixels / kDesktopFileTransferRowHeight).ceil();
@@ -1283,9 +1312,9 @@ class _FileManagerViewState extends State<FileManagerView> {
   void _moveSelectionByKey(int delta, bool extend) {
     final filteredEntries = _filteredEntries();
     final selection =
-        navigateSelection(filteredEntries, selectedItems.items, delta, extend);
+        navigateSelection(filteredEntries, _navigationItems, delta, extend);
     if (selection.isEmpty) return;
-    selectedItems.items.assignAll(selection.where((e) => !e.isDrive));
+    _setNavigation(selection);
     final position = _fileListScrollController.position;
     final top =
         filteredEntries.indexOf(selection.last) * kDesktopFileTransferRowHeight;
@@ -1312,7 +1341,7 @@ class _FileManagerViewState extends State<FileManagerView> {
       final range = entries.sublist(min(anchor, end), max(anchor, end) + 1);
       selectedItems.selectAll(anchor > end ? range.reversed : range);
     } else {
-      selectedItems.selectAll([entry]);
+      _setNavigation([entry]);
     }
   }
 

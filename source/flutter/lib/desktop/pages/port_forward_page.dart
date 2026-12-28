@@ -45,9 +45,15 @@ class PortForwardPage extends StatefulWidget {
   final bool? forceRelay;
   final bool? isSharedPassword;
   final String? connToken;
-  final SimpleWrapper<State<PortForwardPage>?> _lastState = SimpleWrapper(null);
+  final _lastState = SimpleWrapper<_PortForwardPageState?>(null);
 
-  FFI get ffi => (_lastState.value! as _PortForwardPageState)._ffi;
+  FFI get ffi => _lastState.value!._ffi;
+
+  ({SessionID id, Future<bool> result})? closeSession() {
+    final state = _lastState.value;
+    if (state == null) return null;
+    return (id: state._ffi.sessionId, result: state.closeSession());
+  }
 
   @override
   State<PortForwardPage> createState() {
@@ -63,7 +69,9 @@ class _PortForwardPageState extends State<PortForwardPage>
   final TextEditingController remoteHostController = TextEditingController();
   final TextEditingController remotePortController = TextEditingController();
   RxList<_PortForward> pfs = RxList.empty(growable: true);
-  late FFI _ffi;
+  late final FFI _ffi;
+  Future<bool>? _closing;
+  bool get _active => mounted && _closing == null;
   final ScrollController _scrollController = ScrollController();
   final RxList<Map<String, dynamic>> cliTunnels = <Map<String, dynamic>>[].obs;
   Timer? _cliTimer;
@@ -81,7 +89,7 @@ class _PortForwardPageState extends State<PortForwardPage>
 
   void _scheduleCliRefresh() {
     _cliTimer?.cancel();
-    if (!mounted || widget.isRDP) return;
+    if (!_active || widget.isRDP) return;
     _cliTimer = Timer(
       Duration(seconds: _hasLiveCliTunnels ? 2 : 5),
       refreshCliTunnels,
@@ -109,20 +117,41 @@ class _PortForwardPageState extends State<PortForwardPage>
     debugPrint("Port forward page init success with id ${widget.id}");
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      widget.tabController.onSelected?.call(widget.id);
+      if (!_active) return;
+      final tabs = widget.tabController;
+      if (tabs.length > 0 && tabs.state.value.selectedTabInfo.key == widget.id) {
+        tabs.onSelected?.call(widget.id);
+      }
     });
+  }
+
+  Future<bool> closeSession() => _closing ??= _closeSession();
+
+  Future<bool> _closeSession() async {
+    _cliTimer?.cancel();
+    final tag = 'pf_${widget.id}';
+    if (Get.isRegistered<FFI>(tag: tag) &&
+        identical(Get.find<FFI>(tag: tag), _ffi)) {
+      Get.delete<FFI>(tag: tag);
+    }
+    _ffi.dialogManager.dismissAll();
+    try {
+      await _ffi.close(requireNativeClose: true);
+      return true;
+    } catch (_) {
+      debugPrint('Could not close the port forwarding session.');
+      return false;
+    }
   }
 
   @override
   void dispose() {
-    _cliTimer?.cancel();
+    unawaited(closeSession());
+    widget._lastState.value = null;
     localPortController.dispose();
     remoteHostController.dispose();
     remotePortController.dispose();
     _scrollController.dispose();
-    _ffi.close();
-    _ffi.dialogManager.dismissAll();
-    Get.delete<FFI>(tag: 'pf_${widget.id}');
     super.dispose();
   }
 
@@ -293,10 +322,10 @@ class _PortForwardPageState extends State<PortForwardPage>
   }
 
   Future<void> _addPortForward() async {
+    if (!_active || _adding) return;
     final localPort = int.tryParse(localPortController.text.trim());
     final remotePort = int.tryParse(remotePortController.text.trim());
     final remoteHost = remoteHostController.text.trim();
-    if (_adding) return;
     if (localPort == null || localPort < 1 || localPort > 65535 ||
         remotePort == null || remotePort < 1 || remotePort > 65535) {
       showToast(translate('Invalid port'));
@@ -326,7 +355,7 @@ class _PortForwardPageState extends State<PortForwardPage>
           localPort: localPort,
           remoteHost: host,
           remotePort: remotePort);
-      if (!mounted) return;
+      if (!_active) return;
       refreshTunnelConfig();
       if (_configError.value || !pfs.any((rule) =>
           rule.localPort == localPort && rule.remoteHost == host &&
@@ -341,7 +370,7 @@ class _PortForwardPageState extends State<PortForwardPage>
       remoteHostController.clear();
       remotePortController.clear();
     } catch (_) {
-      if (!mounted) return;
+      if (!_active) return;
       refreshTunnelConfig();
       showToast(translate(_accountChanged.value
           ? 'Account changed. Close this tab and reconnect.'
@@ -456,15 +485,16 @@ class _PortForwardPageState extends State<PortForwardPage>
             icon: const Icon(Icons.close),
             onPressed: () async {
               try {
+                if (!_active) return;
                 await bind.sessionRemovePortForward(
                     sessionId: _ffi.sessionId, localPort: pf.localPort);
               } catch (_) {
-                if (mounted) {
+                if (_active) {
                   showToast(translate(
                       'Could not save the change. The tunnel rule may return next time.'));
                 }
               } finally {
-                if (mounted) refreshTunnelConfig();
+                if (_active) refreshTunnelConfig();
               }
             },
           ),
@@ -474,7 +504,7 @@ class _PortForwardPageState extends State<PortForwardPage>
   }
 
   Future<void> refreshCliTunnels({bool force = false}) async {
-    if (!mounted) return;
+    if (!_active) return;
     if (_refreshingCli) {
       _refreshPending = true;
       return;
@@ -482,7 +512,7 @@ class _PortForwardPageState extends State<PortForwardPage>
     _refreshingCli = true;
     try {
       final raw = await bind.mainListCliTunnels(id: widget.id);
-      if (!mounted) return;
+      if (!_active) return;
       if (!force && raw == _lastCliJson && _cliError.value == null && raw.startsWith('[')) {
         return;
       }
@@ -493,13 +523,13 @@ class _PortForwardPageState extends State<PortForwardPage>
       _cliError.value = null;
     } catch (error) {
       // Keep the last observed rows; a failed refresh does not prove that a mapping closed.
-      if (mounted && _cliError.value != error.toString()) {
+      if (_active && _cliError.value != error.toString()) {
         _cliError.value = error.toString();
         debugPrint('CLI tunnel refresh: $error');
       }
     } finally {
       _refreshingCli = false;
-      if (_refreshPending && mounted) {
+      if (_refreshPending && _active) {
         _refreshPending = false;
         _cliTimer?.cancel();
         _cliTimer = Timer(Duration.zero, refreshCliTunnels);
@@ -657,17 +687,19 @@ class _PortForwardPageState extends State<PortForwardPage>
             tooltip: translate('Close CLI tunnel'),
             icon: const Icon(Icons.close),
             onPressed: closing ? null : () async {
+              if (!_active) return;
               _closingIds.add(id);
               try {
                 final value = jsonDecode(await bind.mainCloseCliTunnel(id: widget.id, tunnelId: id));
+                if (!_active) return;
                 if (value['error'] != null) throw Exception(value['error']);
                 cliTunnels.removeWhere((item) => item['tunnel_id'] == id);
                 _lastCliJson = '';
                 await refreshCliTunnels(force: true);
               } catch (error) {
-                if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error.toString())));
+                if (_active) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error.toString())));
               } finally {
-                if (mounted) _closingIds.remove(id);
+                if (_active) _closingIds.remove(id);
               }
             },
           );
@@ -677,7 +709,7 @@ class _PortForwardPageState extends State<PortForwardPage>
   }
 
   void refreshTunnelConfig() {
-    if (!mounted) return;
+    if (!_active) return;
     try {
       // The device ID can be the same in two accounts. Only this session
       // owns the mappings that the close buttons below can stop.
@@ -743,9 +775,10 @@ class _PortForwardPageState extends State<PortForwardPage>
                         child: ElevatedButton(
                           onPressed: () async {
                             try {
+                              if (!_active) return;
                               await bind.sessionNewRdp(sessionId: _ffi.sessionId);
                             } catch (_) {
-                              if (mounted) {
+                              if (_active) {
                                 showToast(translate(
                                     'Could not start this session. Close the previous window and try again.'));
                               }
