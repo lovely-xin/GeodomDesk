@@ -564,16 +564,17 @@ jobs:
           ndk-version: r28c
           add-to-path: true
       - name: Refresh Android host package index
-        timeout-minutes: 5
-        run: sudo apt-get update -q
+        timeout-minutes: 10
+        run: sudo apt-get -o Acquire::Languages=none update -q
       - name: Install Android host toolchain
-        timeout-minutes: 12
-        run: sudo apt-get install -y --no-install-recommends build-essential clang cmake curl gcc-multilib g++-multilib libclang-dev nasm ninja-build pkg-config autoconf automake libtool
+        timeout-minutes: 15
+        # The NDK targets arm64-v8a. vcpkg host tools run on x64 Linux.
+        run: sudo apt-get install -y --no-install-recommends build-essential clang curl libclang-dev nasm ninja-build pkg-config autoconf automake libtool
       - name: Install Android Python dependencies
         timeout-minutes: 8
         run: |
           python3 -m pip install cmake==4.3.0 -r ../distribution/requirements.txt
-          python3 -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> "$GITHUB_PATH"
+          python3 -c "import cmake; print(cmake.CMAKE_BIN_DIR)" >> "$GITHUB_PATH"
           echo "ANDROID_NDK_HOME=${{ steps.ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=${{ steps.ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
       - name: Ensure Android SDK platform and build tools
@@ -622,6 +623,7 @@ jobs:
         env:
           VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite
         run: |
+          cmake --version
           mkdir -p "$RUNNER_TEMP/vcpkg-binary-cache"
           ./flutter/build_android_deps.sh arm64-v8a
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
