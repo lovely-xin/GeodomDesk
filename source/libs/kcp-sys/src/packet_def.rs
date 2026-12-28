@@ -206,6 +206,10 @@ impl KcpPacket {
         KcpPacketHeader::ref_from_prefix(&self.inner).unwrap()
     }
 
+    pub(crate) fn is_bare_reset(&self) -> bool {
+        self.header().flag == KcpPacketHeaderFlags::RST.bits() && self.payload().is_empty()
+    }
+
     pub fn payload(&self) -> &[u8] {
         &self.inner[std::mem::size_of::<KcpPacketHeader>()..]
     }
@@ -281,11 +285,16 @@ mod tests {
 
     #[test]
     fn flags_round_trip_without_changing_other_bits() {
+        let mut with_data = KcpPacket::new(1);
+        with_data.mut_header().set_rst(true);
+        assert!(!with_data.is_bare_reset());
+
         let flag_offset = HEADER_LEN - 2;
         for flag in 0u8..=255 {
             let mut bytes = BytesMut::from(&[0u8; HEADER_LEN][..]);
             bytes[flag_offset] = flag;
             let mut p = KcpPacket::from(bytes);
+            assert_eq!(p.is_bare_reset(), flag == 16);
             let h = p.mut_header();
             assert_eq!(h.is_syn(), flag & 0b1 != 0);
             assert_eq!(h.is_ack(), flag & 2 != 0);

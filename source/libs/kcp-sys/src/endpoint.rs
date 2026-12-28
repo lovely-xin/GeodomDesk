@@ -387,14 +387,14 @@ impl KcpConnection {
         let mut kcp = self.kcp.lock();
         self.recv_closed
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        // FIN follows the last data ACK. Hand off the bounded KCP queue in
-        // order, without retaining the transport or waiting for a reader.
+        // Only drain complete, in-order data. A reset may leave a gap in the
+        // receive window and never proves the sender finished its message.
         let mut tail = BytesMut::new();
         while let Ok(size) = usize::try_from(kcp.peeksize()) {
             tail.reserve(size.max(1));
             let mut segment = tail.split_off(tail.len());
             if let Err(error) = kcp.recv(&mut segment) {
-                throttled_log!(error, "KCP receive on FIN failed: {:?}", error);
+                throttled_log!(error, "KCP receive on close failed: {:?}", error);
                 break;
             }
             tail.unsplit(segment);
@@ -734,7 +734,10 @@ impl KcpEndpoint {
     }
 
     /// Stop all streams on this endpoint when its transport stops.
-    pub async fn run_until(&mut self, stop: impl std::future::Future<Output = ()> + Send + 'static) {
+    pub async fn run_until(
+        &mut self,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
         let Some(mut input_receiver) = self.input_receiver.take() else {
             log::error!("input receiver is not set");
             return;
@@ -780,9 +783,15 @@ impl KcpEndpoint {
                     }
                 }
 
-                // Publish the unread tail before the FSM exposes PeerClosed or
-                // Closed to the local close watcher and the periodic reaper.
-                if packet.header().is_fin() && !packet.header().is_rst() {
+                // If the final FIN was lost, a closed peer answers our repeated
+                // FIN with RST. Publish queued bytes before the FSM allows reap.
+                // Release the state guard before locking the connection.
+                let reset_after_fin = packet.is_bare_reset()
+                    && data
+                        .state_map
+                        .get(&conv)
+                        .is_some_and(|s| matches!(s.fsm, KcpConnectionFSM::LocalClosed));
+                if (packet.header().is_fin() && !packet.header().is_rst()) || reset_after_fin {
                     if let Some(mut conn) = data.conn_map.get_mut(&conv) {
                         conn.close_recv();
                     }
@@ -1292,42 +1301,15 @@ mod tests {
     use super::*;
 
     async fn prepare_test() -> (KcpEndpoint, KcpEndpoint, JoinSet<()>) {
-        let mut client_endpoint = KcpEndpoint::new();
-        let mut server_endpoint = KcpEndpoint::new();
-        let mut t = JoinSet::new();
-
-        client_endpoint.run().await;
-        server_endpoint.run().await;
-
-        let client_input_sender = client_endpoint.input_sender();
-        let mut server_output_receiver = server_endpoint.output_receiver().unwrap();
-        t.spawn(async move {
-            while let Some(packet) = server_output_receiver.recv().await {
-                let _ = client_input_sender.send(packet).await;
-            }
-        });
-
-        let server_input_sender = server_endpoint.input_sender();
-        let mut client_output_receiver = client_endpoint.output_receiver().unwrap();
-        t.spawn(async move {
-            while let Some(packet) = client_output_receiver.recv().await {
-                let _ = server_input_sender.send(packet).await;
-            }
-        });
-
-        (client_endpoint, server_endpoint, t)
+        prepare_test_lossy(0, 0, 0, false).await
     }
 
-    // Same wiring as prepare_test, but with flag-targeted handshake loss: drops the
-    // first `syn_drop` SYN packets and the first `ack_drop` handshake ACK+data replies
-    // on the client->server path, and the first `syn_ack_drop` SYN-ACK packets on the
-    // server->client path. Targeted by handshake flags, not by position: the endpoint
-    // interleaves other traffic (pings, retransmits), so a positional drop budget gets
-    // absorbed by unrelated packets and the handshake packet sails through untouched.
+    // Match control flags so interleaved pings never consume the drop budget.
     async fn prepare_test_lossy(
         syn_drop: usize,
         syn_ack_drop: usize,
         ack_drop: usize,
+        mut drop_client_fin: bool,
     ) -> (KcpEndpoint, KcpEndpoint, JoinSet<()>) {
         let mut client_endpoint = KcpEndpoint::new();
         let mut server_endpoint = KcpEndpoint::new();
@@ -1357,6 +1339,10 @@ mod tests {
             let mut ack_dropped = 0usize;
             while let Some(packet) = client_output_receiver.recv().await {
                 let h = packet.header();
+                if drop_client_fin && h.is_fin() {
+                    drop_client_fin = false;
+                    continue;
+                }
                 if h.is_syn() && !h.is_ack() && syn_dropped < syn_drop {
                     syn_dropped += 1;
                     continue;
@@ -1404,8 +1390,12 @@ mod tests {
         for _ in 0..25 {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             for silence in [
-                client_endpoint.peer_silent_for(&conv).expect("client state"),
-                server_endpoint.peer_silent_for(&conv).expect("server state"),
+                client_endpoint
+                    .peer_silent_for(&conv)
+                    .expect("client state"),
+                server_endpoint
+                    .peer_silent_for(&conv)
+                    .expect("server state"),
             ] {
                 worst = worst.max(silence);
             }
@@ -1439,7 +1429,9 @@ mod tests {
         t.abort_all();
 
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let silence = client_endpoint.peer_silent_for(&conv).expect("client state");
+        let silence = client_endpoint
+            .peer_silent_for(&conv)
+            .expect("client state");
         assert!(
             silence > std::time::Duration::from_millis(2_500),
             "a gone peer looked silent for only {silence:?}"
@@ -1452,7 +1444,7 @@ mod tests {
         // connect()'s SYN retransmission (undisturbed by pings) plus the SynReceived
         // duplicate-SYN branch re-emitting the SYN-ACK. accept() is bounded so a
         // regression fails the test instead of hanging the job.
-        let (client_endpoint, server_endpoint, t) = prepare_test_lossy(1, 1, 0).await;
+        let (client_endpoint, server_endpoint, t) = prepare_test_lossy(1, 1, 0, false).await;
 
         let (connect_ret, accept_ret) = tokio::join!(
             client_endpoint.connect(std::time::Duration::from_secs(5), 1, 3, Bytes::from("conn")),
@@ -1487,7 +1479,7 @@ mod tests {
         // already Established and will never send another SYN, so only the server's
         // periodic SYN-ACK retransmit plus the client's duplicate-SYN-ACK re-ACK can
         // finish the handshake and unblock accept().
-        let (client_endpoint, server_endpoint, t) = prepare_test_lossy(0, 0, 1).await;
+        let (client_endpoint, server_endpoint, t) = prepare_test_lossy(0, 0, 1, false).await;
 
         let (connect_ret, accept_ret) = tokio::join!(
             client_endpoint.connect(std::time::Duration::from_secs(5), 1, 3, Bytes::from("conn")),
@@ -1812,7 +1804,10 @@ mod tests {
         let eof = tokio::time::timeout(std::time::Duration::from_secs(3), server_receiver.recv())
             .await
             .expect("reader hung after dropping the first FIN");
-        assert!(fin_rx.try_recv().is_ok(), "no retransmitted FIN on the wire");
+        assert!(
+            fin_rx.try_recv().is_ok(),
+            "no retransmitted FIN on the wire"
+        );
         assert!(eof.is_none(), "expected end-of-stream after close");
 
         drop(client_endpoint);
@@ -1869,9 +1864,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn both_fins_preserve_the_unread_tail() {
+        check_close_tail(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_final_fin_preserves_the_unread_tail() {
+        // The server retransmits its FIN. The already closed client replies with RST.
+        check_close_tail(true).await;
+    }
+
+    async fn check_close_tail(drop_final_fin: bool) {
         use std::time::Duration;
 
-        let (client, server, _wire) = prepare_test().await;
+        let (client, server, _wire) = prepare_test_lossy(0, 0, 0, drop_final_fin).await;
         let (connected, accepted) = tokio::join!(
             client.connect(Duration::from_secs(1), 1, 3, Bytes::new()),
             timeout(Duration::from_secs(1), server.accept())
@@ -1891,14 +1896,14 @@ mod tests {
         let payload: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
         tx.send(BytesMut::from(&payload[..])).await.unwrap();
         drop(tx);
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(4), async {
             // Neither the transport nor a worker may depend on a future read.
             while !rx.is_closed() || transport.strong_count() != 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the second FIN must retire the connection before the reader wakes");
+        .expect("close must retire the connection before the reader wakes");
 
         let mut received = Vec::new();
         while let Some(chunk) = timeout(Duration::from_secs(1), rx.recv()).await.unwrap() {

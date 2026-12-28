@@ -1,3 +1,5 @@
+mod common;
+
 use hbb_common::{
     config::{APP_NAME, OVERWRITE_SETTINGS},
     proxy::{Proxy, ProxyError},
@@ -140,7 +142,7 @@ async fn https_reconnects_for_tls_fallback() {
             drop(tcp);
         }
         let (tcp, _) = listener.accept().await.unwrap();
-        assert!(tls_acceptor().accept(tcp).await.is_err());
+        common::assert_no_tls_request(&tls_acceptor(), tcp).await;
     });
     let proxy = Proxy::new(&url, TIMEOUT).unwrap();
     let error = proxy

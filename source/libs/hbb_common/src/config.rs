@@ -14,7 +14,6 @@ use rand::Rng;
 use serde as de;
 use serde_derive::{Deserialize, Serialize};
 use serde_json;
-use sodiumoxide::base64;
 use sodiumoxide::crypto::sign;
 
 pub mod peer_file;
@@ -3470,6 +3469,7 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
+    use sodiumoxide::base64;
 
     static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 

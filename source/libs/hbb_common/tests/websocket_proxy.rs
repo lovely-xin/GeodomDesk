@@ -1,3 +1,5 @@
+mod common;
+
 use futures::{SinkExt, StreamExt};
 use hbb_common::{
     config::{keys, Socks5Server, APP_NAME, OVERWRITE_SETTINGS},
@@ -197,14 +199,16 @@ async fn proxy_round_trip(
             }
             stream.flush().await.unwrap();
             if wss {
-                let tls = match tls_acceptor().accept(stream).await {
-                    Ok(tls) => tls,
-                    Err(_) if std::mem::take(&mut platform_retry) => continue,
-                    Err(err) => panic!(
+                if std::mem::take(&mut platform_retry) {
+                    common::assert_no_tls_request(tls_acceptor(), stream).await;
+                    continue;
+                }
+                let tls = tls_acceptor().accept(stream).await.unwrap_or_else(|err| {
+                    panic!(
                         "WSS handshake through {} to {}:{} failed: {}",
                         scheme, host, port, err
-                    ),
-                };
+                    )
+                });
                 assert_eq!(tls.get_ref().1.server_name(), domain.as_deref());
                 stream = DynTcpStream(Box::new(tls));
             }
@@ -366,7 +370,7 @@ async fn untrusted_wss_is_rejected_on_both_backends() {
     let server = async {
         for _ in 0..2 {
             let (stream, _) = listener.accept().await.unwrap();
-            assert!(untrusted.accept(stream).await.is_err());
+            common::assert_no_tls_request(&untrusted, stream).await;
         }
     };
     let client = WsFramedStream::new(&url, None, TIMEOUT);
