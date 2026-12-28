@@ -34,6 +34,10 @@ def verify(source=None, update_lock=False, target_dir=None, use_cache=True):
         crate = work / "crate"
         (crate / "src/update_metadata").mkdir(parents=True)
         (crate / "fixtures").mkdir()
+        (crate / "src/config").mkdir()
+        (crate / "src/config/peer_file.rs").write_bytes(
+            (source / "libs/hbb_common/src/config/peer_file.rs").read_bytes()
+        )
         for name in [
             "src/update_metadata.rs",
             "src/geodomdesk_update.rs",
@@ -158,6 +162,9 @@ mod common {
 }
 mod geodomdesk_update;
 mod geodomdesk_auth;
+mod config {
+    pub mod peer_file;
+}
 mod geodomdesk_import_data;
 #[path = "geodomdesk_relay_probe_logic.rs"]
 mod geodomdesk_relay_probe_logic;
