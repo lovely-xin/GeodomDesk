@@ -315,7 +315,15 @@ impl Client {
         interface.update_received(false);
         let relay_deadline = transport_race::ConnectionDeadline::new(Self::relay_fallback_delay_ms());
         match relay_deadline
-            .run(Self::_start(peer, key, token, conn_type, interface.clone(), &relay_deadline))
+            // Keep the concurrent transport probes off the caller's session stack.
+            .run(Box::pin(Self::_start(
+                peer,
+                key,
+                token,
+                conn_type,
+                interface.clone(),
+                &relay_deadline,
+            )))
             .await
         {
             Err(err) => {

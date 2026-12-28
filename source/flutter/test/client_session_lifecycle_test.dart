@@ -429,6 +429,7 @@ void main() {
     final otherActive = other.fileModel.fileFetcher.sessionGuard();
     final remote = view.fileModel.remoteController;
     remote.directory.value.path = '/home';
+    other.fileModel.remoteController.directory.value.path = '/other';
     final creating = remote.showNameDialog();
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(EditableText), 'folder');
@@ -452,7 +453,9 @@ void main() {
     await Future.wait([interrupted, creating]);
     expect(binding.remoteReads, ['/pending']);
     expect(fetcher.hasPendingRemoteRead('/pending'), isFalse);
+    expect(remote.directoryData().canReceiveFiles, isFalse);
     expect(otherActive(), isTrue);
+    expect(other.fileModel.remoteController.directory.value.path, '/other');
     expect(find.text('Reconnect'), findsOneWidget);
     view.dialogManager.dismissAll();
     await tester.pumpAndSettle();

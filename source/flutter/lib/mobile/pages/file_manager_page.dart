@@ -306,6 +306,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
   DirectoryOptions get currentOptions => currentFileController.options.value;
   final _uniqueKey = UniqueKey();
   late final MobileFileActions _actions;
+  late final StreamSubscription<FileDirectory> _remoteChanges;
 
   @override
   void initState() {
@@ -317,6 +318,11 @@ class _FileManagerPageState extends State<FileManagerPage> {
         isSharedPassword: widget.isSharedPassword,
         forceRelay: widget.forceRelay);
     _actions = MobileFileActions(gFFI, () => mounted);
+    _remoteChanges = model.remoteController.directory.listen((directory) {
+      if (directory.path.isEmpty && selectMode.value == SelectMode.remote) {
+        selectMode.value = SelectMode.none;
+      }
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_actions.active) return;
       gFFI.dialogManager.showLoading(translate('Connecting...'),
@@ -328,6 +334,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
   @override
   void dispose() {
+    _remoteChanges.cancel();
     WakelockManager.disable(_uniqueKey);
     if (_actions.ownsSession) {
       unawaited(gFFI.close());
@@ -460,7 +467,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
                         ),
                       ),
                     PopupMenuItem(
-                      enabled: currentDir.path != "/",
+                      enabled:
+                          currentDir.path.isNotEmpty && currentDir.path != "/",
                       child: Row(
                         children: [
                           Icon(Icons.check,
@@ -472,7 +480,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
                       value: "select",
                     ),
                     PopupMenuItem(
-                      enabled: currentDir.path != "/",
+                      enabled:
+                          currentDir.path.isNotEmpty && currentDir.path != "/",
                       child: Row(
                         children: [
                           Icon(Icons.folder_outlined,
@@ -484,7 +493,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
                       value: "folder",
                     ),
                     PopupMenuItem(
-                      enabled: currentDir.path != "/",
+                      enabled:
+                          currentDir.path.isNotEmpty && currentDir.path != "/",
                       child: Row(
                         children: [
                           Icon(
@@ -616,17 +626,18 @@ class _FileManagerPageState extends State<FileManagerPage> {
                 ),
                 IconButton(
                   icon: Icon(Icons.paste),
-                  onPressed: () {
-                    selectMode.value = SelectMode.none;
-                    final otherSide = showLocal
-                        ? model.remoteController
-                        : model.localController;
-                    final thisSideData =
-                        DirectoryData(currentDir, currentOptions);
-                    otherSide.sendFiles(selectedItems, thisSideData);
-                    selectedItems.items.clear();
-                    selectMode.value = SelectMode.none;
-                  },
+                  onPressed:
+                      currentFileController.directoryData().canReceiveFiles
+                          ? () {
+                              final otherSide = showLocal
+                                  ? model.remoteController
+                                  : model.localController;
+                              otherSide.sendFiles(selectedItems,
+                                  currentFileController.directoryData());
+                              selectedItems.clear();
+                              selectMode.value = SelectMode.none;
+                            }
+                          : null,
                 )
               ]);
         }
@@ -744,7 +755,11 @@ class _FileManagerViewState extends State<FileManagerView> {
     return Column(children: [
       headTools(),
       Expanded(child: Obx(() {
-        final entries = controller.directory.value.entries;
+        if (controller.loadingDirectory.value) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        final directory = controller.directory.value;
+        final entries = directory.entries;
         return ListView.builder(
           controller: _listScrollController,
           itemCount: entries.length + 1,
@@ -833,6 +848,11 @@ class _FileManagerViewState extends State<FileManagerView> {
                               ];
                             },
                             onSelected: (v) {
+                              if (!mounted ||
+                                  !identical(
+                                      directory, controller.directory.value)) {
+                                return;
+                              }
                               if (v == "delete") {
                                 final items = SelectedItems(isLocal: isLocal);
                                 items.add(entries[index]);
@@ -908,18 +928,8 @@ class _FileManagerViewState extends State<FileManagerView> {
             return BreadCrumb(
               items: getPathBreadCrumbItems(controller.shortPath, isWindows,
                   () => controller.goToHomeDirectory(), (list) {
-                var path = "";
-                if (home.startsWith(list[0])) {
-                  // absolute path
-                  for (var item in list) {
-                    path = PathUtil.join(path, item, isWindows);
-                  }
-                } else {
-                  path += home;
-                  for (var item in list) {
-                    path = PathUtil.join(path, item, isWindows);
-                  }
-                }
+                final path = list.fold(
+                    home, (base, part) => PathUtil.join(base, part, isWindows));
                 controller.openDirectory(path);
               }),
               divider: Icon(Icons.chevron_right),

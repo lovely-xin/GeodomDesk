@@ -821,81 +821,56 @@ class _FileManagerViewState extends State<FileManagerView> {
                         ),
                       ).marginOnly(left: 8),
                     )).marginOnly(left: 16),
-              Obx(() => ElevatedButton.icon(
-                    style: ButtonStyle(
-                      padding: MaterialStateProperty.all<EdgeInsetsGeometry>(
-                          isLocal
-                              ? EdgeInsets.only(left: 10)
-                              : EdgeInsets.only(right: 10)),
-                      backgroundColor: MaterialStateProperty.all(
-                        selectedItems.items.isEmpty
-                            ? MyTheme.accent80
-                            : MyTheme.accent,
-                      ),
-                    ),
-                    onPressed: SelectedItems.valid(selectedItems.items)
-                        ? () {
-                            final otherSideData =
-                                controller.getOtherSideDirectoryData();
-                            controller.sendFiles(selectedItems, otherSideData);
-                            selectedItems.clear();
-                          }
-                        : null,
-                    icon: isLocal
-                        ? Text(
-                            translate('Send'),
-                            textAlign: TextAlign.right,
-                            style: TextStyle(
-                              color: selectedItems.items.isEmpty
-                                  ? Theme.of(context).brightness ==
-                                          Brightness.light
-                                      ? MyTheme.grayBg
-                                      : MyTheme.darkGray
-                                  : Colors.white,
-                            ),
-                          )
-                        : isWeb
-                            ? Offstage()
-                            : RotatedBox(
-                                quarterTurns: 2,
-                                child: SvgPicture.asset(
-                                  "assets/arrow.svg",
-                                  colorFilter: svgColor(
-                                      selectedItems.items.isEmpty
-                                          ? Theme.of(context).brightness ==
-                                                  Brightness.light
-                                              ? MyTheme.grayBg
-                                              : MyTheme.darkGray
-                                          : Colors.white),
-                                  alignment: Alignment.bottomRight,
-                                ),
-                              ),
-                    label: isLocal
-                        ? SvgPicture.asset(
-                            "assets/arrow.svg",
-                            colorFilter: svgColor(selectedItems.items.isEmpty
-                                ? Theme.of(context).brightness ==
-                                        Brightness.light
-                                    ? MyTheme.grayBg
-                                    : MyTheme.darkGray
-                                : Colors.white),
-                          )
-                        : Text(
-                            translate(isWeb ? 'Download' : 'Receive'),
-                            style: TextStyle(
-                              color: selectedItems.items.isEmpty
-                                  ? Theme.of(context).brightness ==
-                                          Brightness.light
-                                      ? MyTheme.grayBg
-                                      : MyTheme.darkGray
-                                  : Colors.white,
-                            ),
-                          ),
-                  )),
+              Obx(_transferButton),
             ],
           ).marginOnly(top: 8.0)
         ],
       ),
+    );
+  }
+
+  Widget _transferButton() {
+    final enabled = SelectedItems.valid(selectedItems.items) &&
+        (isWeb || controller.getOtherSideDirectoryData().canReceiveFiles);
+    final color = enabled
+        ? Colors.white
+        : Theme.of(context).brightness == Brightness.light
+            ? MyTheme.grayBg
+            : MyTheme.darkGray;
+    final arrow =
+        SvgPicture.asset('assets/arrow.svg', colorFilter: svgColor(color));
+    final text = Text(
+      translate(isLocal
+          ? 'Send'
+          : isWeb
+              ? 'Download'
+              : 'Receive'),
+      textAlign: TextAlign.right,
+      style: TextStyle(color: color),
+    );
+    return ElevatedButton.icon(
+      style: ButtonStyle(
+        padding: MaterialStateProperty.all(
+          isLocal
+              ? const EdgeInsets.only(left: 10)
+              : const EdgeInsets.only(right: 10),
+        ),
+        backgroundColor: MaterialStateProperty.all(
+            enabled ? MyTheme.accent : MyTheme.accent80),
+      ),
+      onPressed: enabled
+          ? () {
+              controller.sendFiles(
+                  selectedItems, controller.getOtherSideDirectoryData());
+              selectedItems.clear();
+            }
+          : null,
+      icon: isLocal
+          ? text
+          : isWeb
+              ? const Offstage()
+              : RotatedBox(quarterTurns: 2, child: arrow),
+      label: isLocal ? arrow : text,
     );
   }
 
@@ -993,6 +968,10 @@ class _FileManagerViewState extends State<FileManagerView> {
       onNext: (buffer) => search(buffer, next: true),
       onSearch: search,
       child: Obx(() {
+        if (controller.loadingDirectory.value) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        final directory = controller.directory.value;
         final filteredEntries = _filteredEntries();
         // Keep rows lazy so large directories only build visible list items.
         final rows = filteredEntries.map((entry) {
@@ -1003,6 +982,7 @@ class _FileManagerViewState extends State<FileManagerView> {
               : "${entry.lastModified().toString().replaceAll(".000", "")}   ";
           var secondaryPosition = RelativeRect.fromLTRB(0, 0, 0, 0);
           onTap() {
+            if (!identical(directory, controller.directory.value)) return;
             _keyboardNode.requestFocus();
             _focusedDrive.value = null;
             final items = selectedItems;
@@ -1023,7 +1003,10 @@ class _FileManagerViewState extends State<FileManagerView> {
                   child: Text(translate("Rename")),
                   height: CustomPopupMenuTheme.height,
                   onTap: () {
-                    controller.showNameDialog(item: entry);
+                    if (mounted &&
+                        identical(directory, controller.directory.value)) {
+                      controller.showNameDialog(item: entry);
+                    }
                   },
                 )
             ];

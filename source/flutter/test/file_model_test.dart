@@ -177,6 +177,31 @@ class _DirectoryBinding extends _FileBinding {
       name == 'remote_dir' ? '/home/documents' : '';
 }
 
+class _ReconnectBinding extends _DirectoryBinding {
+  final reads = <String>[];
+  final saved = <String, String>{};
+
+  @override
+  Future<void> sessionReadRemoteDir({
+    required UuidValue sessionId,
+    required String path,
+    required bool includeHidden,
+    dynamic hint,
+  }) async {
+    reads.add(path);
+  }
+
+  @override
+  Future<void> sessionPeerOption({
+    required UuidValue sessionId,
+    required String name,
+    required String value,
+    dynamic hint,
+  }) async {
+    saved[name] = value;
+  }
+}
+
 class _NavigationBinding extends _DirectoryBinding {
   @override
   String translate(
@@ -344,6 +369,81 @@ void main() {
 
     expect(controller.confirmations, files.map((file) => file.path));
     expect(controller.selectedItems.items, isEmpty);
+  });
+
+  test('breadcrumbs shorten only paths inside the current home', () {
+    final pane = _createController(FileFetcher(() => _sessionId));
+    pane.homePath = '/home/user';
+    pane.directory.value = _directory('/home/user/doc');
+    expect(pane.shortPath, 'doc');
+    pane.directory.value = _directory('/home/user2/doc');
+    expect(pane.shortPath, '/home/user2/doc');
+    pane.directory.value = _directory('/mnt/home/user/doc');
+    expect(pane.shortPath, '/mnt/home/user/doc');
+    pane.options.value.isWindows = true;
+    pane.homePath = r'C:\Users\user';
+    pane.directory.value = _directory(r'D:\Users\user');
+    expect(pane.shortPath, r'D:\Users\user');
+  });
+
+  testWidgets('reconnect keeps the path but retires the old transfer target',
+      (tester) async {
+    final binding = _ReconnectBinding();
+    platformFFI.setBindingForTesting(binding);
+    final owner = _FakeFFI();
+    final files = FileModel(WeakReference(owner));
+    final remote = files.remoteController;
+    final folder = _directory('/project');
+    final prior = Entry()..path = '/project/old.txt';
+    folder.entries.add(prior);
+    remote.directory.value = folder;
+    remote.selectedItems.add(prior);
+    final local = Entry()..path = '/local.txt';
+    files.localController.selectedItems.add(local);
+    final job = files.jobController.addTransferJob(local, false)
+      ..state = JobState.paused;
+
+    final pending = remote.openDirectory('/other');
+    await tester.pump();
+    files.onDisconnected();
+    files.onDisconnected();
+    await pending;
+    expect(remote.directory.value.entries, isEmpty);
+    expect(remote.selectedItems.items, isEmpty);
+    expect(remote.directoryData().canReceiveFiles, isFalse);
+    expect(files.localController.selectedItems.items.single, local);
+    expect(files.jobController.jobTable.single, job);
+    expect(job.state, JobState.paused);
+
+    final opening = remote.onReady();
+    await tester.pump();
+    expect(binding.reads, ['/other', '/project']);
+    expect(remote.loadingDirectory.value, isTrue);
+    expect(remote.directoryData().canReceiveFiles, isFalse);
+    files.receiveFileDir(
+        {'value': _directoryJson('/project'), 'is_local': 'false'});
+    await opening;
+    expect(remote.loadingDirectory.value, isFalse);
+    expect(remote.directory.value.path, '/project');
+    expect(remote.shortPath, '/project');
+    expect(remote.directoryData().canReceiveFiles, isTrue);
+
+    files.onDisconnected();
+    final refresh = remote.refresh();
+    await tester.pump();
+    expect(binding.reads.last, '/project');
+    files.onDisconnected();
+    await refresh;
+    expect(remote.loadingDirectory.value, isFalse);
+    await remote.close();
+    expect(binding.saved['remote_dir'], '/project');
+    final next = remote.onReady();
+    await tester.pump();
+    expect(binding.reads.last, '/home/documents');
+    files.receiveFileDir(
+        {'value': _directoryJson('/home/documents'), 'is_local': 'false'});
+    await next;
+    expect(remote.directory.value.path, '/home/documents');
   });
 
   testWidgets('ready directory opens without waiting for a retry',

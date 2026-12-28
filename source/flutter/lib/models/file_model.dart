@@ -119,14 +119,19 @@ class FileModel {
 
   // Invalidate replies and prompts without losing the paths or paused jobs
   // that belong to the next connection to the same peer.
-  void cancelPendingRequests() {
+  void _cancelPendingRequests() {
     fileFetcher.beginRemoteSession();
     jobController.cancelFileActions();
     _confirmations = Future.value();
   }
 
+  void onDisconnected() {
+    _cancelPendingRequests();
+    remoteController._suspendDirectory();
+  }
+
   Future<void> onReady() async {
-    cancelPendingRequests();
+    _cancelPendingRequests();
     await Future.wait([
       if (!isWeb) localController.onReady(),
       remoteController.onReady(),
@@ -134,7 +139,7 @@ class FileModel {
   }
 
   Future<void> close({bool dismissDialogs = true}) async {
-    cancelPendingRequests();
+    _cancelPendingRequests();
     if (dismissDialogs) parent.target?.dialogManager.dismissAll();
     await Future.wait(
         [if (!isWeb) localController.close(), remoteController.close()]);
@@ -339,6 +344,10 @@ class FileModel {
       var entry = Entry.fromJson(file);
       entry.path = entry.name;
       final otherSideData = remoteController.directoryData();
+      if (!otherSideData.canReceiveFiles) {
+        showToast(translate('Choose folder'));
+        return;
+      }
       final toPath = otherSideData.directory.path;
       final isWindows = otherSideData.options.isWindows;
       final showHidden = localController.options.value.showHidden;
@@ -368,6 +377,7 @@ class FileModel {
       return;
     }
     final otherSideData = remoteController.directoryData();
+    if (!otherSideData.canReceiveFiles) return;
     final toPath = otherSideData.directory.path;
     final isPeerWindows = otherSideData.options.isWindows;
 
@@ -404,6 +414,8 @@ class FileController {
 
   final options = DirectoryOptions().obs;
   final directory = FileDirectory().obs;
+  final loadingDirectory = false.obs;
+  String _resumePath = '';
 
   final history = RxList<String>.empty(growable: true);
   final sort = (by: SortBy.name, ascending: true).obs;
@@ -437,23 +449,37 @@ class FileController {
   }
 
   String get shortPath {
-    final dirPath = directory.value.path;
-    if (dirPath.startsWith(homePath)) {
-      var path = dirPath.replaceFirst(homePath, "");
-      if (path.isEmpty) return "";
-      if (path[0] == "/" || path[0] == "\\") {
-        // remove more '/' or '\'
-        path = path.replaceFirst(path[0], "");
-      }
-      return path;
-    } else {
-      return dirPath.replaceFirst(homePath, "");
-    }
+    final current = directory.value.path;
+    final home = homePath;
+    if (home.isEmpty || current.isEmpty) return current;
+    final paths = options.value.isWindows
+        ? PathUtil.windowsContext
+        : PathUtil.posixContext;
+    if (paths.equals(home, current)) return '';
+    return paths.isWithin(home, current)
+        ? paths.relative(current, from: home)
+        : current;
   }
 
   DirectoryData directoryData() {
     return DirectoryData(directory.value, options.value);
   }
+
+  // Remember where to resume without treating a stale listing as a live
+  // transfer target. An error and its reconnect can both suspend the pane.
+  void _suspendDirectory() {
+    _directoryRequestGeneration++;
+    loadingDirectory.value = false;
+    selectedItems.clear();
+    if (directory.value.path.isNotEmpty) {
+      _resumePath = directory.value.path;
+      directory.value = FileDirectory();
+    }
+    homePath = '';
+  }
+
+  String get _preferredPath =>
+      directory.value.path.isEmpty ? _resumePath : directory.value.path;
 
   Future<void> _restoreWorkspaceHome(String savedDir) async {
     if (savedDir.isEmpty || AndroidDocuments.isPath(savedDir)) return;
@@ -493,7 +519,7 @@ class FileController {
     }
     Future<bool> tryOpenReadyDirs({bool lastAttempt = false}) async {
       final dirs = <String>{
-        if (directory.value.path.isNotEmpty) directory.value.path,
+        if (_preferredPath.isNotEmpty) _preferredPath,
         if (savedDir.isNotEmpty) savedDir,
         options.value.home,
       };
@@ -529,7 +555,9 @@ class FileController {
 
   Future<void> close() async {
     _directoryRequestGeneration++;
-    final path = directory.value.path;
+    loadingDirectory.value = false;
+    final path = _preferredPath;
+    _resumePath = '';
     final showHidden = options.value.showHidden;
     directory.value.clear();
     options.value.clear();
@@ -570,7 +598,7 @@ class FileController {
   Future<bool> refresh({bool reportErrors = false}) {
     // "." can be both a refresh command and a real remote directory path.
     // Refresh must bypass openDirectory's command dispatch to avoid recursion.
-    return _openDirectoryPath(directory.value.path,
+    return _openDirectoryPath(_preferredPath,
         mode:
             reportErrors ? _DirectoryRead.replace : _DirectoryRead.background);
   }
@@ -588,8 +616,6 @@ class FileController {
 
   Future<bool> _openDirectoryPath(String path,
       {_DirectoryRead mode = _DirectoryRead.open}) async {
-    final current = fileFetcher.sessionGuard();
-    final requestGeneration = ++_directoryRequestGeneration;
     final requestedPath = path;
     void reportFailure([Object? error]) {
       if (mode == _DirectoryRead.background) return;
@@ -610,6 +636,8 @@ class FileController {
       reportFailure();
       return false;
     }
+    final current = fileFetcher.sessionGuard();
+    final requestGeneration = ++_directoryRequestGeneration;
     final showHidden = options.value.showHidden;
     final isWindows = options.value.isWindows;
     // process /C:\ -> C:\ on Windows
@@ -619,6 +647,7 @@ class FileController {
         path = "$path\\";
       }
     }
+    loadingDirectory.value = directory.value.path.isEmpty;
     try {
       final fd = await fileFetcher.fetchDirectory(path, isLocal, showHidden);
       if (!current() || requestGeneration != _directoryRequestGeneration) {
@@ -637,6 +666,7 @@ class FileController {
         history.removeLast();
       }
       if (!isLocal && path.isEmpty) homePath = fd.path;
+      _resumePath = '';
       directory.value = fd;
       return true;
     } catch (e) {
@@ -645,6 +675,10 @@ class FileController {
       }
       reportFailure(e);
       return false;
+    } finally {
+      if (requestGeneration == _directoryRequestGeneration) {
+        loadingDirectory.value = false;
+      }
     }
   }
 
