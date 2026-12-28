@@ -379,16 +379,15 @@ fn run_pos(sp: EmptyExtraFieldService, state: &mut StatePos) -> ResultType<()> {
     }
     state.cursor_pos = (x, y);
 
-    sp.snapshot(|sps| {
+    sp.send_snapshot(|| {
         let mut msg_out = Message::new();
         msg_out.set_cursor_position(CursorPosition {
             x: state.cursor_pos.0,
             y: state.cursor_pos.1,
             ..Default::default()
         });
-        sps.send(msg_out);
-        Ok(())
-    })?;
+        Arc::new(msg_out)
+    });
     Ok(())
 }
 
@@ -466,10 +465,7 @@ fn run_cursor(sp: MouseCursorService, state: &mut StateCursor) -> ResultType<()>
             }
         }
     }
-    sp.snapshot(|sps| {
-        sps.send_shared(state.cursor_data.clone());
-        Ok(())
-    })?;
+    sp.send_snapshot(|| state.cursor_data.clone());
     Ok(())
 }
 

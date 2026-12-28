@@ -755,7 +755,13 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       } else if (call.method == kWindowEventShow) {
         await rustDeskWinManager.registerActiveWindow(call.arguments["id"]);
       } else if (call.method == kWindowEventHide) {
-        await rustDeskWinManager.unregisterActiveWindow(call.arguments['id']);
+        // The last active window can trigger destruction of its own engine.
+        // Acknowledge the hide before waiting for application shutdown.
+        unawaited(rustDeskWinManager
+            .unregisterActiveWindow(call.arguments['id'])
+            .catchError((Object error) {
+          debugPrint('Window cleanup failed: ${error.runtimeType}');
+        }));
       } else if (call.method == kWindowConnect) {
         await connectMainDesktop(
           call.arguments['id'],

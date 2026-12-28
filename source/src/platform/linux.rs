@@ -2313,8 +2313,8 @@ fn get_width_height_from_captures<'t>(caps: &Captures<'t>) -> Option<(i32, i32)>
 #[inline]
 fn get_xrandr_conn_pat(name: &str) -> String {
     format!(
-        r"(?m)^{}\s+connected.+?(?P<width>\d+)x(?P<height>\d+)\+(?P<x>\d+)\+(?P<y>\d+).*?\n",
-        name
+        r"(?m)^{}\s+connected.+?(?P<width>\d+)x(?P<height>\d+)[+-]\d+[+-]\d+.*?\n",
+        hbb_common::regex::escape(name)
     )
 }
 
@@ -2322,12 +2322,31 @@ fn get_xrandr_conn_pat(name: &str) -> String {
 // "1920x1080i", so a TV's interlaced mode does not end the list.
 const XRANDR_MODES_PAT: &str = r"(?P<resolutions>(\s*\d+x\d+\S*\s+\d+.*\n)+)";
 
+// X can stop responding while a monitor is being reconfigured. On standard
+// Linux installations bound both queries and changes with coreutils timeout.
+fn run_xrandr(args: &[&str]) -> ResultType<String> {
+    let result = Command::new("timeout")
+        .args(["-s", "KILL", "4", "xrandr"])
+        .args(args)
+        .output();
+    let output = match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Command::new("xrandr").args(args).output()?
+        }
+        other => other?,
+    };
+    if !output.status.success() {
+        bail!("xrandr failed ({})", output.status);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 pub fn resolutions(name: &str) -> Vec<Resolution> {
     let resolutions_pat = XRANDR_MODES_PAT;
     let connected_pat = get_xrandr_conn_pat(name);
     let mut v = vec![];
     if let Ok(re) = Regex::new(&format!("{}{}", connected_pat, resolutions_pat)) {
-        match run_cmds("xrandr --query | tr -s ' '") {
+        match run_xrandr(&["--query"]) {
             Ok(xrandr_output) => {
                 // There'are different kinds of xrandr output.
                 /*
@@ -2385,7 +2404,7 @@ pub fn resolutions(name: &str) -> Vec<Resolution> {
 }
 
 pub fn current_resolution(name: &str) -> ResultType<Resolution> {
-    let xrandr_output = run_cmds("xrandr --query | tr -s ' '")?;
+    let xrandr_output = run_xrandr(&["--query"])?;
     let re = Regex::new(&get_xrandr_conn_pat(name))?;
     if let Some(caps) = re.captures(&xrandr_output) {
         if let Some((width, height)) = get_width_height_from_captures(&caps) {
@@ -2402,6 +2421,14 @@ pub fn current_resolution(name: &str) -> ResultType<Resolution> {
 #[cfg(test)]
 mod xrandr_tests {
     use super::*;
+
+    #[test]
+    fn output_name_is_literal_and_supports_negative_offsets() {
+        let outputs = "DP-1x1 connected 800x600+0+0\nDP-1.1 connected 1920x1080-1920+0\n";
+        let re = Regex::new(&get_xrandr_conn_pat("DP-1.1")).unwrap();
+        let caps = re.captures(outputs).unwrap();
+        assert_eq!(get_width_height_from_captures(&caps), Some((1920, 1080)));
+    }
 
     #[test]
     fn output_name_does_not_match_inside_another_name() {
@@ -2442,15 +2469,7 @@ DP-0 disconnected (normal left inverted right x axis y axis)
 }
 
 pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> ResultType<()> {
-    let child = Command::new("xrandr")
-        .args(vec![
-            "--output",
-            name,
-            "--mode",
-            &format!("{}x{}", width, height),
-        ])
-        .spawn()?;
-    crate::server::CHILD_PROCESS.lock().unwrap().push(child);
+    run_xrandr(&["--output", name, "--mode", &format!("{width}x{height}")])?;
     Ok(())
 }
 

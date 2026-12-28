@@ -2029,7 +2029,9 @@ pub fn handle_url_scheme(url: String) {
     #[cfg(not(target_os = "ios"))]
     if let Err(err) = crate::ipc::send_url_scheme(url.clone()) {
         log::debug!("Send the url to the existing flutter process failed, {}. Let's open a new program to handle this.", err);
-        let _ = crate::run_me(vec![url]);
+        if let Ok(child) = crate::run_me(vec![url]) {
+            crate::server::track_child(child);
+        }
     }
 }
 
@@ -3171,7 +3173,7 @@ mod tests {
         })
         .unwrap_err()
         .to_string();
-        assert!(err.contains("TCP proxy error: dial failed"));
+        assert_eq!(err, "TCP proxy could not process the request");
     }
 
     /// A stand-in rendezvous server on loopback: accepts one connection and hands it to `serve`.

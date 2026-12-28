@@ -1,14 +1,29 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
 
 import 'fixtures/client_binding.dart';
 
 class _ViewerBinding extends ClientBinding {
   final sizes = <int, (int, int)>{};
+  bool viewOnly = false;
+
+  @override
+  int versionToNumber({required String v, dynamic hint}) => 1;
+
+  @override
+  bool sessionGetToggleOptionSync(
+          {required SessionID sessionId, required String arg, dynamic hint}) =>
+      arg == kOptionToggleViewOnly && viewOnly;
 
   @override
   Future<void> sessionSetSize(
@@ -67,6 +82,189 @@ void main() {
     isTest = true;
     platformFFI.setBindingForTesting(binding);
     await initGlobalFFI();
+  });
+
+  testWidgets('live peer info restores only the current keyboard permission',
+      (tester) async {
+    const id = 'keyboard-test';
+    final view = FFI(null);
+    final model = view.ffiModel;
+    KeyboardEnabledState.init(id);
+    Get.put<FFI>(view, tag: id);
+    addTearDown(() {
+      binding.viewOnly = false;
+      Get.delete<FFI>(tag: id);
+      KeyboardEnabledState.delete(id);
+    });
+    final enabled = KeyboardEnabledState.find(id);
+    Future<void> ready({bool cached = false}) async {
+      await model.handlePeerInfo({
+        'version': '1.4.0',
+        'username': '',
+        'hostname': '',
+        'platform': 'Linux',
+        'current_display': '0',
+        'displays': '[{"width":640,"height":480}]',
+        'features': '{}',
+        'resolutions': '[]',
+      }, id, cached);
+    }
+
+    model.updatePermission({'keyboard': 'false'}, id);
+    await ready();
+    expect(enabled.value, isFalse);
+    model.clearPermissions();
+    await ready(cached: true);
+    expect(enabled.value, isFalse);
+    binding.viewOnly = true;
+    await ready();
+    expect(enabled.value, isTrue);
+    expect(model.viewOnly, isTrue);
+    expect(view.inputModel.canControlPointer, isFalse);
+    expect(view.inputModel.relativeMouseMode.value, isFalse);
+
+    binding.viewOnly = false;
+    model.updatePermission({'keyboard': 'false'}, id);
+    await ready();
+    expect(enabled.value, isFalse);
+    model.clearPermissions();
+    await ready();
+    expect(enabled.value, isTrue);
+    expect(view.inputModel.canControlPointer, isTrue);
+    view.closed = true;
+    model.updatePermission({'keyboard': 'false'}, id);
+    expect(enabled.value, isTrue);
+    view.closed = false;
+    Get.delete<FFI>(tag: id);
+    Get.put<FFI>(FFI(null), tag: id);
+    model.updatePermission({'keyboard': 'false'}, id);
+    expect(enabled.value, isTrue);
+    KeyboardEnabledState.delete(id);
+    model.updatePermission({'keyboard': 'false'}, id);
+    await ready();
+    expect(model.keyboard, isFalse);
+  });
+
+  test('mobile reuse starts a fresh diagnostic round', () {
+    final view = FFI(null);
+    final monitor = view.qualityMonitorModel;
+    monitor.setConnectionDiagnostics({
+      'round': '3', 'transport': 'UDP', 'direct': 'true',
+      'egress': 'wifi', 'fallback': 'previous',
+    });
+    monitor.setFirstFrameTime({'round': '3', 'elapsed_ms': '71'});
+    monitor.updateQualityStatus({
+      'delay': '24', 'frame_sizes': '{"0":[640,480]}',
+      'frame_times': '{}', 'auto_fps': '30', 'auto_limit': 'Display',
+    });
+    monitor.setConnectionDiagnostics({'round': '1', 'transport': 'TCP'});
+    expect(monitor.transport, 'UDP');
+    view.mobileReset();
+    expect(monitor.transport, isNull);
+    expect(monitor.direct, isFalse);
+    expect(monitor.egressInterface, isNull);
+    expect(monitor.relayReason, isNull);
+    expect(monitor.firstFrameMs, isNull);
+    expect(monitor.data.delay, isNull);
+    expect(monitor.videoResolution, isNull);
+    expect(monitor.hasFrameTimes, isFalse);
+    expect(monitor.autoFps, isNull);
+    expect(monitor.autoLimit, isNull);
+    monitor.setConnectionDiagnostics({'round': '1', 'transport': 'TCP'});
+    monitor.setFirstFrameTime({'round': '1', 'elapsed_ms': '53'});
+    expect(monitor.transport, 'TCP');
+    expect(monitor.firstFrameMs, 53);
+  });
+
+  test('right Alt releases independently of left Alt on focus loss', () {
+    final input = FFI(null).inputModel;
+    input.handleKeyDownEventModifiers(const KeyDownEvent(
+      physicalKey: PhysicalKeyboardKey.altLeft,
+      logicalKey: LogicalKeyboardKey.altLeft,
+      timeStamp: Duration.zero,
+    ));
+    input.handleKeyDownEventModifiers(const KeyDownEvent(
+      physicalKey: PhysicalKeyboardKey.altRight,
+      logicalKey: LogicalKeyboardKey.altRight,
+      timeStamp: Duration.zero,
+    ));
+    input.handleKeyUpEventModifiers(const KeyUpEvent(
+      physicalKey: PhysicalKeyboardKey.altRight,
+      logicalKey: LogicalKeyboardKey.altRight,
+      timeStamp: Duration.zero,
+    ));
+    expect(input.alt, isTrue);
+    final released = <LogicalKeyboardKey>[];
+    input.toReleaseKeys.release((event) {
+      released.add(event.logicalKey);
+      input.handleKeyUpEventModifiers(event);
+      return KeyEventResult.handled;
+    });
+    expect(released, [LogicalKeyboardKey.altLeft]);
+    expect(input.alt, isFalse);
+    expect(input.toReleaseKeys.lastLAltKeyEvent, isNull);
+    expect(input.toReleaseKeys.lastRAltKeyEvent, isNull);
+  });
+
+  testWidgets('a delayed mouse bump cannot restart cancelled edge scrolling',
+      (tester) async {
+    final canvas = FFI(null).canvasModel;
+    final bumps = <Completer<bool>>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('mixin.one/flutter_multi_window_channel'),
+        (call) async {
+      expect(call.method, kWindowBumpMouse);
+      final reply = Completer<bool>();
+      bumps.add(reply);
+      return reply.future;
+    });
+    await tester.pumpWidget(Directionality(
+      textDirection: TextDirection.ltr,
+      child: SingleChildScrollView(
+        controller: canvas.scrollVertical,
+        child: const SizedBox(height: 1800),
+      ),
+    ));
+    canvas
+      ..setDesktopViewport(const Size(800, 600), 1)
+      ..updateSize()
+      ..initializeEdgeScrollFallback(tester);
+    addTearDown(canvas.disposeEdgeScrollFallback);
+    void request() {
+      canvas
+        ..rearmEdgeScroll()
+        ..edgeScrollMouse(400, 300)
+        ..edgeScrollMouse(400, 599);
+    }
+
+    Future<void> pumpScrollFrames() async {
+      await tester.pump(); // Deliver the platform reply.
+      await tester.pump(const Duration(milliseconds: 16)); // Establish tick time.
+      await tester.pump(const Duration(milliseconds: 16)); // Apply movement.
+    }
+
+    request();
+    expect(bumps, hasLength(1));
+    canvas.disableEdgeScroll();
+    request();
+    bumps.first.complete(false);
+    await pumpScrollFrames();
+    expect(canvas.scrollVertical.offset, 0);
+    bumps.last.complete(false);
+    await pumpScrollFrames();
+    expect(canvas.scrollVertical.offset, greaterThan(0));
+    final stoppedAt = canvas.scrollVertical.offset;
+    canvas.disposeEdgeScrollFallback();
+    await pumpScrollFrames();
+    expect(canvas.scrollVertical.offset, stoppedAt);
+
+    canvas.initializeEdgeScrollFallback(tester);
+    request();
+    expect(bumps, hasLength(3));
+    canvas.disposeEdgeScrollFallback();
+    bumps.last.complete(true);
+    await pumpScrollFrames();
+    expect(canvas.scrollVertical.offset, stoppedAt);
   });
 
   testWidgets('viewer updates a resized monitor inside the same desktop bounds',

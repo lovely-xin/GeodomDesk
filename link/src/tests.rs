@@ -962,6 +962,12 @@ async fn directory_and_session_updates_always_invalidate_the_desktop_view() -> R
     s.revoke(&guest.id)?;
     let removed = s.desktop_snapshot(Some(revision), false);
     assert_eq!(removed["peers"].as_array().unwrap().len(), 0);
+    s.me.sync_pending = true;
+    let warning = s.desktop_snapshot(removed["revision"].as_u64(), false);
+    assert!(warning["notice"].as_str().unwrap().contains("目录同步"));
+    s.me.rename("已恢复保存")?;
+    let updated = s.desktop_snapshot(warning["revision"].as_u64(), false);
+    assert_eq!(updated["notice"], "");
     Ok(())
 }
 
@@ -1216,6 +1222,33 @@ async fn disconnect_stops_stalled_enrollment() -> Result<()> {
     timeout(Duration::from_secs(1), guest.node.transports.closed()).await?;
     assert_eq!(guest.node.state().links[&host.id].phase, Phase::Closed);
     assert!(guest.node.state().me.peers().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_first_save_withdraws_only_the_new_grant() -> Result<()> {
+    let host = Machine::new()?;
+    let known = Machine::new()?;
+    let guest = Machine::new()?;
+    let original = host.pair(&known, true).await?;
+    let invite = host.offer().await?;
+    let sid = guest.node.start_link(Some(invite), None, true)?.session;
+    host.wait(&guest, Phase::Pending).await?;
+    let file = guest.dir.path().join("identity.bin");
+    let backup = guest.dir.path().join("saved.bin");
+    std::fs::rename(&file, &backup)?;
+    std::fs::create_dir(&file)?;
+    host.node.state().approve(&guest.id, &sid, true)?;
+    guest.wait(&host, Phase::Failed).await?;
+    host.wait(&guest, Phase::Revoked).await?;
+    let saved = crate::identity::Identity::load(host.dir.path())?;
+    assert!(!saved.peers().contains_key(&guest.id));
+    assert!(saved.peers().contains_key(&known.id));
+    assert_eq!(host.node.state().links[&known.id].session, original);
+    assert!(guest.node.state().me.peers().is_empty());
+    std::fs::remove_dir(&file)?;
+    std::fs::rename(&backup, &file)?;
+    assert_ne!(host.pair(&guest, true).await?, sid);
     Ok(())
 }
 

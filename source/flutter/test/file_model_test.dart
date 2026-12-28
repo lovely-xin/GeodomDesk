@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter_hbb/common.dart' show OverlayDialogManager;
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -17,6 +18,8 @@ class _FakeFFI implements FFI {
   UuidValue get sessionId => _sessionId;
   @override
   late final FfiModel ffiModel = FfiModel(WeakReference(this));
+  @override
+  final dialogManager = OverlayDialogManager();
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -96,7 +99,86 @@ class _FileBinding extends Fake implements RustdeskImpl {
       '${++_jobId}';
 }
 
+class _ConflictBinding extends _FileBinding {
+  final answers = <(int, int, bool, bool)>[];
+  final cancelled = <int>[];
+
+  @override
+  Future<void> sessionSetConfirmOverrideFile({
+    required UuidValue sessionId,
+    required int actId,
+    required int fileNum,
+    required bool needOverride,
+    required bool remember,
+    required bool isUpload,
+    dynamic hint,
+  }) async {
+    answers.add((actId, fileNum, needOverride, remember));
+  }
+
+  @override
+  Future<void> sessionCancelJob({
+    required UuidValue sessionId,
+    required int actId,
+    dynamic hint,
+  }) async =>
+      cancelled.add(actId);
+}
+
+class _Conflicts extends FileModel {
+  final prompts = <Completer<({bool overwrite, bool remember})?>>[];
+
+  _Conflicts(FFI owner) : super(WeakReference(owner));
+
+  @override
+  Future<({bool overwrite, bool remember})?> showFileConfirmDialog(
+      String title, String content, bool showCheckbox, bool isIdentical) {
+    final wait = Completer<({bool overwrite, bool remember})?>();
+    prompts.add(wait);
+    return wait.future;
+  }
+
+  Future<void> conflict(int id, [int index = 0]) =>
+      postOverrideFileConfirm({'id': '$id', 'file_num': '$index'});
+}
+
+class _DirectoryBinding extends _FileBinding {
+  late void Function(int) listTree;
+  int? directoryRequest;
+
+  @override
+  Future<void> sessionReadDirToRemoveRecursive(
+      {required UuidValue sessionId,
+      required int actId,
+      required String path,
+      required bool isRemote,
+      required bool showHidden,
+      dynamic hint}) async {
+    listTree(actId);
+  }
+
+  @override
+  Future<void> sessionRemoveAllEmptyDirs(
+      {required UuidValue sessionId,
+      required int actId,
+      required String path,
+      required bool isRemote,
+      dynamic hint}) async {
+    directoryRequest = actId;
+  }
+
+  @override
+  Future<String> sessionGetPeerOption(
+          {required UuidValue sessionId,
+          required String name,
+          dynamic hint}) async =>
+      name == 'remote_dir' ? '/home/documents' : '';
+}
+
 class _DeletingController extends FileController {
+  @override
+  OverlayDialogManager? get dialogManager => null;
+
   final confirmations = <String>[];
 
   _DeletingController()
@@ -180,7 +262,7 @@ void main() {
     platformFFI.setBindingForTesting(_FileBinding());
     final jobs = JobController(() => _sessionId, () => null);
     final removal = jobs.addDeleteDirJob(Entry()..path = '/dir', true, 4);
-    final send = jobs.addTransferJob(Entry()..path = '/upload', false);
+    final send = jobs.addTransferJob(Entry()..path = '/upload', false).id;
     final result = jobs.removeEntry(removal, 2, () async {});
     await jobs.jobDone({'id': '$send', 'file_num': '2'});
     await jobs.jobDone({'id': '$removal', 'file_num': '1'});
@@ -195,8 +277,8 @@ void main() {
     final binding = _FileBinding();
     platformFFI.setBindingForTesting(binding);
     final jobs = JobController(() => _sessionId, () => null);
-    final id = jobs.addTransferJob(Entry()..path = '/upload', false);
-    final running = jobs.addTransferJob(Entry()..path = '/next', false);
+    final id = jobs.addTransferJob(Entry()..path = '/upload', false).id;
+    final running = jobs.addTransferJob(Entry()..path = '/next', false).id;
     Future<void> restore(int key, String path, bool start) => jobs.loadLastJob({
           'value': jsonEncode({
             'id': key,
@@ -243,6 +325,198 @@ void main() {
     expect(controller.selectedItems.items, isEmpty);
   });
 
+  testWidgets('ready directory opens without waiting for a retry',
+      (tester) async {
+    platformFFI.setBindingForTesting(_DirectoryBinding());
+    late final FileFetcher fetcher;
+    fetcher =
+        FileFetcher(() => _sessionId, readRemoteDirectory: (_, path, __) async {
+      fetcher.tryCompleteTask(_directoryJson(path), 'false');
+    });
+    final controller = _createController(fetcher);
+    var ready = false;
+    final opening = controller.onReady().then((_) => ready = true);
+    await tester.pump();
+    expect(ready, isTrue);
+    expect(controller.directory.value.path, '/home/documents');
+    await opening;
+  });
+
+  testWidgets(
+      'recursive listing accepts a reply during dispatch and cancels on reconnect',
+      (tester) async {
+    final binding = _DirectoryBinding();
+    platformFFI.setBindingForTesting(binding);
+    final fetcher = FileFetcher(() => _sessionId);
+    binding.listTree = (id) => fetcher.tryCompleteTask(
+        jsonEncode({'id': id, 'path': '/folder', 'entries': []}), 'false');
+    final first = expectLater(
+        fetcher
+            .fetchDirectoryRecursiveToRemove(41, '/folder', false, true)
+            .then((d) => d.path),
+        completion('/folder'));
+    await tester.pump();
+    binding.listTree = (_) {};
+    final second = expectLater(
+        fetcher.fetchDirectoryRecursiveToRemove(42, '/next', false, true),
+        throwsStateError);
+    fetcher.beginRemoteSession();
+    await tester.pump(const Duration(seconds: 31));
+    await first;
+    await second;
+  });
+
+  for (final denied in [true, false]) {
+    testWidgets('parent deletion waits for its own reply (denied $denied)',
+        (tester) async {
+      final binding = _DirectoryBinding();
+      platformFFI.setBindingForTesting(binding);
+      final controller = _DeletingController();
+      const folder = '/dir';
+      final history = ['/dir', '/dir/child', '/directory', '/other/dir'];
+      controller.history.addAll(history);
+      controller.selectedItems.add(Entry()
+        ..entryType = 0
+        ..name = 'dir'
+        ..path = folder);
+      binding.listTree = (id) => Timer.run(() {
+            controller.fileFetcher.tryCompleteTask(
+                jsonEncode({
+                  'id': id,
+                  'path': folder,
+                  'entries': [
+                    {
+                      'name': 'a',
+                      'entry_type': 4,
+                      'size': 0,
+                      'modified_time': 0
+                    }
+                  ]
+                }),
+                'false');
+          });
+      final removal = controller.removeAction(controller.selectedItems);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1));
+      final jobs = controller.jobController;
+      final job = jobs.jobTable.single;
+      final request = binding.directoryRequest;
+      expect(request, isNotNull);
+      expect(request, isNot(job.id));
+      await jobs.jobDone({'id': '${job.id}', 'file_num': '0'});
+      expect(job.state, isNot(JobState.done));
+      expect(controller.history, history);
+      final reply = {'id': '$request', 'file_num': '0'};
+      if (denied) {
+        jobs.jobError({...reply, 'err': 'Directory not empty'});
+      } else {
+        await jobs.jobDone(reply);
+      }
+      await tester.pump();
+      await removal;
+      expect(job.state, denied ? JobState.error : JobState.done);
+      expect(
+          controller.history, denied ? history : ['/directory', '/other/dir']);
+      if (denied) expect(job.err, 'Directory not empty');
+    });
+  }
+
+  testWidgets('overwrite choices follow their batch across interleaved prompts',
+      (tester) async {
+    final binding = _ConflictBinding();
+    platformFFI.setBindingForTesting(binding);
+    final owner = _FakeFFI();
+    final model = _Conflicts(owner);
+    model.jobController
+      ..registerTransferConflictBatch([11, 12])
+      ..registerTransferConflictBatch([21, 22]);
+    final responses = Future.wait([
+      model.conflict(11),
+      model.conflict(21),
+      model.conflict(12),
+      model.conflict(22),
+      model.conflict(11, 1)
+    ]);
+    await tester.pump();
+    expect(model.prompts.length, 1);
+    model.prompts.first.complete((overwrite: true, remember: true));
+    await tester.pump();
+    expect(model.prompts.length, 2);
+    model.prompts.last.complete((overwrite: false, remember: true));
+    await responses;
+    expect(model.prompts.length, 2);
+    expect(binding.answers, [
+      (11, 0, true, true),
+      (21, 0, false, true),
+      (12, 0, true, true),
+      (22, 0, false, true),
+      (11, 1, true, true),
+    ]);
+    expect(binding.cancelled, isEmpty);
+    owner.dialogManager.dismissAll();
+  });
+
+  testWidgets('cancelling or replacing a batch discards pending replies',
+      (tester) async {
+    final binding = _ConflictBinding();
+    platformFFI.setBindingForTesting(binding);
+    final owner = _FakeFFI();
+    final model = _Conflicts(owner);
+    model.jobController.registerTransferConflictBatch([11, 12]);
+    final close = Future.wait([model.conflict(11), model.conflict(12)]);
+    await tester.pump();
+    model.prompts.single.complete(null);
+    await close;
+    expect(binding.cancelled, [11, 12]);
+    expect(model.prompts.length, 1);
+    model.jobController.registerTransferConflictBatch([11]);
+    final stale = model.conflict(11);
+    await tester.pump();
+    model.fileFetcher.beginRemoteSession();
+    model.jobController.registerTransferConflictBatch([11]);
+    model.prompts.last.complete((overwrite: true, remember: true));
+    await stale;
+    expect(binding.answers, isEmpty);
+    expect(binding.cancelled, [11, 12]);
+    owner.dialogManager.dismissAll();
+  });
+
+  test('directory refresh keeps sort direction and orders ties by name',
+      () async {
+    late final FileFetcher fetcher;
+    fetcher = FileFetcher(() => _sessionId, readRemoteDirectory: (_, path, __) {
+      fetcher.tryCompleteTask(
+          jsonEncode({
+            'id': 0,
+            'path': path,
+            'entries': [
+              for (final item in [('b', 10), ('dir', 0), ('c', 20), ('a', 10)])
+                {
+                  'name': item.$1,
+                  'modified_time': item.$2,
+                  'size': item.$2,
+                  'entry_type': item.$2 == 0 ? 0 : 4
+                },
+            ]
+          }),
+          'false');
+      return Future.value();
+    });
+    final pane = _createController(fetcher);
+    final names = () => pane.directory.value.entries.map((entry) => entry.name);
+    expect(await pane.openDirectory('/files'), isTrue);
+    pane.toggleSort(SortBy.size);
+    expect(names(), ['dir', 'c', 'a', 'b']);
+    pane.toggleSort(SortBy.size);
+    expect(names(), ['dir', 'b', 'a', 'c']);
+    expect(await pane.refresh(), isTrue);
+    expect(names(), ['dir', 'b', 'a', 'c']);
+    pane.toggleSort(SortBy.modified);
+    expect(names(), ['c', 'a', 'b', 'dir']);
+    pane.toggleSort(SortBy.name);
+    expect(names(), ['dir', 'a', 'b', 'c']);
+  });
+
   test('the Windows drive list keeps its drives under every sort', () {
     for (final sort in SortBy.values) {
       final directory = FileDirectory()
@@ -285,10 +559,10 @@ void main() {
     final home = controller.openDirectory('');
     await Future<void>.delayed(Duration.zero);
     final response = _directoryJson('/home/user');
-    controller.initDirAndHome({'value': response});
+    fileFetcher.tryCompleteTask(response, 'false',
+        onRemote: controller.initDirAndHome);
     expect(controller.homePath, '/home/user');
     expect(controller.directory.value.path, '/initial');
-    fileFetcher.tryCompleteTask(response, 'false');
     expect(await home, isTrue);
     expect(controller.directory.value.path, '/home/user');
     expect(sent.single.path, isEmpty);
@@ -297,7 +571,7 @@ void main() {
   test('an automatic response initializes Home without a pending request', () {
     final controller = _createController(FileFetcher(() => _sessionId));
 
-    controller.initDirAndHome({'value': _directoryJson('/home/user')});
+    controller.initDirAndHome(_directory('/home/user'));
 
     expect(controller.homePath, '/home/user');
     expect(controller.directory.value.path, '/home/user');
@@ -316,6 +590,34 @@ void main() {
 
     await expectation;
     expect(fileFetcher.hasPendingRemoteRead('/denied'), isFalse);
+  });
+
+  test('directory errors complete only the requested path and operation',
+      () async {
+    final fetcher = FileFetcher(
+      () => _sessionId,
+      readRemoteDirectory: (_, __, ___) async {},
+    );
+    final first = fetcher.fetchDirectory('/denied', false, false);
+    final second = fetcher.fetchDirectory('/open', false, false);
+    final scan = Completer<List<FileDirectory>>();
+    fetcher.remoteEmptyDirsTasks['/denied'] = scan;
+    final firstFailed = expectLater(first, throwsA('permission denied'));
+    final scanFailed = expectLater(scan.future, throwsA('permission denied'));
+    final reply = jsonEncode({'path': '/denied', 'error': 'permission denied'});
+
+    expect(fetcher.tryCompleteRemoteTaskWithError('old peer'), isFalse);
+    fetcher.tryCompleteTask(reply, 'false');
+    await firstFailed;
+    expect(scan.isCompleted, isFalse);
+    expect(fetcher.hasPendingRemoteRead('/denied'), isFalse);
+    fetcher.tryCompleteTask(reply, 'false');
+    expect(fetcher.hasPendingRemoteRead('/open'), isTrue);
+    fetcher.tryCompleteEmptyDirsTask(reply, 'false');
+    await scanFailed;
+    expect(fetcher.remoteEmptyDirsTasks, isEmpty);
+    fetcher.tryCompleteTask(_directoryJson('/open'), 'false');
+    expect((await second).path, '/open');
   });
 
   test('same-path requests share the pending read', () async {

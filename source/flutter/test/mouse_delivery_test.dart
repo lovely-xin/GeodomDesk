@@ -4,12 +4,14 @@ import 'dart:math' show Point;
 import 'dart:ui' show Offset, PointerDeviceKind, Rect, Size;
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/common/widgets/remote_input.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common.dart' show DialogBuilder, OverlayDialogManager, SessionID;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/main.dart' show kWindowId;
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -52,11 +54,15 @@ class _Binding extends Fake implements RustdeskImpl {
   final pointerEvents = <String>[];
 
   final moves = <(String, String)>[];
+  final relative = <String>[];
 
   @override
   void sessionEnqueueMouse(
       {required SessionID sessionId, required String msg, dynamic hint}) {
     final event = jsonDecode(msg);
+    if (event['relative_mouse_mode'] != null) {
+      relative.add(event['relative_mouse_mode']);
+    }
     if (event['type'] == 'trackpad') scrolls++;
     if (event['type'] == 'wheel') {
       final modifier = event.containsKey('ctrl') ? 'ctrl ' : '';
@@ -75,6 +81,13 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   String mainGetBuildinOption({required String key, dynamic hint}) => '';
+  @override
+  bool mainCurrentIsWayland({dynamic hint}) => false;
+  @override
+  int versionToNumber({required String v, dynamic hint}) => 1;
+  @override
+  String translate({required String name, required String locale, dynamic hint}) =>
+      name;
 }
 
 class _WaitingDialog extends Fake implements OverlayDialogManager {
@@ -201,6 +214,8 @@ class _Input extends InputModel {
   bool keyboardPerm = true;
   @override
   String peerPlatform = 'Windows';
+  @override
+  String get peerVersion => kMinVersionForRelativeMouseMode;
 
   // The viewer can lose its entire image between a press and release.
   @override
@@ -233,6 +248,68 @@ void main() {
       PointerDownEvent(
           kind: mouse, buttons: button, position: const Offset(8, 8)));
   const outside = PointerUpEvent(kind: mouse, position: Offset(-30, 8));
+
+  testWidgets('relative mouse setup respects cancellation and later requests',
+      (tester) async {
+    final previousId = kWindowId;
+    kWindowId = 42;
+    addTearDown(() => kWindowId = previousId);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final nativeCalls = <String>[];
+    final setup = <Completer<void>>[];
+    Future<void> waitForSetup() {
+      final request = Completer<void>();
+      setup.add(request);
+      return request.future;
+    }
+    messenger.setMockMethodCallHandler(
+        const MethodChannel('mixin.one/flutter_multi_window'), (call) async {
+      expect(call.method, 'getFrame');
+      await waitForSetup();
+      return {'x': 0.0, 'y': 0.0, 'width': 640.0, 'height': 480.0};
+    });
+    messenger.setMockMethodCallHandler(
+        const MethodChannel('org.rustdesk.rustdesk/host'), (call) async {
+      nativeCalls.add(call.method);
+      if (call.method == 'enableNativeRelativeMouseMode') await waitForSetup();
+      return true;
+    });
+    input.updateImageWidgetSize(const Size(640, 480));
+    for (final cancel in <void Function()>[
+      () => input.setRelativeMouseMode(false),
+      () => input.onMousePermissionChanged(false),
+    ]) {
+      expect(input.setRelativeMouseMode(true), isTrue);
+      expect(input.relativeMouseMode.value, isFalse);
+      cancel();
+      setup.last.complete();
+      await tester.pump();
+      expect(input.relativeMouseMode.value, isFalse);
+      expect(binding.relative, isNot(contains('1')));
+      if (nativeCalls.isNotEmpty) {
+        expect(nativeCalls.last, 'disableNativeRelativeMouseMode');
+      }
+    }
+    expect(input.setRelativeMouseMode(true), isTrue);
+    final stale = setup.last;
+    input.setRelativeMouseMode(false);
+    expect(input.setRelativeMouseMode(true), isTrue);
+    setup.last.complete();
+    await tester.pump();
+    expect(input.relativeMouseMode.value, isTrue);
+    stale.complete();
+    await tester.pump();
+    expect(binding.relative.where((event) => event == '1'), hasLength(1));
+    input.onMousePermissionChanged(false);
+    expect(input.relativeMouseMode.value, isFalse);
+
+    expect(input.setRelativeMouseMode(true), isTrue);
+    input.disposeRelativeMouseMode();
+    setup.last.complete();
+    await tester.pump();
+    expect(input.relativeMouseMode.value, isFalse);
+    expect(binding.relative.last, '0');
+  });
 
   testWidgets('slow first frames never activate the peer or send input',
       (tester) async {

@@ -468,9 +468,14 @@ class GeodomRecentSync with WidgetsBindingObserver {
     }));
   }
 
-  List<String> _newerFields(Map<String, int> edits,
-      Map<String, dynamic> remote, int revision, {int removedAt = 0}) {
-    final versions = remote['edit_versions'];
+  List<String> _newerFields(
+      Map<String, int> edits, Map<String, dynamic> remote, int revision,
+      {int removedAt = 0}) {
+    // A row-only writer can keep an old field map when it updates the device.
+    final recordedAt = remote['edit_versions_at'];
+    final versions = !remote.containsKey('edit_versions_at') || recordedAt == revision
+        ? remote['edit_versions']
+        : null;
     final protected = remote['edited_fields'];
     final reset = remote['removed'] == true ? revision : remote['reset_at'];
     return edits.keys.where((key) {
@@ -741,6 +746,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
           profile.remove('removed_at');
           profile.remove('edited_fields');
           profile.remove('edit_versions');
+          profile.remove('edit_versions_at');
           profile.remove('reset_at');
           if (_supportsRevisions) profile['base_revision'] = remoteRevision;
           if (_supportsEdits && fields.isNotEmpty) profile['edit_fields'] = fields;

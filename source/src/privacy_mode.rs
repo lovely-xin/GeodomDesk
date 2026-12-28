@@ -1,4 +1,3 @@
-use crate::ui_interface::get_option;
 #[cfg(windows)]
 use crate::{
     display_service,
@@ -7,7 +6,9 @@ use crate::{
 };
 #[cfg(windows)]
 use hbb_common::tokio;
-use hbb_common::{anyhow::anyhow, bail, lazy_static, tokio::sync::oneshot, ResultType};
+use hbb_common::{
+    anyhow::anyhow, bail, config::Config, lazy_static, tokio::sync::oneshot, ResultType,
+};
 use serde_derive::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -133,12 +134,8 @@ lazy_static::lazy_static! {
     };
 
     static ref PRIVACY_MODE: Arc<Mutex<Option<Box<dyn PrivacyMode>>>> = {
-        let mut cur_impl = get_option("privacy-mode-impl-key".to_owned());
-        if !get_supported_privacy_mode_impl().iter().any(|(k, _)| k == &cur_impl) {
-            cur_impl = DEFAULT_PRIVACY_MODE_IMPL.to_owned();
-        }
-
-        let privacy_mode = match PRIVACY_MODE_CREATOR.lock().unwrap().get(&(&cur_impl as &str)) {
+        let cur_impl = get_supported_impl("");
+        let privacy_mode = match PRIVACY_MODE_CREATOR.lock().unwrap().get(cur_impl.as_str()) {
             Some(creator) => Some(creator(&cur_impl)),
             None => None,
         };
@@ -189,36 +186,26 @@ pub fn clear() -> Option<()> {
     Some(PRIVACY_MODE.lock().unwrap().as_mut()?.clear())
 }
 
-#[inline]
-pub fn switch(impl_key: &str) {
-    let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
-    if let Some(privacy_mode) = privacy_mode_lock.as_ref() {
-        if privacy_mode.get_impl_key() == impl_key {
-            return;
-        }
-    }
-
-    if let Some(creator) = PRIVACY_MODE_CREATOR.lock().unwrap().get(impl_key) {
-        *privacy_mode_lock = Some(creator(impl_key));
-    }
+fn select_impl(
+    requested: &str,
+    configured: &str,
+    supported: &[(&str, &str)],
+    fallback: &str,
+) -> String {
+    [requested, configured]
+        .into_iter()
+        .find(|key| supported.iter().any(|(k, _)| k == key))
+        .unwrap_or(fallback)
+        .to_owned()
 }
 
 fn get_supported_impl(impl_key: &str) -> String {
-    let supported_impls = get_supported_privacy_mode_impl();
-    if supported_impls.iter().any(|(k, _)| k == &impl_key) {
-        return impl_key.to_owned();
-    };
-    // TODO: Is it a good idea to use fallback here? Because user do not know the fallback.
-    // fallback
-    let mut cur_impl = get_option("privacy-mode-impl-key".to_owned());
-    if !get_supported_privacy_mode_impl()
-        .iter()
-        .any(|(k, _)| k == &cur_impl)
-    {
-        // fallback
-        cur_impl = DEFAULT_PRIVACY_MODE_IMPL.to_owned();
-    }
-    cur_impl
+    select_impl(
+        impl_key,
+        &Config::get_option("privacy-mode-impl-key"),
+        &get_supported_privacy_mode_impl(),
+        &DEFAULT_PRIVACY_MODE_IMPL,
+    )
 }
 
 #[cfg(windows)]
@@ -260,15 +247,24 @@ pub async fn turn_on_privacy(
     conn_id: i32,
     #[cfg(windows)] prepared_display: Option<u32>,
 ) -> Option<ResultType<bool>> {
+    // Resolve once before dispatch. A monitor already created by preparation
+    // belongs to the virtual display implementation even if the default changed.
     #[cfg(windows)]
-    if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+    let impl_key = match prepared_display {
+        Some(_) => PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY.to_owned(),
+        None => get_supported_impl(impl_key),
+    };
+    #[cfg(not(windows))]
+    let impl_key = get_supported_impl(impl_key);
+    #[cfg(windows)]
+    if impl_key == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
         && crate::virtual_display_manager::is_amyuni_idd()
     {
-        return turn_on_privacy_async(impl_key.to_string(), conn_id, prepared_display).await;
+        return turn_on_privacy_async(impl_key, conn_id, prepared_display).await;
     }
     if is_async_privacy_mode() {
         turn_on_privacy_async(
-            impl_key.to_string(),
+            impl_key,
             conn_id,
             #[cfg(windows)]
             prepared_display,
@@ -276,7 +272,7 @@ pub async fn turn_on_privacy(
         .await
     } else {
         turn_on_privacy_sync(
-            impl_key,
+            &impl_key,
             conn_id,
             #[cfg(windows)]
             prepared_display,
@@ -286,11 +282,9 @@ pub async fn turn_on_privacy(
 
 #[inline]
 fn is_async_privacy_mode() -> bool {
-    PRIVACY_MODE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map_or(false, |m| m.is_async_privacy_mode())
+    PRIVACY_MODE.lock().unwrap().as_ref().is_some_and(|m| {
+        m.pre_conn_id() != INVALID_PRIVACY_MODE_CONN_ID && m.is_async_privacy_mode()
+    })
 }
 
 #[inline]
@@ -329,9 +323,6 @@ fn turn_on_privacy_sync(
     // Check if privacy mode is already on or occupied by another one
     let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
 
-    // Check or switch privacy mode implementation
-    let impl_key = get_supported_impl(impl_key);
-
     let mut cur_impl_key = "".to_string();
     if let Some(privacy_mode) = privacy_mode_lock.as_ref() {
         cur_impl_key = privacy_mode.get_impl_key().to_string();
@@ -351,16 +342,15 @@ fn turn_on_privacy_sync(
     }
 
     if cur_impl_key != impl_key {
-        if let Some(creator) = PRIVACY_MODE_CREATOR
-            .lock()
-            .unwrap()
-            .get(&(&impl_key as &str))
-        {
+        if let Some(creator) = PRIVACY_MODE_CREATOR.lock().unwrap().get(impl_key) {
             if let Some(privacy_mode) = privacy_mode_lock.as_mut() {
-                privacy_mode.clear();
+                // Clearing an idle virtual display would unplug unrelated monitors.
+                if privacy_mode.pre_conn_id() != INVALID_PRIVACY_MODE_CONN_ID {
+                    privacy_mode.clear();
+                }
             }
 
-            *privacy_mode_lock = Some(creator(&impl_key));
+            *privacy_mode_lock = Some(creator(impl_key));
         } else {
             return Some(Err(anyhow!("Unsupported privacy mode: {}", impl_key)));
         }
@@ -540,4 +530,31 @@ pub fn is_in_privacy_mode() -> bool {
         .as_ref()
         .map(|pm| pm.pre_conn_id() != INVALID_PRIVACY_MODE_CONN_ID)
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_choice_overrides_the_host_default_in_both_directions() {
+        let overlay = PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE;
+        let display = PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY;
+        let supported = [(overlay, ""), (display, "")];
+        for (requested, configured) in [(overlay, display), (display, overlay)] {
+            assert_eq!(
+                select_impl(requested, configured, &supported, overlay),
+                requested
+            );
+            assert_eq!(select_impl("", configured, &supported, overlay), configured);
+        }
+    }
+
+    #[test]
+    fn unsupported_choices_fall_back_to_the_host_then_platform_default() {
+        let supported = [("overlay", ""), ("display", "")];
+        assert_eq!(select_impl("old", "display", &supported, "overlay"), "display");
+        assert_eq!(select_impl("", "old", &supported, "overlay"), "overlay");
+        assert_eq!(select_impl("old", "display", &[], ""), "");
+    }
 }

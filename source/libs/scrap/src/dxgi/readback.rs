@@ -87,6 +87,24 @@ mod readback_tests {
     use super::*;
     use winapi::um::d3dcommon::D3D_DRIVER_TYPE_WARP;
 
+    #[test]
+    fn frame_size_uses_the_unrotated_surface() {
+        for (rotation, raw) in [
+            (DXGI_MODE_ROTATION_UNSPECIFIED, (1920, 1200)),
+            (DXGI_MODE_ROTATION_IDENTITY, (1920, 1200)),
+            (DXGI_MODE_ROTATION_ROTATE180, (1920, 1200)),
+            (DXGI_MODE_ROTATION_ROTATE90, (1200, 1920)),
+            (DXGI_MODE_ROTATION_ROTATE270, (1200, 1920)),
+        ] {
+            let check = |size| check_frame_size(1920, 1200, rotation, size);
+            assert!(check(raw).is_ok());
+            for stale in [(raw.0, raw.1 - 120), (raw.0 - 1, raw.1), (raw.1, raw.0)] {
+                assert_eq!(check(stale).unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+            }
+        }
+        assert!(check_frame_size(0, 0, DXGI_MODE_ROTATION_IDENTITY, (0, 0)).is_err());
+    }
+
     // The software device needs neither an attached monitor nor a logged-in desktop.
     #[test]
     fn warp_reuses_after_unmap_and_reads_changed_pixels_after_resize() {

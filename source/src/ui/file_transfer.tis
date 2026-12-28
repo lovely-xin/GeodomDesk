@@ -137,7 +137,9 @@ class JobTable: Reactor.Component {
     this.jobs.splice(i, 1);
     this.update();
     var is_remote = job.is_remote;
-    if (job.type != "del-dir") is_remote = !is_remote;
+    if (job.type == "transfer") is_remote = !is_remote;
+    if (job.parentRequest) delete this.job_map[job.parentRequest];
+    if (job.confirmed && !job.finished) this.cancelDeletePolling();
     refreshDir(is_remote);
   }
 
@@ -223,21 +225,14 @@ class JobTable: Reactor.Component {
   }
 
   function confirmDeletePolling(is_remote) {
-    for(var i=0;i<this.jobs.length;++i){
+    for (var i = 0; i < this.jobs.length; ++i) {
       var job = this.jobs[i];
-      if(job.confirmed){
-        continue;
-      }
-      if(job.type == "del-file"){
-        confirmDelete(job.id, job.path, job.is_remote);
-        job.confirmed = true;
-        return;
-      }else if (job.type == "del-dir"){
-        // TODO: include_hidden is always true
-        handler.remove_dir_all(job.id, job.path, job.is_remote, true);
-        job.confirmed = true;
-        return;
-      }
+      if (job.finished || job.type == "transfer") continue;
+      if (job.confirmed) return;
+      job.confirmed = true;
+      if (job.type == "del-file") confirmDelete(job);
+      else handler.remove_dir_all(job.id, job.path, job.is_remote, true);
+      return;
     }
     // polling finish 
     if (is_remote) file_transfer.remote_folder_view.table.resetCurrent();
@@ -253,7 +248,8 @@ class JobTable: Reactor.Component {
       // set confirmed true, prevent other polling action
       if(job.type == "del-file" || job.type == "del-dir"){
         job.confirmed = true;
-        job.err = "cancel"
+        job.finished = true;
+        job.err = "cancel";
       }
     }
     this.update();
@@ -270,6 +266,7 @@ class JobTable: Reactor.Component {
   function getStatus(job) {
     if (job.err == "cancel") return translate("Cancel");
     if (job.err && job.err != "skipped") return translate("Failed") + " · " + job.err;
+    if (job.err == "skipped") return translate("Skipped");
     if (job.type == "del-file" || !job.entries) {
       return translate(job.finished ? "Finished" : "Waiting");
     }
@@ -287,13 +284,7 @@ class JobTable: Reactor.Component {
       var percent = (100. * job.finished_size / job.total_size).toInteger();
       if (percent > 0) res += ", " + (percent < 100 ? percent : 99) + "%";
     }
-    if (job.finished) {
-      if (job.err == "skipped") {
-        res = translate("Skipped") + " " + res;
-      } else {
-        res = translate("Finished") + " " + res;
-      }
-    }
+    if (job.finished) res = translate("Finished") + " " + res;
     if (job.speed) res += ", " + getSize(0, job.speed) + "/s";
     return res;
   }
@@ -306,44 +297,53 @@ class JobTable: Reactor.Component {
   function updateJobStatus(id, file_num = -1, err = null, speed = null, finished_size = 0, done = false) {
     var job = this.job_map[id];
     if (!job || job.finished) return;
-    if (job.type == "del-file"){
-      job.finished = true;
-      job.err = err;
-      refreshDir(job.is_remote);
-      this.updateJob(job);
-      return;
-    }
     if (job.type == "transfer") {
-      // The last progress update can arrive before the receiver commits the file.
+      // Progress can arrive before the receiving side commits the file.
       if (!done && !err && file_num < job.file_num) return;
       if (file_num >= 0) job.file_num = file_num;
-      job.finished = done || (err ? true : false);
+      job.finished = done || !!err;
       if (done) job.finished_size = job.total_size;
       else if (!err) job.finished_size = finished_size;
-    } else {
-      if (file_num < job.file_num && err != "cancel") return;
-      job.file_num = file_num;
-      var n = job.num_entries || job.entries.length;
-      job.finished = job.file_num >= n - 1 || err == "cancel" || err == "skipped";
+      job.speed = job.finished ? 0 : (speed || 0);
+      job.err = err;
+      this.updateJob(job);
+      if (job.finished || file_num == -1) refreshDir(!job.is_remote);
+      return;
     }
-    job.speed = job.finished ? 0 : (speed || 0);
+
+    if (job.parentRequest) {
+      if (id != job.parentRequest) return;
+      delete this.job_map[id];
+    } else if (job.type == "del-dir" && !err) {
+      if (file_num < job.file_num) return;
+      job.file_num = file_num;
+      this.updateJob(job);
+      if (file_num + 1 < job.num_entries) {
+        if (!job.no_confirm) handler.confirm_delete_files(id, file_num + 1);
+        return;
+      }
+      if (!job.skipped) {
+        this.removeEmptyFolder(job);
+        return;
+      }
+      err = "skipped";
+    }
+
+    if (err && job.type == "del-dir" && !job.parentRequest) handler.cancel_job(job.id);
+    job.finished = true;
     job.err = err;
     this.updateJob(job);
-    if (job.type == "del-dir") {
-      if (job.finished) {
-        if (!err) {
-          handler.remove_dir(job.id, job.path, job.is_remote);
-          refreshDir(job.is_remote);
-          // Use the job's is_remote; local variable `is_remote` is undefined in this scope.
-          if (job.is_remote) file_transfer.remote_folder_view.table.resetCurrent();
-          else file_transfer.local_folder_view.table.resetCurrent();
-        }
-      } else if (!job.no_confirm) {
-        handler.confirm_delete_files(id, job.file_num + 1);
-      }
-    } else if (job.finished || file_num == -1) {
-      refreshDir(!job.is_remote);
-    }
+    var view = job.is_remote ? file_transfer.remote_folder_view : file_transfer.local_folder_view;
+    if (job.type == "del-dir" && !err) view.removeFromHistory(job.path);
+    view.refreshDir();
+    if (err && err != "skipped") this.cancelDeletePolling();
+    else this.confirmDeletePolling(job.is_remote);
+  }
+
+  function removeEmptyFolder(job) {
+    job.parentRequest = handler.get_next_job_id();
+    this.job_map[job.parentRequest] = job;
+    handler.remove_dir(job.parentRequest, job.path, job.is_remote);
   }
 
   function renderRow(job, i) {
@@ -565,20 +565,12 @@ class FolderView : Reactor.Component {
       var rows = this.getCurrentRows();
       if (!rows || rows.length == 0) return;
 
-      var delete_dirs = new Array();
-
       for (var i = 0; i < rows.length; ++i) {
         var row = rows[i];
 
         var path = row[0];
         var type = row[1];
 
-        var new_history = [];
-        for (var j = 0; j < this.history.length; ++j) {
-          var h = this.history[j];
-          if ((h + this.sep()).indexOf(path + this.sep()) == -1) new_history.push(h);
-        }
-        this.history = new_history;
         if (type == 1) {
           file_transfer.job_table.addDelDir(path, this.is_remote);
         } else {
@@ -672,6 +664,16 @@ class FolderView : Reactor.Component {
       }
     }
 
+    function removeFromHistory(path) {
+      var prefix = path + this.sep();
+      var keep = [];
+      for (var i = 0; i < this.history.length; ++i) {
+        var entry = this.history[i];
+        if (entry != path && entry.indexOf(prefix) != 0) keep.push(entry);
+      }
+      this.history = keep;
+    }
+
     function pushHistory() {
       var path = this.fd.path;
       if (!path) return;
@@ -712,7 +714,8 @@ handler.updateFolderFiles = function(fd) {
       job.total_size = fd.total_size;
       job.entries = fd.entries;
       job.num_entries = fd.num_entries;
-      file_transfer.job_table.updateJobStatus(job.id);
+      if (job.type == "del-dir" && !job.num_entries) confirmDelete(job);
+      else jt.updateJobStatus(job.id);
     }
   } else {
     file_transfer.remote_folder_view.refresh({ fd: fd });
@@ -726,6 +729,7 @@ handler.jobProgress = function(id, file_num, speed, finished_size) {
 handler.jobDone = function(id, file_num = -1) {
   var job = create_dir_jobs[id];
   if (job) {
+    delete create_dir_jobs[id];
     refreshDir(job.is_remote);
     return;
   }
@@ -733,19 +737,14 @@ handler.jobDone = function(id, file_num = -1) {
 }
 
 handler.jobError = function(id, err, file_num = -1) {
-  var job = deleting_single_file_jobs[id];
-  if (job) {
-    msgbox("custom-error", "Delete File", err);
-    return;
-  }
-  job = create_dir_jobs[id];
-  if (job) {
+  if (create_dir_jobs[id]) {
+    delete create_dir_jobs[id];
     msgbox("custom-error", "Create Folder", err);
     return;
   }
-  if (file_num < 0) {
-    handler.msgbox("custom-error", "Failed", err);
-  }
+  var job = file_transfer.job_table.job_map[id];
+  if (job && job.type == "del-file") msgbox("custom-error", "Delete File", err);
+  else if (file_num < 0) handler.msgbox("custom-error", "Failed", err);
   file_transfer.job_table.updateJobStatus(id, file_num, err);
 }
 
@@ -766,27 +765,20 @@ function refreshDir(is_remote) {
   else file_transfer.local_folder_view.refreshDir();
 }
 
-var deleting_single_file_jobs = {};
-var create_dir_jobs = {}
+var create_dir_jobs = {};
 
-function confirmDelete(id ,path, is_remote) {
+function confirmDelete(job) {
+  var folder = job.type == "del-dir";
+  var question = folder ? "Are you sure you want to delete this empty directory?" : "Are you sure you want to delete this file?";
   msgbox("custom-skip", "Confirm Delete", "<div .form> \
-        <div>" + translate('Are you sure you want to delete this file?') + "</div> \
-        <div.ellipsis style=\"font-weight: bold;\">" + path + "</div> \
+        <div>" + translate(question) + "</div> \
+        <div.ellipsis style=\"font-weight: bold;\">" + job.path + "</div> \
     </div>", "", function(res=null) {
-      if (!res) {
-        file_transfer.job_table.updateJobStatus(id, -1, "cancel");
-        file_transfer.job_table.cancelDeletePolling();
-      } else if (res.skip) {
-        file_transfer.job_table.updateJobStatus(id, -1, "cancel");
-        file_transfer.job_table.confirmDeletePolling(is_remote);
-      } else {
-        handler.remove_file(id, path, 0, is_remote);
-        if (is_remote) file_transfer.remote_folder_view.table.resetCurrent();
-        else file_transfer.local_folder_view.table.resetCurrent();
-        deleting_single_file_jobs[id] = { is_remote: is_remote, path: path };
-        file_transfer.job_table.confirmDeletePolling(is_remote);
-      }
+      var jt = file_transfer.job_table;
+      if (!jt.job_map[job.id] || job.finished) return;
+      if (!res || res.skip) jt.updateJobStatus(job.id, -1, res ? "skipped" : "cancel");
+      else if (folder) jt.removeEmptyFolder(job);
+      else handler.remove_file(job.id, job.path, 0, job.is_remote);
     });
 }
 
@@ -804,26 +796,16 @@ handler.confirmDeleteFiles = function(id, i, name) {
         <div.ellipsis style=\"font-weight: bold;\" .text>" + file_path + "</div> \
         <div><button|checkbox(remember) {ts}>" + translate('Do this for all conflicts') + "</button></div> \
     </div>", "", function(res=null) {
+      if (!jt.job_map[id] || job.finished) return;
       if (!res) {
-        jt.updateJobStatus(id, i - 1, "cancel");
-        file_transfer.job_table.cancelDeletePolling();
+        jt.updateJobStatus(id, i, "cancel");
       } else if (res.skip) {
-        if (res.remember){
-          jt.updateJobStatus(id, i, "cancel");
-        } else{
-          handler.jobDone(id, i);
-        } 
-        file_transfer.job_table.confirmDeletePolling(job.is_remote);
+        job.skipped = true;
+        jt.updateJobStatus(id, i, res.remember ? "skipped" : null);
       } else {
         job.no_confirm = res.remember;
-        if (job.no_confirm){ 
-          handler.set_no_confirm(id);
-          file_transfer.job_table.confirmDeletePolling(job.is_remote);
-        }
+        if (job.no_confirm) handler.set_no_confirm(id);
         handler.remove_file(id, file_path, i, job.is_remote);
-      }
-      if(i+1 >= n){
-        file_transfer.job_table.confirmDeletePolling(job.is_remote);
       }
     });
 }

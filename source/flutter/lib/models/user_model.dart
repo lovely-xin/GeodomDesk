@@ -52,6 +52,7 @@ class UserModel {
   void refreshCurrentUser() async {
     if (bind.isDisableAccount()) return;
     final token = bind.mainGetLocalOption(key: 'access_token');
+    parent.target?.abModel.discardStaleSession();
     if (token == _refreshingToken) return;
     networkError.value = '';
     networkErrorFromServer.value = false;
@@ -174,6 +175,7 @@ class UserModel {
       return;
     }
     if (bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return;
+    parent.target?.abModel.discardStaleSession();
     isAdmin.value = false;
     _accountId = null;
     gFFI.recentPeersModel.clearAccountData();
@@ -187,6 +189,7 @@ class UserModel {
   }
 
   void _parseAndUpdateUser(UserPayload user) {
+    parent.target?.abModel.discardStaleSession();
     final previous = accountKey;
     _accountId = user.accountId;
     userName.value = user.name;

@@ -167,10 +167,11 @@ class MainFlutterWindow: NSWindow {
         return true
     }
 
-    private func disableNativeRelativeMouseMode() {
+    private func disableNativeRelativeMouseMode(channel: FlutterMethodChannel) {
         assert(Thread.isMainThread, "disableNativeRelativeMouseMode must be called on the main thread")
         let state = RelativeMouseState.shared
-        if !state.enabled { return }
+        // A delayed close from another engine must not unlock the current owner.
+        guard state.enabled, state.deltaChannel === channel else { return }
 
         state.enabled = false
 
@@ -190,6 +191,7 @@ class MainFlutterWindow: NSWindow {
             NSLog("[RustDesk] Failed to re-associate mouse with cursor position: %d, scheduling retry...", result.rawValue)
             // Non-blocking retry after 50ms
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                guard !state.enabled else { return }
                 let retryResult = CGAssociateMouseAndMouseCursorPosition(1)
                 if retryResult != CGError.success {
                     NSLog("[RustDesk] Retry failed to re-associate mouse: %d. Cursor may remain locked.", retryResult.rawValue)
@@ -295,7 +297,7 @@ class MainFlutterWindow: NSWindow {
                     result(success)
 
                 case "disableNativeRelativeMouseMode":
-                    self.disableNativeRelativeMouseMode()
+                    self.disableNativeRelativeMouseMode(channel: channel)
                     result(true)
 
                 case "getMacOSWorkAreaSize":

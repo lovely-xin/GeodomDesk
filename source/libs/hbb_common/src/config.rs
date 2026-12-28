@@ -870,20 +870,7 @@ impl Config {
         }
         #[cfg(target_os = "linux")]
         {
-            use crate::geodomdesk_clone_guard::{self, BindingUpdate};
-            let update = geodomdesk_clone_guard::refresh(
-                &mut config.id,
-                &mut config.device_binding,
-                geodomdesk_clone_guard::current_binding(),
-            );
-            store |= update != BindingUpdate::Unchanged;
-            if update == BindingUpdate::Cloned {
-                config.key_pair = geodomdesk_clone_guard::replacement_key_pair();
-                config.key_confirmed = false;
-                config.keys_confirmed.clear();
-                config.default_id.clear();
-                log::info!("Device hardware changed; replaced the copied client ID");
-            }
+            store |= config.refresh_device_binding(crate::geodomdesk_clone_guard::current_binding());
         }
         let default_id = crate::geodomdesk_id_policy::default_id(
             &config.id, &config.default_id, || {
@@ -899,6 +886,23 @@ impl Config {
             config.store();
         }
         config
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_device_binding(&mut self, current: Vec<String>) -> bool {
+        use crate::geodomdesk_clone_guard::{self, BindingUpdate};
+
+        let update = geodomdesk_clone_guard::refresh(&mut self.id, &mut self.device_binding, current);
+        if update == BindingUpdate::Cloned {
+            self.key_pair = geodomdesk_clone_guard::replacement_key_pair();
+            // Loading the original file may already have populated the process cache.
+            *KEY_PAIR.lock().unwrap() = Some(self.key_pair.clone());
+            self.key_confirmed = false;
+            self.keys_confirmed.clear();
+            self.default_id.clear();
+            log::info!("Replaced a copied device identity");
+        }
+        update != BindingUpdate::Unchanged
     }
 
     fn validate_or_decrypt_permanent_password_storage(config: &mut Config) -> Result<()> {
@@ -963,9 +967,30 @@ impl Config {
         }
     }
 
+    fn store_atomic(path: std::path::PathBuf, value: &impl serde::Serialize) -> Result<()> {
+        let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+        let write = || -> Result<()> {
+            store_path(temporary.clone(), value)?;
+            std::fs::OpenOptions::new().write(true).open(&temporary)?.sync_all()?;
+            std::fs::rename(&temporary, &path)?;
+            Ok(())
+        };
+        if let Err(err) = write() {
+            let _ = std::fs::remove_file(temporary);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn store(&self) {
+        if let Err(err) = self.try_store() {
+            log::error!("Failed to store device configuration: {err}");
+        }
+    }
+
+    fn try_store(&self) -> Result<()> {
         if self.cli_snapshot {
-            return;
+            return Ok(());
         }
         let mut config = self.clone();
         Self::prepare_config_for_store(&mut config);
@@ -982,8 +1007,8 @@ impl Config {
             config.enc_id =
                 encrypt_str_or_original(&config.id, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
         }
-        config.id = "".to_owned();
-        Config::store_(&config, "");
+        config.id.clear();
+        Self::store_atomic(Self::file(), &config)
     }
 
     pub fn file() -> PathBuf {
@@ -1318,6 +1343,18 @@ impl Config {
         }
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn desktop_id_from_mac([_, _, a, b, c, d]: [u8; 6]) -> String {
+        const RANGE: u32 = 1 << 29;
+        let mut id = u32::from_be_bytes([a, b, c, d]) & (RANGE - 1);
+        // Preserve every valid legacy ID. Move only short IDs above the old range
+        // so that they meet the six-digit minimum without colliding with it.
+        if id < 100_000 {
+            id += RANGE;
+        }
+        id.to_string()
+    }
+
     fn get_auto_id() -> Option<String> {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
@@ -1330,14 +1367,10 @@ impl Config {
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            let mut id = 0u32;
             if let Ok(Some(ma)) = mac_address::get_mac_address() {
-                for x in &ma.bytes()[2..] {
-                    id = (id << 8) | (*x as u32);
-                }
-                id &= 0x1FFFFFFF;
+                let id = Self::desktop_id_from_mac(ma.bytes());
                 log::info!("Generated id {}", id);
-                Some(id.to_string())
+                Some(id)
             } else {
                 None
             }
@@ -1403,8 +1436,11 @@ impl Config {
             config.key_pair = key_pair.clone();
             std::thread::spawn(|| {
                 let mut config = CONFIG.write().unwrap();
-                config.key_pair = key_pair;
-                config.store();
+                // Configuration loading may have replaced a copied identity in the meantime.
+                if config.key_pair.0.is_empty() {
+                    config.key_pair = key_pair;
+                    config.store();
+                }
             });
         }
         *lock = Some(config.key_pair.clone());
@@ -1528,6 +1564,29 @@ impl Config {
         }
     }
 
+    /// Acknowledge an authentication change only after the host can reload it.
+    pub fn try_set_auth_options(
+        mut options: HashMap<String, String>,
+        preserved_keys: &[&str],
+    ) -> Result<()> {
+        Self::purify_options(&mut options);
+        let mut current = CONFIG2.write().unwrap();
+        if current.cli_snapshot {
+            return Err(anyhow!(
+                "Cannot persist authentication settings from a CLI snapshot"
+            ));
+        }
+        current.preserve_keys(&mut options, preserved_keys);
+        // Keep the current on-disk grants, encrypted proxy and unlock settings.
+        // A grant revocation may already have been committed by the caller.
+        let path = Config2::file();
+        let mut stored: Config2 = try_load_path(&path)?;
+        stored.options = options;
+        Self::store_atomic(path, &stored)?;
+        current.options = stored.options;
+        Ok(())
+    }
+
     pub fn get_option(k: &str) -> String {
         get_or(
             &OVERWRITE_SETTINGS,
@@ -1578,14 +1637,13 @@ impl Config {
 
     /// Sets the local permanent password.
     ///
-    /// Returns `false` when changing the password is disabled or the new
-    /// password cannot be prepared for storage.
+    /// Returns false if a policy or a storage error prevented the change.
     pub fn set_permanent_password(password: &str) -> bool {
         if Self::is_disable_change_permanent_password() {
             return false;
         }
-        let mut config = CONFIG.write().unwrap();
-
+        let mut current = CONFIG.write().unwrap();
+        let mut config = current.clone();
         let stored = if password.is_empty() {
             Some(String::new())
         } else {
@@ -1599,7 +1657,11 @@ impl Config {
             return true;
         }
         config.password = stored;
-        config.store();
+        if let Err(err) = config.try_store() {
+            log::error!("Failed to save the permanent password change: {err}");
+            return false;
+        }
+        *current = config;
         true
     }
 
@@ -1629,12 +1691,13 @@ impl Config {
         storage: &str,
         salt: &str,
     ) -> crate::ResultType<bool> {
-        let mut config = CONFIG.write().unwrap();
-        if !Self::apply_permanent_password_storage_for_sync(&mut config, storage, salt)? {
+        let mut current = CONFIG.write().unwrap();
+        let mut next = current.clone();
+        if !Self::apply_permanent_password_storage_for_sync(&mut next, storage, salt)? {
             return Ok(false);
         }
-
-        config.store();
+        next.try_store()?;
+        *current = next;
         Ok(true)
     }
 
@@ -1929,6 +1992,14 @@ impl PeerConfig {
             .unwrap_or_default()
     }
 
+    pub fn credential_revision(&self) -> Option<u64> {
+        let revision = self.options.get(RECENT_CREDENTIAL_AT)?.parse().ok()?;
+        // Corrupt metadata must not block subsequent edits with a revision
+        // outside the server's five-minute clock-skew window.
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        (revision <= now.as_millis() as u64 + 300_000).then_some(revision)
+    }
+
     pub fn last_modified(id: &str) -> SystemTime {
         std::fs::metadata(Self::path(id))
             .and_then(|meta| meta.modified())
@@ -1941,8 +2012,12 @@ impl PeerConfig {
     }
 
     fn load_scoped(id: &str, scope: Option<String>) -> PeerConfig {
-        let _lock = CONFIG.read().unwrap();
         let path = Self::scoped_path(id, scope.as_deref());
+        Self::load_file(id, scope, &path)
+    }
+
+    fn load_file(id: &str, scope: Option<String>, path: &Path) -> PeerConfig {
+        let _lock = CONFIG.read().unwrap();
         match confy::load_path(path) {
             Ok(config) => {
                 let mut config: PeerConfig = config;
@@ -1992,6 +2067,7 @@ impl PeerConfig {
             log::warn!("Skipping peer update after an account switch");
             return;
         }
+        let _writer = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         let path = Self::scoped_path(id, self.loaded_scope.as_deref());
         let mut config = self.clone();
         // A view setting, alias or ordinary visit updates the file timestamp.
@@ -2009,7 +2085,6 @@ impl PeerConfig {
                 *v = encrypt_str_or_original(v, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN)
             }
         }
-        let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         // Ordinary settings snapshots can predate a transfer session or device enrollment.
         config.trusted_device_v2 = match try_load_path_for_store::<Self>(path.clone()) {
             Ok(stored) => {
@@ -2019,10 +2094,8 @@ impl PeerConfig {
                 }
                 // A delayed settings write must not restore a password that was
                 // explicitly forgotten (or replace a newer remembered one).
-                let revision = |peer: &Self| peer.options.get(RECENT_CREDENTIAL_AT)
-                    .and_then(|v| v.parse::<u64>().ok());
-                let disk = revision(&stored);
-                let next = revision(self);
+                let disk = stored.credential_revision();
+                let next = self.credential_revision();
                 if disk.is_some() && (disk > next
                     || (disk == next && stored.password.is_empty() && !config.password.is_empty()))
                 {
@@ -2051,6 +2124,7 @@ impl PeerConfig {
         };
         if let Err(err) = store_path(path, config) {
             log::error!("Failed to store config: {}", err);
+            return;
         }
         NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
     }
@@ -2125,24 +2199,61 @@ impl PeerConfig {
         Self::scoped_path(id, self.loaded_scope.as_deref())
     }
 
-    fn scoped_path(id: &str, scope: Option<&str>) -> PathBuf {
-        // Keep the existing on-disk encoding without compiling a regex per row.
-        let directory = Self::directory(scope);
-        let path = if id.bytes().any(|b| br#"<>:/\|?*"#.contains(&b)) {
-            directory.join(format!(
-                "base64_{}",
-                base64::encode(id, base64::Variant::Original)
-            ))
-        } else {
-            directory.join(id)
-        };
-        Config::with_extension(path)
+    fn needs_encoding(id: &str) -> bool {
+        id.bytes().any(|b| br#"<>:/\|?*"#.contains(&b))
     }
 
-    // The number of peers to load in the first round when showing the peers card list in the main window.
-    // When there're too many peers, loading all of them at once will take a long time.
-    // We can load them in two rouds, the first round loads the first 100 peers, and the second round loads the rest.
-    // Then the UI will show the first 100 peers first, and the rest will be loaded and shown later.
+    /// Older profiles use base64 only for IDs that contain filename separators.
+    /// The prefix itself is also legal in a registered ID.
+    pub fn id_from_file_stem(stem: &str) -> Option<String> {
+        if let Some(encoded) = stem.strip_prefix("id~") {
+            let id = String::from_utf8(sodiumoxide::hex::decode(encoded).ok()?).ok()?;
+            return (!id.is_empty()).then_some(id);
+        }
+        if let Some(encoded) = stem.strip_prefix("base64_") {
+            if let Some(id) = base64::decode(encoded, base64::Variant::Original)
+                .ok()
+                .and_then(|raw| String::from_utf8(raw).ok())
+                .filter(|id| Self::needs_encoding(id))
+            {
+                return Some(id);
+            }
+        }
+        (!stem.is_empty()).then(|| stem.to_owned())
+    }
+
+    fn scoped_path(id: &str, scope: Option<&str>) -> PathBuf {
+        let directory = Self::directory(scope);
+        if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+            return directory.join(format!("{id}.toml"));
+        }
+        let stem = if Self::needs_encoding(id) {
+            format!("base64_{}", base64::encode(id, base64::Variant::Original))
+        } else {
+            id.to_owned()
+        };
+        // Keep the original filename unless it is ambiguous or already belongs
+        // to a differently cased ID on this volume. Remember that choice even if
+        // the other device is subsequently removed.
+        let escaped = directory.join(format!("id~{}.toml", sodiumoxide::hex::encode(id)));
+        if stem.contains('/') || matches!(id, "" | "." | "..")
+            || stem.starts_with("id~")
+            || Self::id_from_file_stem(&stem).as_deref() != Some(id)
+            || escaped.exists()
+        {
+            return escaped;
+        }
+        let file_name = format!("{stem}.toml");
+        let legacy = directory.join(&file_name);
+        if legacy.exists() && !directory.read_dir().is_ok_and(|mut entries| {
+            entries.any(|e| e.is_ok_and(|e| e.file_name() == file_name.as_str()))
+        }) {
+            return escaped;
+        }
+        legacy
+    }
+
+    // Send the first page while the remaining profiles are loading.
     pub const BATCH_LOADING_COUNT: usize = 100;
 
     pub fn get_vec_id_modified_time_path(
@@ -2161,13 +2272,7 @@ impl PeerConfig {
                     return None;
                 }
                 let stem = path.file_stem()?.to_str()?;
-                let id = match stem.strip_prefix("base64_") {
-                    Some(encoded) if !encoded.is_empty() => {
-                        let raw = base64::decode(encoded, base64::Variant::Original).ok()?;
-                        String::from_utf8(raw).ok()?
-                    }
-                    _ => stem.to_owned(),
-                };
+                let id = Self::id_from_file_stem(stem)?;
                 if filters
                     .as_ref()
                     .is_some_and(|ids| !ids.contains(id.as_str()))
@@ -2262,8 +2367,13 @@ impl PeerConfig {
         let peers: Vec<_> = all[from..to]
             .iter()
             .filter(|(_, _, path)| path.parent() == Some(directory.as_path()))
-            .filter_map(|(id, t, _)| {
-                let peer = Self::load_scoped(id, scope.clone());
+            .filter_map(|(id, t, path)| {
+                // Directory entries already have the precise spelling. Do not scan
+                // the full directory again for every named device in a page.
+                if path.extension()? != "toml" || Self::id_from_file_stem(path.file_stem()?.to_str()?)? != *id {
+                    return None;
+                }
+                let peer = Self::load_file(id, scope.clone(), path);
                 // An incomplete profile or a temporary read error is not a deletion.
                 (!peer.info.platform.is_empty()).then(|| (id.clone(), *t, peer))
             })
@@ -2958,6 +3068,10 @@ impl Ab {
     }
 
     fn store_encrypted_atomic(path: PathBuf, json: &str, label: &str) -> Result<()> {
+        // A highly compressible snapshot can fit on disk but exceed the reader's limit.
+        if json.len() > crate::compress::MAX_DECOMPRESSED_SIZE {
+            return Err(anyhow!("{label} cache exceeds decompression limit"));
+        }
         let data = compress(json.as_bytes());
         let max_len = 64 * 1024 * 1024;
         if data.is_empty() || data.len() > max_len {
@@ -3406,6 +3520,27 @@ mod tests {
 
     static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn desktop_auto_ids_preserve_valid_numbers_and_avoid_short_ids() {
+        use crate::geodomdesk_id_policy::{default_id, is_numeric_id};
+        let generate = |suffix: u32| {
+            let [a, b, c, d] = suffix.to_be_bytes();
+            Config::desktop_id_from_mac([0x02, 0x01, a, b, c, d])
+        };
+        for value in [100_000, 123_456_789, 0x1fff_ffff] {
+            assert_eq!(generate(value), value.to_string());
+            assert_eq!(generate(value | 0xe000_0000), value.to_string());
+        }
+        for value in [0, 1, 99_999] {
+            let id = generate(value);
+            assert!(is_numeric_id(&id));
+            assert_eq!(id, (value + (1 << 29)).to_string());
+            assert_eq!(default_id(&id, "", || None), id);
+            assert_eq!(default_id(&id, "7654321", || None), "7654321");
+        }
+    }
+
     #[test]
     fn unit_test_profiles_use_the_runner_or_disposable_storage() {
         #[cfg(feature = "isolated-test-config")]
@@ -3670,6 +3805,51 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copied_identity_uses_the_same_registration_key_before_and_after_reload() {
+        with_config_and_hard_settings(Config::default(), HashMap::new(), || {
+            let mut identity = Config {
+                id: "123456789".into(),
+                device_binding: vec!["original".into()],
+                key_pair: crate::geodomdesk_clone_guard::replacement_key_pair(),
+                key_confirmed: true,
+                ..Default::default()
+            };
+            let before = KEY_PAIR.lock().unwrap().replace(identity.key_pair.clone());
+            let original = identity.key_pair.1.clone();
+            let changed = identity.refresh_device_binding(vec!["replacement".into()]);
+            let first = Config::get_key_pair().1;
+            identity.try_store().unwrap();
+            let mut saved = try_load_path::<Config>(Config::file()).unwrap();
+            *KEY_PAIR.lock().unwrap() = before;
+            assert!(changed && !identity.key_confirmed);
+            assert!(original != first && first == saved.key_pair.1);
+            assert!(!saved.refresh_device_binding(vec!["replacement".into()]));
+        });
+    }
+
+    #[test]
+    fn rejected_password_replacement_keeps_the_previous_state_and_allows_retry() {
+        with_config_and_hard_settings(Config::default(), HashMap::new(), || {
+            assert!(Config::set_permanent_password("fixture"));
+            let current = Config::get_local_permanent_password_storage_and_salt();
+            let path = Config::file();
+            let original = path.with_extension("saved");
+            fs::rename(&path, &original).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(!Config::set_permanent_password(""));
+            assert!(Config::set_permanent_password_storage_for_sync("", "").is_err());
+            assert_eq!(Config::get_local_permanent_password_storage_and_salt(), current);
+            fs::remove_dir(&path).unwrap();
+            fs::rename(&original, &path).unwrap();
+            assert_eq!(try_load_path::<Config>(&path).unwrap().password, current.0);
+            assert!(Config::set_permanent_password(""));
+            assert!(try_load_path::<Config>(&path).unwrap().password.is_empty());
+            assert!(!Config::has_permanent_password());
+        });
+    }
+
     #[test]
     fn test_store_keeps_existing_enc_id_when_id_is_unchanged() {
         let mut cfg = Config::default();
@@ -3705,6 +3885,37 @@ mod tests {
             assert_eq!(stored_id, updated_id);
             assert_eq!(Config::get().id, updated_id);
         });
+    }
+
+    #[test]
+    fn auth_options_commit_only_after_persistence_and_preserve_host_fields() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let path = Config2::file();
+        let _file = ConfigFileRestoreGuard::new(path.clone());
+        let _saved = save_state(&CONFIG2);
+        let mut host = Config2::default();
+        host.options.insert("local-only".into(), "keep".into());
+        *CONFIG2.write().unwrap() = host.clone();
+        let update = || {
+            Config::try_set_auth_options(
+                HashMap::from([("2fa".into(), "fixture".into())]),
+                &["local-only"],
+            )
+        };
+
+        fs::write(&path, b"[options").unwrap();
+        assert!(update().is_err());
+        assert!(Config2::get() == host);
+        assert_eq!(fs::read(&path).unwrap(), b"[options");
+
+        host.trusted_devices = "legacy".into();
+        host.trusted_devices_v2 = Some(toml::Value::String("existing".into()));
+        host.serial = 42;
+        Config::store_atomic(path.clone(), &host).unwrap();
+        update().unwrap();
+        host.options.insert("2fa".into(), "fixture".into());
+        assert!(try_load_path::<Config2>(&path).unwrap() == host);
+        assert!(Config2::get().options == host.options);
     }
 
     #[test]

@@ -6,6 +6,7 @@ import '../../models/model.dart';
 class TerminalConnectionManager {
   static final Map<String, FFI> _connections = {};
   static final Map<String, int> _connectionRefCount = {};
+  static final Set<Future<void>> _pendingCloses = {};
   
   // Track service IDs per peer
   static final Map<String, String> _serviceIds = {};
@@ -56,20 +57,64 @@ class TerminalConnectionManager {
     debugPrint('[TerminalConnectionManager] Releasing connection for peer $peerId. Current ref count: $refCount');
     
     if (refCount <= 1) {
-      // Last reference, close the connection
-      final ffi = _connections[peerId];
-      if (ffi != null) {
-        debugPrint('[TerminalConnectionManager] Closing connection for peer $peerId (last reference)');
-        ffi.close();
-        _connections.remove(peerId);
-        _connectionRefCount.remove(peerId);
-        Get.delete<FFI>(tag: 'terminal_$peerId');
-      }
+      final ffi = _takeConnection(peerId);
+      if (ffi != null) _closeConnection(ffi);
     } else {
       // Decrement reference count
       _connectionRefCount[peerId] = refCount - 1;
       debugPrint('[TerminalConnectionManager] Connection still in use. New ref count: ${_connectionRefCount[peerId]}');
     }
+  }
+
+  static FFI? _takeConnection(String peerId) {
+    final ffi = _connections.remove(peerId);
+    if (ffi == null) return null;
+    _connectionRefCount.remove(peerId);
+    _serviceIds.remove(peerId);
+    Get.delete<FFI>(tag: 'terminal_$peerId');
+    return ffi;
+  }
+
+  static void _closeConnection(FFI ffi) {
+    late final Future<void> closing;
+    closing = ffi.close().catchError((Object error) {
+      debugPrint('Terminal connection cleanup failed: ${error.runtimeType}');
+    }).whenComplete(() => _pendingCloses.remove(closing));
+    _pendingCloses.add(closing);
+  }
+
+  /// This registry belongs to the current terminal window's Flutter engine.
+  /// A minimized window might not render another frame to dispose its pages.
+  static Future<void> closeWindowConnections(
+      List<Future<void>> closingShells) async {
+    // Take ownership before the next frame. Disposing the last page must not
+    // release the transport while a shell close is still using it.
+    final connections = _connections.keys
+        .toList()
+        .map(_takeConnection)
+        .whereType<FFI>()
+        .toList();
+    try {
+      await Future.wait(closingShells).timeout(
+        const Duration(seconds: 4),
+        onTimeout: () {
+          debugPrint('Terminal shell cleanup timed out.');
+          return [];
+        },
+      );
+    } finally {
+      for (final ffi in connections) {
+        _closeConnection(ffi);
+      }
+    }
+    // Only wait for native unregister inside this retiring terminal window.
+    await Future.wait(_pendingCloses.toList()).timeout(
+      const Duration(seconds: 2),
+      onTimeout: () {
+        debugPrint('Terminal connection cleanup timed out.');
+        return [];
+      },
+    );
   }
 
   /// Check if a connection exists for a peer

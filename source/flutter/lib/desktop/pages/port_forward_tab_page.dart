@@ -64,9 +64,21 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
         final id = args['id'];
         final isRDP = args['isRDP'];
         windowOnTop(windowId());
-        if (tabController.state.value.tabs.indexWhere((e) => e.key == id) >=
-            0) {
-          debugPrint("port forward $id exists");
+        final existing = tabController.widget(id);
+        if (existing is PortForwardPage) {
+          tabController.jumpToByKey(id);
+          if (existing.isRDP != isRDP) {
+            // Tabs and close notifications are addressed by peer ID. Never
+            // interrupt a running tunnel to switch modes implicitly.
+            final tcp = translate('TCP tunneling');
+            showToast(
+              translate(
+                      'Close the %current% tab for this device before opening %requested%.')
+                  .replaceAll('%current%', existing.isRDP ? 'RDP' : tcp)
+                  .replaceAll('%requested%', isRDP ? 'RDP' : tcp),
+              timeout: const Duration(seconds: 5),
+            );
+          }
           return;
         }
         tabController.add(TabInfo(
@@ -92,6 +104,7 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
       }
     });
     Future.delayed(Duration.zero, () {
+      if (!mounted || tabController.length == 0) return;
       restoreWindowPosition(WindowType.PortForward, windowId: windowId());
     });
   }
@@ -103,6 +116,15 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
       body: DesktopTab(
         controller: tabController,
         onWindowCloseButton: () async {
+          final tabs = tabController.state.value.tabs;
+          if (tabs.length > 1 &&
+              mainGetLocalBoolOptionSync(kOptionEnableConfirmClosingTabs)) {
+            // The main window can open another tunnel while the dialog is up.
+            final requested = tabs.toSet();
+            if (!await closeConfirmDialog() ||
+                !mounted ||
+                !tabs.every(requested.contains)) return false;
+          }
           tabController.clear();
           return true;
         },

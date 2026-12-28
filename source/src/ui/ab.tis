@@ -738,35 +738,22 @@ function editRdpPort() {
     var p0 = handler.get_peer_option(id, "rdp_port");
     var port = p0 ? <input|text name='port' value={p0} /> : 
                     <input|text name='port' novalue={3389} />;
-    var name0 = handler.get_peer_option(id, "rdp_username");
-    var pass0 = handler.get_peer_option(id, "rdp_password");
     msgbox("custom-rdp-port", 'RDP ' + translate('Settings'), <div .form .set-password> 
             <div><span>{translate('Port')}:</span>{port}</div> 
-            <div><span>{translate('Username')}:</span><input|text name="username" value={name0} /></div> 
-            <div><span>{translate('Password')}:</span><PasswordComponent value={pass0} /></div> 
-        </div>, "", function(res=null) {
+            <div>{translate("Windows will ask you to sign in when you open an RDP connection.")}</div>
+    </div>, "", function(res=null) {
         if (!res) return;
         var p = (res.port || '').trim();
         if (p != p0) {
             if (!p) p = '0';
             p = p.toNumber();
-            if (p < 0 || p != p.toInteger()) {
+            if (p < 0 || p > 65535 || p != p.toInteger()) {
                 return translate("Invalid port");
             }
             if (p == 0) p = "";
             else p = p.toInteger() + '';
             handler.set_peer_option(id, "rdp_port", p);
         }
-
-        var name = (res.username || '').trim();
-        if (name != name0) {
-            handler.set_peer_option(id, "rdp_username", name);
-        }
-
-        var pass = (res.password || '').trim();
-        if (pass != pass0) {
-            handler.set_peer_option(id, "rdp_password", pass);
-        }
-      }, 240);
+    }, 320);
 }
 

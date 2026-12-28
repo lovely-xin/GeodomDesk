@@ -658,6 +658,14 @@ void main() {
     final pull = books.pullAb(force: ForcePullAb.listAndCurrent, quiet: false);
     await bookResponse(tester, 'personal', {}, status: 404);
     expect(binding.requestPaths.last, '/api/ab');
+    final pending = books.addPeersTo([
+      {'id': '987654321'}
+    ], books.currentName.value);
+    await tester.pump();
+    expect(binding.requests, hasLength(2));
+    expect(await pending, isNotNull);
+    expect(books.currentAbPeers, isEmpty);
+    expect(books.current.canWrite(), isFalse);
     binding.requests.last.complete(response({
       'data': jsonEncode({
         'peers': [{'id': '123456789'}],
@@ -668,7 +676,95 @@ void main() {
     await pull;
     expect(books.legacyMode.value, isTrue);
     expect(books.currentAbPeers.single.id, '123456789');
+    expect(books.current.canWrite(), isTrue);
     expect(binding.writes, ['save-ab']);
+  });
+
+  testWidgets('legacy edits retain over-quota peers and require a valid refresh',
+      (tester) async {
+    await startBooks();
+    final books = gFFI.abModel;
+    final pull = books.pullAb(force: ForcePullAb.listAndCurrent, quiet: false);
+    await bookResponse(tester, 'personal', {}, status: 404);
+    const ids = ['123456789', '987654321'];
+    final valid = response({
+      'licensed_devices': 1,
+      'data': jsonEncode({
+        'peers': [for (final id in ids) {'id': id}],
+        'tags': ['home'],
+      }),
+    });
+    binding.requests.last.complete(valid);
+    await tester.pump();
+    await pull;
+    final book = books.current;
+    expect(book.isFull(), isTrue);
+    expect(book.peers.map((p) => p.id), ids);
+    final edit = book.changeAlias(id: ids.first, alias: 'desk');
+    await tester.pump();
+    final body = jsonDecode(jsonDecode(binding.requestBodies.last!)['data']);
+    expect([for (final peer in body['peers']) peer['id']], ids);
+    binding.requests.last.complete(response({}));
+    await tester.pump();
+    expect(await edit, isTrue);
+
+    final refresh = books.pullAb(force: ForcePullAb.current, quiet: false);
+    await tester.pump();
+    binding.requests.last.complete(response({
+      'data': jsonEncode({
+        'peers': [{'id': 'partial'}, {}],
+      }),
+    }));
+    await tester.pump();
+    await refresh;
+    expect(book.peers.map((p) => p.id), ids);
+    expect(book.tags, ['home']);
+    expect(book.canWrite(), isFalse);
+    expect(await book.deletePeers([ids.first]), isFalse);
+    expect(binding.requests, hasLength(4));
+
+    final retry = books.pullAb(force: null, quiet: true);
+    await tester.pump();
+    binding.requests.last.complete(valid);
+    await tester.pump();
+    await retry;
+    expect(book.canWrite(), isTrue);
+  });
+
+  testWidgets('offline legacy cache stays visible only to its own session',
+      (tester) async {
+    await startBooks();
+    final books = gFFI.abModel;
+    binding.cachedAb = jsonEncode({
+      'access_token': binding.token,
+      'ab_entries': [
+        {
+          'name': 'Legacy address book',
+          'peers': [{'id': '123456789'}],
+          'tags': ['home'],
+        }
+      ],
+    });
+    await books.loadCache();
+    gFFI.userModel.networkError.value = 'offline';
+    await books.pullAb(force: ForcePullAb.current, quiet: true);
+    expect(books.allPeers().single.id, '123456789');
+    expect(books.current.canWrite(), isFalse);
+    expect(books.addressBooksCanWrite(), isEmpty);
+    expect(binding.requests, isEmpty);
+
+    binding.token = 'next';
+    expect(books.allPeers(), isEmpty);
+    gFFI.userModel.refreshCurrentUser();
+    expect(books.currentAbPeers, isEmpty);
+    expect(books.currentAbTags, isEmpty);
+    expect(books.idExistIn('123456789'), isEmpty);
+    await tester.pump();
+    expect(binding.requestPaths, ['/api/currentUser']);
+    binding.requests.single.complete(response({}, status: 503));
+    await tester.pump();
+    expect(books.addressbooks, isEmpty);
+    expect(binding.writes, isEmpty);
   });
 
   testWidgets('restoring a book never clears caches or adopts a delayed account',
@@ -1082,6 +1178,30 @@ void main() {
     expect(recent.syncing.value, isFalse);
     expect(binding.requestPaths.where((p) => p == '/api/recent/peer'), hasLength(1));
     expect(binding.recentQueries.last['reviewed'][id], isNull);
+  });
+
+  testWidgets('row-only alias changes invalidate the prior field timestamps',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = '123456789';
+    binding.recentRows = jsonEncode([
+      localRow(id, 200, edits: {'alias': 200})
+    ]);
+    final cloud = {
+      'id': id,
+      'alias': 'Current',
+      'geodom_recent': jsonEncode({
+        'timestamp': 300,
+        'edited_fields': ['alias'],
+        'edit_versions': {'alias': 100},
+        'edit_versions_at': 100,
+      }),
+    };
+    recent.schedule(force: true);
+    await snapshot(tester, [cloud]);
+    expect(binding.requestPaths.where((p) => p == '/api/recent/peer'), isEmpty);
+    expect(recent.syncing.value, isFalse);
   });
 
   testWidgets('a newer passive visit preserves an older offline rename',

@@ -88,6 +88,7 @@ use crate::ui_session_interface::SessionPermissionConfig;
 pub use super::lang::*;
 
 mod login_method;
+mod audio_queue;
 
 pub(crate) mod adaptive_video;
 #[cfg(not(target_os = "linux"))]
@@ -3956,11 +3957,11 @@ impl LoginConfigHandler {
 
 /// Audio data sent to the playback thread.
 pub enum MediaData {
-    AudioFrame(Box<AudioFrame>),
+    AudioFrame(AudioFrame),
     AudioFormat(AudioFormat),
 }
 
-pub type MediaSender = mpsc::Sender<MediaData>;
+pub(crate) use audio_queue::MediaSender;
 
 /// Start video thread.
 ///
@@ -4106,11 +4107,15 @@ fn start_video_thread<F, T>(
                         // Submit first. Keep muxing in decode order and do not
                         // treat storage failures as decode errors.
                         if let (Some(recorder), Some(frame)) = (&mut handler.recorder, &vf.union) {
-                            if size.0 != 0
-                                && size.1 != 0
-                                && active()
-                                && video_queue.can_record(&stamp)
-                            {
+                            if !active() {
+                                break;
+                            }
+                            if !video_queue.can_record(&stamp) {
+                                recorder.require_key_frame();
+                                if video_queue.request_record_key() {
+                                    session.send(Data::RecoverVideo(display));
+                                }
+                            } else if size.0 != 0 && size.1 != 0 {
                                 if let Err(error) = recorder.write_frame(frame, size.0, size.1) {
                                     handler.recorder = None;
                                     stop_recording(error);
@@ -4171,24 +4176,22 @@ fn start_video_thread<F, T>(
     });
 }
 
-/// Start an audio thread
-/// Return a audio [`MediaSender`]
-pub fn start_audio_thread() -> MediaSender {
-    let (audio_sender, audio_receiver) = mpsc::channel::<MediaData>();
+pub(crate) fn start_audio_thread() -> MediaSender {
+    let (audio_sender, audio_receiver) = audio_queue::channel();
     std::thread::spawn(move || {
         let mut audio_handler = AudioHandler::default();
         loop {
             #[cfg(target_os = "windows")]
             let received = audio_handler.receive_audio(&audio_receiver);
             #[cfg(not(target_os = "windows"))]
-            let received = audio_receiver.recv();
+            let received = audio_receiver.receive(None);
             if let Ok(data) = received {
                 match data {
                     MediaData::AudioFrame(af) => {
-                        audio_handler.handle_frame(*af);
+                        audio_handler.handle_frame(af);
                     }
                     MediaData::AudioFormat(f) => {
-                        log::debug!("recved audio format, sample rate={}", f.sample_rate);
+                        log::debug!("Audio playback sample rate={}", f.sample_rate);
                         audio_handler.handle_format(f);
                     }
                 }
@@ -4429,37 +4432,15 @@ fn activate_os(interface: &impl Interface, send_left_click: bool) {
     std::thread::sleep(Duration::from_millis(50));
     send_mouse(click_down, 0, 0, false, false, false, false, interface);
     send_mouse(click_up, 0, 0, false, false, false, false, interface);
-    /*
-    let mut key_event = KeyEvent::new();
-    // do not use Esc, which has problem with Linux
-    key_event.set_control_key(ControlKey::RightArrow);
-    key_event.press = true;
-    let mut msg_out = Message::new();
-    msg_out.set_key_event(key_event.clone());
-    interface.send(Data::Message(msg_out.clone()));
-    */
 }
 
-/// Input the OS's password.
-///
-/// # Arguments
-///
-/// * `p` - The password.
-/// * `activate` - Whether to activate OS.
-/// * `interface` - The interface for sending data.
+// Older peers accept simulated input instead of an OSLogin message.
 pub fn input_os_password(p: String, activate: bool, interface: impl Interface) {
     std::thread::spawn(move || {
         _input_os_password(p, activate, interface);
     });
 }
 
-/// Input the OS's password.
-///
-/// # Arguments
-///
-/// * `p` - The password.
-/// * `activate` - Whether to activate OS.
-/// * `interface` - The interface for sending data.
 fn _input_os_password(p: String, activate: bool, interface: impl Interface) {
     let input_password = !p.is_empty();
     if activate {
@@ -4475,11 +4456,16 @@ fn _input_os_password(p: String, activate: bool, interface: impl Interface) {
     key_event.press = true;
     let mut msg_out = Message::new();
     key_event.set_seq(p);
-    msg_out.set_key_event(key_event.clone());
-    interface.send(Data::Message(msg_out.clone()));
-    key_event.set_control_key(ControlKey::Return);
     msg_out.set_key_event(key_event);
     interface.send(Data::Message(msg_out));
+
+    let mut enter = KeyEvent::new();
+    enter.mode = KeyboardMode::Legacy.into();
+    enter.press = true;
+    enter.set_control_key(ControlKey::Return);
+    let mut submit = Message::new();
+    submit.set_key_event(enter);
+    interface.send(Data::Message(submit));
 }
 
 /// Auto Login. A peer that can check for its logon or lock screen gets the password and types it
@@ -5083,7 +5069,7 @@ pub enum Data {
     RemoveDirAll((i32, String, bool, bool)),
     ConfirmDeleteFiles((i32, i32)),
     SetNoConfirm(i32),
-    RemoveDir((i32, String)),
+    RemoveDir((i32, String, bool)),
     RemoveFile((i32, String, i32, bool)),
     CreateDir((i32, String, bool)),
     CancelJob(i32),

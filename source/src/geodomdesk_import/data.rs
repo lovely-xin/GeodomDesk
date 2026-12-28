@@ -116,14 +116,8 @@ fn device(path: &Path, source_key: &str, expected: &[u8]) -> ResultType<Device> 
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    let id = if let Some(encoded) = stem.strip_prefix("base64_") {
-        String::from_utf8(
-            base64::decode(encoded, base64::Variant::Original)
-                .map_err(|_| hbb_common::anyhow::anyhow!("Invalid device ID"))?,
-        )?
-    } else {
-        stem.to_owned()
-    };
+    let id = hbb_common::config::PeerConfig::id_from_file_stem(stem)
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("Invalid device ID"))?;
     if !valid_id(&id) {
         bail!("Invalid device ID");
     }

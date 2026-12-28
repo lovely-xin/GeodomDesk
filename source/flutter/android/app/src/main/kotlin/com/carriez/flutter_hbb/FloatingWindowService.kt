@@ -25,8 +25,10 @@ import android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
 import android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
 import android.widget.ImageView
 import android.widget.PopupMenu
+import android.widget.Toast
 import com.caverock.androidsvg.SVG
 import ffi.FFI
+import kotlin.concurrent.thread
 import kotlin.math.abs
 
 class FloatingWindowService : Service(), View.OnTouchListener {
@@ -41,7 +43,7 @@ class FloatingWindowService : Service(), View.OnTouchListener {
     private var dragging = false
     private var lastDownX = 0f
     private var lastDownY = 0f
-    private var viewCreated = false;
+    private var viewAdded = false
     private var keepScreenOn = KeepScreenOn.DURING_CONTROLLED
 
     companion object {
@@ -76,22 +78,23 @@ class FloatingWindowService : Service(), View.OnTouchListener {
             handler.postDelayed(runnable, 1000)
             Log.d(logTag, "onCreate success")
         } catch (e: Exception) {
-            Log.d(logTag, "onCreate failed: $e")
+            Log.w(logTag, "Cannot show the floating window", e)
+            stopSelf()
         }
     }
 
     override fun onDestroy() {
-        super.onDestroy()
-        if (viewCreated) {
+        handler.removeCallbacks(runnable)
+        if (viewAdded) {
+            viewAdded = false
             windowManager.removeView(floatingView)
         }
-        handler.removeCallbacks(runnable)
+        super.onDestroy()
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun createView(windowManager: WindowManager) {
         floatingView = ImageView(this)
-        viewCreated = true
         originalDrawable = resources.getDrawable(R.drawable.floating_window, null)
         if (customSvg.isNotEmpty()) {
             try {
@@ -174,6 +177,7 @@ class FloatingWindowService : Service(), View.OnTouchListener {
         updateKeepScreenOnLayoutParams()
 
         windowManager.addView(floatingView, layoutParams)
+        viewAdded = true
         moveToScreenSide()
     }
 
@@ -229,6 +233,7 @@ class FloatingWindowService : Service(), View.OnTouchListener {
     }
 
     override fun onTouch(view: View?, event: MotionEvent?): Boolean {
+        if (!viewAdded) return false
         when (event?.action) {
             MotionEvent.ACTION_DOWN -> {
                 dragging = false
@@ -264,6 +269,7 @@ class FloatingWindowService : Service(), View.OnTouchListener {
     }
 
     private fun moveToScreenSide(center: Boolean = false) {
+        if (!viewAdded) return
         val windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         val wh = getScreenSize(windowManager)
         val w = wh.first
@@ -285,6 +291,7 @@ class FloatingWindowService : Service(), View.OnTouchListener {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (!viewAdded) return
         if (newConfig.orientation != lastOrientation) {
             lastOrientation = newConfig.orientation
             val wh = getScreenSize(windowManager)
@@ -358,7 +365,26 @@ class FloatingWindowService : Service(), View.OnTouchListener {
     }
 
     private fun stopMainService() {
-        MainActivity.flutterMethodChannel?.invokeMethod("stop_service", null)
+        val channel = MainActivity.flutterMethodChannel
+        if (channel != null) {
+            channel.invokeMethod("stop_service", null)
+            return
+        }
+        // Swiping away the task leaves the host running without a Flutter engine.
+        // Stop capture immediately and let the native host finish off the UI thread.
+        val context = applicationContext
+        context.stopService(Intent(context, MainService::class.java))
+        thread(name = "StopAndroidHost") {
+            val stopped = runCatching { FFI.stopService() }.getOrElse {
+                Log.e(logTag, "Cannot stop the Android host", it)
+                false
+            }
+            if (!stopped) {
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(context, R.string.service_stop_failed, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     enum class KeepScreenOn {
@@ -370,6 +396,7 @@ class FloatingWindowService : Service(), View.OnTouchListener {
     private val handler = Handler(Looper.getMainLooper())
     private val runnable = object : Runnable {
         override fun run() {
+            if (!viewAdded) return
             if (updateKeepScreenOnLayoutParams()) {
                 windowManager.updateViewLayout(floatingView, layoutParams)
             }

@@ -4,7 +4,7 @@ use std::{
 };
 use zstd::bulk::Compressor;
 
-const MAX_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
 
 // The library supports regular compression levels from 1 up to ZSTD_maxCLevel(),
 // which is currently 22. Levels >= 20

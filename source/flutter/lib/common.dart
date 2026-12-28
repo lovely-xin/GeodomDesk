@@ -794,12 +794,18 @@ class OverlayDialogManager {
 
   // Mobile reuses one FFI and desktop may switch tabs while a dialog is open.
   // Capture the connection now, before any awaits or later widget rebuilds.
-  bool Function() sessionGuard() {
+  bool Function() sessionGuard({bool sameAttempt = false}) {
     final owner = _owner;
     final epoch = owner?.sessionEpoch;
     final id = owner?.id;
+    // A reconnect keeps the page and native ID. Pending input must expire
+    // even when a page-level action such as Cancel is still valid.
+    final attempt = sameAttempt ? owner?.ffiModel.connectionAttempt : null;
     return () => owner == null ||
-        !owner.closed && owner.sessionEpoch == epoch && owner.id == id;
+        !owner.closed &&
+            owner.sessionEpoch == epoch &&
+            owner.id == id &&
+            (attempt == null || owner.ffiModel.connectionAttempt == attempt);
   }
 
   VoidCallback sessionCancel() {
@@ -1216,18 +1222,22 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   final closePeer = onCloseSession ?? dialogManager.sessionCancel();
 
   if (type.contains('insecure-connection')) {
+    final active = dialogManager.sessionGuard(sameAttempt: true);
     Future<void> closeSession() async {
+      if (!active()) return;
       onDismiss?.call();
       await bind.sessionSetCommon(
         sessionId: sessionId,
         key: 'continue-insecure-connection',
         value: 'N',
       );
+      if (!active()) return;
       dialogManager.dismissAll();
       closePeer();
     }
 
     void continueSession() {
+      if (!active()) return;
       onDismiss?.call();
       unawaited(
         bind.sessionSetCommon(
@@ -1807,12 +1817,20 @@ class LastWindowPosition {
     }
     try {
       final m = jsonDecode(content);
-      return LastWindowPosition(m["width"], m["height"], m["offsetWidth"],
-          m["offsetHeight"], m["isMaximized"], m["isFullscreen"]);
-    } catch (e) {
-      debugPrintStack(
-          label:
-              'Failed to load LastWindowPosition "$content" ${e.toString()}');
+      double? coordinate(String key) {
+        final value = (m[key] as num?)?.toDouble();
+        return value != null && value.isFinite ? value : null;
+      }
+
+      return LastWindowPosition(
+          coordinate('width'),
+          coordinate('height'),
+          coordinate('offsetWidth'),
+          coordinate('offsetHeight'),
+          m['isMaximized'],
+          m['isFullscreen']);
+    } on Object {
+      debugPrint('Ignoring invalid window position');
       return null;
     }
   }
@@ -1826,7 +1844,7 @@ String get windowFramePrefix =>
 
 typedef WindowKey = ({WindowType type, int? windowId});
 
-LastWindowPosition? _lastWindowPosition = null;
+LastWindowPosition? _lastWindowPosition;
 final Debouncer _saveWindowDebounce = Debouncer(delay: Duration(seconds: 1));
 
 /// Save window position and size on exit
@@ -1836,11 +1854,13 @@ Future<void> saveWindowPosition(WindowType type,
   if (type != WindowType.Main && windowId == null) {
     debugPrint(
         "Error: windowId cannot be null when saving positions for sub window");
+    return;
   }
 
   Offset? position;
   Size? sz;
   late bool isMaximized;
+  final ownsWindow = type == WindowType.Main || kWindowId == windowId;
   bool isFullscreen = stateGlobal.fullscreen.isTrue;
 
   setPreFrame() {
@@ -1876,6 +1896,7 @@ Future<void> saveWindowPosition(WindowType type,
       break;
     default:
       final wc = WindowController.fromWindowId(windowId!);
+      if (!ownsWindow) isFullscreen = await wc.isFullScreen();
       isMaximized = await wc.isMaximized();
       if (isFullscreen || isMaximized) {
         setPreFrame();
@@ -1893,71 +1914,59 @@ Future<void> saveWindowPosition(WindowType type,
       }
       break;
   }
-  if (isWindows && position != null) {
-    const kMinOffset = -10000;
-    const kMaxOffset = 10000;
-    if (position!.dx < kMinOffset ||
-        position!.dy < kMinOffset ||
-        position!.dx > kMaxOffset ||
-        position!.dy > kMaxOffset) {
-      debugPrint("Invalid position: $position, ignore saving position");
-      return;
-    }
+  // A minimized Windows window can be parked at (-32000, -32000).
+  // Large offsets on multi-monitor desktops are checked against screens at restore.
+  if (position != null &&
+      (!position!.isFinite ||
+          (isWindows && position!.dx <= -30000 && position!.dy <= -30000))) {
+    return;
   }
+  if (sz != null && (!sz!.isFinite || sz!.isEmpty)) return;
 
   final pos = LastWindowPosition(sz?.width, sz?.height, position?.dx,
       position?.dy, isMaximized, isFullscreen);
 
   final WindowKey key = (type: type, windowId: windowId);
 
-  final bool haveNewWindowPosition =
-      (_lastWindowPosition == null) || !pos.equals(_lastWindowPosition!);
-  final bool isPreviousNewWindowPositionPending = _saveWindowDebounce.isRunning;
-
-  if (haveNewWindowPosition || isPreviousNewWindowPositionPending) {
+  // Only this engine's own resize events can share a debounce timer.
+  // The main engine also saves child windows immediately before destroying them.
+  if (!ownsWindow) return _saveWindowPositionActual(key, pos);
+  if (flush == true) {
+    _saveWindowDebounce.cancel();
     _lastWindowPosition = pos;
-
-    if (flush ?? false) {
-      // If a previous update is pending, replace it.
-      _saveWindowDebounce.cancel();
-      await _saveWindowPositionActual(key);
-    } else if (haveNewWindowPosition) {
-      _saveWindowDebounce.call(() => _saveWindowPositionActual(key));
-    }
+    await _saveWindowPositionActual(key, pos);
+  } else if (_lastWindowPosition == null || !pos.equals(_lastWindowPosition!)) {
+    _lastWindowPosition = pos;
+    _saveWindowDebounce.call(() => _saveWindowPositionActual(key, pos));
   }
 }
 
-Future<void> _saveWindowPositionActual(WindowKey key) async {
-  LastWindowPosition? pos = _lastWindowPosition;
+Future<void> _saveWindowPositionActual(
+    WindowKey key, LastWindowPosition pos) async {
+  await bind.setLocalFlutterOption(
+      k: windowFramePrefix + key.type.name, v: pos.toString());
 
-  if (pos != null) {
-    debugPrint(
-        "Saving frame: ${key.windowId}: ${pos.width}/${pos.height}, offset:${pos.offsetWidth}/${pos.offsetHeight}, isMaximized:${pos.isMaximized}, isFullscreen:${pos.isFullscreen}");
-
-    await bind.setLocalFlutterOption(
-        k: windowFramePrefix + key.type.name, v: pos.toString());
-
-    if ((key.type == WindowType.RemoteDesktop ||
-            key.type == WindowType.ViewCamera) &&
-        key.windowId != null) {
-      await _saveSessionWindowPosition(key.type, key.windowId!,
-          pos.isMaximized ?? false, pos.isFullscreen ?? false, pos);
-    }
+  if ((key.type == WindowType.RemoteDesktop ||
+          key.type == WindowType.ViewCamera) &&
+      key.windowId != null) {
+    await _saveSessionWindowPosition(key.type, key.windowId!,
+        pos.isMaximized ?? false, pos.isFullscreen ?? false, pos);
   }
 }
 
 Future _saveSessionWindowPosition(WindowType windowType, int windowId,
     bool isMaximized, bool isFullscreen, LastWindowPosition pos) async {
   final remoteList = await DesktopMultiWindow.invokeMethod(
-      windowId, kWindowEventGetRemoteList, null);
+          windowId, kWindowEventGetRemoteList, null)
+      .timeout(const Duration(seconds: 1), onTimeout: () => null);
   getPeerPos(String peerId) {
     if (isMaximized || isFullscreen) {
       final peerPos = bind.mainGetPeerFlutterOptionSync(
           id: peerId, k: windowFramePrefix + windowType.name);
       var lpos = LastWindowPosition.loadFromString(peerPos);
       return LastWindowPosition(
-              lpos?.width ?? pos.offsetWidth,
-              lpos?.height ?? pos.offsetHeight,
+              lpos?.width ?? pos.width,
+              lpos?.height ?? pos.height,
               lpos?.offsetWidth ?? pos.offsetWidth,
               lpos?.offsetHeight ?? pos.offsetHeight,
               isMaximized,
@@ -1968,8 +1977,8 @@ Future _saveSessionWindowPosition(WindowType windowType, int windowId,
     }
   }
 
-  if (remoteList != null) {
-    for (final peerId in remoteList.split(',')) {
+  if (remoteList is String && remoteList.isNotEmpty) {
+    for (final peerId in remoteList.split(',').where((id) => id.isNotEmpty)) {
       bind.mainSetPeerFlutterOptionSync(
           id: peerId,
           k: windowFramePrefix + windowType.name,
@@ -2246,7 +2255,6 @@ Future<bool> initUniLinks() async {
   // check cold boot
   try {
     final initialLink = await getInitialLink();
-    print("initialLink: $initialLink");
     if (initialLink == null || initialLink.isEmpty) {
       return false;
     }
@@ -2257,7 +2265,7 @@ Future<bool> initUniLinks() async {
       return handleUriLink(uriString: initialLink);
     }
   } catch (err) {
-    debugPrintStack(label: "$err");
+    debugPrint('Could not process initial link (${err.runtimeType})');
     return false;
   }
 }
@@ -2283,7 +2291,7 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
       print("uni listen error: uri is empty.");
     }
   }, onError: (err) {
-    print("uni links error: $err");
+    debugPrint('Could not receive link (${err.runtimeType})');
   });
   return sub;
 }
@@ -2890,7 +2898,7 @@ Future<void> onActiveWindowChanged() async {
     try {
       if (isLinux) {
         await Future.wait([
-          saveWindowPosition(WindowType.Main),
+          saveWindowPosition(WindowType.Main, flush: true),
           rustDeskWinManager.closeAllSubWindows()
         ]);
       } else {

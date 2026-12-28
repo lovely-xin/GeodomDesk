@@ -816,6 +816,7 @@ impl Node {
                 "协作范围不符"
             );
             *resume = true;
+            let mut undo_grant = false;
             let current = {
                 let mut s = self.state();
                 if let Ok(l) = s.session_mut(&d.who, &d.session) {
@@ -834,8 +835,11 @@ impl Node {
                                 if known {
                                     s.status = "设备信息未保存，请检查本机数据目录".into();
                                 } else {
+                                    // The host already saved this first approval. Use the
+                                    // existing session-bound revocation, never a plain close.
+                                    undo_grant = true;
                                     s.session_mut(&d.who, &d.session)?
-                                        .end(Phase::Failed, "保存互信失败，请检查本机数据目录");
+                                        .end(Phase::Failed, "未能保存互信，请检查设备数量和数据目录，并请对方核对互信记录");
                                 }
                             }
                         }
@@ -860,7 +864,7 @@ impl Node {
                 (false, Phase::Pending) => Duration::from_millis(300),
                 (false, _) => BEAT,
             };
-            if current {
+            if current && !undo_grant {
                 tokio::select! {
                     _ = sleep(delay) => (),
                     _ = d.changed.notified() => (),
@@ -885,7 +889,7 @@ impl Node {
                 let _ = roundtrip(
                     &mut io,
                     Request::Leave {
-                        forget: status == Phase::Revoked,
+                        forget: undo_grant || status == Phase::Revoked,
                     },
                 )
                 .await;

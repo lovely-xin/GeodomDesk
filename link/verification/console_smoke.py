@@ -100,16 +100,34 @@ def run(root):
             assert wait_pending()["requested"]
             assert json.loads(a("trust " + prefix))["ok"]
             assert there("status", primary, "--wait-ready", "5")["trusted"]
-        with console(root, host) as a, console(root, peer):
+        with console(root, host) as a, console(root, peer) as b:
             assert here()["host"] == {"addr": original, "offering": False}
             assert json.loads(a("pause"))["ok"]
             addr = a("listen 127.0.0.1 " + original.split(":")[1] + " --trusted-only")
             assert original in addr and "GL1." not in addr
             assert there("reconnect", primary, "--wait-ready", "5")["ready"]
+            # The other console may receive a revocation without issuing a
+            # command. Its next quit must not silently discard a failed save.
+            profile = Path(peer) / "identity.bin"
+            backup = Path(peer) / "saved.bin"
+            profile.rename(backup)
+            profile.mkdir()
             assert json.loads(a("revoke " + secondary))["ok"]
             assert not here()["peers"]
+            deadline = time.monotonic() + 6
+            while not there("status", primary)["revocation_pending"]:
+                assert time.monotonic() < deadline, "missing pending revocation"
+                time.sleep(.05)
+            warning = json.loads(b("quit"))
+            assert warning["code"] == "revocation_pending" and warning["next"] == "retry_revocation"
+            profile.rmdir()
+            backup.rename(profile)
+            assert json.loads(b("revoke " + primary))["ok"]
+        with console(root, peer):
+            assert not there()["peers"]
         print(json.dumps(dict(ok=True, interactive=True, once=True, trusted_only=True,
-                              invitation_cancelled=True, reopen=True, revoked=True)))
+                              invitation_cancelled=True, reopen=True, revoked=True,
+                              unsaved_exit_blocked=True)))
 
 
 if __name__ == "__main__":

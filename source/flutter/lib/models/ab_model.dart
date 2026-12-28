@@ -137,6 +137,8 @@ class AbModel {
   RxString get currentName => _currentName;
   final _dummyAb = DummyAb();
   BaseAb get current => addressbooks[_currentName.value] ?? _dummyAb;
+  bool isCurrentBook(BaseAb book) =>
+      identical(book, current) && book.sessionActive;
 
   RxList<Peer> get currentAbPeers => current.peers;
   RxList<String> get currentAbTags => current.tags;
@@ -220,6 +222,12 @@ class AbModel {
     recentDevices.resetSupport();
   }
 
+  // Another window can replace the account before currentUser responds.
+  // Invalidate the old in-memory views without deleting any on-disk cache.
+  void discardStaleSession() {
+    if (_session != null && _session!.token != _abToken) _clearMemory();
+  }
+
   _AbSession _useSession() {
     final token = _abToken;
     if (_session?.token != token) {
@@ -256,9 +264,9 @@ class AbModel {
   /// If `quiet` is true, the function will not display any notifications or errors.
   Future<void> pullAb(
       {required ForcePullAb? force, required bool quiet}) async {
+    final session = _useSession();
     if (bind.isDisableAb() || !gFFI.userModel.isLogin ||
         gFFI.userModel.networkError.isNotEmpty) return;
-    final session = _useSession();
     if (!session.current || _pulling == session || (force == null && _pulledOnce)) {
       return;
     }
@@ -401,6 +409,9 @@ class AbModel {
 // #region peer
   Future<String?> addIdToCurrent(String id, String alias, String password,
       List<dynamic> tags, String note) async {
+    if (current.isLegacy() && note.isNotEmpty) {
+      return translate('push_ab_failed_tip');
+    }
     if (currentAbPeers.where((element) => element.id == id).isNotEmpty) {
       return "$id already exists in address book ${translatedName(_currentName.value)}";
     }
@@ -416,9 +427,7 @@ class AbModel {
     if (note.isNotEmpty) {
       peer['note'] = note;
     }
-    final ret = await addPeersTo([peer], _currentName.value);
-    _syncAllFromRecent = true;
-    return ret;
+    return addPeersTo([peer], _currentName.value);
   }
 
   // Use Map<String, dynamic> rather than Peer to distinguish between empty and null
@@ -430,11 +439,16 @@ class AbModel {
     if (ab == null) {
       return 'no such addressbook: $name';
     }
+    // A replacement account can use the very same personal book name.
+    bool active() => ab._session.current && identical(addressbooks[name], ab);
+    if (!active() || !ab.canWrite()) return translate('push_ab_failed_tip');
     for (var p in ps) {
       ab.removeNonExistentTags(p);
     }
     String? errMsg = await ab.addPeers(ps);
+    if (!active()) return translate('push_ab_failed_tip');
     await pullNonLegacyAfterChange(name: name);
+    if (!active()) return translate('push_ab_failed_tip');
     if (name == _currentName.value) {
       _refreshTab();
     }
@@ -460,11 +474,18 @@ class AbModel {
   }
 
   Future<bool> changeNote({required String id, required String note}) async {
-    bool res = await current.changeNote(id: id, note: note);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
-    // no need to save cache
-    return res;
+    final book = current;
+    if (!isCurrentBook(book) ||
+        book.isLegacy() ||
+        !book.canWrite() ||
+        !idContainByCurrent(id)) return false;
+    if (!await book.changeNote(id: id, note: note) || !isCurrentBook(book)) {
+      return false;
+    }
+    await book.pullAb(quiet: true);
+    if (!isCurrentBook(book)) return false;
+    book.peers.refresh();
+    return true;
   }
 
   Future<bool> changePersonalHashPassword(String id, String hash) async {
@@ -535,6 +556,7 @@ class AbModel {
   Future<bool> renameTag(String oldTag, String newTag) async {
     final ret = await current.renameTag(oldTag, newTag);
     await pullNonLegacyAfterChange();
+    if (!ret) return false;
     selectedTags.value = selectedTags.map((e) {
       if (e == oldTag) {
         return newTag;
@@ -855,6 +877,7 @@ class AbModel {
   }
 
   List<Peer> allPeers() {
+    if (_session?.current != true) return [];
     List<Peer> v = [];
     addressbooks.forEach((key, value) {
       v.addAll(value.peers.map((e) => Peer.copy(e)).toList());
@@ -911,6 +934,7 @@ class AbModel {
 
 abstract class BaseAb {
   final _AbSession _session;
+  bool get sessionActive => _session.current;
   BaseAb() : _session = _AbSession(_abToken);
   BaseAb._forSession(this._session);
 
@@ -925,7 +949,8 @@ abstract class BaseAb {
       .obs; // Indicates whether the UI should show a loading state for the address book.
   var abPulling =
       false; // Tracks whether a pull operation is currently in progress to prevent concurrent pulls. Unlike abLoading, this is not tied to UI updates.
-  bool initialized = false;
+  final _initialized = false.obs;
+  bool get initialized => _initialized.value;
 
   String name();
 
@@ -941,14 +966,14 @@ abstract class BaseAb {
   Future<void> pullAb({quiet = false}) async {
     if (abPulling || !_session.current) return;
     abPulling = true;
+    _initialized.value = false;
     if (!quiet) {
       abLoading.value = true;
       pullError.value = "";
     }
-    initialized = false;
     debugPrint("pull ab \"${name()}\"");
     try {
-      initialized = await pullAbImpl(quiet: quiet);
+      _initialized.value = await pullAbImpl(quiet: quiet);
     } catch (e) {
       debugPrint("Error occurred while pulling address book: $e");
     } finally {
@@ -1033,14 +1058,16 @@ class LegacyAb extends BaseAb {
   @override
   void setSharedProfile(AbProfile? profile) {}
 
+  // A legacy POST replaces every peer. Cached or partially loaded data is
+  // useful for display, but cannot be the basis for an edit.
   @override
   bool canWrite() {
-    return true;
+    return initialized && _session.current;
   }
 
   @override
   bool fullControl() {
-    return true;
+    return canWrite();
   }
 
   @override
@@ -1072,22 +1099,16 @@ class LegacyAb extends BaseAb {
         tags.clear();
         tagColors.clear();
         peers.clear();
-      } else if (resp.body.isNotEmpty) {
+      } else {
         Map<String, dynamic> json =
             _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
         if (json.containsKey('error')) {
           throw json['error'];
-        } else if (json.containsKey('data')) {
-          try {
-            licensedDevices = json['licensed_devices'];
-            // ignore: empty_catches
-          } catch (e) {}
-          final data = jsonDecode(json['data']);
-          if (data != null) {
-            _deserialize(data);
-          }
-          ret = true;
         }
+        _deserialize(jsonDecode(json['data']));
+        final limit = json['licensed_devices'];
+        if (limit is int) licensedDevices = limit;
+        ret = true;
       }
     } catch (err) {
       if (!quiet) {
@@ -1105,13 +1126,14 @@ class LegacyAb extends BaseAb {
   Future<bool> pushAb(
       {bool toastIfFail = true, bool toastIfSucc = true}) async {
     debugPrint("pushAb: toastIfFail:$toastIfFail, toastIfSucc:$toastIfSucc");
-    if (!gFFI.userModel.isLogin) return false;
+    if (!gFFI.userModel.isLogin || !canWrite()) return false;
     pushError.value = '';
     bool ret = false;
     try {
       //https: //stackoverflow.com/questions/68249333/flutter-getx-updating-item-in-children-list-is-not-reactive
       peers.refresh();
       final api = "${await bind.mainGetApiServer()}/api/ab";
+      if (!canWrite()) return false;
       var authHeaders = _session.headers();
       authHeaders['Content-Type'] = "application/json";
       final body = jsonEncode({"data": jsonEncode(_serialize())});
@@ -1133,6 +1155,7 @@ class LegacyAb extends BaseAb {
         }
       }
     } catch (e) {
+      if (!_session.current) return false;
       pushError.value =
           '${translate('push_ab_failed_tip')}: ${translate(e.toString())}';
     }
@@ -1149,16 +1172,22 @@ class LegacyAb extends BaseAb {
 // #region Peer
   @override
   Future<String?> addPeers(List<Map<String, dynamic>> ps) async {
+    if (!canWrite()) return translate('push_ab_failed_tip');
+    final added = Map<Peer, Peer>.identity();
     bool full = false;
     for (var p in ps) {
       if (!isFull()) {
-        p.remove('password'); // legacy ab ignore password
+        // Neither field can be saved by the legacy whole-book serializer.
+        p.remove('password');
+        p.remove('note');
         final index = peers.indexWhere((e) => e.id == p['id']);
         if (index >= 0) {
           _merge(Peer.fromJson(p), peers[index]);
           _mergePeerFromGroup(peers[index]);
         } else {
-          peers.add(Peer.fromJson(p));
+          final peer = Peer.fromJson(p);
+          added[peer] = Peer.copy(peer);
+          peers.add(peer);
         }
       } else {
         full = true;
@@ -1166,7 +1195,9 @@ class LegacyAb extends BaseAb {
       }
     }
     if (!await pushAb()) {
-      return "Failed to push to server";
+      // Keep concurrent edits and refreshed rows, even if their IDs match.
+      peers.removeWhere((peer) => added[peer]?.equal(peer) ?? false);
+      return translate('push_ab_failed_tip');
     } else if (full) {
       return translate("exceed_max_devices");
     } else {
@@ -1190,6 +1221,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags) async {
+    if (!canWrite()) return false;
     peers.map((e) {
       if (ids.contains(e.id)) {
         e.tags = tags;
@@ -1200,6 +1232,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> changeAlias({required String id, required String alias}) async {
+    if (!canWrite()) return false;
     final it = peers.where((element) => element.id == id);
     if (it.isEmpty) {
       return false;
@@ -1264,6 +1297,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> changePersonalHashPassword(String id, String hash) async {
+    if (!canWrite()) return false;
     bool changed = false;
     final it = peers.where((element) => element.id == id);
     if (it.isNotEmpty) {
@@ -1280,6 +1314,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> deletePeers(List<String> ids) async {
+    if (!canWrite()) return false;
     peers.removeWhere((e) => ids.contains(e.id));
     return await pushAb();
   }
@@ -1289,6 +1324,7 @@ class LegacyAb extends BaseAb {
   @override
   Future<bool> addTags(
       List<String> tagList, Map<String, int> tagColorMap) async {
+    if (!canWrite()) return false;
     for (var e in tagList) {
       if (!tagContainBy(e)) {
         tags.add(e);
@@ -1302,6 +1338,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> renameTag(String oldTag, String newTag) async {
+    if (!canWrite()) return false;
     if (tags.contains(newTag)) {
       BotToast.showText(
           contentColor: Colors.red, text: 'Tag $newTag already exists');
@@ -1333,6 +1370,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> setTagColor(String tag, Color color) async {
+    if (!canWrite()) return false;
     if (tags.contains(tag)) {
       tagColors[tag] = color.value;
     }
@@ -1341,6 +1379,7 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> deleteTag(String tag) async {
+    if (!canWrite()) return false;
     gFFI.abModel.selectedTags.remove(tag);
     tags.removeWhere((element) => element == tag);
     tagColors.remove(tag);
@@ -1373,38 +1412,34 @@ class LegacyAb extends BaseAb {
     };
   }
 
-  _deserialize(dynamic data) {
-    if (data == null) return;
-    final oldOnlineIDs = peers.where((e) => e.online).map((e) => e.id).toList();
-    tags.clear();
-    tagColors.clear();
-    peers.clear();
-    if (data['tags'] is List) {
-      tags.value = (data['tags'] as List).map((e) => e.toString()).toList();
+  void _deserialize(dynamic data) {
+    if (data is! Map || data['peers'] is! List) {
+      throw const FormatException('Incomplete legacy address book');
     }
-    if (data['peers'] is List) {
-      for (final peer in data['peers']) {
-        peers.add(Peer.fromJson(peer));
+    final nextTags = List<String>.from(data['tags'] ?? const []);
+    final encoded = data['tag_colors'];
+    final colors = encoded == null || encoded == ''
+        ? <String, int>{}
+        : Map<String, int>.from(jsonDecode(encoded));
+    for (final tag in nextTags) {
+      colors[tag] ??= str2color2(tag, existing: colors.values.toList()).value;
+    }
+    final online = peers.where((p) => p.online).map((p) => p.id).toSet();
+    final ids = <String>{};
+    final nextPeers = <Peer>[];
+    for (final row in data['peers']) {
+      final peer = Peer.fromJson(row);
+      if (peer.id.trim().isEmpty || !ids.add(peer.id)) {
+        throw const FormatException('Invalid or repeated legacy peer');
       }
+      peer.online = online.contains(peer.id);
+      nextPeers.add(peer);
     }
-    if (isFull()) {
-      peers.removeRange(licensedDevices, peers.length);
-    }
-    // restore online
-    peers
-        .where((e) => oldOnlineIDs.contains(e.id))
-        .map((e) => e.online = true)
-        .toList();
-    if (data['tag_colors'] is String) {
-      Map<String, dynamic> map = jsonDecode(data['tag_colors']);
-      tagColors.value = Map<String, int>.from(map);
-    }
-    // add color to tag
-    final tagsWithoutColor =
-        tags.toList().where((e) => !tagColors.containsKey(e)).toList();
-    for (var t in tagsWithoutColor) {
-      tagColors[t] = str2color2(t, existing: tagColors.values.toList()).value;
-    }
+    // Publish only after validating every entry. A lower quota limits additions
+    // but must never drop existing IDs from the next whole-book update.
+    tags.value = nextTags;
+    tagColors.value = colors;
+    peers.value = nextPeers;
   }
 }
 

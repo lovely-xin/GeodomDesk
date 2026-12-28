@@ -322,6 +322,15 @@ impl State {
         self.tick();
         self.render_snapshot(ui)
     }
+    pub(crate) fn notice(&self) -> &str {
+        if !self.pending_revocations.is_empty() {
+            "已阻止相关设备接入，但撤销记录未能写入。请检查配置目录，在退出前前往「互信设备」重试撤销。"
+        } else if self.me.sync_pending {
+            "配置文件已更新，但系统未确认目录同步。请检查磁盘，异常断电可能丢失最近的更改。"
+        } else {
+            &self.status
+        }
+    }
     pub(crate) fn render_snapshot(&self, ui: bool) -> Value {
         let host = self.host.as_ref().map(|h| {
             let mut v = json!({"addr":h.addr,"offering":h.offer.is_some()});
@@ -354,15 +363,10 @@ impl State {
             .iter()
             .map(|(id, l)| l.view(id, ui))
             .collect::<Vec<_>>();
-        let notice = if self.pending_revocations.is_empty() {
-            self.status.as_str()
-        } else {
-            "已阻止相关设备接入，但撤销记录未能写入。请检查配置目录，在退出前前往「互信设备」重试撤销。"
-        };
         let mut value = json!({
             "ok": true, "version": crate::VERSION, "id": self.me.id,
             "name": self.me.name(), "os": std::env::consts::OS,
-            "host": host, "notice": notice, "reopen": self.me.reopen(),
+            "host": host, "notice": self.notice(), "reopen": self.me.reopen(),
             "capabilities": crate::agent::capabilities(),
         });
         value["links"] = Value::Array(links);

@@ -16,6 +16,8 @@ LIB_FILTERS = [
     "server::terminal_service::",
     "ui_cm_interface::tests::",
     "auth_2fa::tests::",
+    "core_main::tests::",
+    "keyboard::tests::",
     "client::audio_state_tests::",
     "client::voice_call::tests::",
     "server::audio_service::voice_tests::",
@@ -38,12 +40,17 @@ LIB_FILTERS = [
     "server::connection::test::tcp_pending_manual_disconnect_has_a_one_second_grace_period",
     "server::connection::test::display_snapshot_only_refreshes_new_or_unknown_layouts",
     "receives_manual_disconnect_reason",
+    "server::connection::test::service_stop_",
+    "ipc::cm::tests::",
+    "privacy_mode::tests::",
+    "ipc::ipc_drm::",
     "ipc::portable::tests::",
-    "ipc::config_tests::",
+    "client::audio_queue::tests::",
     "ipc::test::maintenance_requires_explicit_idle_confirmation",
     "ipc::unix_credentials::tests::",
     "platform::gtk_sudo::tests::",
     "platform::linux::terminal::tests::",
+    "platform::linux::xrandr_tests::",
     "platform::windows::installer_handoff::tests::update_",
     "platform::windows::tests::service_",
     "platform::windows::tests::sas_",
@@ -55,6 +62,7 @@ LIB_FILTERS = [
     "server::connection::video_output::tests::",
     "client::auto_login_tests::",
     "geodomdesk_update::tests::",
+    "updater::",
     "flutter::sessions::tests::",
     "flutter::display_target_tests::",
     "flutter::rgba_slot::tests::",
@@ -69,7 +77,9 @@ LIB_FILTERS = [
     "rendezvous_mediator::tests::",
     "rendezvous_mediator::direct_access_never_wraps_an_invalid_port",
     "kcp_stream::tests::",
-    "server::display_service::pending_restore_publishes_only_the_latest_display_list",
+    "server::wayland::tests::",
+    "server::display_service::",
+    "server::service::pending_viewers_",
     "server::input_service::modifier_tests::",
     "server::video_service::",
     "server::video_qos::",
@@ -88,7 +98,10 @@ LIB_FILTERS = [
 SUBCRATE_COMMANDS = [
     [
         "-p", "hbb_common", "--features", "webrtc,isolated-test-config", "--lib", "--",
-        "webrtc::tests", "websocket::tests", "tcp::tests", "stream::tests", "direct_reply::",
+        "webrtc::tests", "websocket::tests", "tcp::tests", "stream::tests",
+        "bytes_codec::tests::", "compress::tests::",
+        "socket_client::tests::test_nat64_prefix_discovery_and_embedding",
+        "test::test_custom_id",
         "test::test_ipv4", "test::test_ipv6", "proxy::tests::",
         "config::tests::", "config::peer_scope::tests::", "config::permanent_password::tests::",
     ],
@@ -127,10 +140,11 @@ def main(argv=None):
                         help="Pass --offline to cargo")
     parser.add_argument("--include-audio-resampler", action="store_true",
                         help="Include Windows audio_resampler::allocation_tests::")
-    parser.add_argument("--subcrates-only", action="store_true",
-                        help="Run only hbb_common/base/portable/kcp-sys offline tests")
-    parser.add_argument("--skip-subcrates", action="store_true",
-                        help="Skip workspace sub-crate tests")
+    subcrates = parser.add_mutually_exclusive_group()
+    subcrates.add_argument("--subcrates-only", action="store_true",
+                           help="Run only hbb_common/base/portable/kcp-sys offline tests")
+    subcrates.add_argument("--skip-subcrates", action="store_true",
+                           help="Skip workspace sub-crate tests")
     args = parser.parse_args(argv)
 
     source = args.source.resolve()
@@ -148,8 +162,13 @@ def main(argv=None):
         cmd = list(base_flags)
         # The application tests link hbb_common as a dependency, without cfg(test).
         cmd.extend(["--features", f"{args.features.strip()} hbb_common/isolated-test-config".strip()])
-        cmd.extend(["--lib", "--", *filters])
-        run_step(cmd, source)
+        cmd.extend(["--lib", "--"])
+        run_step([*cmd, *filters], source)
+        # This test owns the service settings and, on Windows, its IPC listener.
+        # Give it a fresh process and its own configuration directory.
+        run_step([*cmd, "--exact",
+                  "trusted_devices::tests::password_and_configuration_revocation_gate_real_persisted_grants"],
+                 source)
         features = set(args.features.replace(",", " ").split())
         media_filters = ["codec::negotiation_tests::", "record::tests::", "android_frame::tests::"]
         if sys.platform == "win32":

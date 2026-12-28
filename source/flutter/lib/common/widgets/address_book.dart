@@ -421,9 +421,10 @@ class _AddressBookState extends State<AddressBook> {
   }
 
   void _showMenu(RelativeRect pos) {
-    final canWrite = gFFI.abModel.current.canWrite();
+    final book = gFFI.abModel.current;
+    final canWrite = book.canWrite();
     final items = [
-      if (canWrite) getEntry(translate("Add ID"), addIdToCurrentAb),
+      if (canWrite) getEntry(translate("Add ID"), () => addIdToCurrentAb(book)),
       if (canWrite) getEntry(translate("Add Tag"), abAddTag),
       getEntry(translate("Unselect all tags"), gFFI.abModel.unsetSelectedTags),
       if (gFFI.abModel.legacyMode.value)
@@ -458,59 +459,56 @@ class _AddressBookState extends State<AddressBook> {
     );
   }
 
-  void addIdToCurrentAb() async {
-    if (gFFI.abModel.isCurrentAbFull(true)) {
+  void addIdToCurrentAb(BaseAb book) async {
+    final model = gFFI.abModel;
+    if (!model.isCurrentBook(book) ||
+        !book.canWrite() ||
+        model.isCurrentAbFull(true)) {
       return;
     }
+    var closed = false;
     var isInProgress = false;
     var passwordVisible = false;
     IDTextEditingController idController = IDTextEditingController(text: '');
     TextEditingController aliasController = TextEditingController(text: '');
     TextEditingController passwordController = TextEditingController(text: '');
-    TextEditingController noteController = TextEditingController(text: '');
-    final tags = List.of(gFFI.abModel.currentAbTags);
+    final noteController = book.isLegacy() ? null : TextEditingController();
+    final tags = List.of(book.tags);
     var selectedTag = List<dynamic>.empty(growable: true).obs;
     final style = TextStyle(fontSize: 14.0);
     String? errorMsg;
-    final isCurrentAbShared = !gFFI.abModel.current.isPersonal();
+    final isCurrentAbShared = !book.isPersonal();
 
-    gFFI.dialogManager.show((setState, close, context) {
+    await gFFI.dialogManager.show((setState, close, context) {
       submit() async {
+        if (closed || isInProgress) return;
+        if (!book.sessionActive) return close();
+        final id = idController.id;
+        if (!model.isCurrentBook(book) || !book.canWrite()) {
+          setState(() => errorMsg = translate('push_ab_failed_tip'));
+          return;
+        }
+        if (id.isEmpty || model.idContainByCurrent(id)) {
+          setState(() => errorMsg =
+              translate(id.isEmpty ? 'Invalid ID' : 'Already exists'));
+          return;
+        }
         setState(() {
           isInProgress = true;
           errorMsg = null;
         });
-        String id = idController.id;
-        if (id.isEmpty) {
-          // pass
-        } else {
-          if (gFFI.abModel.idContainByCurrent(id)) {
-            setState(() {
-              isInProgress = false;
-              errorMsg = translate('Already exists');
-            });
-            return;
-          }
-          var password = '';
-          if (isCurrentAbShared) {
-            password = passwordController.text;
-          }
-          String? errMsg2 = await gFFI.abModel.addIdToCurrent(
-              id,
-              aliasController.text.trim(),
-              password,
-              selectedTag,
-              noteController.text);
-          if (errMsg2 != null) {
-            setState(() {
-              isInProgress = false;
-              errorMsg = errMsg2;
-            });
-            return;
-          }
-          // final currentPeers
-        }
-        close();
+        final failure = await model.addIdToCurrent(
+            id,
+            aliasController.text.trim(),
+            isCurrentAbShared ? passwordController.text : '',
+            selectedTag,
+            noteController?.text ?? '');
+        if (closed) return;
+        if (failure == null || !book.sessionActive) return close();
+        setState(() {
+          isInProgress = false;
+          errorMsg = failure;
+        });
       }
 
       double marginBottom = 4;
@@ -555,6 +553,7 @@ class _AddressBookState extends State<AddressBook> {
                     ),
                     input: Obx(() => TextField(
                           controller: idController,
+                          readOnly: isInProgress,
                           decoration: InputDecoration(
                               labelText: stateGlobal.isPortrait.isFalse
                                   ? null
@@ -569,6 +568,7 @@ class _AddressBookState extends State<AddressBook> {
                   ),
                   input: Obx(() => TextField(
                         controller: aliasController,
+                        readOnly: isInProgress,
                         decoration: InputDecoration(
                           labelText: stateGlobal.isPortrait.isFalse
                               ? null
@@ -585,6 +585,7 @@ class _AddressBookState extends State<AddressBook> {
                       input: Obx(
                         () => TextField(
                           controller: passwordController,
+                          readOnly: isInProgress,
                           obscureText: !passwordVisible,
                           decoration: InputDecoration(
                             labelText: stateGlobal.isPortrait.isFalse
@@ -605,25 +606,24 @@ class _AddressBookState extends State<AddressBook> {
                           ),
                         ).workaroundFreezeLinuxMint(),
                       )),
-                row(
-                    label: Text(
-                      translate('Note'),
-                      style: style,
-                    ),
-                    input: Obx(
-                      () => TextField(
-                        controller: noteController,
-                        maxLines: 3,
-                        minLines: 1,
-                        maxLength: 300,
-                        decoration: InputDecoration(
-                          labelText: stateGlobal.isPortrait.isFalse
-                              ? null
-                              : translate('Note'),
-                        ),
-                      ).workaroundFreezeLinuxMint(),
-                    )),
-                if (gFFI.abModel.currentAbTags.isNotEmpty)
+                if (noteController != null)
+                  row(
+                      label: Text(translate('Note'), style: style),
+                      input: Obx(
+                        () => TextField(
+                          controller: noteController,
+                          readOnly: isInProgress,
+                          maxLines: 3,
+                          minLines: 1,
+                          maxLength: 300,
+                          decoration: InputDecoration(
+                            labelText: stateGlobal.isPortrait.isFalse
+                                ? null
+                                : translate('Note'),
+                          ),
+                        ).workaroundFreezeLinuxMint(),
+                      )),
+                if (tags.isNotEmpty)
                   Align(
                     alignment: Alignment.centerLeft,
                     child: Text(
@@ -631,7 +631,7 @@ class _AddressBookState extends State<AddressBook> {
                       style: style,
                     ),
                   ).marginOnly(top: 8, bottom: marginBottom),
-                if (gFFI.abModel.currentAbTags.isNotEmpty)
+                if (tags.isNotEmpty)
                   Align(
                     alignment: Alignment.centerLeft,
                     child: Wrap(
@@ -640,6 +640,7 @@ class _AddressBookState extends State<AddressBook> {
                               name: e,
                               tags: selectedTag,
                               onTap: () {
+                                if (isInProgress) return;
                                 if (selectedTag.contains(e)) {
                                   selectedTag.remove(e);
                                 } else {
@@ -655,7 +656,7 @@ class _AddressBookState extends State<AddressBook> {
             const SizedBox(
               height: 4.0,
             ),
-            if (!gFFI.abModel.current.isPersonal())
+            if (isCurrentAbShared)
               Row(children: [
                 Icon(Icons.info, color: Colors.amber).marginOnly(right: 4),
                 Text(
@@ -669,11 +670,19 @@ class _AddressBookState extends State<AddressBook> {
         ),
         actions: [
           dialogButton("Cancel", onPressed: close, isOutline: true),
-          dialogButton("OK", onPressed: submit),
+          dialogButton("OK", onPressed: isInProgress ? null : submit),
         ],
         onSubmit: submit,
         onCancel: close,
       );
+    }).whenComplete(() {
+      closed = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        idController.dispose();
+        aliasController.dispose();
+        passwordController.dispose();
+        noteController?.dispose();
+      });
     });
   }
 

@@ -21,8 +21,6 @@
 use super::{display_service::check_display_changed, service::ServiceTmpl, video_qos::VideoQoS, *};
 use crate::common::media_timing::{trace_enabled, Durations};
 #[cfg(target_os = "linux")]
-use crate::common::SimpleCallOnReturn;
-#[cfg(target_os = "linux")]
 use crate::platform::linux::is_x11;
 use crate::privacy_mode::{get_privacy_mode_conn_id, INVALID_PRIVACY_MODE_CONN_ID};
 #[cfg(windows)]
@@ -285,12 +283,14 @@ pub(super) struct FrameWrite {
 }
 
 impl FrameReceipt {
-    fn retry_paused(&self) -> bool {
+    fn retry_paused(&self, now: Instant) -> bool {
         let mut pending = self.owner.pending.lock().unwrap();
         if let Some(viewer) = pending.paused.get_mut(&self.conn_id) {
             if viewer.ticket == Some(self.generation) {
-                // Expiry drops the held receipt without an actual reply.
+                // The write drained, but this ACK window is about to go away.
+                // Allow a rate-limited keyframe probe without faking a reply.
                 viewer.ticket = None;
+                viewer.retry_at = now;
                 return true;
             }
         }
@@ -854,28 +854,11 @@ fn get_capturer(
 fn run(vs: VideoService) -> ResultType<()> {
     let _raii = Raii::new(vs.sp.name(), vs.sp.frame_controller());
     let frame_controller = &_raii.source;
-    // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
-    //
-    // ensure_inited() is needed because clear() may be called.
-    // to-do: wayland ensure_inited should pass current display index.
-    // But for now, we do not support multi-screen capture on wayland.
     #[cfg(target_os = "linux")]
-    super::wayland::ensure_inited()?;
-    #[cfg(target_os = "linux")]
-    let _wayland_call_on_ret = {
-        // Increment active display count when starting
-        let _display_count = super::wayland::increment_active_display_count();
-
-        SimpleCallOnReturn {
-            b: true,
-            f: Box::new(|| {
-                // Decrement active display count and only clear if this was the last display
-                let remaining_count = super::wayland::decrement_active_display_count();
-                if remaining_count == 0 {
-                    super::wayland::clear();
-                }
-            }),
-        }
+    let _wayland = if vs.source.is_monitor() && !is_x11() {
+        Some(super::wayland::start_capture()?)
+    } else {
+        None
     };
 
     #[cfg(windows)]
@@ -1853,10 +1836,7 @@ fn try_broadcast_display_changed(
             let msg_out = Arc::new(msg_out);
             sp.send_shared(msg_out.clone());
             // switch display may occur before the first video frame, add snapshot to send to new subscribers
-            sp.snapshot(move |sps| {
-                sps.send_shared(msg_out.clone());
-                Ok(())
-            })?;
+            sp.send_snapshot(|| msg_out);
             return Ok(true);
         }
     }

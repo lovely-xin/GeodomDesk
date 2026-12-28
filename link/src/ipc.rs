@@ -159,7 +159,6 @@ async fn disconnected(io: &TcpStream) {
 
 impl Node {
     pub async fn act(&self, action: Action, ui: bool) -> Result<Value> {
-        let ok = json!({"ok":true});
         match action {
             Action::Snapshot if ui => {
                 return Ok(self
@@ -327,7 +326,11 @@ impl Node {
                 return tokio::task::spawn_blocking(move || native::close(mapping)).await?
             }
         }
-        Ok(ok)
+        let state = self.state();
+        if state.me.sync_pending {
+            return Ok(json!({"ok":true,"notice":state.notice(),"sync_pending":true}));
+        }
+        Ok(json!({"ok":true}))
     }
 
     async fn local_call(&self, mut io: TcpStream, key: Arc<String>) -> Result<()> {
@@ -837,6 +840,17 @@ fn interactive(args: &[&str], node: &Node) -> Result<Action> {
     }
 }
 
+fn check_console_exit(node: &Node) -> Result<()> {
+    if !node.state().pending_revocations.is_empty() {
+        return Err(problem(
+            "revocation_pending",
+            "retry_revocation",
+            "撤销尚未保存，退出后原互信可能再次生效。请检查配置目录，用 status 核对并用 revoke <完整设备标识> 重试。",
+        ));
+    }
+    Ok(())
+}
+
 fn console() -> Result<String> {
     ensure!(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
@@ -848,10 +862,17 @@ fn console() -> Result<String> {
     loop {
         print!("GeodomLink > ");
         std::io::stdout().flush()?;
-        let Some(line) = lines.next() else { break };
+        let Some(line) = lines.next() else {
+            check_console_exit(&host.node)?;
+            break;
+        };
         let line = line?;
         let parts: Vec<_> = line.split_whitespace().collect();
         if parts == ["quit"] {
+            if let Err(e) = check_console_exit(&host.node) {
+                println!("{}", error(e));
+                continue;
+            }
             break;
         }
         if parts.is_empty() {
@@ -865,6 +886,9 @@ fn console() -> Result<String> {
             .and_then(|op| host.dispatch(op))
             .unwrap_or_else(error);
         if value["ok"] == true && matches!(parts[0], "listen" | "invite") {
+            if let Some(notice) = value["notice"].as_str() {
+                eprintln!("{notice}");
+            }
             let view = host.node.state().snapshot(true);
             if let Some(invite) = view["host"]["invite"].as_str() {
                 println!("{invite}");

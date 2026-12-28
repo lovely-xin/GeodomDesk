@@ -61,7 +61,7 @@ python -B verification/performance.py <旧版目录> <新版目录> --devices 12
 - `rebind.py` 交替撤销并重新绑定固定端口，确认旧请求不会关闭新映射。
 - `latency.py` 对每个方向重复发送不同状态。接收端每隔约 5 毫秒检查一次，记录从发出命令到首次观察到新值的时间。第二个位置参数可指定另一版本的加入端。
 - `performance.py` 用相同临时目录对比两版的空闲刷新和前 12 条设备。每组计时包含 Python 进程通信、原生调用和 JSON 解码。每项记录 5 组单次平均耗时的中位数。
-- Linux 上运行 `python3 -B verification/console_smoke.py <程序目录>`，在两个独立伪终端完成临时协作、长期互信、重开和撤销。
+- Linux 上运行 `python3 -B verification/console_smoke.py <程序目录>`，在两个独立伪终端检查临时协作、长期互信、重开，以及撤销保存失败时的退出拦截和重试。
 - Windows 上运行 `python -B verification/windows_wsl.py <Windows程序目录> <Linux绝对目录> <WSL发行版>`，使用 WSL 回环转发验证双向状态等待、复用、映射和撤销。
 
 Windows 使用独立测试桌面验证窗口创建和关闭，不切换当前桌面。窗口测试使用临时身份。部分轮次连续提交三次关闭请求，验证并发关闭只清理一次。

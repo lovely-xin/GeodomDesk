@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -1047,6 +1049,7 @@ class AddressBookPeerCard extends BasePeerCard {
   @override
   Future<List<MenuEntryBase<String>>> _buildMenuItems(
       BuildContext context) async {
+    final book = gFFI.abModel.current;
     final menuItems = await _buildConnectionMenuItems(context);
     menuItems.add(MenuEntryDivider());
     if (isWindows) {
@@ -1065,7 +1068,9 @@ class AddressBookPeerCard extends BasePeerCard {
       if (gFFI.abModel.currentAbTags.isNotEmpty) {
         menuItems.add(_editTagAction(peer.id));
       }
-      menuItems.add(_editNoteAction(peer.id));
+      if (!book.isLegacy() && gFFI.abModel.isCurrentBook(book)) {
+        menuItems.add(_editNoteAction(peer.id));
+      }
     }
     final addressbooks = gFFI.abModel.addressBooksCanWrite();
     if (gFFI.peerTabModel.currentTab == PeerTabIndex.ab.index) {
@@ -1107,13 +1112,14 @@ class AddressBookPeerCard extends BasePeerCard {
 
   @protected
   MenuEntryBase<String> _editNoteAction(String id) {
+    final book = gFFI.abModel.current;
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Text(
         translate('Edit note'),
         style: style,
       ),
       proc: () {
-        editAbPeerNoteDialog(id);
+        if (gFFI.abModel.isCurrentBook(book)) editAbPeerNoteDialog(id);
       },
       padding: super.menuPadding,
       dismissOnClicked: true,
@@ -1208,109 +1214,56 @@ class MyGroupPeerCard extends BasePeerCard {
 }
 
 void _rdpDialog(String id) async {
-  final maxLength = bind.mainMaxEncryptLen();
+  final account = gFFI.userModel.accountKey;
   final port = await bind.mainGetPeerOption(id: id, key: 'rdp_port');
-  final username = await bind.mainGetPeerOption(id: id, key: 'rdp_username');
-  final portController = TextEditingController(text: port);
-  final userController = TextEditingController(text: username);
-  final passwordController = TextEditingController(
-      text: await bind.mainGetPeerOption(id: id, key: 'rdp_password'));
-  RxBool secure = true.obs;
-
+  if (account != gFFI.userModel.accountKey) return;
+  var value = port;
+  var saving = false;
   gFFI.dialogManager.show((setState, close, context) {
     submit() async {
-      String port = portController.text.trim();
-      String username = userController.text;
-      String password = passwordController.text;
-      await bind.mainSetPeerOption(id: id, key: 'rdp_port', value: port);
-      await bind.mainSetPeerOption(
-          id: id, key: 'rdp_username', value: username);
-      await bind.mainSetPeerOption(
-          id: id, key: 'rdp_password', value: password);
-      showToast(translate('Successful'));
-      close();
+      if (saving) return;
+      final edited = value.trim();
+      final number = int.tryParse(edited);
+      if (edited.isNotEmpty &&
+          (number == null || number < 1 || number > 65535)) {
+        showToast(translate('Invalid port'));
+        return;
+      }
+      saving = true;
+      try {
+        if (edited != port) {
+          await bind.mainSetCommon(
+              key: 'geodom-rdp-port',
+              value: jsonEncode({'id': id, 'account': account, 'port': edited}));
+        }
+        close();
+        showToast(translate('Successful'));
+      } catch (_) {
+        showToast(translate('Failed'));
+      } finally {
+        saving = false;
+      }
     }
 
     return CustomAlertDialog(
       title: Text(translate('RDP Settings')),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(minWidth: 500),
+      content: SizedBox(
+        width: 450,
         child: Column(
+          mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                isDesktop
-                    ? ConstrainedBox(
-                        constraints: const BoxConstraints(minWidth: 140),
-                        child: Text(
-                          "${translate('Port')}:",
-                          textAlign: TextAlign.right,
-                        ).marginOnly(right: 10))
-                    : SizedBox.shrink(),
-                Expanded(
-                  child: TextField(
-                    inputFormatters: [
-                      FilteringTextInputFormatter.allow(RegExp(
-                          r'^([0-9]|[1-9]\d|[1-9]\d{2}|[1-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$'))
-                    ],
-                    decoration: InputDecoration(
-                        labelText: isDesktop ? null : translate('Port'),
-                        hintText: '3389'),
-                    controller: portController,
-                    autofocus: true,
-                  ).workaroundFreezeLinuxMint(),
-                ),
-              ],
-            ).marginOnly(bottom: isDesktop ? 8 : 0),
-            Obx(() => Row(
-                  children: [
-                    stateGlobal.isPortrait.isFalse
-                        ? ConstrainedBox(
-                            constraints: const BoxConstraints(minWidth: 140),
-                            child: Text(
-                              "${translate('Username')}:",
-                              textAlign: TextAlign.right,
-                            ).marginOnly(right: 10))
-                        : SizedBox.shrink(),
-                    Expanded(
-                      child: TextField(
-                        decoration: InputDecoration(
-                            labelText:
-                                isDesktop ? null : translate('Username')),
-                        controller: userController,
-                      ).workaroundFreezeLinuxMint(),
-                    ),
-                  ],
-                ).marginOnly(bottom: stateGlobal.isPortrait.isFalse ? 8 : 0)),
-            Obx(() => Row(
-                  children: [
-                    stateGlobal.isPortrait.isFalse
-                        ? ConstrainedBox(
-                            constraints: const BoxConstraints(minWidth: 140),
-                            child: Text(
-                              "${translate('Password')}:",
-                              textAlign: TextAlign.right,
-                            ).marginOnly(right: 10))
-                        : SizedBox.shrink(),
-                    Expanded(
-                      child: Obx(() => TextField(
-                            obscureText: secure.value,
-                            maxLength: maxLength,
-                            decoration: InputDecoration(
-                                labelText:
-                                    isDesktop ? null : translate('Password'),
-                                suffixIcon: IconButton(
-                                    onPressed: () =>
-                                        secure.value = !secure.value,
-                                    icon: Icon(secure.value
-                                        ? Icons.visibility_off
-                                        : Icons.visibility))),
-                            controller: passwordController,
-                          ).workaroundFreezeLinuxMint()),
-                    ),
-                  ],
-                ))
+            TextFormField(
+              initialValue: port,
+              onChanged: (text) => value = text,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              decoration: InputDecoration(
+                  labelText: translate('Port'), hintText: '3389'),
+              autofocus: true,
+            ),
+            const SizedBox(height: 12),
+            Text(translate(
+                'Windows will ask you to sign in when you open an RDP connection.')),
           ],
         ),
       ),

@@ -898,7 +898,7 @@ impl SciterSession {
     fn transfer_file(&mut self) {
         let id = self.get_id();
         let args = vec!["--file-transfer", &id, &self.password];
-        if let Err(err) = crate::run_me(args) {
+        if let Err(err) = crate::run_me(args).map(crate::server::track_child) {
             log::error!("Failed to spawn file transfer: {}", err);
         }
     }
@@ -906,7 +906,7 @@ impl SciterSession {
     fn tunnel(&mut self) {
         let id = self.get_id();
         let args = vec!["--port-forward", &id, &self.password];
-        if let Err(err) = crate::run_me(args) {
+        if let Err(err) = crate::run_me(args).map(crate::server::track_child) {
             log::error!("Failed to spawn IP tunneling: {}", err);
         }
     }

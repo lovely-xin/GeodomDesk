@@ -634,7 +634,8 @@ def download_names(version, native_config):
     }
 
 
-def page(version, native_config=True, legacy_windows=None, changelog="", *, download_home=False):
+def page(version, native_config=True, legacy_windows=None, changelog="", *, download_home=False,
+         source_available=False):
     channel.release_parts(version)
     asset_prefix = f"releases/{version}/" if download_home else ""
     logo_path = "geodomdesk.png" if download_home else "../../geodomdesk.png"
@@ -657,6 +658,9 @@ def page(version, native_config=True, legacy_windows=None, changelog="", *, down
             f'<a href="{metadata}" download>安装包 SHA-256 清单</a>'
             f'<a href="{metadata}.sig" download>清单签名</a>'
         )
+    source_link = ""
+    if native_config or source_available:
+        source_link = f'<a href="{asset_prefix}geodomdesk-{version}-source.tar.gz">源代码</a>'
     changelog_section = ""
     if normalized_changelog := channel.normalize_changelog(changelog):
         changelog_section = (
@@ -726,7 +730,7 @@ a:focus-visible, summary:focus-visible {{ outline: 2px solid #146469; outline-of
   {changelog_section}
   <footer>
     {verification}
-    <a href="{asset_prefix}geodomdesk-{version}-source.tar.gz">源代码</a>
+    {source_link}
     <a href="https://geodom.cn">geodom.cn</a>
   </footer>
 </main>
@@ -820,17 +824,23 @@ def publish_directory(stage, destination, manifest):
 def pointer_data(manifest):
     version = manifest["version"]
     release_id = manifest.get("release_id", version)
-    names = download_names(release_id, manifest.get("native_config", False))
+    native = manifest.get("native_config", False)
+    names = download_names(release_id, native)
+    files = {row["name"] for row in manifest["files"]}
+    if not native and not files.issuperset(names.values()):
+        raise ValueError("Missing legacy installer in the publication record")
     latest = {
         "url": channel.release_url(release_id),
         "version": version,
         "build_number": manifest.get("build_number", 0),
-        "metadata_url": channel.release_url(release_id) + channel.METADATA_NAME,
         "windows_url": channel.release_url(release_id) + names["windows"],
         "ubuntu_url": channel.release_url(release_id) + names["ubuntu"],
         "android_url": channel.release_url(release_id) + names["android"],
-        "native_config": manifest.get("native_config", False),
+        "native_config": native,
     }
+    # Some early publications only carried the three downloads.
+    if native or files.issuperset((channel.METADATA_NAME, channel.METADATA_NAME + ".sig")):
+        latest["metadata_url"] = channel.release_url(release_id) + channel.METADATA_NAME
     published_at = manifest.get("published_at")
     if isinstance(published_at, str) and published_at.strip():
         latest["published_at"] = published_at.strip()
@@ -891,6 +901,19 @@ def check_former_builder(activate=False):
             raise RuntimeError(f"Cannot confirm the former builder is stopped: {unit}")
 
 
+class ActivationError(RuntimeError):
+    def __init__(self, stopped, failed):
+        self.former_builder = "inactive-or-absent" if stopped else "unconfirmed"
+        state = ("The former builder timer and service were inactive or absent before switching."
+                 if stopped else "Could not confirm that the former builder timer and service stopped.")
+        rollback = (" Check " + ", ".join(failed) + " after partial rollback." if failed else "")
+        super().__init__(
+            f"Activation failed. {state}{rollback} The new publisher may still be disabled. "
+            "Keep the former builder disabled. Check the publisher configuration and download pages, "
+            "fix the reported error, then retry activate.py --repository <owner/repository>."
+        )
+
+
 def switch_entries(entries, *, check_builder=False, activate=False):
     """Stage same-mount replacements and rollback copies before the first public write."""
     with contextlib.ExitStack() as stack:
@@ -904,10 +927,12 @@ def switch_entries(entries, *, check_builder=False, activate=False):
             if before is not None:
                 atomic_bytes(folder / "previous", before, mode)
             staged.append((path, before, after, folder))
-        if check_builder and (staged or activate):
-            check_former_builder(activate)
         applied = []
+        stopped = False
         try:
+            if activate or (check_builder and staged):
+                check_former_builder(activate)
+                stopped = True
             for path, before, after, folder in staged:
                 if _read_entry(path) != before:
                     raise RuntimeError(f"Publication entry changed concurrently: {path.name}")
@@ -925,6 +950,9 @@ def switch_entries(entries, *, check_builder=False, activate=False):
                         os.replace(folder / "previous", path)
                 except (OSError, ValueError):
                     failed.append(path.name)
+            if activate:
+                # Roll back files only. Never restart a retired producer.
+                raise ActivationError(stopped, failed) from error
             if failed:
                 raise RuntimeError("Check publication entries after partial rollback: "
                                    + ", ".join(failed)) from error
@@ -934,12 +962,14 @@ def switch_entries(entries, *, check_builder=False, activate=False):
 def update_entries(config, public, manifest, current_bytes, before_index, legacy_windows, activation_path):
     revision = manifest.get("release_id", manifest["version"])
     native = manifest.get("native_config", False)
+    latest = pointer_data(manifest)
+    source_available = any(row["name"] == f"geodomdesk-{revision}-source.tar.gz" for row in manifest["files"])
     logo = public / "geodomdesk.png"
     index = public / "index.html"
     entries = [
         (logo, _read_entry(logo), (ROOT / "assets/geodomdesk.png").read_bytes(), 0o644),
-        (index, before_index, page(revision, native, legacy_windows,
-                                   changelog=manifest.get("changelog", ""), download_home=True), 0o644),
+        (index, before_index, page(revision, native, legacy_windows, changelog=manifest.get("changelog", ""),
+                                   download_home=True, source_available=source_available), 0o644),
     ]
     if config.get("activate_portal"):
         portal = Path(config["portal_file"])
@@ -956,7 +986,7 @@ def update_entries(config, public, manifest, current_bytes, before_index, legacy
                  "release_id": revision, "checked_at": now()}
     entries.append((status, _read_entry(status), channel.stable_json(published), 0o600))
     # Clients see the new revision only after both download pages are ready.
-    entries.append((public / "latest.json", current_bytes, channel.stable_json(pointer_data(manifest)), 0o644))
+    entries.append((public / "latest.json", current_bytes, channel.stable_json(latest), 0o644))
     switch_entries(entries, check_builder=config.get("activate_portal"), activate=bool(activation_path))
 
 
@@ -965,7 +995,9 @@ def _failed_status_on_error(state):
     progress = {"stage": "preflight"}
     try:
         yield progress
-    except Exception:
+    except Exception as error:
+        if isinstance(error, ActivationError):
+            progress.update(former_builder=error.former_builder, recovery=str(error))
         try:
             save_json(state / "status.json", dict(progress, status="failed", checked_at=now()))
         except OSError:

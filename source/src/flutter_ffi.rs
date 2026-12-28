@@ -891,17 +891,10 @@ pub fn session_read_local_dir_sync(
     path: String,
     show_hidden: bool,
 ) -> String {
-    #[cfg(target_os = "android")]
-    if fs::android::is_path(&fs::get_path(&path)) {
-        return match fs::read_dir(&fs::get_path(&path), show_hidden) {
-            Ok(fd) => make_fd_to_json(fd.id, path, &fd.entries),
-            Err(error) => serde_json::json!({"error": error.to_string()}).to_string(),
-        };
+    match fs::read_dir(&fs::get_path(&path), show_hidden) {
+        Ok(fd) => make_fd_to_json(fd.id, path, &fd.entries),
+        Err(err) => serde_json::json!({"error": err.to_string()}).to_string(),
     }
-    if let Ok(fd) = fs::read_dir(&fs::get_path(&path), show_hidden) {
-        return make_fd_to_json(fd.id, path, &fd.entries);
-    }
-    "".to_string()
 }
 
 pub fn session_read_local_empty_dirs_recursive_sync(
@@ -909,10 +902,10 @@ pub fn session_read_local_empty_dirs_recursive_sync(
     path: String,
     include_hidden: bool,
 ) -> String {
-    if let Ok(fds) = fs::get_empty_dirs_recursive(&path, include_hidden) {
-        return make_vec_fd_to_json(&fds);
+    match fs::get_empty_dirs_recursive(&path, include_hidden) {
+        Ok(fds) => make_vec_fd_to_json(&fds),
+        Err(err) => serde_json::json!({"error": err.to_string()}).to_string(),
     }
-    "".to_string()
 }
 
 pub fn session_read_remote_empty_dirs_recursive_sync(
@@ -934,13 +927,7 @@ pub fn session_get_platform(session_id: SessionID, is_remote: bool) -> String {
 
 pub fn session_load_last_transfer_jobs(session_id: SessionID) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        return session.load_last_jobs();
-    } else {
-        // a tip for flutter dev
-        eprintln!(
-            "cannot load last transfer job from non-existed session. Please ensure session \
-        is connected before calling load last transfer jobs."
-        );
+        session.load_last_jobs();
     }
 }
 
@@ -1779,22 +1766,32 @@ pub fn session_add_port_forward(
     local_port: i32,
     remote_host: String,
     remote_port: i32,
-) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.add_port_forward(local_port, remote_host, remote_port);
-    }
+) -> hbb_common::anyhow::Result<()> {
+    sessions::get_session_by_session_id(&session_id)
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("Disconnected"))?
+        .update_port_forward(local_port, Some((remote_host, remote_port)))
 }
 
-pub fn session_remove_port_forward(session_id: SessionID, local_port: i32) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.remove_port_forward(local_port);
-    }
+pub fn session_remove_port_forward(
+    session_id: SessionID,
+    local_port: i32,
+) -> hbb_common::anyhow::Result<()> {
+    sessions::get_session_by_session_id(&session_id)
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("Disconnected"))?
+        .update_port_forward(local_port, None)
 }
 
-pub fn session_new_rdp(session_id: SessionID) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.new_rdp();
+pub fn session_new_rdp(session_id: SessionID) -> hbb_common::anyhow::Result<()> {
+    let session = sessions::get_session_by_session_id(&session_id)
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("Disconnected"))?;
+    {
+        let login = session.lc.read().unwrap();
+        if login.conn_type != ConnType::RDP || !login.uses_current_profile() {
+            hbb_common::bail!("Account changed. Close this tab and reconnect.");
+        }
     }
+    session.new_rdp();
+    Ok(())
 }
 
 pub fn session_request_voice_call(session_id: SessionID) {
@@ -2920,6 +2917,39 @@ fn verified_update_artifact_for_release_page_url(
 }
 
 pub fn main_set_common(_key: String, _value: String) -> hbb_common::anyhow::Result<()> {
+    if _key == "geodom-rdp-port" {
+        #[derive(serde_derive::Deserialize)]
+        struct Edit {
+            id: String,
+            account: String,
+            port: String,
+        }
+        let Edit { id, account, port } = serde_json::from_str(&_value)?;
+        if !port.is_empty() && port.parse::<std::num::NonZeroU16>().is_err() {
+            hbb_common::bail!("Invalid port");
+        }
+        let mut peer = PeerConfig::load(&id);
+        if crate::geodomdesk_recent::signed_in_account().unwrap_or_default() != account
+            || !peer.is_current_scope()
+        {
+            hbb_common::bail!("Account changed");
+        }
+        crate::geodomdesk_recent::hydrate_for_edit(&id, &mut peer);
+        if port.is_empty() {
+            peer.options.remove("rdp_port");
+        } else {
+            peer.options.insert("rdp_port".to_owned(), port.clone());
+        }
+        peer.store(&id);
+        let saved = PeerConfig::load(&id);
+        if saved.loaded_scope != peer.loaded_scope
+            || !peer.is_current_scope()
+            || saved.options.get("rdp_port").map(String::as_str).unwrap_or_default() != port
+        {
+            hbb_common::bail!("Failed to save RDP settings");
+        }
+        return Ok(());
+    }
     if _key == "geodom-account-session" {
         #[derive(serde_derive::Deserialize)]
         struct Session {
@@ -2947,12 +2977,19 @@ pub fn main_set_common(_key: String, _value: String) -> hbb_common::anyhow::Resu
             sync: bool,
         }
         let devices: Devices = serde_json::from_str(&_value)?;
+        let seen_credential = match (devices.action.as_str(), devices.ids.as_slice()) {
+            ("forget", [id]) if devices.sync => {
+                crate::geodomdesk_recent::cached_credential_revision(&devices.expected, id)
+            }
+            _ => 0,
+        };
         return LocalConfig::edit_devices(
             &devices.expected,
             &devices.account,
             &devices.action,
             devices.ids,
             devices.sync,
+            seen_credential,
         );
     }
     if _key == "geodom-recent-confirm" {
@@ -2999,23 +3036,25 @@ fn set_common_action(_key: String, _value: String) {
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {
             let (success, msg) = match remote_printer::install_update_printer(&get_app_name()) {
-                Ok(_) => (true, "".to_owned()),
+                Ok(_) => {
+                    let result = crate::ipc::set_install_option(
+                        crate::platform::REG_NAME_INSTALL_PRINTER.to_owned(),
+                        "1".to_owned(),
+                    );
+                    let warning = match result {
+                        Ok(()) => String::new(),
+                        Err(e) => {
+                            log::warn!("Printer installed, preference not confirmed: {e}");
+                            "Printer installed. Check the printer settings after your next update.".to_owned()
+                        }
+                    };
+                    (true, warning)
+                }
                 Err(e) => {
-                    let err = e.to_string();
-                    log::error!("Failed to install/update rd printer: {}", &err);
-                    (false, err)
+                    log::error!("Printer installation failed: {e}");
+                    (false, e.to_string())
                 }
             };
-            if success {
-                // Use `ipc` to notify the server process to update the install option in the registry.
-                // Because `install_update_printer()` may prompt for permissions, there is no need to prompt again here.
-                if let Err(e) = crate::ipc::set_install_option(
-                    crate::platform::REG_NAME_INSTALL_PRINTER.to_string(),
-                    "1".to_string(),
-                ) {
-                    log::error!("Failed to set install printer option: {}", e);
-                }
-            }
             let data = HashMap::from([
                 ("name", serde_json::json!("install-printer-res")),
                 ("success", serde_json::json!(success)),
@@ -3180,6 +3219,16 @@ pub fn session_get_common(
             s.is_screenshot_supported().to_string()
         } else if key == "login_method" {
             s.lc.read().unwrap().get_login_method().to_owned()
+        } else if key == "port_forwards" {
+            let login = s.lc.read().unwrap();
+            if login.conn_type != ConnType::PORT_FORWARD {
+                return None;
+            }
+            serde_json::json!({
+                "port_forwards": &login.port_forwards,
+                "current_profile": login.uses_current_profile(),
+            })
+            .to_string()
         } else {
             "".to_owned()
         };
@@ -3236,6 +3285,12 @@ pub mod server_side {
         config::Config::set_option("stop-service".into(), "".into());
         crate::rendezvous_mediator::reset_needs_deploy_notification();
         crate::rendezvous_mediator::RendezvousMediator::restart();
+    }
+
+    /// The floating window can outlive the Flutter engine that normally stops the host.
+    #[no_mangle]
+    pub extern "system" fn Java_ffi_FFI_stopService(_env: JNIEnv, _class: JClass) -> jboolean {
+        jboolean::from(std::panic::catch_unwind(super::main_stop_service).is_ok())
     }
 
     #[no_mangle]

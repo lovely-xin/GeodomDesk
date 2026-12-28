@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -145,6 +144,8 @@ class _ViewCameraPageState extends State<ViewCameraPage>
 
   @override
   void didChangeMetrics() {
+    if (!mounted || !_ownsSession || gFFI.closed) return;
+    _timerDidChangeMetrics?.cancel();
     // If the soft keyboard is visible and the canvas has been changed(panned or scaled)
     // Don't try reset the view style and focus the cursor.
     if (gFFI.cursorModel.lastKeyboardIsVisible &&
@@ -152,10 +153,11 @@ class _ViewCameraPageState extends State<ViewCameraPage>
       return;
     }
 
-    final newBottom = MediaQueryData.fromView(ui.window).viewInsets.bottom;
-    _timerDidChangeMetrics?.cancel();
+    final newBottom =
+        MediaQueryData.fromView(View.of(context)).viewInsets.bottom;
+    final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
     _timerDidChangeMetrics = Timer(Duration(milliseconds: 100), () {
-      if (!mounted || !_ownsSession) return;
+      if (!mounted || !active()) return;
       // We need this comparison because popping up the floating action will also trigger `didChangeMetrics()`.
       if (newBottom != _viewInsetsBottom) {
         gFFI.canvasModel.mobileFocusCanvasCursor();
@@ -310,6 +312,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                         color: Colors.white,
                         icon: Icon(Icons.tv),
                         onPressed: () {
+                          if (!_ownsSession || gFFI.closed) return;
                           setState(() => _showEdit = false);
                           showOptions(context, widget.id, gFFI.dialogManager);
                         },
@@ -446,6 +449,8 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   }
 
   void showActions(String id) async {
+    if (!mounted || !_ownsSession || gFFI.closed) return;
+    final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
     final size = MediaQuery.of(context).size;
     final x = 120.0;
     final y = size.height;
@@ -475,10 +480,10 @@ class _ViewCameraPageState extends State<ViewCameraPage>
         items: more,
         elevation: 8,
       );
-      if (index != null) {
+      if (index != null && mounted && active()) {
         if (index < mobileActionMenus.length) {
           mobileActionMenus[index].onPressed?.call();
-        } else if (index < mobileActionMenus.length + more.length) {
+        } else if (index < mobileActionMenus.length + menus.length) {
           menus[index - mobileActionMenus.length].onPressed?.call();
         }
       }
@@ -486,11 +491,14 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   }
 
   onPressedTextChat(String id) {
+    if (!mounted || !_ownsSession || gFFI.closed) return;
     gFFI.chatModel.changeCurrentKey(MessageKey(id, ChatModel.clientModeID));
     gFFI.chatModel.toggleChatOverlay();
   }
 
   showChatOptions(String id) async {
+    if (!mounted || !_ownsSession || gFFI.closed) return;
+    final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
     onPressVoiceCall() => bind.sessionRequestVoiceCall(sessionId: sessionId);
     onPressEndVoiceCall() => bind.sessionCloseVoiceCall(sessionId: sessionId);
 
@@ -547,6 +555,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
         .map((e) => PopupMenuItem<int>(child: e.value.getChild(), value: e.key))
         .toList();
     Future.delayed(Duration.zero, () async {
+      if (!mounted || !active()) return;
       final size = MediaQuery.of(context).size;
       final x = 120.0;
       final y = size.height;
@@ -556,7 +565,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
         items: menuItems,
         elevation: 8,
       );
-      if (index != null && index < menus.length) {
+      if (index != null && index < menus.length && mounted && active()) {
         menus[index].onPressed?.call();
       }
     });
@@ -583,6 +592,7 @@ class ImagePaint extends StatelessWidget {
 
 void showOptions(
     BuildContext context, String id, OverlayDialogManager dialogManager) async {
+  final active = dialogManager.sessionGuard(sameAttempt: true);
   var displays = <Widget>[];
   final pi = gFFI.ffiModel.pi;
   final image = gFFI.ffiModel.getConnectionImageText();
@@ -603,7 +613,7 @@ void showOptions(
     for (var i = 0; i < pi.displays.length; ++i) {
       children.add(InkWell(
           onTap: () {
-            if (i == cur) return;
+            if (i == cur || !active()) return;
             openMonitorInTheSameTab(i, gFFI, pi);
             gFFI.dialogManager.dismissAll();
           },
@@ -635,11 +645,15 @@ void showOptions(
 
   List<TRadioMenu<String>> viewStyleRadios =
       await toolbarViewStyle(context, id, gFFI);
+  if (!context.mounted || !active()) return;
   List<TRadioMenu<String>> imageQualityRadios =
       await toolbarImageQuality(context, id, gFFI);
+  if (!context.mounted || !active()) return;
   List<TRadioMenu<String>> codecRadios = await toolbarCodec(context, id, gFFI);
+  if (!context.mounted || !active()) return;
   List<TToggleMenu> displayToggles =
       await toolbarDisplayToggle(context, id, gFFI);
+  if (!context.mounted || !active()) return;
 
   dialogManager.show((setState, close, context) {
     var viewStyle =
@@ -718,7 +732,7 @@ void showOptions(
           children: displays + radios + popupDialogMenus + toggles),
     );
   }, clickMaskDismiss: true, backDismiss: true).then((value) {
-    _disableAndroidSoftKeyboard();
+    if (context.mounted && active()) _disableAndroidSoftKeyboard();
   });
 }
 

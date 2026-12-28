@@ -474,6 +474,8 @@ message FileTransferError {
   int32 id = 1;
   string error = 2;
   sint32 file_num = 3;
+  // Lists (id 0) and empty-directory scans (id -1) can be in flight for several paths.
+  optional string directory_path = 4;
 }
 
 message FileTransferSendRequest {

@@ -10,6 +10,7 @@ import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart'
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
+import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart' show WindowListener;
@@ -42,6 +43,33 @@ Client terminal(int id) =>
       ..isTerminal = true;
 
 void main() {
+  testWidgets('approval can use the normal window if native focus fails',
+      (tester) async {
+    const host = MethodChannel('org.rustdesk.rustdesk/host');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final present = RdPlatformChannel.instance.presentConnectionManager;
+    addTearDown(() => messenger.setMockMethodCallHandler(host, null));
+
+    messenger.setMockMethodCallHandler(host, (_) async {
+      throw MissingPluginException();
+    });
+    expect(await present(), isFalse);
+    messenger.setMockMethodCallHandler(host, (_) async {
+      throw PlatformException(code: 'failed');
+    });
+    expect(await present(), isFalse);
+    final reply = Completer<bool>();
+    messenger.setMockMethodCallHandler(host, (_) => reply.future);
+    final pending = present();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1001));
+    expect(await pending, isFalse);
+    reply.complete(true);
+    await tester.pump();
+    messenger.setMockMethodCallHandler(host, (_) async => true);
+    expect(await present(), isTrue);
+  });
+
   test('read the complete connection list before replacing any tabs', () {
     final data = terminal(1).toJson();
     expect(decodeClientSnapshot(jsonEncode([data])).single.isTerminal, isTrue);
@@ -345,6 +373,27 @@ void main() {
     expect(pending.fileTransfers.single.display(), translate('Transfer file'));
     recordTransfer(3, done: true);
     expect(pending.fileTransfers.single.display(), translate('Finished'));
+    void remove(String path, {bool dir = false, String? error}) {
+      gFFI.cmFileModel.onFileTransferLog({
+        'remove': jsonEncode({
+          'connId': pending.id,
+          'path': path,
+          'dir': dir,
+          if (error != null) 'error': error,
+        }),
+      });
+    }
+
+    remove('folder/first');
+    remove('folder/block', error: 'Permission denied');
+    remove('folder', dir: true, error: 'Not empty');
+    expect(pending.fileTransfers, hasLength(4));
+    expect(pending.fileTransfers.last.display(), translate('Error'));
+    remove('folder', dir: true);
+    expect(pending.fileTransfers.map((job) => job.fileName),
+        ['sample.txt', 'folder/block', 'folder', 'folder']);
+    expect(pending.fileTransfers[1].err, 'Permission denied');
+    expect(pending.fileTransfers.last.display(), translate('Finished'));
     model.jumpTo(3);
     final replacement = terminal(3)..peerId = '100000099';
     model.addConnection({'client': jsonEncode(replacement)});

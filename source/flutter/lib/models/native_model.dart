@@ -37,7 +37,7 @@ DynamicLibrary _openLinuxCoreLib() {
       return DynamicLibrary.open(bundled);
     }
   } catch (e) {
-    debugPrint("Failed to load '$bundled': $e");
+    debugPrint('Failed to load bundled core library (${e.runtimeType})');
   }
   return DynamicLibrary.open('librustdesk.so');
 }
@@ -157,7 +157,7 @@ class PlatformFFI {
         // SYSTEM user failed
         _dir = (await getApplicationDocumentsDirectory()).path;
       } catch (e) {
-        debugPrint('Failed to get documents directory: $e');
+        debugPrint('Documents directory unavailable (${e.runtimeType})');
       }
       _ffiBind = RustdeskImpl(dylib);
 
@@ -186,7 +186,7 @@ class PlatformFFI {
           // no need to set home dir
         }
       } catch (e) {
-        debugPrintStack(label: 'initialize failed: $e');
+        debugPrint('Home directory unavailable (${e.runtimeType})');
       }
       String id = 'NA';
       String name = 'Flutter';
@@ -212,7 +212,7 @@ class PlatformFFI {
           name = winInfo.computerName;
           id = winInfo.computerName;
         } catch (e) {
-          debugPrintStack(label: "get windows device info failed: $e");
+          debugPrint('Windows device information unavailable (${e.runtimeType})');
           name = "unknown";
           id = "unknown";
         }
@@ -220,13 +220,6 @@ class PlatformFFI {
         MacOsDeviceInfo macOsInfo = await deviceInfo.macOsInfo;
         name = macOsInfo.computerName;
         id = macOsInfo.systemGUID ?? '';
-      }
-      if (isAndroid || isIOS) {
-        debugPrint(
-            '_appType:$_appType,info1-id:$id,info2-name:$name,dir:$_dir,homeDir:$_homeDir');
-      } else {
-        debugPrint(
-            '_appType:$_appType,info1-id:$id,info2-name:$name,dir:$_dir');
       }
       await _ffiBind.mainDeviceId(id: id);
       await _ffiBind.mainDeviceName(name: name);
@@ -236,7 +229,7 @@ class PlatformFFI {
         customClientConfig: '',
       );
     } catch (e) {
-      debugPrintStack(label: 'initialize failed: $e');
+      debugPrint('FFI initialization failed (${e.runtimeType})');
     }
     version = await getVersion();
   }

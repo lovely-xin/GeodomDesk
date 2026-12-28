@@ -91,20 +91,16 @@ fn make_tray() -> hbb_common::ResultType<()> {
     if let Some(quit_i) = &quit_i {
         tray_menu.append(quit_i)?;
     }
-    let tooltip = |count: usize| {
-        if count == 0 {
-            format!(
-                "{} {}",
-                crate::get_app_name(),
-                translate("Service is running".to_owned()),
-            )
-        } else {
-            format!(
-                "{} - {}\n{}",
-                crate::get_app_name(),
-                translate("Ready".to_owned()),
-                translate("{".to_string() + &format!("{count}") + "} sessions"),
-            )
+    let tooltip = |count: Option<usize>| match count {
+        Some(count) if count > 0 => format!(
+            "{} - {}\n{}",
+            crate::get_app_name(),
+            translate("Ready".to_owned()),
+            translate("{".to_string() + &format!("{count}") + "} sessions"),
+        ),
+        _ => {
+            let status = if count.is_some() { "Service is running" } else { "Disconnected" };
+            format!("{} {}", crate::get_app_name(), translate(status.to_owned()))
         }
     };
     // All tray events and IPC updates are consumed on this event loop.
@@ -115,11 +111,13 @@ fn make_tray() -> hbb_common::ResultType<()> {
     #[cfg(feature = "flutter")]
     let (open_main_tx, open_main_rx) = std::sync::mpsc::channel();
     #[cfg(windows)]
-    let (ipc_sender, ipc_receiver) = std::sync::mpsc::channel::<Data>();
+    let (ipc_sender, ipc_receiver) = std::sync::mpsc::channel::<Option<usize>>();
 
     let open_func = move || {
         if cfg!(not(feature = "flutter")) {
-            crate::run_me::<&str>(vec![]).ok();
+            if let Ok(child) = crate::run_me::<&str>(vec![]) {
+                crate::server::track_child(child);
+            }
             return;
         }
         #[cfg(target_os = "macos")]
@@ -134,7 +132,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
             // Do not use "xdg-open", it won't read the config.
             if crate::dbus::invoke_new_connection(crate::get_uri_prefix()).is_err() {
                 if let Ok(task) = crate::run_me::<&str>(vec![]) {
-                    crate::server::CHILD_PROCESS.lock().unwrap().push(task);
+                    crate::server::track_child(task);
                 }
             }
         }
@@ -142,7 +140,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
 
     #[cfg(windows)]
     std::thread::spawn(move || {
-        start_query_session_count(ipc_sender.clone());
+        start_query_session_count(ipc_sender);
     });
     #[cfg(windows)]
     let mut last_click = std::time::Instant::now();
@@ -167,7 +165,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
             let mut builder = TrayIconBuilder::new()
                 .with_id(crate::get_app_name().to_lowercase())
                 .with_menu(Box::new(tray_menu.clone()))
-                .with_tooltip(tooltip(0))
+                .with_tooltip(tooltip(Some(0)))
                 .with_icon(icon.clone());
             #[cfg(target_os = "macos")]
             {
@@ -272,52 +270,44 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
 
         #[cfg(windows)]
-        if let Ok(data) = ipc_receiver.try_recv() {
-            match data {
-                Data::ControlledSessionCount(count) => {
-                    _tray_icon
-                        .as_mut()
-                        .map(|t| t.set_tooltip(Some(tooltip(count))));
-                }
-                _ => {}
-            }
+        if let (Some(tray), Some(count)) = (_tray_icon.as_mut(), ipc_receiver.try_iter().last()) {
+            let _ = tray.set_tooltip(Some(tooltip(count)));
         }
     });
 }
 
 #[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
-async fn start_query_session_count(sender: std::sync::mpsc::Sender<Data>) {
-    let mut last_count = 0;
+async fn start_query_session_count(sender: std::sync::mpsc::Sender<Option<usize>>) {
+    let mut last = Some(0);
+    let mut connection = None;
     loop {
-        if let Ok(mut c) = crate::ipc::connect(1000, "").await {
-            let mut timer = crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
-            loop {
-                tokio::select! {
-                    res = c.next() => {
-                        match res {
-                            Err(err) => {
-                                log::error!("ipc connection closed: {}", err);
-                                break;
-                            }
-
-                            Ok(Some(Data::ControlledSessionCount(count))) => {
-                                if count != last_count {
-                                    last_count = count;
-                                    sender.send(Data::ControlledSessionCount(count)).ok();
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    _ = timer.tick() => {
-                        c.send(&Data::ControlledSessionCount(0)).await.ok();
-                    }
+        if connection.is_none() {
+            connection = crate::ipc::connect(1000, "").await.ok();
+        }
+        let count = match &mut connection {
+            Some(c) => {
+                let query = async {
+                    c.send(&Data::ControlledSessionCount(0)).await?;
+                    c.next().await
+                };
+                match tokio::time::timeout(Duration::from_secs(3), query).await {
+                    Ok(Ok(Some(Data::ControlledSessionCount(n)))) => Some(n),
+                    _ => None,
                 }
             }
+            None => None,
+        };
+        if count.is_none() {
+            connection = None;
         }
-        hbb_common::sleep(1.).await;
+        if last != count {
+            if sender.send(count).is_err() {
+                break;
+            }
+            last = count;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 

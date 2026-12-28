@@ -903,5 +903,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Invalid address book name", ""),
         ("Closing this window hides it to the background; active tunnels keep running.", ""),
         ("Could not start this session. Close the previous window and try again.", ""),
+        ("Close the %current% tab for this device before opening %requested%.", "%requested% 모드를 열기 전에 이 기기의 %current% 탭을 닫으세요."),
+        ("Windows will ask you to sign in when you open an RDP connection.", ""),
+        ("Account changed. Close this tab and reconnect.", ""),
+        ("Could not save the change. The tunnel rule may return next time.", ""),
+        ("Printer installed. Check the printer settings after your next update.", ""),
     ].iter().cloned().collect();
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/main.dart';
@@ -37,9 +39,20 @@ class RdPlatformChannel {
         .invokeMethod("setWindowTheme", {"themeName": theme.name});
   }
 
-  Future<bool> presentConnectionManager() async =>
-      await _hostMethodChannel.invokeMethod<bool>("presentConnectionManager") ??
-      false;
+  Future<bool> presentConnectionManager() async {
+    try {
+      return await _hostMethodChannel
+              .invokeMethod<bool>('presentConnectionManager')
+              .timeout(const Duration(seconds: 1)) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    } on TimeoutException {
+      return false;
+    }
+  }
 
   Future<bool> presentTerminalInTaskbar(Size size) async =>
       await _hostMethodChannel

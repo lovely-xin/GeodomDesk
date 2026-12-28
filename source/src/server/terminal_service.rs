@@ -158,14 +158,28 @@ pub fn is_service_specified_user(service_id: &str) -> Option<bool> {
 struct Subscription {
     id: String,
     service: Arc<Mutex<PersistentTerminalService>>,
+    current: Arc<AtomicBool>,
+}
+
+impl Subscription {
+    fn read_outputs(&self) -> Vec<TerminalResponse> {
+        if !self.current.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        TerminalServiceProxy::collect_outputs(&self.service, Some(&self.current))
+    }
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
         let mut services = TERMINAL_SERVICES.lock().unwrap();
         let mut service = self.service.lock().unwrap();
-        service.subscriptions -= 1;
-        if service.subscriptions == 0 && !service.is_persistent {
+        service
+            .subscriptions
+            .retain(|s| !Arc::ptr_eq(s, &self.current));
+        if let Some(previous) = service.subscriptions.last() {
+            previous.store(true, Ordering::Release);
+        } else if !service.is_persistent {
             // self.service keeps the sessions alive until both locks are released.
             services.remove(&self.id);
         }
@@ -204,7 +218,13 @@ fn subscribe(
         .clone();
 
     let mut state = service.lock().unwrap();
-    state.subscriptions += 1;
+    // A reconnect can overlap the previous connection's timeout. Only
+    // the newest subscriber may take replay data and drain the shared PTY.
+    if let Some(previous) = state.subscriptions.last() {
+        previous.store(false, Ordering::Release);
+    }
+    let current = Arc::new(AtomicBool::new(true));
+    state.subscriptions.push(current.clone());
     state.reset_status(is_persistent);
     drop(state);
     drop(services);
@@ -212,6 +232,7 @@ fn subscribe(
     Ok(Subscription {
         id: service_id,
         service,
+        current,
     })
 }
 
@@ -239,14 +260,36 @@ pub fn get_service(service_id: &str) -> Option<Arc<Mutex<PersistentTerminalServi
 
 /// An attached terminal can legitimately have no keyboard input for hours.
 pub fn cleanup_inactive_services() {
+    // A detached persistent shell may exit while no worker polls it.
+    // Hold retired sessions until both registry and service locks are released.
+    let mut retired = Vec::new();
     TERMINAL_SERVICES.lock().unwrap().retain(|_, service| {
-        let Ok(state) = service.try_lock() else {
+        let Ok(mut state) = service.try_lock() else {
             return true;
         };
-        state.subscriptions != 0
-            || !state.sessions.is_empty()
-            || state.last_activity.elapsed() <= SERVICE_IDLE_TIMEOUT * 2
+        if !state.subscriptions.is_empty() {
+            return true;
+        }
+        if state.sessions.is_empty() {
+            return state.last_activity.elapsed() <= SERVICE_IDLE_TIMEOUT * 2;
+        }
+        state.sessions.retain(|_, session| {
+            let Ok(mut terminal) = session.try_lock() else {
+                return true;
+            };
+            if terminal
+                .child
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+            {
+                retired.push(session.clone());
+                return false;
+            }
+            true
+        });
+        !state.sessions.is_empty()
     });
+    drop(retired);
 }
 
 /// Add a child process to the zombie reaper
@@ -359,7 +402,7 @@ pub fn new(
 
 fn run(sp: TerminalService, subscription: &Subscription) -> ResultType<()> {
     while sp.ok() {
-        let responses = TerminalServiceProxy::collect_outputs(&subscription.service);
+        let responses = subscription.read_outputs();
         for response in responses {
             let mut msg_out = Message::new();
             msg_out.set_terminal_response(response);
@@ -781,7 +824,7 @@ impl Drop for TerminalSession {
 /// Persistent terminal service that can survive connection drops
 pub struct PersistentTerminalService {
     service_id: String,
-    subscriptions: usize,
+    subscriptions: Vec<Arc<AtomicBool>>,
     sessions: HashMap<i32, Arc<Mutex<TerminalSession>>>,
     pub created_at: Instant,
     last_activity: Instant,
@@ -794,7 +837,7 @@ impl PersistentTerminalService {
     pub fn new(service_id: String, is_persistent: bool, is_specified_user: bool) -> Self {
         Self {
             service_id,
-            subscriptions: 0,
+            subscriptions: Vec::new(),
             sessions: HashMap::new(),
             created_at: Instant::now(),
             last_activity: Instant::now(),
@@ -1741,11 +1784,14 @@ impl TerminalServiceProxy {
 
     pub fn read_outputs(&self) -> Vec<TerminalResponse> {
         get_service(&self.service_id)
-            .map(|service| Self::collect_outputs(&service))
+            .map(|service| Self::collect_outputs(&service, None))
             .unwrap_or_default()
     }
 
-    fn collect_outputs(service: &Mutex<PersistentTerminalService>) -> Vec<TerminalResponse> {
+    fn collect_outputs(
+        service: &Mutex<PersistentTerminalService>,
+        current: Option<&AtomicBool>,
+    ) -> Vec<TerminalResponse> {
         // Get session references with minimal service lock time
         let sessions: Vec<(i32, Arc<Mutex<TerminalSession>>)> = {
             let service = service.lock().unwrap();
@@ -1762,6 +1808,10 @@ impl TerminalServiceProxy {
         // Process each session with its own lock
         for (terminal_id, session_arc) in sessions {
             if let Ok(mut session) = session_arc.try_lock() {
+                // A newer subscription may have reset this session since the snapshot.
+                if current.is_some_and(|active| !active.load(Ordering::Acquire)) {
+                    break;
+                }
                 // Check if the session has ended (reader thread finished or child exited).
                 // On Linux, the PTY reader thread may not return EOF when the shell exits
                 // (the cloned master fd keeps the read side open), so we also poll the child
@@ -1958,7 +2008,7 @@ impl TerminalServiceProxy {
         let mut services = TERMINAL_SERVICES.lock().unwrap();
         if services.get(&self.service_id).is_some_and(|svc| {
             let s = svc.lock().unwrap();
-            s.subscriptions == 0 && !s.is_persistent
+            s.subscriptions.is_empty() && !s.is_persistent
         }) {
             let retired = services.remove(&self.service_id);
             drop(services);
@@ -1996,6 +2046,69 @@ mod tests {
         ));
         second.join();
         assert!(super::get_service(&id).is_none());
+    }
+
+    fn add_session(owner: &super::Subscription, session: super::TerminalSession) {
+        use std::sync::{Arc, Mutex};
+        let mut service = owner.service.lock().unwrap();
+        service.sessions.insert(1, Arc::new(Mutex::new(session)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_reaps_a_detached_shell_only_after_exit() {
+        use std::{
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+
+        let id = super::generate_service_id();
+        let owner = super::subscribe(id.clone(), true, false).unwrap();
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut session = super::TerminalSession::new(1, 24, 80);
+        session.child = Some(Box::new(child));
+        add_session(&owner, session);
+        drop(owner);
+        super::cleanup_inactive_services();
+        assert!(super::get_service(&id).is_some());
+
+        drop(input);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while super::get_service(&id).is_some() {
+            super::cleanup_inactive_services();
+            assert!(Instant::now() < deadline, "exited shell retained");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn reconnect_owns_replay_and_live_output_until_it_disconnects() {
+        use std::sync::mpsc;
+
+        let id = super::generate_service_id();
+        let old = super::subscribe(id.clone(), false, false).unwrap();
+        let new = super::subscribe(id, false, false).unwrap();
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut session = super::TerminalSession::new(1, 24, 80);
+        session.output_rx = Some(rx);
+        session.state = super::SessionState::Active {
+            pending_buffer: Some(b"replay".to_vec()),
+            sigwinch: super::SigwinchPhase::Idle,
+        };
+        add_session(&new, session);
+        tx.send(b"live".to_vec()).unwrap();
+        assert!(old.read_outputs().is_empty());
+        let output = new.read_outputs();
+        assert_eq!(output.len(), 2);
+        assert_eq!(&output[0].data().data[..], b"replay");
+        assert_eq!(&output[1].data().data[..], b"live");
+        drop(new);
+        tx.send(b"next".to_vec()).unwrap();
+        assert_eq!(&old.read_outputs()[0].data().data[..], b"next");
     }
 
     #[test]

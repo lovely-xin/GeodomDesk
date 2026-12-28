@@ -17,6 +17,7 @@ object FFI {
     external fun setClipboardManager(clipboardManager: RdClipboardManager)
     external fun startServer(app_dir: String, home_dir: String, custom_client_config: String)
     external fun startService()
+    external fun stopService(): Boolean
     external fun onVideoFrameUpdate(buf: ByteBuffer, width: Int, height: Int, rowStride: Int)
     external fun onAudioFrameUpdate(buf: ByteBuffer, voice: Boolean)
     external fun translateLocale(localeName: String, input: String): String

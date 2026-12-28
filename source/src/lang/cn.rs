@@ -924,5 +924,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Decode queue", "解码排队"),
         ("Decode / submit", "解码 / 提交"),
         ("Could not start this session. Close the previous window and try again.", "无法启动此会话。请关闭上一个窗口后重试。"),
+        ("Close the %current% tab for this device before opening %requested%.", "要打开 %requested%，请先关闭此设备的 %current% 标签页。"),
+        ("Windows will ask you to sign in when you open an RDP connection.", "打开 RDP 连接时，Windows 会提示你登录。"),
+        ("Account changed. Close this tab and reconnect.", "账号已切换。请关闭此标签页后重新连接。"),
+        ("Could not save the change. The tunnel rule may return next time.", "未能保存更改。下次连接时，这条隧道规则可能会重新出现。"),
+        ("Printer installed. Check the printer settings after your next update.", "打印机已安装。下次升级后，请检查打印机设置。"),
     ].iter().cloned().collect();
 }

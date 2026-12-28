@@ -56,12 +56,29 @@ pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> 
     if android::is_path(path) {
         return android::read_dir(&get_string(path), include_hidden);
     }
+    read_folder(path, include_hidden, true)
+}
+
+fn modified_seconds(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_secs())
+}
+
+// Browsing can show the remaining entries. A transfer or deletion must have
+// a complete list before reporting its size or requesting confirmation.
+fn read_folder(
+    path: &Path,
+    include_hidden: bool,
+    allow_partial: bool,
+) -> ResultType<FileDirectory> {
     let mut dir = FileDirectory {
         path: get_string(path),
         ..Default::default()
     };
     #[cfg(windows)]
-    if "/" == &get_string(path) {
+    if dir.path == "/" {
         let drives = unsafe { winapi::um::fileapi::GetLogicalDrives() };
         for i in 0..32 {
             if drives & (1 << i) != 0 {
@@ -78,58 +95,48 @@ pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> 
         }
         return Ok(dir);
     }
-    for entry in path.read_dir()?.flatten() {
-        let p = entry.path();
-        let name = p
-            .file_name()
-            .map(|p| p.to_str().unwrap_or(""))
-            .unwrap_or("")
-            .to_owned();
-        if name.is_empty() {
-            continue;
-        }
-        let mut is_hidden = false;
-        let meta;
-        if let Ok(tmp) = std::fs::symlink_metadata(&p) {
-            meta = tmp;
-        } else {
-            continue;
-        }
-        // docs.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants
+    for entry in path.read_dir()? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) if allow_partial => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(_) if allow_partial => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let name = entry.file_name();
         #[cfg(windows)]
-        if meta.file_attributes() & 0x2 != 0 {
-            is_hidden = true;
-        }
+        let is_hidden = meta.file_attributes() & 0x2 != 0;
         #[cfg(not(windows))]
-        if name.find('.').unwrap_or(usize::MAX) == 0 {
-            is_hidden = true;
-        }
+        let is_hidden = name.as_encoded_bytes().first() == Some(&b'.');
         if is_hidden && !include_hidden {
             continue;
         }
-        let (entry_type, size) = {
-            if p.is_dir() {
-                if meta.file_type().is_symlink() {
-                    (FileType::DirLink.into(), 0)
-                } else {
-                    (FileType::Dir.into(), 0)
-                }
-            } else if meta.file_type().is_symlink() {
-                (FileType::FileLink.into(), 0)
-            } else {
-                (FileType::File.into(), meta.len())
-            }
+        let name = match name.into_string() {
+            Ok(name) => name,
+            Err(_) if allow_partial => continue,
+            Err(_) => bail!("File name is not valid UTF-8"),
         };
-        let modified_time = meta
-            .modified()
-            .map(|x| {
-                x.duration_since(std::time::SystemTime::UNIX_EPOCH)
-                    .map(|x| x.as_secs())
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0);
+        let (entry_type, size) = if meta.is_dir() {
+            (FileType::Dir.into(), 0)
+        } else if meta.file_type().is_symlink() {
+            let kind = if entry.path().is_dir() {
+                FileType::DirLink
+            } else {
+                FileType::FileLink
+            };
+            (kind.into(), 0)
+        } else if meta.is_file() {
+            (FileType::File.into(), meta.len())
+        } else {
+            // Pipes, devices and sockets cannot be copied as regular files.
+            continue;
+        };
+        let modified_time = modified_seconds(&meta);
         dir.entries.push(FileEntry {
-            name: get_file_name(&p),
+            name,
             entry_type,
             is_hidden,
             size,
@@ -172,63 +179,40 @@ pub fn get_home_as_string() -> String {
     get_string(&Config::get_home())
 }
 
-fn read_dir_recursive(
-    path: &Path,
-    prefix: &Path,
-    include_hidden: bool,
-) -> ResultType<Vec<FileEntry>> {
-    let mut files = Vec::new();
-    if path.is_dir() {
-        // to-do: symbol link handling, cp the link rather than the content
-        // to-do: file mode, for unix
-        let fd = read_dir(path, include_hidden)?;
-        for entry in fd.entries.iter() {
-            match entry.entry_type.enum_value() {
-                Ok(FileType::File) => {
-                    let mut entry = entry.clone();
-                    entry.name = get_string(&prefix.join(entry.name));
-                    files.push(entry);
-                }
-                Ok(FileType::Dir) => {
-                    if let Ok(mut tmp) = read_dir_recursive(
-                        &path.join(&entry.name),
-                        &prefix.join(&entry.name),
-                        include_hidden,
-                    ) {
-                        for entry in tmp.drain(0..) {
-                            files.push(entry);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(files)
-    } else if path.is_file() {
-        let (size, modified_time) = if let Ok(meta) = std::fs::metadata(path) {
-            (
-                meta.len(),
-                meta.modified()
-                    .map(|x| {
-                        x.duration_since(std::time::SystemTime::UNIX_EPOCH)
-                            .map(|x| x.as_secs())
-                            .unwrap_or(0)
-                    })
-                    .unwrap_or(0),
-            )
-        } else {
-            (0, 0)
-        };
-        files.push(FileEntry {
+fn read_dir_recursive(path: &Path, include_hidden: bool) -> ResultType<Vec<FileEntry>> {
+    let meta = std::fs::metadata(path)?;
+    if meta.is_file() {
+        return Ok(vec![FileEntry {
             entry_type: FileType::File.into(),
-            size,
-            modified_time,
+            size: meta.len(),
+            modified_time: modified_seconds(&meta),
             ..Default::default()
-        });
-        Ok(files)
-    } else {
-        bail!("Not exists");
+        }]);
     }
+    if !meta.is_dir() {
+        bail!("Expected a regular file or directory");
+    }
+
+    // File indices are part of the resume protocol. Keep depth-first order
+    // without retaining a call frame or copying every subtree at each level.
+    let mut files = Vec::new();
+    let mut pending = read_folder(path, include_hidden, false)?.entries;
+    pending.reverse();
+    while let Some(entry) = pending.pop() {
+        match entry.entry_type.enum_value() {
+            Ok(FileType::File) => files.push(entry),
+            Ok(FileType::Dir) => {
+                let prefix = Path::new(&entry.name);
+                let folder = read_folder(&path.join(prefix), include_hidden, false)?;
+                pending.extend(folder.entries.into_iter().rev().map(|mut child| {
+                    child.name = get_string(&prefix.join(child.name));
+                    child
+                }));
+            }
+            _ => {}
+        }
+    }
+    Ok(files)
 }
 
 pub fn get_recursive_files(path: &str, include_hidden: bool) -> ResultType<Vec<FileEntry>> {
@@ -236,45 +220,7 @@ pub fn get_recursive_files(path: &str, include_hidden: bool) -> ResultType<Vec<F
     if android::is_path(Path::new(path)) {
         return android::recursive_files(path, include_hidden);
     }
-    read_dir_recursive(&get_path(path), &get_path(""), include_hidden)
-}
-
-fn read_empty_dirs_recursive(
-    path: &Path,
-    prefix: &Path,
-    include_hidden: bool,
-) -> ResultType<Vec<FileDirectory>> {
-    let mut dirs = Vec::new();
-    if path.is_dir() {
-        // to-do: symbol link handling, cp the link rather than the content
-        // to-do: file mode, for unix
-        let fd = read_dir(path, include_hidden)?;
-        if fd.entries.is_empty() {
-            dirs.push(fd);
-        } else {
-            for entry in fd.entries.iter() {
-                match entry.entry_type.enum_value() {
-                    Ok(FileType::Dir) => {
-                        if let Ok(mut tmp) = read_empty_dirs_recursive(
-                            &path.join(&entry.name),
-                            &prefix.join(&entry.name),
-                            include_hidden,
-                        ) {
-                            for entry in tmp.drain(0..) {
-                                dirs.push(entry);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(dirs)
-    } else if path.is_file() {
-        Ok(dirs)
-    } else {
-        bail!("Not exists");
-    }
+    read_dir_recursive(Path::new(path), include_hidden)
 }
 
 pub fn get_empty_dirs_recursive(
@@ -285,7 +231,25 @@ pub fn get_empty_dirs_recursive(
     if android::is_path(Path::new(path)) {
         return android::empty_dirs(path, include_hidden);
     }
-    read_empty_dirs_recursive(&get_path(path), &get_path(""), include_hidden)
+    let root = get_path(path);
+    let mut dirs = Vec::new();
+    if root.is_file() {
+        return Ok(dirs);
+    }
+    let mut pending = vec![root];
+    while let Some(dir) = pending.pop() {
+        let fd = read_folder(&dir, include_hidden, false)?;
+        if fd.entries.is_empty() {
+            dirs.push(fd);
+        } else {
+            for entry in fd.entries.iter().rev() {
+                if entry.entry_type.enum_value() == Ok(FileType::Dir) {
+                    pending.push(dir.join(&entry.name));
+                }
+            }
+        }
+    }
+    Ok(dirs)
 }
 
 #[inline]
@@ -1225,6 +1189,12 @@ pub fn new_error<T: std::string::ToString>(id: i32, err: T, file_num: i32) -> Me
     msg_out
 }
 
+pub fn new_directory_error(path: &str, empty_dirs: bool, err: impl ToString) -> Message {
+    let mut msg = new_error(if empty_dirs { -1 } else { 0 }, err, -1);
+    msg.mut_file_response().mut_error().directory_path = Some(path.to_owned());
+    msg
+}
+
 #[inline]
 pub fn new_dir(id: i32, path: String, files: Vec<FileEntry>) -> Message {
     let mut resp = FileResponse::new();
@@ -1425,24 +1395,51 @@ pub async fn handle_read_jobs(
     Ok(log)
 }
 
+// Recursive deletion must not turn selecting a folder link into deleting its target.
+fn check_removal_directory(path: &Path) -> ResultType<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        bail!("Expected a directory");
+    }
+    #[cfg(windows)]
+    if meta.file_attributes() & 0x400 != 0 {
+        bail!("Cannot recursively remove a reparse point");
+    }
+    Ok(())
+}
+
+pub fn files_for_removal(path: &str, include_hidden: bool) -> ResultType<Vec<FileEntry>> {
+    #[cfg(any(target_os = "android", test))]
+    if android::is_path(Path::new(path)) {
+        return android::recursive_files(path, include_hidden);
+    }
+    let path = Path::new(path);
+    check_removal_directory(path)?;
+    read_dir_recursive(path, include_hidden)
+}
+
 pub fn remove_all_empty_dir(path: &Path) -> ResultType<()> {
     #[cfg(any(target_os = "android", test))]
     if android::is_path(path) {
         return android::remove_empty_tree(&get_string(path));
     }
-    let fd = read_dir(path, true)?;
-    for entry in fd.entries.iter() {
-        match entry.entry_type.enum_value() {
-            Ok(FileType::Dir) => {
-                remove_all_empty_dir(&path.join(&entry.name)).ok();
+    // Post-order removal leaves newly created files and links untouched.
+    let mut pending = vec![(path.to_path_buf(), false)];
+    while let Some((dir, visited)) = pending.pop() {
+        check_removal_directory(&dir)?;
+        if visited {
+            std::fs::remove_dir(&dir)?;
+        } else {
+            let children = std::fs::read_dir(&dir)?;
+            pending.push((dir, true));
+            for child in children {
+                let child = child?;
+                if child.file_type()?.is_dir() {
+                    pending.push((child.path(), false));
+                }
             }
-            Ok(FileType::DirLink) | Ok(FileType::FileLink) => {
-                std::fs::remove_file(path.join(&entry.name)).ok();
-            }
-            _ => {}
         }
     }
-    std::fs::remove_dir(path).ok();
     Ok(())
 }
 
@@ -1635,6 +1632,76 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), timestamp))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_folder_is_browsable_but_never_reported_as_fully_enumerated() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = TestTempDir::new("unrepresentable-name");
+        let child = root.join("sub");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("readable"), b"known").unwrap();
+        let other = child.join(std::ffi::OsStr::from_bytes(b"item-\xff"));
+        std::fs::write(&other, b"local").unwrap();
+        let visible = read_dir(&child, true).unwrap().entries;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "readable");
+        let name = root.path.to_str().unwrap();
+        assert!(get_recursive_files(name, true).is_err());
+        assert!(get_empty_dirs_recursive(name, true).is_err());
+        assert!(files_for_removal(name, true).is_err());
+        assert_eq!(std::fs::read(other).unwrap(), b"local");
+    }
+
+    #[test]
+    fn transfer_listing_keeps_relative_names_and_matches_single_file_metadata() {
+        let root = TestTempDir::new("transfer-folders");
+        let relative = Path::new("docs").join("中文").join("report.txt");
+        let file = root.join(relative.to_str().unwrap());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"data").unwrap();
+        let entries = get_recursive_files(root.path.to_str().unwrap(), true).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, relative.to_str().unwrap());
+        let single = get_recursive_files(file.to_str().unwrap(), true).unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(single[0].name.is_empty());
+        assert_eq!(entries[0].size, 4);
+        assert_eq!(single[0].size, 4);
+        assert_eq!(entries[0].modified_time, single[0].modified_time);
+    }
+
+    #[test]
+    fn directory_removal_reports_a_new_file_and_keeps_it() {
+        let root = TestTempDir::new("remove-dirs");
+        std::fs::create_dir_all(root.join("one/two")).unwrap();
+        assert!(files_for_removal(root.path.to_str().unwrap(), true)
+            .unwrap()
+            .is_empty());
+        let path = root.join("one/two/new");
+        std::fs::write(&path, b"keep").unwrap();
+        assert!(remove_all_empty_dir(&root.path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(path).unwrap();
+        remove_all_empty_dir(&root.path).unwrap();
+        assert!(!root.path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_links_are_not_enumerated_or_removed_as_empty_directories() {
+        let root = TestTempDir::new("remove-links");
+        let parent = root.join("parent");
+        let outside = root.join("target");
+        let link = parent.join("link");
+        std::fs::create_dir_all(outside.join("empty")).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(files_for_removal(link.to_str().unwrap(), true).is_err());
+        assert!(remove_all_empty_dir(&link).is_err());
+        assert!(remove_all_empty_dir(&parent).is_err());
+        assert!(link.is_symlink() && outside.join("empty").is_dir());
     }
 
     fn new_file_entry(name: &str) -> FileEntry {

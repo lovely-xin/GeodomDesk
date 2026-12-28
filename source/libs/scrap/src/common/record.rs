@@ -123,6 +123,7 @@ pub struct Recorder {
     ctx: RecorderContext,
     ctx2: Option<RecorderContext2>,
     pts: Option<i64>,
+    needs_key: bool,
 }
 
 impl Deref for Recorder {
@@ -146,7 +147,14 @@ impl Recorder {
             ctx,
             ctx2: None,
             pts: None,
+            needs_key: true,
         })
+    }
+
+    // A skipped reference breaks the recording even when the live decoder
+    // kept it. Preserve the last timestamp to detect a stream restart.
+    pub fn require_key_frame(&mut self) {
+        self.needs_key = true;
     }
 
     fn open(&mut self, width: usize, height: usize, format: CodecFormat) -> ResultType<()> {
@@ -206,11 +214,12 @@ impl Recorder {
                 self.inner = None;
                 self.ctx2 = None;
                 self.pts = None;
+                self.needs_key = true;
                 written = false;
             }
             // A recording may start mid-GOP. Wait for a decodable segment
             // before creating a file or notifying the uploader.
-            if self.pts.is_none() && !f.key {
+            if self.needs_key && !f.key {
                 continue;
             }
             if w == 0 || h == 0 {
@@ -223,6 +232,7 @@ impl Recorder {
                 bail!("failed to write {format:?} video");
             }
             self.pts = Some(f.pts);
+            self.needs_key = false;
             written = true;
         }
         if written {
@@ -499,7 +509,7 @@ mod tests {
                 Ok(Sink)
             }
             fn write_video(&mut self, frame: &EncodedVideoFrame) -> bool {
-                frame.pts == 1
+                frame.key
             }
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -528,8 +538,14 @@ mod tests {
         r.inner = Some(Box::new(Sink));
         r.write_frame(&frame(1, true), 4, 4).unwrap();
         assert!(matches!(rx.try_recv(), Ok(RecordState::NewFrame)));
-        assert!(r.write_frame(&frame(2, false), 4, 4).is_err());
+        r.require_key_frame();
+        r.write_frame(&frame(2, false), 4, 4).unwrap();
         assert!(rx.try_recv().is_err());
+        r.write_frame(&frame(3, true), 4, 4).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(RecordState::NewFrame)));
+        assert!(r.write_frame(&frame(4, false), 4, 4).is_err());
+        assert!(rx.try_recv().is_err());
+        r.require_key_frame();
         r.write_frame(&frame(0, false), 4, 4).unwrap();
         assert!(r.inner.is_none() && rx.try_recv().is_err());
     }

@@ -1,9 +1,7 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math';
 
 import 'package:extended_text/extended_text.dart';
-import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/desktop/widgets/dragable_divider.dart';
 import 'package:percent_indicator/percent_indicator.dart';
 import 'package:desktop_drop/desktop_drop.dart';
@@ -23,6 +21,7 @@ import 'package:flutter_hbb/web/dummy.dart'
 import '../../consts.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../common.dart';
+import '../../common/widgets/dialog.dart' show clientClose;
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../widgets/popup_menu.dart';
@@ -39,20 +38,8 @@ enum LocationStatus {
   fileSearchBar
 }
 
-/// The status of currently focused scope of the mouse
-enum MouseFocusScope {
-  /// Mouse is in local field.
-  local,
-
-  /// Mouse is in remote field.
-  remote,
-
-  /// Mouse is not in local field, remote neither.
-  none
-}
-
 class FileManagerPage extends StatefulWidget {
-  FileManagerPage(
+  const FileManagerPage(
       {Key? key,
       required this.id,
       required this.password,
@@ -69,27 +56,17 @@ class FileManagerPage extends StatefulWidget {
   final bool? forceRelay;
   final String? connToken;
   final DesktopTabController? tabController;
-  final SimpleWrapper<State<FileManagerPage>?> _lastState = SimpleWrapper(null);
-
-  FFI get ffi => (_lastState.value! as _FileManagerPageState)._ffi;
-
   @override
-  State<StatefulWidget> createState() {
-    final state = _FileManagerPageState();
-    _lastState.value = state;
-    return state;
-  }
+  FileManagerPageState createState() => FileManagerPageState();
 }
 
-class _FileManagerPageState extends State<FileManagerPage>
+class FileManagerPageState extends State<FileManagerPage>
     with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
-  final _mouseFocusScope = Rx<MouseFocusScope>(MouseFocusScope.none);
-
-  final _dropMaskVisible = false.obs; // TODO impl drop mask
   final _overlayKeyState = OverlayKeyState();
   final _uniqueKey = UniqueKey();
 
-  late FFI _ffi;
+  late final FFI _ffi;
+  Future<void>? _closing;
 
   FileModel get model => _ffi.fileModel;
   JobController get jobController => model.jobController;
@@ -106,33 +83,48 @@ class _FileManagerPageState extends State<FileManagerPage>
         connToken: widget.connToken,
         forceRelay: widget.forceRelay);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || _closing != null) return;
       _ffi.dialogManager.showLoading(translate('Connecting...'),
           onCancel: _ffi.dialogManager.sessionCancel());
     });
-    Get.put<FFI>(_ffi, tag: 'ft_${widget.id}');
     WakelockManager.enable(_uniqueKey);
     if (isWeb) {
       _ffi.ffiModel.updateEventListener(_ffi.sessionId, widget.id);
     }
-    debugPrint("File manager page init success with id ${widget.id}");
     _ffi.dialogManager.setOverlayState(_overlayKeyState);
-    // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      widget.tabController?.onSelected?.call(widget.id);
+      if (!mounted) return;
+      final tabs = widget.tabController;
+      if (_closing == null &&
+          tabs != null &&
+          tabs.length > 0 &&
+          tabs.state.value.selectedTabInfo.key == widget.id) {
+        tabs.onSelected?.call(widget.id);
+      }
     });
     WidgetsBinding.instance.addObserver(this);
   }
 
+  Future<void> closeSession() => _closing ??= _closeSession();
+
+  Future<void> _closeSession() async {
+    WakelockManager.disable(_uniqueKey);
+    try {
+      await model.close().timeout(const Duration(seconds: 1));
+    } catch (_) {
+      debugPrint('Could not save file session preferences.');
+    }
+    try {
+      await _ffi.close();
+    } catch (_) {
+      debugPrint('Could not close the file session.');
+    }
+  }
+
   @override
   void dispose() {
-    model.close().whenComplete(() {
-      _ffi.close();
-      _ffi.dialogManager.dismissAll();
-      WakelockManager.disable(_uniqueKey);
-      Get.delete<FFI>(tag: 'ft_${widget.id}');
-    });
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(closeSession());
     super.dispose();
   }
 
@@ -173,12 +165,11 @@ class _FileManagerPageState extends State<FileManagerPage>
               if (!isWeb)
                 Flexible(
                     flex: 3,
-                    child: dropArea(FileManagerView(
-                        model.localController, _ffi, _mouseFocusScope))),
+                    child: FileManagerView(model.localController, _ffi)),
               Flexible(
-                  flex: 3,
-                  child: dropArea(FileManagerView(
-                      model.remoteController, _ffi, _mouseFocusScope))),
+                flex: 3,
+                child: remotePane(),
+              ),
               Flexible(flex: 2, child: statusList())
             ],
           ),
@@ -187,17 +178,14 @@ class _FileManagerPageState extends State<FileManagerPage>
     ]);
   }
 
-  Widget dropArea(FileManagerView fileView) {
+  Widget remotePane() {
+    final view = FileManagerView(model.remoteController, _ffi);
+    if (isWeb) return view;
     return DropTarget(
-        onDragDone: (detail) =>
-            handleDragDone(detail, fileView.controller.isLocal),
-        onDragEntered: (enter) {
-          _dropMaskVisible.value = true;
-        },
-        onDragExited: (exit) {
-          _dropMaskVisible.value = false;
-        },
-        child: fileView);
+      onDragDone: (detail) =>
+          model.uploadDroppedFiles(detail.files.map((file) => file.path)),
+      child: view,
+    );
   }
 
   Widget generateCard(Widget child) {
@@ -404,31 +392,12 @@ class _FileManagerPageState extends State<FileManagerPage>
           )),
     );
   }
-
-  void handleDragDone(DropDoneDetails details, bool isLocal) {
-    if (isLocal) {
-      // ignore local
-      return;
-    }
-    final items = SelectedItems(isLocal: false);
-    for (var file in details.files) {
-      final f = File(file.path);
-      items.add(Entry()
-        ..path = file.path
-        ..name = file.name
-        ..size = FileSystemEntity.isDirectorySync(f.path) ? 0 : f.lengthSync());
-    }
-    final otherSideData = model.localController.directoryData();
-    model.remoteController.sendFiles(items, otherSideData);
-  }
 }
 
 class FileManagerView extends StatefulWidget {
   final FileController controller;
   final FFI _ffi;
-  final Rx<MouseFocusScope> _mouseFocusScope;
-
-  FileManagerView(this.controller, this._ffi, this._mouseFocusScope);
+  const FileManagerView(this.controller, this._ffi);
 
   @override
   State<StatefulWidget> createState() => _FileManagerViewState();
@@ -436,6 +405,7 @@ class FileManagerView extends StatefulWidget {
 
 class _FileManagerViewState extends State<FileManagerView> {
   final _locationStatus = LocationStatus.bread.obs;
+  late final StreamSubscription<FileDirectory> _directoryChanges;
   final _locationNode = FocusNode();
   final _locationBarKey = GlobalKey();
   final _searchText = "".obs;
@@ -464,13 +434,22 @@ class _FileManagerViewState extends State<FileManagerView> {
   @override
   void initState() {
     super.initState();
-    // register location listener
     _locationNode.addListener(onLocationFocusChanged);
-    controller.directory.listen((e) => breadCrumbScrollToEnd());
+    var path = controller.directory.value.path;
+    _directoryChanges = controller.directory.listen((dir) {
+      if (!mounted) return;
+      if (path != dir.path) {
+        path = dir.path;
+        _searchText.value = '';
+        _locationStatus.value = LocationStatus.bread;
+      }
+      breadCrumbScrollToEnd();
+    });
   }
 
   @override
   void dispose() {
+    _directoryChanges.cancel();
     _locationNode.removeListener(onLocationFocusChanged);
     _locationNode.dispose();
     _keyboardNode.dispose();
@@ -481,7 +460,7 @@ class _FileManagerViewState extends State<FileManagerView> {
 
   @override
   Widget build(BuildContext context) {
-    _handleColumnPorportions();
+    _handleColumnProportions();
     return Container(
       margin: const EdgeInsets.all(16.0),
       padding: const EdgeInsets.all(8.0),
@@ -494,22 +473,12 @@ class _FileManagerViewState extends State<FileManagerView> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Expanded(
-                    child: MouseRegion(
-                  onEnter: (evt) {
-                    widget._mouseFocusScope.value = isLocal
-                        ? MouseFocusScope.local
-                        : MouseFocusScope.remote;
-                    _keyboardNode.requestFocus();
-                  },
-                  onExit: (evt) =>
-                      widget._mouseFocusScope.value = MouseFocusScope.none,
-                  child: Focus(
-                    canRequestFocus: false,
-                    skipTraversal: true,
-                    onKeyEvent: _onFileListKeyEvent,
-                    child: _buildFileList(context, _fileListScrollController),
-                  ),
-                ))
+                    child: Focus(
+                  canRequestFocus: false,
+                  skipTraversal: true,
+                  onKeyEvent: _onFileListKeyEvent,
+                  child: _buildFileList(context, _fileListScrollController),
+                )),
               ],
             ),
           ),
@@ -518,7 +487,7 @@ class _FileManagerViewState extends State<FileManagerView> {
     );
   }
 
-  void _handleColumnPorportions() {
+  void _handleColumnProportions() {
     final windowWidthNow = MediaQuery.of(context).size.width;
     if (_windowWidthPrev == null) {
       _windowWidthPrev = windowWidthNow;
@@ -540,14 +509,9 @@ class _FileManagerViewState extends State<FileManagerView> {
   }
 
   void onLocationFocusChanged() {
-    debugPrint("focus changed on local");
-    if (_locationNode.hasFocus) {
-      // ignore
-    } else {
-      // lost focus, change to bread
-      if (_locationStatus.value != LocationStatus.fileSearchBar) {
-        _locationStatus.value = LocationStatus.bread;
-      }
+    if (!_locationNode.hasFocus &&
+        _locationStatus.value == LocationStatus.pathLocation) {
+      _locationStatus.value = LocationStatus.bread;
     }
   }
 
@@ -653,16 +617,9 @@ class _FileManagerViewState extends State<FileManagerView> {
                       padding: EdgeInsets.symmetric(vertical: 2.5),
                       child: GestureDetector(
                         onTap: () {
-                          _locationStatus.value =
-                              _locationStatus.value == LocationStatus.bread
-                                  ? LocationStatus.pathLocation
-                                  : LocationStatus.bread;
-                          Future.delayed(Duration.zero, () {
-                            if (_locationStatus.value ==
-                                LocationStatus.pathLocation) {
-                              _locationNode.requestFocus();
-                            }
-                          });
+                          if (_locationStatus.value == LocationStatus.bread) {
+                            _locationStatus.value = LocationStatus.pathLocation;
+                          }
                         },
                         child: Obx(
                           () => Container(
@@ -689,8 +646,6 @@ class _FileManagerViewState extends State<FileManagerView> {
                       tooltip: translate('Search'),
                       onPressed: () {
                         _locationStatus.value = LocationStatus.fileSearchBar;
-                        Future.delayed(
-                            Duration.zero, () => _locationNode.requestFocus());
                       },
                       child: SvgPicture.asset(
                         "assets/search.svg",
@@ -701,21 +656,14 @@ class _FileManagerViewState extends State<FileManagerView> {
                       hoverColor: Theme.of(context).hoverColor,
                     );
                   case LocationStatus.pathLocation:
-                    return MenuButton(
-                      onPressed: null,
-                      child: SvgPicture.asset(
-                        "assets/close.svg",
-                        colorFilter:
-                            svgColor(Theme.of(context).tabBarTheme.labelColor),
-                      ),
-                      color: Theme.of(context).disabledColor,
-                      hoverColor: Theme.of(context).hoverColor,
-                    );
                   case LocationStatus.fileSearchBar:
                     return MenuButton(
                       tooltip: translate('Clear'),
                       onPressed: () {
-                        onSearchText("", isLocal);
+                        if (_locationStatus.value ==
+                            LocationStatus.fileSearchBar) {
+                          onSearchText('');
+                        }
                         _locationStatus.value = LocationStatus.bread;
                       },
                       child: SvgPicture.asset(
@@ -772,82 +720,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                     ),
                     MenuButton(
                       tooltip: translate('Create Folder'),
-                      onPressed: () {
-                        final name = TextEditingController();
-                        String? errorText;
-                        _ffi.dialogManager.show((setState, close, context) {
-                          name.addListener(() {
-                            if (errorText != null) {
-                              setState(() {
-                                errorText = null;
-                              });
-                            }
-                          });
-                          submit() {
-                            if (name.value.text.isNotEmpty) {
-                              if (!PathUtil.validName(name.value.text,
-                                  controller.options.value.isWindows)) {
-                                setState(() {
-                                  errorText = translate("Invalid folder name");
-                                });
-                                return;
-                              }
-                              controller.createDir(PathUtil.join(
-                                controller.directory.value.path,
-                                name.value.text,
-                                controller.options.value.isWindows,
-                              ));
-                              close();
-                            }
-                          }
-
-                          cancel() => close(false);
-                          return CustomAlertDialog(
-                            title: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                SvgPicture.asset("assets/folder_new.svg",
-                                    colorFilter: svgColor(MyTheme.accent)),
-                                Text(
-                                  translate("Create Folder"),
-                                ).paddingOnly(
-                                  left: 10,
-                                ),
-                              ],
-                            ),
-                            content: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                TextFormField(
-                                  decoration: InputDecoration(
-                                    labelText: translate(
-                                      "Please enter the folder name",
-                                    ),
-                                    errorText: errorText,
-                                  ),
-                                  controller: name,
-                                  autofocus: true,
-                                ).workaroundFreezeLinuxMint(),
-                              ],
-                            ),
-                            actions: [
-                              dialogButton(
-                                "Cancel",
-                                icon: Icon(Icons.close_rounded),
-                                onPressed: cancel,
-                                isOutline: true,
-                              ),
-                              dialogButton(
-                                "Ok",
-                                icon: Icon(Icons.done_rounded),
-                                onPressed: submit,
-                              ),
-                            ],
-                            onSubmit: submit,
-                            onCancel: cancel,
-                          );
-                        });
-                      },
+                      onPressed: () => controller.showNameDialog(),
                       child: SvgPicture.asset(
                         "assets/folder_new.svg",
                         colorFilter:
@@ -1033,8 +906,8 @@ class _FileManagerViewState extends State<FileManagerView> {
       ),
       MenuEntryButton(
           childBuilder: (style) => Text(translate("Select All"), style: style),
-          proc: () => setState(() =>
-              selectedItems.selectAll(controller.directory.value.entries)),
+          proc: () =>
+              setState(() => selectedItems.selectAll(_filteredEntries())),
           padding: kDesktopMenuPadding,
           dismissOnClicked: true),
       MenuEntryButton(
@@ -1082,61 +955,36 @@ class _FileManagerViewState extends State<FileManagerView> {
 
   Widget _buildFileList(
       BuildContext context, ScrollController scrollController) {
-    final fd = controller.directory.value;
-    final entries = fd.entries;
-    Rx<Entry?> rightClickEntry = Rx(null);
+    final rightClickEntry = Rx<Entry?>(null);
+    void search(String prefix, {bool next = false}) {
+      final entries = _filteredEntries();
+      final selected = selectedItems.items;
+      final start =
+          next && selected.isNotEmpty ? entries.indexOf(selected.last) + 1 : 0;
+      bool matches(Entry entry) => entry.name.toLowerCase().startsWith(prefix);
+      var index = entries.indexWhere(matches, start);
+      if (index < 0 && start > 0) index = entries.indexWhere(matches);
+      selectedItems.clear();
+      if (index == -1) return;
+      final position = scrollController.position;
+      final offset = index * kDesktopFileTransferRowHeight;
+      if (offset < position.pixels ||
+          offset + kDesktopFileTransferRowHeight >
+              position.pixels + position.viewportDimension) {
+        scrollController.jumpTo(offset
+            .clamp(position.minScrollExtent, position.maxScrollExtent)
+            .toDouble());
+      }
+      selectedItems.add(entries[index]);
+    }
 
     return ListSearchActionListener(
       node: _keyboardNode,
       buffer: _listSearchBuffer,
-      onNext: (buffer) {
-        debugPrint("searching next for $buffer");
-        assert(buffer.length == 1);
-        assert(selectedItems.items.length <= 1);
-        var skipCount = 0;
-        if (selectedItems.items.isNotEmpty) {
-          final index = entries.indexOf(selectedItems.items.first);
-          if (index < 0) {
-            return;
-          }
-          skipCount = index + 1;
-        }
-        var searchResult = entries
-            .skip(skipCount)
-            .where((element) => element.name.toLowerCase().startsWith(buffer));
-        if (searchResult.isEmpty) {
-          // cannot find next, lets restart search from head
-          debugPrint("restart search from head");
-          searchResult = entries.where(
-              (element) => element.name.toLowerCase().startsWith(buffer));
-        }
-        if (searchResult.isEmpty) {
-          selectedItems.clear();
-          return;
-        }
-        _jumpToEntry(isLocal, searchResult.first, scrollController,
-            kDesktopFileTransferRowHeight);
-      },
-      onSearch: (buffer) {
-        debugPrint("searching for $buffer");
-        final selectedEntries = selectedItems;
-        final searchResult = entries
-            .where((element) => element.name.toLowerCase().startsWith(buffer));
-        selectedEntries.clear();
-        if (searchResult.isEmpty) {
-          selectedItems.clear();
-          return;
-        }
-        _jumpToEntry(isLocal, searchResult.first, scrollController,
-            kDesktopFileTransferRowHeight);
-      },
+      onNext: (buffer) => search(buffer, next: true),
+      onSearch: search,
       child: Obx(() {
-        final entries = controller.directory.value.entries;
-        final filteredEntries = _searchText.isNotEmpty
-            ? entries.where((element) {
-                return element.name.contains(_searchText.value);
-              }).toList(growable: false)
-            : entries;
+        final filteredEntries = _filteredEntries();
         // Keep rows lazy so large directories only build visible list items.
         final rows = filteredEntries.map((entry) {
           final sizeStr =
@@ -1149,12 +997,12 @@ class _FileManagerViewState extends State<FileManagerView> {
             _keyboardNode.requestFocus();
             final items = selectedItems;
             // handle double click
-            if (_checkDoubleClick(entry)) {
+            if (!entry.isFile && _checkDoubleClick(entry)) {
               controller.openDirectory(entry.path);
               items.clear();
               return;
             }
-            _onSelectedChanged(items, filteredEntries, entry, isLocal);
+            _onSelectedChanged(filteredEntries, entry);
           }
 
           onSecondaryTap() {
@@ -1165,7 +1013,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                   child: Text(translate("Rename")),
                   height: CustomPopupMenuTheme.height,
                   onTap: () {
-                    controller.renameAction(entry, isLocal);
+                    controller.showNameDialog(item: entry);
                   },
                 )
             ];
@@ -1348,31 +1196,10 @@ class _FileManagerViewState extends State<FileManagerView> {
     );
   }
 
-  onSearchText(String searchText, bool isLocal) {
+  void onSearchText(String text) {
+    if (_searchText.value == text) return;
     selectedItems.clear();
-    _searchText.value = searchText;
-  }
-
-  void _jumpToEntry(bool isLocal, Entry entry,
-      ScrollController scrollController, double rowHeight) {
-    final entries = controller.directory.value.entries;
-    final index = entries.indexOf(entry);
-    if (index == -1) {
-      debugPrint("entry is not valid: ${entry.path}");
-    }
-    final selectedEntries = selectedItems;
-    final searchResult = entries.where((element) => element == entry);
-    selectedEntries.clear();
-    if (searchResult.isEmpty) {
-      return;
-    }
-    final offset = min(
-        max(scrollController.position.minScrollExtent,
-            entries.indexOf(searchResult.first) * rowHeight),
-        scrollController.position.maxScrollExtent);
-    scrollController.jumpTo(offset);
-    selectedEntries.add(searchResult.first);
-    debugPrint("focused on ${searchResult.first.name}");
+    _searchText.value = text;
   }
 
   KeyEventResult _onFileListKeyEvent(FocusNode node, KeyEvent event) {
@@ -1391,6 +1218,9 @@ class _FileManagerViewState extends State<FileManagerView> {
   Map<ShortcutActivator, VoidCallback> _fileListKeyBindings() {
     int all() => controller.directory.value.entries.length;
     return {
+      SingleActivator(LogicalKeyboardKey.keyA,
+          meta: isMacOS,
+          control: !isMacOS): () => selectedItems.selectAll(_filteredEntries()),
       const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
           _moveSelectionByKey(-1, false),
       const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
@@ -1432,12 +1262,8 @@ class _FileManagerViewState extends State<FileManagerView> {
   }
 
   List<Entry> _filteredEntries() {
-    final entries = controller.directory.value.entries;
-    return _searchText.isNotEmpty
-        ? entries.where((element) {
-            return element.name.contains(_searchText.value);
-          }).toList(growable: false)
-        : entries;
+    final query = _searchText.value;
+    return controller.directory.value.matchingEntries(query);
   }
 
   int _pageDelta(bool down) {
@@ -1471,40 +1297,23 @@ class _FileManagerViewState extends State<FileManagerView> {
     }
   }
 
-  void _onSelectedChanged(SelectedItems selectedItems, List<Entry> entries,
-      Entry entry, bool isLocal) {
-    final isCtrlDown = RawKeyboard.instance.keysPressed
-            .contains(LogicalKeyboardKey.controlLeft) ||
-        RawKeyboard.instance.keysPressed
-            .contains(LogicalKeyboardKey.controlRight);
-    final isShiftDown = RawKeyboard.instance.keysPressed
-            .contains(LogicalKeyboardKey.shiftLeft) ||
-        RawKeyboard.instance.keysPressed
-            .contains(LogicalKeyboardKey.shiftRight);
-    if (isCtrlDown) {
+  void _onSelectedChanged(List<Entry> entries, Entry entry) {
+    final keys = HardwareKeyboard.instance;
+    if (isMacOS ? keys.isMetaPressed : keys.isControlPressed) {
       if (selectedItems.items.contains(entry)) {
         selectedItems.remove(entry);
       } else {
         selectedItems.add(entry);
       }
-    } else if (isShiftDown) {
-      final List<int> indexGroup = [];
-      for (var selected in selectedItems.items) {
-        indexGroup.add(entries.indexOf(selected));
-      }
-      indexGroup.add(entries.indexOf(entry));
-      indexGroup.removeWhere((e) => e == -1);
-      final maxIndex = indexGroup.reduce(max);
-      final minIndex = indexGroup.reduce(min);
-      selectedItems.clear();
-      entries
-          .getRange(minIndex, maxIndex + 1)
-          .forEach((e) => selectedItems.add(e));
+    } else if (keys.isShiftPressed && selectedItems.items.isNotEmpty) {
+      final anchor = entries.indexOf(selectedItems.items.first);
+      final end = entries.indexOf(entry);
+      if (anchor == -1 || end == -1) return;
+      final range = entries.sublist(min(anchor, end), max(anchor, end) + 1);
+      selectedItems.selectAll(anchor > end ? range.reversed : range);
     } else {
-      selectedItems.clear();
-      selectedItems.add(entry);
+      selectedItems.selectAll([entry]);
     }
-    setState(() {});
   }
 
   bool _checkDoubleClick(Entry entry) {
@@ -1569,46 +1378,31 @@ class _FileManagerViewState extends State<FileManagerView> {
   Widget headerItemFunc(double? width, SortBy sortBy, String name) {
     final headerTextStyle =
         Theme.of(context).dataTableTheme.headingTextStyle ?? TextStyle();
-    return ObxValue<Rx<bool?>>(
-        (ascending) => InkWell(
-              onTap: () {
-                if (ascending.value == null) {
-                  ascending.value = true;
-                } else {
-                  ascending.value = !ascending.value!;
-                }
-                controller.changeSortStyle(sortBy,
-                    isLocal: isLocal, ascending: ascending.value!);
-              },
-              child: SizedBox(
-                width: width,
-                height: kDesktopFileTransferHeaderHeight,
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        name,
-                        style: headerTextStyle,
-                        overflow: TextOverflow.ellipsis,
-                      ).marginOnly(left: 4),
-                    ),
-                    ascending.value != null
-                        ? Icon(
-                            ascending.value!
-                                ? Icons.keyboard_arrow_up_rounded
-                                : Icons.keyboard_arrow_down_rounded,
-                          )
-                        : SizedBox()
-                  ],
-                ),
+    return Obx(() {
+      final order = controller.sort.value;
+      return InkWell(
+        onTap: () => controller.toggleSort(sortBy),
+        child: SizedBox(
+          width: width,
+          height: kDesktopFileTransferHeaderHeight,
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  name,
+                  style: headerTextStyle,
+                  overflow: TextOverflow.ellipsis,
+                ).marginOnly(left: 4),
               ),
-            ), () {
-      if (controller.sortBy.value == sortBy) {
-        return controller.sortAscending.obs;
-      } else {
-        return Rx<bool?>(null);
-      }
-    }());
+              if (order.by == sortBy)
+                Icon(order.ascending
+                    ? Icons.keyboard_arrow_up_rounded
+                    : Icons.keyboard_arrow_down_rounded),
+            ],
+          ),
+        ),
+      );
+    });
   }
 
   Widget buildBread() {
@@ -1675,6 +1469,8 @@ class _FileManagerViewState extends State<FileManagerView> {
                       MenuEntryDivider()
                     ];
                     if (isPeerWindows) {
+                      final dialogs = _ffi.dialogManager;
+                      final active = dialogs.sessionGuard(sameAttempt: true);
                       var loadingTag = "";
                       if (!isLocal) {
                         loadingTag = _ffi.dialogManager.showLoading("Waiting");
@@ -1683,6 +1479,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                         final showHidden = controller.options.value.showHidden;
                         final fd = await controller.fileFetcher
                             .fetchDirectory("/", isLocal, showHidden);
+                        if (!mounted || !active()) return;
                         for (var entry in fd.entries) {
                           menuItems.add(MenuEntryButton(
                               childBuilder: (TextStyle? style) =>
@@ -1707,10 +1504,11 @@ class _FileManagerViewState extends State<FileManagerView> {
                         }
                         menuItems.add(MenuEntryDivider());
                       } catch (e) {
-                        debugPrint("buildBread fetchDirectory err=$e");
+                        if (!mounted || !active()) return;
+                        debugPrint("Could not read the drive list.");
                       } finally {
                         if (!isLocal) {
-                          _ffi.dialogManager.dismissByTag(loadingTag);
+                          dialogs.dismissByTag(loadingTag);
                         }
                       }
                     }
@@ -1772,9 +1570,9 @@ class _FileManagerViewState extends State<FileManagerView> {
     return breadCrumbList;
   }
 
-  breadCrumbScrollToEnd() {
-    Future.delayed(Duration(milliseconds: 200), () {
-      if (_breadCrumbScroller.hasClients) {
+  void breadCrumbScrollToEnd() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _breadCrumbScroller.hasClients) {
         _breadCrumbScroller.animateTo(
             _breadCrumbScroller.position.maxScrollExtent,
             duration: Duration(milliseconds: 200),
@@ -1784,11 +1582,7 @@ class _FileManagerViewState extends State<FileManagerView> {
   }
 
   Widget buildPathLocation() {
-    final text = _locationStatus.value == LocationStatus.pathLocation
-        ? controller.directory.value.path
-        : _searchText.value;
-    final textController = TextEditingController(text: text)
-      ..selection = TextSelection.collapsed(offset: text.length);
+    final search = _locationStatus.value == LocationStatus.fileSearchBar;
     return Row(
       children: [
         SvgPicture.asset(
@@ -1798,7 +1592,11 @@ class _FileManagerViewState extends State<FileManagerView> {
           colorFilter: svgColor(Theme.of(context).tabBarTheme.labelColor),
         ),
         Expanded(
-          child: TextField(
+          child: TextFormField(
+            key: ValueKey(_locationStatus.value),
+            initialValue:
+                search ? _searchText.value : controller.directory.value.path,
+            autofocus: true,
             focusNode: _locationNode,
             decoration: InputDecoration(
               border: InputBorder.none,
@@ -1807,22 +1605,19 @@ class _FileManagerViewState extends State<FileManagerView> {
                 padding: EdgeInsets.only(left: 4.0),
               ),
             ),
-            controller: textController,
-            onSubmitted: (path) {
-              controller.openDirectory(path);
+            onFieldSubmitted: (value) {
+              if (search) {
+                _keyboardNode.requestFocus();
+              } else {
+                controller.openDirectory(value);
+              }
             },
-            onChanged: _locationStatus.value == LocationStatus.fileSearchBar
-                ? (searchText) => onSearchText(searchText, isLocal)
-                : null,
+            onChanged: search ? onSearchText : null,
           ).workaroundFreezeLinuxMint(),
         )
       ],
     );
   }
-
-  // openDirectory(String path, {bool isLocal = false}) {
-  //   model.openDirectory(path, isLocal: isLocal);
-  // }
 }
 
 /// Selection after a navigation key moves it by [delta] rows. A shift range is

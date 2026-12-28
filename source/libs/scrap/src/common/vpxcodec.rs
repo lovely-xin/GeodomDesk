@@ -130,6 +130,16 @@ impl EncoderApi for VpxEncoder {
                     VPX_ENCODER_ABI_VERSION as _
                 ));
 
+                // A rejected control below must also destroy the initialized codec.
+                let mut encoder = Self {
+                    ctx,
+                    width: config.width as _,
+                    height: config.height as _,
+                    id: config.codec,
+                    i444,
+                    yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    force_keyframe: false,
+                };
                 if config.codec == VpxVideoCodecId::VP9 {
                     // set encoder internal speed settings
                     // in ffmpeg, it is --speed option
@@ -146,7 +156,11 @@ impl EncoderApi for VpxEncoder {
                     Higher numbers (7 or 8) will be lower quality but more manageable for lower latency
                     use cases and also for lower CPU power devices such as mobile.
                     */
-                    call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 7,));
+                    call_vpx!(vpx_codec_control_(
+                        &mut encoder.ctx,
+                        VP8E_SET_CPUUSED as _,
+                        7
+                    ));
                     // set row level multi-threading
                     /*
                     as some people in comments and below have already commented,
@@ -159,31 +173,27 @@ impl EncoderApi for VpxEncoder {
                     $tile_rows * $tile_columns
                     */
                     call_vpx!(vpx_codec_control_(
-                        &mut ctx,
+                        &mut encoder.ctx,
                         VP9E_SET_ROW_MT as _,
                         1 as c_int
                     ));
 
                     call_vpx!(vpx_codec_control_(
-                        &mut ctx,
+                        &mut encoder.ctx,
                         VP9E_SET_TILE_COLUMNS as _,
                         4 as c_int
                     ));
                 } else if config.codec == VpxVideoCodecId::VP8 {
                     // https://github.com/webmproject/libvpx/blob/972149cafeb71d6f08df89e91a0130d6a38c4b15/vpx/vp8cx.h#L172
                     // https://groups.google.com/a/webmproject.org/g/webm-discuss/c/DJhSrmfQ61M
-                    call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 12,));
+                    call_vpx!(vpx_codec_control_(
+                        &mut encoder.ctx,
+                        VP8E_SET_CPUUSED as _,
+                        12
+                    ));
                 }
 
-                Ok(Self {
-                    ctx,
-                    width: config.width as _,
-                    height: config.height as _,
-                    id: config.codec,
-                    i444,
-                    yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
-                    force_keyframe: false,
-                })
+                Ok(encoder)
             }
             _ => Err(anyhow!("encoder type mismatch")),
         }
@@ -413,7 +423,7 @@ impl Drop for VpxEncoder {
         unsafe {
             let result = vpx_codec_destroy(&mut self.ctx);
             if result != VPX_CODEC_OK {
-                panic!("failed to destroy vpx codec");
+                log::warn!("Failed to destroy VPX encoder: {result:?}");
             }
         }
     }

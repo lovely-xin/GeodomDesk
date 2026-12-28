@@ -1,4 +1,7 @@
 // Private Xvfb test. No desktop, network or physical input devices required.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -16,8 +19,11 @@ static void drain() {
 }
 
 int main(int argc, char** argv) {
-  assert(std::getenv("DESK_ISOLATED_DISPLAY"));
-  assert(std::strcmp(std::getenv("DESK_ISOLATED_DISPLAY"), "1") == 0);
+  const char* isolated = std::getenv("DESK_ISOLATED_DISPLAY");
+  if (!isolated || std::strcmp(isolated, "1") != 0) {
+    std::fputs("Run this test in a private Xvfb display.\n", stderr);
+    return EXIT_FAILURE;
+  }
   gtk_init(&argc, &argv);
   Display* other = XOpenDisplay(nullptr);
   assert(other);

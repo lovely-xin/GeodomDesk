@@ -153,11 +153,18 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     ))
 }
 
-pub fn write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub struct Publication {
+    pub sync_pending: bool,
+}
+
+pub fn write<T: Serialize>(path: &Path, value: &T) -> Result<Publication> {
     let data = zeroize::Zeroizing::new(serde_json::to_vec(value)?);
     #[cfg(windows)]
     let data = zeroize::Zeroizing::new(protect(&data, true)?);
     ensure!((data.len() as u64) <= LIMIT, "本机数据超出容量");
+    #[cfg(unix)]
+    let directory = File::open(path.parent().context("无法定位配置目录")?)
+        .context("无法打开配置目录，请检查用户权限")?;
     let tmp = path.with_extension(format!("tmp-{:016x}", rand::random::<u64>()));
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
@@ -167,16 +174,18 @@ pub fn write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&tmp)?;
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<Publication> {
         file.write_all(&data)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)?;
+        // The new file is already visible. A durability warning must never
+        // cause the caller to roll back only its in-memory permissions.
         #[cfg(unix)]
-        if let Some(dir) = path.parent() {
-            File::open(dir)?.sync_all()?;
-        }
-        Ok(())
+        let sync_pending = directory.sync_all().is_err();
+        #[cfg(not(unix))]
+        let sync_pending = false;
+        Ok(Publication { sync_pending })
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -187,6 +196,29 @@ pub fn write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn directory_open_failure_does_not_publish_new_contents() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let file = dir.join("identity.bin");
+        write(&file, &"old")?;
+        let permissions = fs::metadata(dir)?.permissions();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o300))?;
+        // Privileged test runners may still have directory read access.
+        let blocked = File::open(dir).is_err();
+        let result = write(&file, &"new");
+        fs::set_permissions(dir, permissions)?;
+        if blocked {
+            assert!(result.is_err());
+            assert_eq!(read::<String>(&file)?.as_deref(), Some("old"));
+        } else {
+            assert!(!result?.sync_pending);
+        }
+        Ok(())
+    }
+
     #[test]
     fn writes_and_locks() -> Result<()> {
         let tmp = tempfile::tempdir()?;

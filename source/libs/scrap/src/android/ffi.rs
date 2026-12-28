@@ -288,23 +288,39 @@ pub fn call_main_service_pointer_input(kind: &str, mask: i32, x: i32, y: i32) ->
     }
 }
 
+// Native input and clipboard threads may stay attached across many events.
+// Release the temporary byte array and any pending Java exception per call.
+fn call_byte_array_method(
+    env: &mut JNIEnv,
+    target: &GlobalRef,
+    method: &str,
+    data: &[u8],
+) -> JniResult<()> {
+    let result = env.with_local_frame(4, |env| -> JniResult<()> {
+        let data = env.byte_array_from_slice(data)?;
+        env.call_method(
+            target,
+            method,
+            "([B)V",
+            &[JValue::Object(&JObject::from(data))],
+        )?;
+        Ok(())
+    });
+    if result.is_err() && env.exception_check()? {
+        env.exception_clear()?;
+    }
+    result
+}
+
 pub fn call_main_service_key_event(data: &[u8]) -> JniResult<()> {
     if let (Some(jvm), Some(ctx)) = (
         JVM.read().unwrap().as_ref(),
         MAIN_SERVICE_CTX.read().unwrap().as_ref(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
-        let data = env.byte_array_from_slice(data)?;
-
-        env.call_method(
-            ctx,
-            "rustKeyEventInput",
-            "([B)V",
-            &[JValue::Object(&JObject::from(data))],
-        )?;
-        return Ok(());
+        call_byte_array_method(&mut env, ctx, "rustKeyEventInput", data)
     } else {
-        return Err(JniError::ThrowFailed(-1));
+        Err(JniError::ThrowFailed(-1))
     }
 }
 
@@ -331,17 +347,9 @@ pub fn call_clipboard_manager_update_clipboard(data: &[u8]) -> JniResult<()> {
         CLIPBOARD_MANAGER.read().unwrap().as_ref(),
     ) {
         let mut env = jvm.attach_current_thread()?;
-        let data = env.byte_array_from_slice(data)?;
-
-        env.call_method(
-            cm,
-            "rustUpdateClipboard",
-            "([B)V",
-            &[JValue::Object(&JObject::from(data))],
-        )?;
-        return Ok(());
+        call_byte_array_method(&mut env, cm, "rustUpdateClipboard", data)
     } else {
-        return Err(JniError::ThrowFailed(-1));
+        Err(JniError::ThrowFailed(-1))
     }
 }
 

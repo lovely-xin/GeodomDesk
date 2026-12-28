@@ -70,7 +70,7 @@ use windows::{
                 CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
                 STARTUPINFOW,
             },
-            IO::{GetOverlappedResult, OVERLAPPED},
+            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         },
     },
 };
@@ -616,41 +616,36 @@ pub fn wait_for_pipe_connection(
     overlapped.hEvent = event_handle.as_raw();
 
     let result = unsafe { ConnectNamedPipe(pipe_handle.as_raw(), Some(&mut overlapped)) };
-    if result.is_err() {
-        let err = std::io::Error::last_os_error();
-        let err_code = err.raw_os_error().unwrap_or(0);
-
+    if let Err(err) = result {
         // ERROR_PIPE_CONNECTED means client already connected, which is OK
-        if err_code == ERROR_PIPE_CONNECTED.0 as i32 {
+        if err.code() == ERROR_PIPE_CONNECTED.to_hresult() {
             log::debug!("Pipe already connected: {}", pipe_name);
             return Ok(unsafe { File::from_raw_handle(pipe_handle.into_raw().0 as RawHandle) });
         }
 
         // ERROR_IO_PENDING means we need to wait
-        if err_code == ERROR_IO_PENDING.0 as i32 {
+        if err.code() == ERROR_IO_PENDING.to_hresult() {
             log::debug!("Pipe connection pending, waiting with timeout...");
             let wait_result = unsafe { WaitForSingleObject(event_handle.as_raw(), timeout_ms) };
 
-            if wait_result != WAIT_OBJECT_0 {
-                log::error!("Timeout waiting for pipe connection: {}", pipe_name);
-                return Err(anyhow!(
-                    "Timeout waiting for pipe connection: {}",
-                    pipe_name
-                ));
-            }
-
-            // Check if connection was successful
+            // CancelIoEx only requests cancellation. Even if connection wins
+            // the race, keep the event and stack OVERLAPPED alive through completion.
             let mut bytes_transferred = 0u32;
             let overlapped_result = unsafe {
+                if wait_result != WAIT_OBJECT_0 {
+                    let _ = CancelIoEx(pipe_handle.as_raw(), Some(&overlapped));
+                }
                 GetOverlappedResult(
                     pipe_handle.as_raw(),
                     &overlapped,
                     &mut bytes_transferred,
-                    false,
+                    true,
                 )
             };
-            if overlapped_result.is_err() {
-                let err = std::io::Error::last_os_error();
+            if wait_result != WAIT_OBJECT_0 {
+                return Err(anyhow!("Timeout waiting for pipe connection: {pipe_name}"));
+            }
+            if let Err(err) = overlapped_result {
                 log::error!("Failed to complete pipe connection {}: {}", pipe_name, err);
                 return Err(anyhow!(
                     "Failed to complete pipe connection {}: {}",

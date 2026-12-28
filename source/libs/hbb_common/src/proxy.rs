@@ -411,7 +411,7 @@ impl Proxy {
                 let url = format!("https://{}", self.intercept.get_host_and_port()?);
                 let tls_type = get_cached_tls_type(&url);
                 let danger_accept_invalid_cert = get_cached_tls_accept_invalid_cert(&url);
-                let stream = match tls_type.unwrap_or(TlsType::Rustls) {
+                let (stream, addr) = match tls_type.unwrap_or(TlsType::Rustls) {
                     TlsType::Rustls => {
                         self.https_connect_rustls_wrap_danger(
                             &url,
@@ -475,7 +475,8 @@ impl Proxy {
         stream: tokio::net::TcpStream,
         target_addr: &TargetAddr<'a>,
         danger_accept_invalid_cert: Option<bool>,
-    ) -> ResultType<DynTcpStream> {
+    ) -> ResultType<(DynTcpStream, SocketAddr)> {
+        let addr = stream.local_addr()?;
         let s = super::timeout(
             self.ms_timeout,
             self.https_connect_nativetls(
@@ -490,7 +491,7 @@ impl Proxy {
             TlsType::NativeTls,
             danger_accept_invalid_cert.unwrap_or(false),
         );
-        Ok(DynTcpStream(Box::new(s)))
+        Ok((DynTcpStream(Box::new(s)), addr))
     }
 
     pub async fn https_connect_nativetls<'a, Input>(
@@ -524,11 +525,13 @@ impl Proxy {
         is_tls_type_cached: bool,
         danger_accept_invalid_cert: Option<bool>,
         origin_danger_accept_invalid_cert: Option<bool>,
-    ) -> ResultType<DynTcpStream> {
+    ) -> ResultType<(DynTcpStream, SocketAddr)> {
         let stream = match stream {
             Some(stream) => stream,
             None => self.new_stream(local, proxy).await?,
         };
+        // A retry may choose a different ephemeral port or egress interface.
+        let addr = stream.local_addr()?;
         match super::timeout(
             self.ms_timeout,
             self.https_connect_rustls(
@@ -545,7 +548,7 @@ impl Proxy {
                     TlsType::Rustls,
                     danger_accept_invalid_cert.unwrap_or(false),
                 );
-                Ok(DynTcpStream(Box::new(s)))
+                Ok((DynTcpStream(Box::new(s)), addr))
             }
             Err(e) => {
                 // NOTE: Maybe it's better to check if the error is related to TLS here. (ProxyError::IoError(e), or ProxyError::NativeTlsError(e))

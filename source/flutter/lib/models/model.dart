@@ -182,6 +182,7 @@ class FfiModel with ChangeNotifier {
 
   Timer? timerScreenshot;
 
+  int get connectionAttempt => _attempt;
   Rect? get rect => _rect;
   bool get isOriginalResolutionSet =>
       _pi.tryGetDisplayIfNotAllDisplay()?.isOriginalResolutionSet ?? false;
@@ -263,6 +264,22 @@ class FfiModel with ChangeNotifier {
     }
   }
 
+  void _syncKeyboardEnabled(String id) {
+    final owner = parent.target;
+    if (owner == null ||
+        owner.closed ||
+        owner.connType != ConnType.defaultConn) {
+      return;
+    }
+    if (!Get.isRegistered<RxBool>(tag: KeyboardEnabledState.tag(id))) return;
+    // A new page can already own the same peer ID while this one closes.
+    if (Get.isRegistered<FFI>(tag: id) &&
+        !identical(Get.find<FFI>(tag: id), owner)) {
+      return;
+    }
+    KeyboardEnabledState.find(id).value = keyboard;
+  }
+
   updatePermission(Map<String, dynamic> evt, String id) {
     // Track previous keyboard permission to detect revocation.
     final hadKeyboardPerm = _permissions['keyboard'] != false;
@@ -271,21 +288,16 @@ class FfiModel with ChangeNotifier {
       if (k == 'name' || k.isEmpty) return;
       _permissions[k] = v == 'true';
     });
-    // Only inited at remote page
-    if (parent.target?.connType == ConnType.defaultConn) {
-      KeyboardEnabledState.find(id).value = _permissions['keyboard'] != false;
-    }
+    _syncKeyboardEnabled(id);
 
     // If keyboard permission was revoked while relative mouse mode is active,
     // forcefully disable relative mouse mode to prevent the user from being trapped.
     final hasKeyboardPerm = _permissions['keyboard'] != false;
     if (hadKeyboardPerm != hasKeyboardPerm) {
       final inputModel = parent.target?.inputModel;
-      inputModel?.onMousePermissionChanged(hasKeyboardPerm);
-      if (!hasKeyboardPerm &&
-          inputModel != null &&
-          inputModel.relativeMouseMode.value) {
-        inputModel.setRelativeMouseMode(false);
+      final wasRelative = inputModel?.relativeMouseMode.value == true;
+      inputModel?.onMousePermissionChanged(hasKeyboardPerm && !_viewOnly);
+      if (!hasKeyboardPerm && wasRelative) {
         showToast(translate('rel-mouse-permission-lost-tip'));
       }
     }
@@ -1521,6 +1533,9 @@ class FfiModel with ChangeNotifier {
               sessionId: sessionId, arg: kOptionToggleViewOnly));
       setShowMyCursor(bind.sessionGetToggleOptionSync(
           sessionId: sessionId, arg: kOptionToggleShowMyCursor));
+      // Peers may send only denials. Publish the new round's default only
+      // once live peer info arrives, preserving any earlier permission event.
+      if (!isCache) _syncKeyboardEnabled(peerId);
     }
     if (connType == ConnType.defaultConn || connType == ConnType.viewCamera) {
       final platformAdditions = evt['platform_additions'];
@@ -2366,6 +2381,8 @@ class EdgeScrollFallbackState {
   void stop() {
     _ticker.stop();
   }
+
+  void dispose() => _ticker.dispose();
 }
 
 class CanvasModel with ChangeNotifier {
@@ -2397,7 +2414,8 @@ class CanvasModel with ChangeNotifier {
   // scrolling when the cursor enters the view from outside
   EdgeScrollState _edgeScrollState = EdgeScrollState.inactive;
   // fallback strategy for when Bump Mouse isn't available
-  late EdgeScrollFallbackState _edgeScrollFallbackState;
+  EdgeScrollFallbackState? _edgeScrollFallbackState;
+  int _edgeScrollEpoch = 0;
   // to avoid hammering a non-functional Bump Mouse
   bool _bumpMouseIsWorking = true;
   ViewStyle _lastViewStyle = ViewStyle.defaultViewStyle();
@@ -2642,6 +2660,7 @@ class CanvasModel with ChangeNotifier {
 
     _scrollStyle =
         style != null ? ScrollStyle.fromString(style) : ScrollStyle.scrollauto;
+    if (_scrollStyle != ScrollStyle.scrolledge) cancelEdgeScroll();
 
     if (_scrollStyle != ScrollStyle.scrollauto) {
       // Scrollbar and Scroll Edge share controllers and retain their positions.
@@ -2751,7 +2770,15 @@ class CanvasModel with ChangeNotifier {
   }
 
   void initializeEdgeScrollFallback(TickerProvider tickerProvider) {
+    disposeEdgeScrollFallback();
+    _bumpMouseIsWorking = true;
     _edgeScrollFallbackState = EdgeScrollFallbackState(this, tickerProvider);
+  }
+
+  void disposeEdgeScrollFallback() {
+    disableEdgeScroll();
+    _edgeScrollFallbackState?.dispose();
+    _edgeScrollFallbackState = null;
   }
 
   void disableEdgeScroll() {
@@ -2760,11 +2787,13 @@ class CanvasModel with ChangeNotifier {
   }
 
   void rearmEdgeScroll() {
+    cancelEdgeScroll();
     _edgeScrollState = EdgeScrollState.armed;
   }
 
   void cancelEdgeScroll() {
-    _edgeScrollFallbackState.stop();
+    _edgeScrollEpoch++;
+    _edgeScrollFallbackState?.stop();
   }
 
   (Vector2, Vector2) getScrollInfo() {
@@ -2780,7 +2809,9 @@ class CanvasModel with ChangeNotifier {
   }
 
   void edgeScrollMouse(double x, double y) async {
-    if ((_edgeScrollState == EdgeScrollState.inactive) ||
+    final fallback = _edgeScrollFallbackState;
+    if (fallback == null ||
+        _edgeScrollState == EdgeScrollState.inactive ||
         (size.width == 0 || size.height == 0) ||
         !(_horizontal.hasClients || _vertical.hasClients)) {
       return;
@@ -2826,7 +2857,7 @@ class CanvasModel with ChangeNotifier {
     encroachment.clamp(-scrollPixel, max - scrollPixel);
 
     if (encroachment.length2 == 0) {
-      _edgeScrollFallbackState.stop();
+      cancelEdgeScroll();
     } else {
       var bumpAmount = -encroachment;
 
@@ -2835,10 +2866,22 @@ class CanvasModel with ChangeNotifier {
       bumpAmount.x += bumpAmount.x.sign * 0.5;
       bumpAmount.y += bumpAmount.y.sign * 0.5;
 
-      var bumpMouseSucceeded = _bumpMouseIsWorking &&
-          (await rustDeskWinManager.call(WindowType.Main, kWindowBumpMouse,
-                  {"dx": bumpAmount.x.round(), "dy": bumpAmount.y.round()}))
-              .result;
+      var bumpMouseSucceeded = false;
+      if (_bumpMouseIsWorking) {
+        final epoch = _edgeScrollEpoch;
+        try {
+          final reply = await rustDeskWinManager.call(
+              WindowType.Main, kWindowBumpMouse, {
+            'dx': bumpAmount.x.round(),
+            'dy': bumpAmount.y.round(),
+          });
+          bumpMouseSucceeded = reply.result == true;
+        } catch (e) {
+          debugPrint('Mouse bump unavailable (${e.runtimeType})');
+        }
+        // The pointer may have left and re-entered, or the page closed.
+        if (epoch != _edgeScrollEpoch) return;
+      }
 
       if (bumpMouseSucceeded) {
         performEdgeScroll(encroachment);
@@ -2849,8 +2892,8 @@ class CanvasModel with ChangeNotifier {
         _bumpMouseIsWorking = false;
 
         // Keep scrolling as long as the user is overtop of an edge.
-        _edgeScrollFallbackState.setEncroachment(encroachment);
-        _edgeScrollFallbackState.start();
+        fallback.setEncroachment(encroachment);
+        fallback.start();
       }
     }
   }
@@ -4070,18 +4113,25 @@ class QualityMonitorModel with ChangeNotifier {
   String? relayReason;
   int? firstFrameMs;
 
+  void _resetDiagnostics() {
+    _connectionRound = -1;
+    transport = null;
+    direct = false;
+    egressInterface = null;
+    relayReason = null;
+    firstFrameMs = null;
+    _data = QualityMonitorData();
+    _frameSizes.clear();
+    _frameTimes.clear();
+    hasFrameTimes = false;
+    autoFps = null;
+    autoLimit = null;
+  }
+
   void setConnectionDiagnostics(Map<String, dynamic> event) {
     final round = int.tryParse(event['round'] as String? ?? '');
     if (round == null || round < _connectionRound) return;
-    if (round != _connectionRound) {
-      firstFrameMs = null;
-      _data = QualityMonitorData();
-      _frameSizes.clear();
-      _frameTimes.clear();
-      hasFrameTimes = false;
-      autoFps = null;
-      autoLimit = null;
-    }
+    if (round != _connectionRound) _resetDiagnostics();
     _connectionRound = round;
     final label = event['transport'] as String? ?? '';
     transport = label.isEmpty ? null : label;
@@ -4353,6 +4403,8 @@ class FFI {
 
   /// Mobile reuse FFI
   void mobileReset() {
+    // Native connection rounds restart when a new session reuses this FFI.
+    qualityMonitorModel._resetDiagnostics();
     ffiModel.waitForFirstImage.value = true;
     ffiModel.waitForImageDialogShow.value = true;
   }

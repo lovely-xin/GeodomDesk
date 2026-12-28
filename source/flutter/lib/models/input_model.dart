@@ -634,7 +634,7 @@ class InputModel {
     _relativeMouse = RelativeMouseModel(
       sessionId: sessionId,
       enabled: relativeMouseMode,
-      keyboardPerm: () => keyboardPerm,
+      keyboardPerm: () => canControlPointer,
       isViewCamera: () => isViewCamera,
       peerVersion: () => peerVersion,
       peerPlatform: () => peerPlatform,
@@ -769,7 +769,7 @@ class InputModel {
       if (!alt) {
         alt = true;
       }
-      toReleaseKeys.lastLAltKeyEvent = upEvent(e);
+      toReleaseKeys.lastRAltKeyEvent = upEvent(e);
     } else if (e.logicalKey == LogicalKeyboardKey.controlLeft) {
       if (!ctrl) {
         ctrl = true;
@@ -810,11 +810,11 @@ class InputModel {
 
   void handleKeyUpEventModifiers(KeyEvent e) {
     if (e.logicalKey == LogicalKeyboardKey.altLeft) {
-      alt = false;
       toReleaseKeys.lastLAltKeyEvent = null;
+      alt = toReleaseKeys.lastRAltKeyEvent != null;
     } else if (e.logicalKey == LogicalKeyboardKey.altRight) {
-      alt = false;
       toReleaseKeys.lastRAltKeyEvent = null;
+      alt = toReleaseKeys.lastLAltKeyEvent != null;
     } else if (e.logicalKey == LogicalKeyboardKey.controlLeft) {
       ctrl = false;
       toReleaseKeys.lastLCtrlKeyEvent = null;
@@ -1646,6 +1646,7 @@ class InputModel {
     if (enabled) {
       invalidateMouseTarget();
     } else {
+      _relativeMouse.cancelRelativeMouseMode();
       endPointerInput();
     }
   }

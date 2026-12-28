@@ -117,6 +117,7 @@ pub struct Identity {
     profile: Material,
     /// Changes only after a successful device directory update.
     pub(crate) directory_revision: u64,
+    pub(crate) sync_pending: bool,
 }
 
 pub fn decode_cert(s: &str) -> Result<CertificateDer<'static>> {
@@ -130,6 +131,7 @@ pub fn decode_cert(s: &str) -> Result<CertificateDer<'static>> {
 impl Identity {
     pub fn load(dir: &Path) -> Result<Self> {
         let path = dir.join("identity.bin");
+        let mut sync_pending = false;
         let profile: Material = match store::read(&path)? {
             Some(p) => p,
             None => {
@@ -152,7 +154,7 @@ impl Identity {
                     reopen: None,
                     peers: BTreeMap::new(),
                 };
-                store::write(&path, &profile)?;
+                sync_pending = store::write(&path, &profile)?.sync_pending;
                 profile
             }
         };
@@ -179,7 +181,12 @@ impl Identity {
             key: Arc::new(key),
             profile,
             directory_revision: 0,
+            sync_pending,
         })
+    }
+    fn save(&mut self) -> Result<()> {
+        self.sync_pending = store::write(&self.path, &self.profile)?.sync_pending;
+        Ok(())
     }
     pub fn name(&self) -> &str {
         &self.profile.name
@@ -201,7 +208,7 @@ impl Identity {
             return Ok(());
         }
         let old = std::mem::replace(&mut self.profile.reopen, addr);
-        if let Err(e) = store::write(&self.path, &self.profile) {
+        if let Err(e) = self.save() {
             self.profile.reopen = old;
             return Err(e);
         }
@@ -213,7 +220,7 @@ impl Identity {
             return Ok(());
         }
         let old = std::mem::replace(&mut self.profile.name, name.to_owned());
-        if let Err(e) = store::write(&self.path, &self.profile) {
+        if let Err(e) = self.save() {
             self.profile.name = old;
             return Err(e);
         }
@@ -233,7 +240,7 @@ impl Identity {
             )
         }
         let previous = self.profile.peers.insert(id.into(), peer);
-        if let Err(e) = store::write(&self.path, &self.profile) {
+        if let Err(e) = self.save() {
             self.profile.peers.remove(id);
             if let Some(p) = previous {
                 self.profile.peers.insert(id.into(), p);
@@ -245,7 +252,7 @@ impl Identity {
     }
     pub fn forget(&mut self, id: &str) -> Result<()> {
         if let Some(p) = self.profile.peers.remove(id) {
-            if let Err(e) = store::write(&self.path, &self.profile) {
+            if let Err(e) = self.save() {
                 self.profile.peers.insert(id.into(), p);
                 return Err(e);
             }

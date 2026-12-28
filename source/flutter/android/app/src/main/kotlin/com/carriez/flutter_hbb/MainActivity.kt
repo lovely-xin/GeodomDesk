@@ -29,6 +29,7 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import android.util.DisplayMetrics
 import androidx.annotation.RequiresApi
@@ -55,7 +56,9 @@ class MainActivity : FlutterActivity() {
 
     private val channelTag = "mChannel"
     private val logTag = "mMainActivity"
+    private var activityChannel: MethodChannel? = null
     private var mainService: MainService? = null
+    private var serviceBound = false
     private sealed class PendingPicker {
         data class ImportFiles(val result: MethodChannel.Result) : PendingPicker()
         data class ExportFile(val source: File, val result: MethodChannel.Result) : PendingPicker()
@@ -79,16 +82,11 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        if (MainService.isReady) {
-            Intent(activity, MainService::class.java).also {
-                bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
-            }
-        }
-        flutterMethodChannel = MethodChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
-            channelTag
-        )
-        initFlutterChannel(flutterMethodChannel!!)
+        if (MainService.isReady) bindMainService()
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelTag)
+        activityChannel = channel
+        flutterMethodChannel = channel
+        initFlutterChannel(channel)
         thread {
             try {
                 setCodecInfo()
@@ -253,6 +251,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         documentPicker.close()
+        activityChannel?.setMethodCallHandler(null)
+        if (flutterMethodChannel === activityChannel) flutterMethodChannel = null
+        activityChannel = null
         // The process can outlive the UI whenever something keeps it alive:
         // MainService, or the accessibility InputService on its own. Only the
         // former gets onTaskRemoved, so close outgoing sessions here too,
@@ -264,10 +265,18 @@ class MainActivity : FlutterActivity() {
             FFI.closeAllSessions()
             AudioRecordHandle.endOutgoing(this)
         }
-        mainService?.let {
-            unbindService(serviceConnection)
-        }
+        // A successful bind also needs a matching unbind before its callback arrives.
+        if (serviceBound) unbindService(serviceConnection)
+        serviceBound = false
+        mainService = null
         super.onDestroy()
+    }
+
+    private fun bindMainService() {
+        if (!serviceBound) {
+            serviceBound = bindService(
+                Intent(this, MainService::class.java), serviceConnection, Context.BIND_AUTO_CREATE)
+        }
     }
 
     private val serviceConnection = object : ServiceConnection {
@@ -289,9 +298,7 @@ class MainActivity : FlutterActivity() {
             // make sure result will be invoked, otherwise flutter will await forever
             when (call.method) {
                 "init_service" -> {
-                    Intent(activity, MainService::class.java).also {
-                        bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
-                    }
+                    bindMainService()
                     if (MainService.isReady) {
                         result.success(false)
                         return@setMethodCallHandler
@@ -767,6 +774,10 @@ class MainActivity : FlutterActivity() {
         val cursor = contentResolver.query(childrenUri, childColumns, null, null, null)
             ?: return false
         cursor.use {
+            // A provider can return partial rows while loading. Never publish
+            // that snapshot over the existing directory, even for a nested folder.
+            checkDocumentListing(cursor, "Unable to list the selected folder",
+                "The selected folder is still loading. Try again.")
             while (cursor.moveToNext()) {
                 val docId = cursor.getString(0)
                 val name = cursor.getString(1)
@@ -994,7 +1005,8 @@ class MainActivity : FlutterActivity() {
     override fun onStop() {
         super.onStop()
         val disableFloatingWindow = FFI.getLocalOption("disable-floating-window") == "Y"
-        if (!disableFloatingWindow && MainService.isReady) {
+        if (!disableFloatingWindow && MainService.isReady &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this))) {
             startService(Intent(this, FloatingWindowService::class.java))
         }
     }

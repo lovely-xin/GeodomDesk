@@ -38,7 +38,7 @@ use crate::{
     check_port,
     client::native_udp_allowed,
     common::{secure_tcp_with_exchange_timeout, with_native_udp, RENDEZVOUS_KEY_EXCHANGE_TIMEOUT_MS},
-    server::{check_zombie, new as new_server, ConnectionMeta, ServerPtr},
+    server::{new as new_server, ConnectionMeta, ServerPtr},
 };
 
 type Message = RendezvousMessage;
@@ -326,6 +326,7 @@ static NOTIFIED_NEEDS_DEPLOY: AtomicBool = AtomicBool::new(false);
 const DEPLOY_RETRY_INTERVAL: i64 = 30_000;
 lazy_static::lazy_static! {
     static ref LAST_NOT_DEPLOYED_REGISTER: Mutex<Option<Instant>> = Mutex::new(None);
+    static ref ACTIVE_SERVER: RwLock<crate::server::ServerPtrWeak> = RwLock::new(Default::default());
 }
 
 // Single source of truth for the "awaiting deployment" backoff. The server has
@@ -366,10 +367,17 @@ pub(crate) fn reset_needs_deploy_notification() {
     NOTIFIED_NEEDS_DEPLOY.store(false, Ordering::SeqCst);
 }
 
-async fn wait_for_retry(delay: f32, restarted: tokio::sync::futures::Notified<'_>) {
+// Subscribe before reading the flag. Restart can arrive while a broker is still
+// dialing, before the registration timer or the retry delay exists.
+async fn until_restart<T>(work: impl std::future::Future<Output = T>) -> Option<T> {
+    let restarted = MANUAL_RESTART_NOTIFY.notified();
+    if MANUAL_RESTARTED.load(Ordering::SeqCst) {
+        return None;
+    }
     select! {
-        _ = sleep(delay) => {}
-        _ = restarted => {}
+        biased;
+        _ = restarted => None,
+        result = work => Some(result),
     }
 }
 
@@ -383,10 +391,20 @@ pub struct RendezvousMediator {
 }
 
 impl RendezvousMediator {
-    pub fn restart() {
+    fn restart_registration(stop_service: bool) {
+        if stop_service {
+            let active = ACTIVE_SERVER.read().unwrap().upgrade();
+            if let Some(server) = active {
+                server.write().unwrap().close_connections();
+            }
+        }
         SHOULD_EXIT.store(true, Ordering::SeqCst);
         MANUAL_RESTARTED.store(true, Ordering::SeqCst);
         MANUAL_RESTART_NOTIFY.notify_waiters();
+    }
+
+    pub fn restart() {
+        Self::restart_registration(Config::get_bool_option("stop-service"));
         crate::test_nat_type();
         #[cfg(not(target_os = "ios"))]
         crate::geodomdesk_relay_probe::notify_network_change();
@@ -407,9 +425,9 @@ impl RendezvousMediator {
         if crate::platform::is_installed() && crate::is_server() {
             crate::updater::start_auto_update();
         }
-        check_zombie();
         let server = new_server();
-        if config::option2bool("stop-service", &Config::get_option("stop-service")) {
+        *ACTIVE_SERVER.write().unwrap() = Arc::downgrade(&server);
+        if Config::get_bool_option("stop-service") {
             crate::test_rendezvous_server();
         }
         let server_cloned = server.clone();
@@ -431,18 +449,16 @@ impl RendezvousMediator {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();
             *SOLVING_PK_MISMATCH.lock().await = "".to_owned();
-            if !config::option2bool("stop-service", &Config::get_option("stop-service"))
-                && !crate::platform::installing_service()
-            {
+            MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+            SHOULD_EXIT.store(false, Ordering::SeqCst);
+            if !Config::get_bool_option("stop-service") && !crate::platform::installing_service() {
                 let mut futs = Vec::new();
                 let servers = Config::get_rendezvous_servers();
-                SHOULD_EXIT.store(false, Ordering::SeqCst);
-                MANUAL_RESTARTED.store(false, Ordering::SeqCst);
-                for host in servers.clone() {
+                for host in servers {
                     let server = server.clone();
                     let timeout = timeout.clone();
                     futs.push(tokio::spawn(async move {
-                        if let Err(err) = Self::start(server, host).await {
+                        if let Some(Err(err)) = until_restart(Self::start(server, host)).await {
                             #[cfg(target_os = "macos")]
                             if crate::platform::is_host_unreachable_error(&err) {
                                 // An app update can briefly invalidate its Local Network policy.
@@ -468,14 +484,8 @@ impl RendezvousMediator {
             }
             Config::reset_online();
             let timeout = *timeout.read().unwrap();
-            // Subscribe before checking the flag so a restart cannot miss the wait.
-            let restarted = MANUAL_RESTART_NOTIFY.notified();
-            if !MANUAL_RESTARTED.load(Ordering::SeqCst) {
-                let elapsed = conn_start_time.elapsed().as_millis() as u64;
-                if elapsed < timeout {
-                    wait_for_retry(((timeout - elapsed) / 1000) as _, restarted).await;
-                }
-            } else {
+            let remaining = Duration::from_millis(timeout).saturating_sub(conn_start_time.elapsed());
+            if until_restart(tokio::time::sleep(remaining)).await.is_none() {
                 // https://github.com/rustdesk/rustdesk/issues/12233
                 sleep(0.033).await;
             }
@@ -1331,27 +1341,13 @@ impl RendezvousMediator {
             end_ice_attempt(&session_key_for_cleanup, &own_ice_tx, ice_tasks).await;
             if let Err(err) = result {
                 log::warn!("webrtc wait_connected failed: {}", err);
-                // Release the pc now rather than waiting for the ICE agent to time out into a
-                // terminal state (~30s); this also drops the SESSIONS entry promptly. The slot
-                // goes with it and comes back when the teardown has finished, not when this task
-                // gives up on the offer: what it stands for is a peer connection built for an
-                // unauthenticated offer, and one that will not die still costs what it costs.
-                // `pc.close()` has no timeout of its own, so were the slot freed here a teardown
-                // that never finished would leave the pcs to pile up unbounded, with the count
-                // reading zero. Detached, the wait is on WEBRTC_RT, which owns the pc, and not on
-                // this task.
+                // Keep the admission slot until the ICE runtime finishes closing the peer,
+                // even if the offer task is cancelled during teardown.
                 stream.close_detached_with(slot);
                 return;
             }
-            // The channel is open: from here the session is a connection like any other, and the
-            // connection layer's own limits apply to it.
+            // The open session now owns the transport and closes it on drop.
             drop(slot);
-            // create_tcp_connection takes ownership of the stream; keep a handle to close the pc
-            // once the session returns. It runs the whole session and returns Ok on normal end,
-            // Err on setup failure — either way the pc must be closed, else it lingers forever in
-            // SESSIONS (its state handler only fires on a terminal ICE state, which a cleanly
-            // closed session may never reach) leaking the pc, channels, and socket fds.
-            let stream_for_cleanup = stream.clone();
             if let Err(err) = crate::server::create_tcp_connection(
                 server,
                 Stream::WebRTC(stream),
@@ -1363,7 +1359,6 @@ impl RendezvousMediator {
             {
                 log::warn!("failed to create WebRTC server connection: {}", err);
             }
-            stream_for_cleanup.close().await;
         });
 
         Ok(answer)
@@ -2285,9 +2280,9 @@ impl Drop for CheckIfResendPk {
 #[cfg(test)]
 mod tests {
     use super::{
-        connection_meta, mpsc, tokio, wait_for_retry, AnswererSlot, Duration, IceRoute,
+        connection_meta, mpsc, tokio, until_restart, AnswererSlot, Duration, IceRoute,
         Instant, IntoTargetAddr, Ordering, PunchHoleSent, RendezvousMediator, RendezvousMessage,
-        CONNECT_TIMEOUT, MANUAL_RESTARTED, MANUAL_RESTART_NOTIFY, MAX_WEBRTC_ANSWERERS,
+        CONNECT_TIMEOUT, MANUAL_RESTARTED, MAX_WEBRTC_ANSWERERS,
         SHOULD_EXIT, TCP_PUNCHES, UDP_PUNCHES,
     };
     use hbb_common::{protobuf::Message as _, tokio::net::{TcpListener, UdpSocket}};
@@ -2392,21 +2387,34 @@ mod tests {
     async fn manual_restart_interrupts_retry_wait() {
         let _guard = REGISTRATION_TEST_LOCK.lock().await;
         const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
-        let waiting = wait_for_retry(
-            (CONNECT_TIMEOUT / 1000) as _,
-            MANUAL_RESTART_NOTIFY.notified(),
-        );
+        let waiting = until_restart(tokio::time::sleep(Duration::from_millis(CONNECT_TIMEOUT)));
         tokio::pin!(waiting);
         assert!(hbb_common::futures::poll!(waiting.as_mut()).is_pending());
 
-        RendezvousMediator::restart();
+        RendezvousMediator::restart_registration(false);
         let result = tokio::time::timeout(WAKE_TIMEOUT, waiting).await;
+        // A broker scheduled after the notification must not dial either.
+        let late = until_restart(std::future::ready(())).await;
         MANUAL_RESTARTED.store(false, Ordering::SeqCst);
         SHOULD_EXIT.store(false, Ordering::SeqCst);
-        assert!(
-            result.is_ok(),
-            "restart must interrupt the pending retry delay"
-        );
+        assert!(result.unwrap().is_none());
+        assert!(late.is_none());
+        assert!(until_restart(std::future::ready(())).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn network_restart_preserves_sessions_but_service_stop_cancels_immediately() {
+        let _guard = REGISTRATION_TEST_LOCK.lock().await;
+        let server = crate::server::new_for_test();
+        *super::ACTIVE_SERVER.write().unwrap() = std::sync::Arc::downgrade(&server);
+        let active = server.read().unwrap().session_stop();
+        RendezvousMediator::restart_registration(false);
+        assert!(!active.is_cancelled());
+        RendezvousMediator::restart_registration(true);
+        assert!(active.is_cancelled());
+        assert!(!server.read().unwrap().session_stop().is_cancelled());
+        MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+        SHOULD_EXIT.store(false, Ordering::SeqCst);
     }
 
     // The places are the bound and they come back on drop: a punch past the limit is declined

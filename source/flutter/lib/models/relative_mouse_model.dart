@@ -45,12 +45,8 @@ class RelativeMouseModel {
   // Native relative mouse mode support (macOS only)
   // Uses CGAssociateMouseAndMouseCursorPosition to lock cursor and NSEvent monitor for raw delta.
   static MethodChannel? _hostChannel;
-  // The currently active model receiving native mouse delta events.
-  // Note: Race condition between multiple sessions is not a concern here because
-  // when relative mouse mode is active, the cursor is locked and the user cannot
-  // switch to another session window. The user must first exit relative mouse mode
-  // (via Cmd+G on macOS or Ctrl+Alt on Windows/Linux) before they can interact
-  // with a different session.
+  // Reserve the model before the native call so cancellation can immediately
+  // enqueue a matching unlock, even if the enable reply has not arrived.
   static RelativeMouseModel? _activeNativeModel;
   static bool _hostChannelInitialized = false;
 
@@ -92,24 +88,16 @@ class RelativeMouseModel {
       if (_hostChannel == null) return false;
     }
 
-    // Defensive guard: prevent overwriting an already-active native session.
-    // In practice, this should not happen because when relative mouse mode is active,
-    // the cursor is locked and the user cannot switch to another session window.
-    // The user must first exit relative mouse mode (via Cmd+G on macOS or Ctrl+Alt on
-    // Windows/Linux) before interacting with a different session.
     if (_activeNativeModel != null && _activeNativeModel != this) {
       debugPrint(
           '[RelMouse] Another model already has native relative mouse mode active');
       return false;
     }
 
+    _activeNativeModel = this;
     try {
-      final result =
-          await _hostChannel!.invokeMethod('enableNativeRelativeMouseMode');
-      if (result == true) {
-        _activeNativeModel = this;
-        return true;
-      }
+      return await _hostChannel!.invokeMethod('enableNativeRelativeMouseMode') ==
+          true;
     } catch (e) {
       debugPrint('[RelMouse] Failed to enable native relative mouse mode: $e');
     }
@@ -126,14 +114,13 @@ class RelativeMouseModel {
       return;
     }
 
+    // MethodChannel delivers calls in order. A late unlock reply must not
+    // clear ownership of a subsequent enable on this channel.
+    _activeNativeModel = null;
     try {
       await _hostChannel!.invokeMethod('disableNativeRelativeMouseMode');
     } catch (e) {
       debugPrint('[RelMouse] Failed to disable native relative mouse mode: $e');
-    } finally {
-      if (_activeNativeModel == this) {
-        _activeNativeModel = null;
-      }
     }
   }
 
@@ -160,9 +147,9 @@ class RelativeMouseModel {
   // Track whether a recenter operation is in progress to prevent overlapping calls.
   bool _recenterInProgress = false;
 
-  // Request token for async enable operation to prevent stale callbacks.
-  // Incremented on each enable attempt, callbacks check if token still matches.
+  // Invalidate pending platform calls on every new request and every cleanup.
   int _enableRequestId = 0;
+  bool _enablePending = false;
 
   // Throttle buffer for batching mouse move messages (reduces network flooding).
   int _pendingDeltaX = 0;
@@ -333,6 +320,7 @@ class RelativeMouseModel {
   }
 
   void onWindowBlur() {
+    if (_enablePending) cancelRelativeMouseMode();
     if (!enabled.value) return;
 
     // Focus can change while the pointer is outside the window (e.g. taskbar activation).
@@ -376,7 +364,11 @@ class RelativeMouseModel {
       return;
     }
     _lastToggle = now;
-    setRelativeMouseMode(!enabled.value);
+    setRelativeMouseMode(!enabled.value && !_enablePending);
+  }
+
+  void cancelRelativeMouseMode() {
+    if (enabled.value || _enablePending) setRelativeMouseMode(false);
   }
 
   bool setRelativeMouseMode(bool value) {
@@ -386,9 +378,10 @@ class RelativeMouseModel {
     }
 
     if (value) {
-      if (!keyboardPerm() || isViewCamera()) {
+      if ((isDesktop && _disposed) || !keyboardPerm() || isViewCamera()) {
         return false;
       }
+      if (enabled.value || _enablePending) return true;
 
       if (isDesktop && _imageWidgetSize == null) {
         // Desktop only: Ensure image widget size is available for proper center calculation.
@@ -406,40 +399,8 @@ class RelativeMouseModel {
     if (value) {
       try {
         if (isDesktop) {
-          final requestId = ++_enableRequestId;
-          if (isMacOS) {
-            // macOS: Use native relative mouse mode with CGAssociateMouseAndMouseCursorPosition
-            // This locks the cursor in place and provides raw delta via NSEvent monitor.
-            _enableNativeRelativeMouseMode().then((success) {
-              // Guard against stale callback: user may have toggled off relative mode
-              // while the async enable was in progress.
-              if (_enableRequestId != requestId) {
-                return;
-              }
-              if (success) {
-                _completeEnableRelativeMouseMode();
-              }
-              // Note: _enableNativeRelativeMouseMode already handles its own cleanup on failure
-            });
-          } else {
-            // Windows/Linux: Use Flutter-based cursor recenter approach
-            if (!getPointerInsideImage()) {
-              _releaseCursorClip();
-            }
-
-            updatePointerLockCenter().then((_) => _recenterMouse()).then((_) {
-              if (_enableRequestId != requestId) {
-                return;
-              }
-              _completeEnableRelativeMouseMode();
-            }).catchError((e) {
-              if (_enableRequestId != requestId) {
-                return;
-              }
-              debugPrint('[RelMouse] Platform setup failed: $e');
-              _resetState();
-            });
-          }
+          _enablePending = true;
+          unawaited(_enableDesktop(++_enableRequestId));
         } else {
           // Mobile: enable immediately (no platform-specific setup needed)
           _completeEnableRelativeMouseMode();
@@ -449,33 +410,35 @@ class RelativeMouseModel {
         return false;
       }
     } else {
-      // Best-effort marker for Rust rdev grab loop (ESC behavior).
-      // Bypass keyboardPerm check to ensure Rust state is always synced,
-      // even if permission was revoked while relative mode was active.
-      _sendMouseMessageToSession(
-        {
-          'relative_mouse_mode': '0',
-        },
-        disableRelativeOnError: false,
-        bypassKeyboardPerm: true,
-      );
-
-      // Desktop only: cursor manipulation
-      if (isDesktop) {
-        if (isMacOS) {
-          // macOS: Disable native relative mouse mode
-          // This already calls CGAssociateMouseAndMouseCursorPosition(1) to re-associate mouse
-          _disableNativeRelativeMouseMode();
-        } else {
-          _releaseCursorClip();
-        }
-      }
-      enabled.value = false;
-      _resetState();
-      onDisabled?.call();
+      _disableWithCleanup();
     }
 
     return true;
+  }
+
+  Future<void> _enableDesktop(int requestId) async {
+    try {
+      final bool ready;
+      if (isMacOS) {
+        ready = await _enableNativeRelativeMouseMode();
+      } else {
+        if (!getPointerInsideImage()) _releaseCursorClip();
+        _pointerLockCenterScreen = null;
+        await updatePointerLockCenter();
+        ready = _pointerLockCenterScreen != null;
+      }
+      if (_enableRequestId != requestId) return;
+      if (!ready || !keyboardPerm() || isViewCamera()) {
+        _disableWithCleanup();
+        return;
+      }
+      _enablePending = false;
+      _completeEnableRelativeMouseMode();
+    } catch (e) {
+      if (_enableRequestId != requestId) return;
+      debugPrint('[RelMouse] Platform setup failed: $e');
+      _disableWithCleanup();
+    }
   }
 
   /// Called when platform setup completes successfully to finalize enabling relative mouse mode.
@@ -723,6 +686,7 @@ class RelativeMouseModel {
     // Prevent overlapping recenter operations under high-frequency mouse moves.
     if (_recenterInProgress) return;
     _recenterInProgress = true;
+    final requestId = _enableRequestId;
 
     try {
       if (!enabled.value) return;
@@ -735,7 +699,9 @@ class RelativeMouseModel {
 
       for (int attempt = 0; attempt < _recenterMaxRetries; attempt++) {
         // Check preconditions before each attempt.
-        if (!enabled.value || !getPointerInsideImage()) return;
+        if (requestId != _enableRequestId ||
+            !enabled.value ||
+            !getPointerInsideImage()) return;
 
         final ok = bind.mainSetCursorPosition(
           x: center.dx.toInt(),
@@ -765,6 +731,7 @@ class RelativeMouseModel {
 
   Future<void> updatePointerLockCenter({Offset? localCenter}) async {
     if (!isDesktop) return;
+    final requestId = _enableRequestId;
 
     // Null safety check for kWindowId.
     if (kWindowId == null) {
@@ -777,6 +744,7 @@ class RelativeMouseModel {
     try {
       final wc = WindowController.fromWindowId(kWindowId!);
       final frame = await wc.getFrame();
+      if (requestId != _enableRequestId) return;
 
       if (frame.width <= 0 || frame.height <= 0) {
         if (enabled.value) {
@@ -880,6 +848,7 @@ class RelativeMouseModel {
       // macOS: no clip_cursor (CGAssociateMouseAndMouseCursorPosition stops mouse events)
       // Instead, we use recenter method like other platforms.
     } catch (e) {
+      if (requestId != _enableRequestId) return;
       if (enabled.value) {
         _disableWithCleanup();
       } else {
@@ -982,6 +951,8 @@ class RelativeMouseModel {
   }
 
   void _resetState() {
+    _enableRequestId++;
+    _enablePending = false;
     // Flush any pending delta before clearing state.
     // This ensures the last buffered movement is sent before values are zeroed.
     // Fire-and-forget: we don't wait for the async send to complete.

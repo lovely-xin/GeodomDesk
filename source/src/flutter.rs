@@ -1089,6 +1089,15 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn directory_error(&self, id: i32, path: &str, err: String) {
+        let value = json!({"path": path, "error": err}).to_string();
+        self.push_event(
+            if id == 0 { "file_dir" } else { "empty_dirs" },
+            &[("is_local", "false"), ("value", &value)],
+            &[],
+        );
+    }
+
     fn job_done(&self, id: i32, file_num: i32) {
         self.push_event(
             "job_done",
@@ -1790,7 +1799,7 @@ pub fn session_start_(
     event_stream: StreamSink<EventToUI>,
 ) -> ResultType<FlutterSession> {
     let session = sessions::session_for_start(session_id, id)?;
-    let (previous, first_view) = {
+    let previous = {
         let mut views = session.session_handlers.write().unwrap();
         let Some(handler) = views.get_mut(session_id) else {
             bail!("The session view was closed");
@@ -1801,7 +1810,7 @@ pub fn session_start_(
         if previous.is_some() {
             handler.renderer.detach_outputs();
         }
-        (previous, views.len() == 1)
+        previous
     };
     // A tab moved to another window keeps its peer and swaps only its stream.
     try_send_close_event(&previous);
@@ -1811,7 +1820,9 @@ pub fn session_start_(
         session
             .ui_handler
             .push_event_to::<&str>("window_ready", &[], &[session_id]);
-    } else if first_view {
+    } else {
+        // Several views can register before any stream attaches. The connection
+        // round starts exactly once from Idle, regardless of registration order.
         session.start();
     }
     Ok(session)
@@ -1828,7 +1839,7 @@ fn try_send_close_event(event_stream: &Option<StreamSink<EventToUI>>) {
 pub fn update_text_clipboard_required() {
     let is_required = sessions::get_sessions()
         .iter()
-        .filter(|s| s.connection_round_state.lock().unwrap().is_connected())
+        .filter(|s| s.connection_round_state.lock().unwrap().is_logged_in())
         .any(|s| s.is_default() && s.is_text_clipboard_required());
     #[cfg(target_os = "android")]
     let _ = scrap::android::ffi::call_clipboard_manager_enable_client_clipboard(is_required);
@@ -1839,7 +1850,7 @@ pub fn update_text_clipboard_required() {
 pub fn update_file_clipboard_required() {
     let is_required = sessions::get_sessions()
         .iter()
-        .filter(|s| s.connection_round_state.lock().unwrap().is_connected())
+        .filter(|s| s.connection_round_state.lock().unwrap().is_logged_in())
         .any(|s| s.is_default() && s.is_file_clipboard_required());
     Client::set_is_file_clipboard_required(is_required);
 }
@@ -1858,6 +1869,7 @@ pub fn send_clipboard_msg_to_other_sessions(msg: Message, except_session_id: u64
 #[cfg(not(target_os = "ios"))]
 fn send_clipboard_msg_impl(msg: Message, _is_file: bool, except_session_id: Option<u64>) {
     for s in sessions::get_sessions() {
+        let Some(sender) = s.clipboard_sender() else { continue };
         if !s.is_default() {
             continue;
         }
@@ -1871,25 +1883,24 @@ fn send_clipboard_msg_impl(msg: Message, _is_file: bool, except_session_id: Opti
             if crate::is_support_file_copy_paste_num(s.lc.read().unwrap().version)
                 && s.is_file_clipboard_required()
             {
-                s.send(Data::Message(msg.clone()));
+                let _ = sender.send(Data::Message(msg.clone()));
             }
             continue;
         }
         if s.is_text_clipboard_required() {
             // Check if the client supports multi clipboards
             if let Some(message::Union::MultiClipboards(multi_clipboards)) = &msg.union {
-                let version = s.ui_handler.peer_info.read().unwrap().version.clone();
-                let platform = s.ui_handler.peer_info.read().unwrap().platform.clone();
+                let info = s.ui_handler.peer_info.read().unwrap();
                 if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(
-                    &version,
-                    &platform,
+                    &info.version,
+                    &info.platform,
                     multi_clipboards,
                 ) {
-                    s.send(Data::Message(msg_out));
+                    let _ = sender.send(Data::Message(msg_out));
                     continue;
                 }
             }
-            s.send(Data::Message(msg.clone()));
+            let _ = sender.send(Data::Message(msg.clone()));
         }
     }
 }

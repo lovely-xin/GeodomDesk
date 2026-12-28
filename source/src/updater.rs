@@ -154,14 +154,19 @@ fn start_auto_update_check() -> Sender<UpdateMsg> {
     return tx;
 }
 
+fn update_check_interval(result: &ResultType<()>) -> Duration {
+    if let Err(e) = result {
+        log::error!("Error checking for updates: {}", e);
+        RETRY_INTERVAL
+    } else {
+        DUR_ONE_DAY
+    }
+}
+
 fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
     std::thread::sleep(INITIAL_CHECK_DELAY);
-    if let Err(e) = check_update(false) {
-        log::error!("Error checking for updates: {}", e);
-    }
-
+    let mut check_interval = update_check_interval(&check_update(false));
     let mut last_check_time = Instant::now();
-    let mut check_interval = DUR_ONE_DAY;
     loop {
         let recv_res = rx_msg.recv_timeout(check_interval);
         match &recv_res {
@@ -175,12 +180,10 @@ fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
                     check_interval = RETRY_INTERVAL;
                     continue;
                 }
-                if let Err(e) = check_update(matches!(recv_res, Ok(UpdateMsg::CheckUpdate))) {
-                    log::error!("Error checking for updates: {}", e);
-                    check_interval = RETRY_INTERVAL;
-                } else {
+                let result = check_update(matches!(recv_res, Ok(UpdateMsg::CheckUpdate)));
+                check_interval = update_check_interval(&result);
+                if result.is_ok() {
                     last_check_time = Instant::now();
-                    check_interval = DUR_ONE_DAY;
                 }
             }
             Ok(UpdateMsg::Exit) => break,
@@ -607,4 +610,16 @@ pub fn check_update_as_root() -> ResultType<bool> {
         );
     }
     result.map(|_| true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_update_check_retries_before_the_daily_interval() {
+        let failure = Err(hbb_common::anyhow::anyhow!("offline"));
+        assert_eq!(update_check_interval(&failure), RETRY_INTERVAL);
+        assert_eq!(update_check_interval(&Ok(())), DUR_ONE_DAY);
+    }
 }

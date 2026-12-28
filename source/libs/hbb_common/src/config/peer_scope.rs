@@ -162,6 +162,7 @@ impl LocalConfig {
         action: &str,
         ids: Vec<String>,
         sync: bool,
+        seen_credential: u64,
     ) -> Result<()> {
         if matches!(action, "favorite" | "unfavorite") {
             return Self::commit_local_update(|config| {
@@ -195,8 +196,12 @@ impl LocalConfig {
                 .duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
             for id in ids {
                 let path = PeerConfig::scoped_path(&id, owner.as_deref());
-                let revision = pending.get(&id).map_or(now, |v| now.max(v.saturating_add(1)));
                 let forget = action == "forget";
+                // Clearing a credential wins a tie with the revision the user saw.
+                let mut revision = pending.get(&id).map_or(now, |v| now.max(v.saturating_add(1)));
+                if forget {
+                    revision = revision.max(seen_credential);
+                }
                 // Keep the original ciphertext until the whole batch is durable.
                 // Locked profiles stay local and must not enter the cloud queue.
                 if sync {
@@ -205,7 +210,7 @@ impl LocalConfig {
                         Ok(meta) if meta.is_file() && std::fs::rename(&path, &backup).is_ok() => {
                             backups.push((path.clone(), backup.clone()));
                             if forget {
-                                Self::forget_password(&backup, &path, revision)?;
+                                revision = Self::forget_password(&backup, &path, revision)?;
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -249,13 +254,15 @@ impl LocalConfig {
         source: &std::path::Path,
         path: &std::path::Path,
         revision: u64,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         // This file is still encrypted. Do not alter trust or OS credentials.
         let mut peer: PeerConfig = try_load_path(source)?;
+        let revision = revision.max(peer.credential_revision().unwrap_or_default());
         peer.password.clear();
         peer.options.remove(super::RECENT_HASH_EDIT);
         peer.options.insert(super::RECENT_CREDENTIAL_AT.into(), revision.to_string());
-        Self::store_atomic(path.to_owned(), &peer)
+        Config::store_atomic(path.to_owned(), &peer)?;
+        Ok(revision)
     }
 
     fn recent_queue(&self, account: &str, key: &str) -> Result<HashMap<String, u64>> {
@@ -299,24 +306,9 @@ impl LocalConfig {
         if next.options == config.options && next.fav == config.fav {
             return Ok(result);
         }
-        Self::store_atomic(Config::file_("_local"), &next)?;
+        Config::store_atomic(Config::file_("_local"), &next)?;
         *config = next;
         Ok(result)
-    }
-
-    fn store_atomic(path: std::path::PathBuf, value: &impl serde::Serialize) -> Result<()> {
-        let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-        let write = || -> Result<()> {
-            store_path(temporary.clone(), value)?;
-            std::fs::OpenOptions::new().write(true).open(&temporary)?.sync_all()?;
-            std::fs::rename(&temporary, &path)?;
-            Ok(())
-        };
-        if let Err(err) = write() {
-            let _ = std::fs::remove_file(temporary);
-            return Err(err);
-        }
-        Ok(())
     }
 
     /// Commit token, profile, directory binding and both queues in one write.

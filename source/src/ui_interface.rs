@@ -780,10 +780,8 @@ pub fn get_error() -> String {
     #[cfg(target_os = "linux")]
     {
         let dtype = crate::platform::linux::get_display_server();
-        if crate::platform::linux::DISPLAY_SERVER_WAYLAND == dtype {
-            return crate::server::wayland::common_get_error();
-        }
-        if dtype != crate::platform::linux::DISPLAY_SERVER_X11 {
+        if crate::platform::linux::DISPLAY_SERVER_WAYLAND != dtype
+            && crate::platform::linux::DISPLAY_SERVER_X11 != dtype {
             return format!(
                 "{} {}, {}",
                 crate::client::translate("Unsupported display server".to_owned()),

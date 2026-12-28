@@ -1,6 +1,7 @@
 """Run native packaging tools against inert fixtures; never installs a client."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -12,6 +13,25 @@ from unittest import mock
 from pathlib import Path
 
 from packaging import repack_deb
+
+
+class RustRunnerTests(unittest.TestCase):
+    def test_conflicting_subcrate_scopes_fail_before_running_cargo(self):
+        from packaging import run_rust_tests
+
+        with mock.patch.object(run_rust_tests, "run_step") as step:
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+                with self.assertRaises(SystemExit) as rejected:
+                    run_rust_tests.main(["--subcrates-only", "--skip-subcrates"])
+            self.assertEqual(rejected.exception.code, 2)
+            self.assertIn("--subcrates-only", errors.getvalue())
+            self.assertIn("--skip-subcrates", errors.getvalue())
+            step.assert_not_called()
+            run_rust_tests.main(["--subcrates-only"])
+            self.assertEqual(step.call_count, len(run_rust_tests.SUBCRATE_COMMANDS))
+            step.reset_mock()
+            run_rust_tests.main(["--skip-subcrates"])
+            step.assert_called()
 
 
 class PrinterBundleTests(unittest.TestCase):

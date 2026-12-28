@@ -1542,18 +1542,27 @@ class __FileTransferLogPageState extends State<_FileTransferLogPage> {
                                               ),
                                             ),
                                           ),
-                                        Offstage(
-                                          offstage: !(item.isTransfer() &&
-                                              item.state !=
-                                                  JobState.inProgress),
-                                          child: Text(
+                                        if (item.state == JobState.error)
+                                          Text(
+                                            item.err.isEmpty
+                                                ? item.display()
+                                                : translate(item.err),
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: Theme.of(context)
+                                                  .colorScheme
+                                                  .error,
+                                            ),
+                                          )
+                                        else if (item.isTransfer() &&
+                                            item.state != JobState.inProgress)
+                                          Text(
                                             item.display(),
                                             style: TextStyle(
                                               fontSize: 12,
                                               color: MyTheme.darkGray,
                                             ),
                                           ),
-                                        ),
                                         if (item.totalSize > 0)
                                           Offstage(
                                             offstage: item.state !=

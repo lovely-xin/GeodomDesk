@@ -25,20 +25,11 @@ class CmFileModel {
           _transfer(TransferJobSerdeData.fromJson(item));
         }
       } else if (evt['rename'] != null) {
-        final data = FileRenameLog.fromJson(jsonDecode(evt['rename']));
-        _action(data.connId, 0, '${data.path} → ${data.newName}',
-            CmFileAction.rename);
-      } else if (evt['remove'] != null || evt['create_dir'] != null) {
-        final data = FileActionLog.fromJson(
-            jsonDecode(evt['remove'] ?? evt['create_dir']));
-        _action(
-            data.connId,
-            data.id,
-            data.path,
-            evt['remove'] != null
-                ? CmFileAction.remove
-                : CmFileAction.createDir,
-            directory: data.dir);
+        _action(CmFileAction.rename, jsonDecode(evt['rename']));
+      } else if (evt['remove'] != null) {
+        _action(CmFileAction.remove, jsonDecode(evt['remove']));
+      } else if (evt['create_dir'] != null) {
+        _action(CmFileAction.createDir, jsonDecode(evt['create_dir']));
       }
     } catch (e) {
       debugPrint('Invalid file transfer event: ${e.runtimeType}');
@@ -92,24 +83,29 @@ class CmFileModel {
     }
   }
 
-  void _action(int connId, int id, String path, CmFileAction action,
-      {bool directory = false}) {
-    final client = _client(connId);
+  void _action(CmFileAction action, Map<String, dynamic> data) {
+    final client = _client(data['connId']);
     if (client == null) return;
+    final String path = data['path'];
+    final String error = data['error'] ?? '';
     final jobs = client.fileTransfers;
     final before = jobs.length;
-    if (action == CmFileAction.remove && directory) {
+    if (action == CmFileAction.remove && data['dir'] == true && error.isEmpty) {
       jobs.removeWhere((job) =>
           job.action == CmFileAction.remove &&
+          job.state == JobState.done &&
           (job.fileName.startsWith('$path/') ||
-              job.fileName.startsWith('$path\\')));
+              (isWindows && job.fileName.startsWith('$path\\'))));
     }
     final removed = before - jobs.length;
     jobs.add(CmFileLog()
-      ..id = id
-      ..fileName = path
+      ..id = data['id'] ?? 0
+      ..fileName = action == CmFileAction.rename
+          ? '$path → ${data['newName']}'
+          : path
       ..action = action
-      ..state = JobState.done);
+      ..err = error
+      ..state = error.isEmpty ? JobState.done : JobState.error);
     _unread(client, removed);
   }
 
@@ -196,46 +192,5 @@ class TransferJobSerdeData {
           done: d['done'] ?? false,
           cancel: d['cancel'] ?? false,
           error: d['error'] ?? '',
-        );
-}
-
-class FileActionLog {
-  int id = 0;
-  int connId = 0;
-  String path = '';
-  bool dir = false;
-
-  FileActionLog({
-    required this.connId,
-    required this.id,
-    required this.path,
-    required this.dir,
-  });
-
-  FileActionLog.fromJson(dynamic d)
-      : this(
-          connId: d['connId'] ?? 0,
-          id: d['id'] ?? 0,
-          path: d['path'] ?? '',
-          dir: d['dir'] ?? false,
-        );
-}
-
-class FileRenameLog {
-  int connId = 0;
-  String path = '';
-  String newName = '';
-
-  FileRenameLog({
-    required this.connId,
-    required this.path,
-    required this.newName,
-  });
-
-  FileRenameLog.fromJson(dynamic d)
-      : this(
-          connId: d['connId'] ?? 0,
-          path: d['path'] ?? '',
-          newName: d['newName'] ?? '',
         );
 }

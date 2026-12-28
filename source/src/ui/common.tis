@@ -324,6 +324,7 @@ handler.msgbox_retry = function(type, title, text, link, hasRetry) {
 
 function retryConnect(cancelTimer=false) {
     if (cancelTimer) self.timer(0, retryConnect);
+    if (handler.resetPermissions) handler.resetPermissions();
     if (!is_port_forward) connecting();
     handler.reconnect(false);
 }

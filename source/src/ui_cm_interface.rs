@@ -613,7 +613,6 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     .await
             );
         }
-        let (tx_log, mut rx_log) = mpsc::unbounded_channel::<String>();
 
         self.running = false;
         loop {
@@ -688,12 +687,18 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                             Err(error) => ipc::FS::WriteError { id, file_num, err: error.to_string() },
                                         };
                                     }
-                                    handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id).await;
+                                    if let Some((action, log)) = handle_fs(
+                                        fs, &mut write_jobs, &mut self.read_jobs, &self.tx, self.conn_id,
+                                    ).await {
+                                        self.cm.ui_handler.file_transfer_log(action, &log);
+                                    }
                                     if let Some(log) = uploads.snapshot(&write_jobs) {
                                         self.cm.ui_handler.file_transfer_log("transfer", &log);
                                     }
                                 }
-                                Data::FileTransferLog((action, log)) => {
+                                // Older services also log file actions on submission.
+                                // Mutations are reported here after the filesystem returns.
+                                Data::FileTransferLog((action, log)) if action == "transfer" => {
                                     self.cm.ui_handler.file_transfer_log(&action, &log);
                                 }
                                 #[cfg(target_os = "windows")]
@@ -783,36 +788,18 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     }
                 }
                 Some(data) = self.rx.recv() => {
-                    // For FileBlockFromCM, data is sent separately via send_raw (data field has #[serde(skip)]).
-                    // This avoids JSON encoding overhead for large binary data.
-                    // This mirrors the WriteBlock pattern in start_ipc (see rx_to_cm handler).
-                    //
-                    // Note: Empty data (for empty files) is correctly handled. BytesCodec with raw=false
-                    // (the default for IPC connections) adds a length prefix, so send_raw(Bytes::new())
-                    // sends a 1-byte frame that next_raw() can correctly receive as empty data.
-                    if let Data::FileBlockFromCM { id, file_num, ref data, compressed, conn_id } = data {
-                        // Send metadata first (data field is skipped by serde), then raw data bytes
-                        if let Err(e) = self.stream.send(&Data::FileBlockFromCM {
-                            id,
-                            file_num,
-                            data: bytes::Bytes::new(), // placeholder, skipped by serde
-                            compressed,
-                            conn_id,
-                        }).await {
-                            log::error!("error sending FileBlockFromCM metadata: {}", e);
-                            break;
-                        }
-                        if let Err(e) = self.stream.send_raw(data.clone()).await {
-                            log::error!("error sending FileBlockFromCM data: {}", e);
-                            break;
-                        }
-                        continue;
-                    }
                     if let Err(e) = self.stream.send(&data).await {
                         log::error!("error encountered in IPC task, quitting: {}", e);
                         break;
                     }
                     match &data {
+                        // The JSON header omits the payload. Empty files still need a frame.
+                        Data::FileBlockFromCM { data, .. } => {
+                            if let Err(e) = self.stream.send_raw(data.clone()).await {
+                                log::error!("File block IPC failed: {e}");
+                                break;
+                            }
+                        }
                         Data::SwitchPermission{name: _name, enabled: _enabled} => {
                             #[cfg(target_os = "windows")]
                             {
@@ -848,10 +835,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         }
                     }
                 },
-                Some(job_log) = rx_log.recv() => {
-                    self.cm.ui_handler.file_transfer_log("transfer", &job_log);
-                }
-                _ = file_timer.tick(), if fs::read_ready(&self.read_jobs) => {
+                _ = file_timer.tick(), if self.rx.is_empty() && fs::read_ready(&self.read_jobs) => {
                     if let Some(log) = downloads.snapshot(&self.read_jobs) {
                         self.cm.ui_handler.file_transfer_log("transfer", &log);
                     }
@@ -993,12 +977,11 @@ pub async fn start_listen<T: InvokeUiCM>(
             Some(Data::FS(fs)) => {
                 // Android doesn't need CM-side file reading (no need_validate_file_read_access)
                 let mut read_jobs_placeholder: Vec<fs::TransferJob> = Vec::new();
-                handle_fs(
+                let _ = handle_fs(
                     fs,
                     &mut write_jobs,
                     &mut read_jobs_placeholder,
                     &tx,
-                    None,
                     current_id,
                 )
                 .await;
@@ -1038,19 +1021,19 @@ pub async fn start_listen<T: InvokeUiCM>(
 }
 
 #[cfg(not(target_os = "ios"))]
+type FileLog = (&'static str, String);
+
+#[cfg(not(target_os = "ios"))]
 async fn finish_write(
     jobs: &mut Vec<fs::TransferJob>,
     id: i32,
     file_num: i32,
     error: Option<String>,
     tx: &UnboundedSender<Data>,
-    tx_log: Option<&UnboundedSender<String>>,
-) {
+) -> Option<FileLog> {
     // Take the job before reporting an error. A queued Done or a second bad
     // block must not commit the partial file or report a second result.
-    let Some(mut job) = fs::remove_job(id, jobs) else {
-        return;
-    };
+    let mut job = fs::remove_job(id, jobs)?;
     let error = match error {
         Some(error) => {
             #[cfg(target_os = "android")]
@@ -1073,14 +1056,15 @@ async fn finish_write(
         Some(err) => send_raw(fs::new_error(id, err, file_num), tx),
         None => send_raw(fs::new_done(id, file_num), tx),
     }
-    if let Some(tx) = tx_log {
-        allow_err!(tx.send(serialize_transfer_job(
+    Some((
+        "transfer",
+        serialize_transfer_job(
             &job,
             error.is_none(),
             false,
-            error.as_deref().unwrap_or_default()
-        )));
-    }
+            error.as_deref().unwrap_or_default(),
+        ),
+    ))
 }
 
 #[cfg(not(any(target_os = "ios")))]
@@ -1089,9 +1073,8 @@ async fn handle_fs(
     write_jobs: &mut Vec<fs::TransferJob>,
     read_jobs: &mut Vec<fs::TransferJob>,
     tx: &UnboundedSender<Data>,
-    tx_log: Option<&UnboundedSender<String>>,
-    _conn_id: i32,
-) {
+    conn_id: i32,
+) -> Option<FileLog> {
     // Android is scoped-storage only, so every peer supplied path has to stay inside the
     // app workspace. This is the filesystem boundary, keep it enforced here even though
     // `Connection` rejects out-of-workspace requests earlier as well.
@@ -1120,11 +1103,18 @@ async fn handle_fs(
         };
         if let Some((path, id, file_num, allow_empty)) = checked {
             if !crate::common::is_peer_path_allowed_async(path, allow_empty).await {
-                log::warn!("Reject file operation outside the app workspace: {}", path);
-                if id >= 0 {
-                    send_raw(fs::new_error(id, "Permission denied", file_num), tx);
-                }
-                return;
+                log::warn!("Reject file operation outside the app workspace");
+                let msg = match &fs {
+                    ipc::FS::ReadDir { .. } => {
+                        fs::new_directory_error(path, false, "Permission denied")
+                    }
+                    ipc::FS::ReadEmptyDirs { .. } => {
+                        fs::new_directory_error(path, true, "Permission denied")
+                    }
+                    _ => fs::new_error(id, "Permission denied", file_num),
+                };
+                send_raw(msg, tx);
+                return None;
             }
         }
         if let ipc::FS::Rename { path, new_name, id } = &fs {
@@ -1141,7 +1131,7 @@ async fn handle_fs(
                     destination
                 );
                 send_raw(fs::new_error(*id, "Permission denied", 0), tx);
-                return;
+                return None;
             }
         }
     }
@@ -1163,13 +1153,44 @@ async fn handle_fs(
             id,
             recursive,
         } => {
-            remove_dir(path, id, recursive, tx).await;
+            let target = fs::get_path(&path);
+            return Some(
+                file_action(
+                    id,
+                    0,
+                    tx,
+                    "remove",
+                    serde_json::json!({ "connId": conn_id, "path": path, "dir": true }),
+                    move || remove_dir(target, recursive),
+                )
+                .await,
+            );
         }
         ipc::FS::RemoveFile { path, id, file_num } => {
-            remove_file(path, id, file_num, tx).await;
+            return Some(
+                file_action(
+                    id,
+                    file_num,
+                    tx,
+                    "remove",
+                    serde_json::json!({ "connId": conn_id, "path": path, "dir": false }),
+                    move || fs::remove_file(&path),
+                )
+                .await,
+            );
         }
         ipc::FS::CreateDir { path, id } => {
-            create_dir(path, id, tx).await;
+            return Some(
+                file_action(
+                    id,
+                    0,
+                    tx,
+                    "create_dir",
+                    serde_json::json!({ "connId": conn_id, "path": path, "dir": true }),
+                    move || fs::create_dir(&path),
+                )
+                .await,
+            );
         }
         ipc::FS::NewWrite {
             path,
@@ -1205,7 +1226,7 @@ async fn handle_fs(
             if let Err(e) = job.set_files(file_entries) {
                 log::warn!("Reject unsafe transfer file list for {}: {}", path, e);
                 send_raw(fs::new_error(id, e, file_num), tx);
-                return;
+                return None;
             }
             job.total_size = total_size;
             job.conn_id = conn_id;
@@ -1220,18 +1241,14 @@ async fn handle_fs(
                     send_raw(fs::new_error(id, error, job.file_num()), tx);
                 }
                 job.remove_download_file();
-                if let Some(tx) = tx_log {
-                    if let Err(e) = tx.send(serialize_transfer_job(&job, false, true, "")) {
-                        log::error!("error sending transfer job log via IPC: {}", e);
-                    }
-                }
+                return Some(("transfer", serialize_transfer_job(&job, false, true, "")));
             }
         }
         ipc::FS::WriteDone { id, file_num } => {
-            finish_write(write_jobs, id, file_num, None, tx, tx_log).await;
+            return finish_write(write_jobs, id, file_num, None, tx).await;
         }
         ipc::FS::WriteError { id, file_num, err } => {
-            finish_write(write_jobs, id, file_num, Some(err), tx, tx_log).await;
+            return finish_write(write_jobs, id, file_num, Some(err), tx).await;
         }
         ipc::FS::WriteBlock {
             id,
@@ -1250,7 +1267,7 @@ async fn handle_fs(
                     })
                     .await
                 {
-                    finish_write(write_jobs, id, file_num, Some(err.to_string()), tx, tx_log).await;
+                    return finish_write(write_jobs, id, file_num, Some(err.to_string()), tx).await;
                 }
             }
         }
@@ -1280,7 +1297,7 @@ async fn handle_fs(
                     if let fs::DataSource::FilePath(p) = &job.data_source {
                         let path = get_string(&fs::TransferJob::join(p, &file.name));
                         if !job.set_digest(file_num, file_size, last_modified) {
-                            return;
+                            return None;
                         }
                         #[cfg(target_os = "android")]
                         let digest_result = if fs::android::is_path(path.as_ref()) {
@@ -1320,13 +1337,12 @@ async fn handle_fs(
                                 }
                             }
                             Err(err) => {
-                                finish_write(
+                                return finish_write(
                                     write_jobs,
                                     id,
                                     file_num,
                                     Some(err.to_string()),
                                     tx,
-                                    tx_log,
                                 )
                                 .await;
                             }
@@ -1339,13 +1355,12 @@ async fn handle_fs(
             if let Ok(r) = FileTransferSendConfirmRequest::parse_from_bytes(&bytes) {
                 if let Some(job) = fs::get_job(r.id, write_jobs) {
                     if let Err(error) = job.resume_upload(r.file_num, r.offset_blk()).await {
-                        finish_write(
+                        return finish_write(
                             write_jobs,
                             r.id,
                             r.file_num,
                             Some(error.to_string()),
                             tx,
-                            tx_log,
                         )
                         .await;
                     }
@@ -1353,7 +1368,17 @@ async fn handle_fs(
             }
         }
         ipc::FS::Rename { id, path, new_name } => {
-            rename_file(path, new_name, id, tx).await;
+            return Some(
+                file_action(
+                    id,
+                    0,
+                    tx,
+                    "rename",
+                    serde_json::json!({ "connId": conn_id, "path": path, "newName": new_name }),
+                    move || fs::rename_file(&path, &new_name),
+                )
+                .await,
+            );
         }
         ipc::FS::ReadFile {
             path,
@@ -1381,11 +1406,7 @@ async fn handle_fs(
         // have persistent job tracking.
         ipc::FS::CancelRead { id, conn_id: _ } => {
             if let Some(job) = fs::remove_job(id, read_jobs) {
-                if let Some(tx) = tx_log {
-                    if let Err(e) = tx.send(serialize_transfer_job(&job, false, true, "")) {
-                        log::error!("error sending transfer job log via IPC: {}", e);
-                    }
-                }
+                return Some(("transfer", serialize_transfer_job(&job, false, true, "")));
             }
         }
         ipc::FS::SendConfirmForRead {
@@ -1425,6 +1446,7 @@ async fn handle_fs(
         }
         _ => {}
     }
+    None
 }
 
 /// Start a read job in CM for file transfer from server to client (Windows only).
@@ -1607,7 +1629,7 @@ async fn read_all_files(
     tx: &UnboundedSender<Data>,
 ) {
     let path_clone = path.clone();
-    let result = spawn_blocking(move || fs::get_recursive_files(&path, include_hidden)).await;
+    let result = spawn_blocking(move || fs::files_for_removal(&path, include_hidden)).await;
 
     let result = match result {
         Ok(Ok(files)) => {
@@ -1640,27 +1662,28 @@ async fn read_all_files(
     }
 }
 
-#[cfg(not(any(target_os = "ios")))]
+#[cfg(not(target_os = "ios"))]
 async fn read_empty_dirs(dir: &str, include_hidden: bool, tx: &UnboundedSender<Data>) {
     let path = dir.to_owned();
-    let path_clone = dir.to_owned();
-
-    if let Ok(Ok(fds)) =
-        spawn_blocking(move || fs::get_empty_dirs_recursive(&path, include_hidden)).await
-    {
-        let mut msg_out = Message::new();
-        let mut file_response = FileResponse::new();
-        file_response.set_empty_dirs(ReadEmptyDirsResponse {
-            path: path_clone,
-            empty_dirs: fds,
-            ..Default::default()
-        });
-        msg_out.set_file_response(file_response);
-        send_raw(msg_out, tx);
-    }
+    let result = spawn_blocking(move || fs::get_empty_dirs_recursive(&path, include_hidden)).await;
+    let msg = match result {
+        Ok(Ok(empty_dirs)) => {
+            let mut msg = Message::new();
+            msg.mut_file_response()
+                .set_empty_dirs(ReadEmptyDirsResponse {
+                    path: dir.to_owned(),
+                    empty_dirs,
+                    ..Default::default()
+                });
+            msg
+        }
+        Ok(Err(err)) => fs::new_directory_error(dir, true, err),
+        Err(err) => fs::new_directory_error(dir, true, err),
+    };
+    send_raw(msg, tx);
 }
 
-#[cfg(not(any(target_os = "ios")))]
+#[cfg(not(target_os = "ios"))]
 async fn read_dir(dir: &str, include_hidden: bool, tx: &UnboundedSender<Data>) {
     let path = {
         if dir.is_empty() {
@@ -1676,96 +1699,55 @@ async fn read_dir(dir: &str, include_hidden: bool, tx: &UnboundedSender<Data>) {
     let result = spawn_blocking(move || fs::read_dir(&path, include_hidden)).await;
     let msg_out = match result {
         Ok(Ok(fd)) => {
-            let mut msg_out = Message::new();
-            let mut file_response = FileResponse::new();
-            file_response.set_dir(fd);
-            msg_out.set_file_response(file_response);
-            msg_out
+            let mut msg = Message::new();
+            msg.mut_file_response().set_dir(fd);
+            msg
         }
-        Ok(Err(err)) => fs::new_error(0, err, -1),
-        Err(err) => fs::new_error(0, err, -1),
+        Ok(Err(err)) => fs::new_directory_error(dir, false, err),
+        Err(err) => fs::new_directory_error(dir, false, err),
     };
     send_raw(msg_out, tx);
 }
 
-#[cfg(not(any(target_os = "ios")))]
-async fn handle_result<F: std::fmt::Display, S: std::fmt::Display>(
-    res: std::result::Result<std::result::Result<(), F>, S>,
+#[cfg(not(target_os = "ios"))]
+async fn file_action(
     id: i32,
     file_num: i32,
     tx: &UnboundedSender<Data>,
-) {
-    match res {
+    action: &'static str,
+    mut entry: serde_json::Value,
+    run: impl FnOnce() -> ResultType<()> + Send + 'static,
+) -> FileLog {
+    let result = spawn_blocking(run)
+        .await
+        .map_err(hbb_common::anyhow::Error::from)
+        .and_then(|result| result);
+    entry["id"] = id.into();
+    match result {
+        Ok(()) => send_raw(fs::new_done(id, file_num), tx),
         Err(err) => {
+            entry["error"] = err.to_string().into();
             send_raw(fs::new_error(id, err, file_num), tx);
-        }
-        Ok(Err(err)) => {
-            send_raw(fs::new_error(id, err, file_num), tx);
-        }
-        Ok(Ok(())) => {
-            send_raw(fs::new_done(id, file_num), tx);
         }
     }
+    (action, entry.to_string())
 }
 
-#[cfg(not(any(target_os = "ios")))]
-async fn remove_file(path: String, id: i32, file_num: i32, tx: &UnboundedSender<Data>) {
-    handle_result(
-        spawn_blocking(move || fs::remove_file(&path)).await,
-        id,
-        file_num,
-        tx,
-    )
-    .await;
-}
-
-#[cfg(not(any(target_os = "ios")))]
-async fn create_dir(path: String, id: i32, tx: &UnboundedSender<Data>) {
-    handle_result(
-        spawn_blocking(move || fs::create_dir(&path)).await,
-        id,
-        0,
-        tx,
-    )
-    .await;
-}
-
-#[cfg(not(any(target_os = "ios")))]
-async fn rename_file(path: String, new_name: String, id: i32, tx: &UnboundedSender<Data>) {
-    handle_result(
-        spawn_blocking(move || fs::rename_file(&path, &new_name)).await,
-        id,
-        0,
-        tx,
-    )
-    .await;
-}
-
-#[cfg(not(any(target_os = "ios")))]
-async fn remove_dir(path: String, id: i32, recursive: bool, tx: &UnboundedSender<Data>) {
-    let path = fs::get_path(&path);
-    handle_result(
-        spawn_blocking(move || {
-            #[cfg(target_os = "android")]
-            if fs::android::is_path(&path) {
-                return if recursive {
-                    fs::android::remove_empty_tree(&fs::get_string(&path))
-                } else {
-                    fs::android::remove_empty_dir(&fs::get_string(&path))
-                };
-            }
-            if recursive {
-                fs::remove_all_empty_dir(&path)
-            } else {
-                std::fs::remove_dir(&path).map_err(|err| err.into())
-            }
-        })
-        .await,
-        id,
-        0,
-        tx,
-    )
-    .await;
+#[cfg(not(target_os = "ios"))]
+fn remove_dir(path: PathBuf, recursive: bool) -> ResultType<()> {
+    #[cfg(target_os = "android")]
+    if fs::android::is_path(&path) {
+        return if recursive {
+            fs::android::remove_empty_tree(&fs::get_string(&path))
+        } else {
+            fs::android::remove_empty_dir(&fs::get_string(&path))
+        };
+    }
+    if recursive {
+        fs::remove_all_empty_dir(&path)
+    } else {
+        std::fs::remove_dir(&path).map_err(Into::into)
+    }
 }
 
 #[cfg(not(any(target_os = "ios")))]
@@ -1948,13 +1930,55 @@ mod tests {
 
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[tokio::test]
+    async fn mutation_log_matches_disk_result_and_peer_reply() {
+        let folder = std::env::temp_dir().join(format!("action-{}", uuid::Uuid::new_v4()));
+        let path = folder.to_string_lossy().into_owned();
+        let (tx, mut replies) = unbounded_channel();
+        for (name, success) in [("remove", false), ("create_dir", true), ("remove", true)] {
+            let action = if name == "create_dir" {
+                ipc::FS::CreateDir {
+                    id: 1,
+                    path: path.clone(),
+                }
+            } else {
+                ipc::FS::RemoveDir {
+                    id: 1,
+                    path: path.clone(),
+                    recursive: false,
+                }
+            };
+            let (event, json) = handle_fs(action, &mut Vec::new(), &mut Vec::new(), &tx, 5)
+                .await
+                .unwrap();
+            assert_eq!(event, name);
+            assert_eq!(folder.is_dir(), name == "create_dir");
+            let entry: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(entry["connId"], 5);
+            assert_eq!(entry["path"], path);
+            assert_eq!(entry["dir"], true);
+            let Data::RawMessage(bytes) = replies.try_recv().unwrap() else {
+                panic!("expected file reply")
+            };
+            let msg = Message::parse_from_bytes(&bytes).unwrap();
+            if success {
+                assert_eq!(msg.file_response().done().id, 1);
+                assert!(entry.get("error").is_none());
+            } else {
+                assert_eq!(msg.file_response().error().id, 1);
+                assert_eq!(entry["error"], msg.file_response().error().error);
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[tokio::test]
     async fn upload_error_wins_over_queued_done() {
         let dir = std::env::temp_dir().join(format!("upload-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         let target = dir.join("existing");
         fs::write(&target, b"original").unwrap();
         let (tx, mut replies) = unbounded_channel();
-        let (log, mut logs) = unbounded_channel();
+        let mut logs = Vec::new();
         let mut jobs = Vec::new();
         for message in [
             ipc::FS::NewWrite {
@@ -1980,7 +2004,7 @@ mod tests {
             },
             ipc::FS::WriteDone { id: 1, file_num: 1 },
         ] {
-            handle_fs(message, &mut jobs, &mut Vec::new(), &tx, Some(&log), 1).await;
+            logs.extend(handle_fs(message, &mut jobs, &mut Vec::new(), &tx, 1).await);
         }
         assert!(jobs.is_empty());
         let Data::RawMessage(bytes) = replies.try_recv().unwrap() else {
@@ -1995,10 +2019,11 @@ mod tests {
             1
         );
         assert!(replies.try_recv().is_err());
-        let entry: serde_json::Value = serde_json::from_str(&logs.try_recv().unwrap()).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].0, "transfer");
+        let entry: serde_json::Value = serde_json::from_str(&logs[0].1).unwrap();
         assert_eq!(entry["done"], false);
         assert!(!entry["error"].as_str().unwrap().is_empty());
-        assert!(logs.try_recv().is_err());
         assert_eq!(fs::read(target).unwrap(), b"original");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2047,7 +2072,9 @@ mod tests {
                 offset_blk: 0,
                 conn_id: 1,
             };
-            handle_fs(reply, &mut Vec::new(), &mut jobs, &tx, None, 1).await;
+            assert!(handle_fs(reply, &mut Vec::new(), &mut jobs, &tx, 1)
+                .await
+                .is_none());
         }
         assert_eq!(jobs[0].file_num(), 1);
         assert!(jobs[0].file_is_waiting());
@@ -2080,38 +2107,32 @@ mod tests {
         });
     }
 
-    #[test]
-    #[cfg(not(any(target_os = "ios")))]
-    fn read_dir_reports_success_and_error() {
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            let (tx, mut rx) = unbounded_channel();
-            let dir = std::env::temp_dir().join(format!("read-dir-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&dir).unwrap();
+    #[tokio::test]
+    #[cfg(not(target_os = "ios"))]
+    async fn directory_replies_identify_the_request_after_a_folder_disappears() {
+        let (tx, mut rx) = unbounded_channel();
+        let dir = std::env::temp_dir().join(format!("read-dir-{}", uuid::Uuid::new_v4()));
+        let path = dir.to_str().unwrap();
+        fs::create_dir(&dir).unwrap();
+        let mut response = || match rx.try_recv().unwrap() {
+            Data::RawMessage(bytes) => Message::parse_from_bytes(&bytes)
+                .unwrap()
+                .take_file_response(),
+            _ => panic!("unexpected response"),
+        };
+        super::read_dir(path, false, &tx).await;
+        assert_eq!(response().dir().path, path);
+        super::read_empty_dirs(path, false, &tx).await;
+        assert_eq!(response().empty_dirs().empty_dirs[0].path, path);
+        fs::remove_dir(&dir).unwrap();
 
-            super::read_dir(&dir.to_string_lossy(), false, &tx).await;
-
-            match rx.recv().await.unwrap() {
-                Data::RawMessage(bytes) => {
-                    let mut msg = Message::new();
-                    msg.merge_from_bytes(&bytes).unwrap();
-                    assert_eq!(msg.file_response().dir().path, dir.to_string_lossy());
-                }
-                _ => panic!("unexpected data"),
-            }
-            fs::remove_dir_all(&dir).unwrap();
-
-            super::read_dir(&dir.to_string_lossy(), false, &tx).await;
-
-            match rx.recv().await.unwrap() {
-                Data::RawMessage(bytes) => {
-                    let mut msg = Message::new();
-                    msg.merge_from_bytes(&bytes).unwrap();
-                    assert_eq!(msg.file_response().error().id, 0);
-                    assert!(!msg.file_response().error().error.is_empty());
-                }
-                _ => panic!("unexpected data"),
-            }
-        });
+        super::read_dir(path, false, &tx).await;
+        super::read_empty_dirs(path, false, &tx).await;
+        for id in [0, -1] {
+            let err = response().take_error();
+            assert_eq!(err.id, id);
+            assert_eq!(err.directory_path.as_deref(), Some(path));
+            assert!(!err.error.is_empty());
+        }
     }
 }

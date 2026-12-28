@@ -924,5 +924,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Invalid address book name", "通訊錄名稱無效"),
         ("Closing this window hides it to the background; active tunnels keep running.", "關閉此視窗後，程式會在背景執行，使用中的通道不會中斷。"),
         ("Could not start this session. Close the previous window and try again.", "無法啟動此工作階段。請關閉上一個視窗後再試。"),
+        ("Close the %current% tab for this device before opening %requested%.", "如要開啟 %requested%，請先關閉此裝置的 %current% 分頁。"),
+        ("Windows will ask you to sign in when you open an RDP connection.", "開啟 RDP 連線時，Windows 會提示你登入。"),
+        ("Account changed. Close this tab and reconnect.", "帳號已切換。請關閉此分頁後重新連線。"),
+        ("Could not save the change. The tunnel rule may return next time.", "無法儲存變更。下次連線時，這條通道規則可能會再次出現。"),
+        ("Printer installed. Check the printer settings after your next update.", "印表機已安裝。下次升級後，請檢查印表機設定。"),
     ].iter().cloned().collect();
 }

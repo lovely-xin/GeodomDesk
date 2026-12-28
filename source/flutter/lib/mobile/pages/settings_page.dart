@@ -168,6 +168,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     }
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
       var update = false;
 
       if (_hasIgnoreBattery) {
@@ -176,23 +177,13 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         }
       }
 
-      if (await checkAndUpdateStartOnBoot()) {
-        update = true;
-      }
-
-      // start on boot depends on ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS and SYSTEM_ALERT_WINDOW
-      var enableStartOnBoot =
-          await gFFI.invokeMethod(AndroidChannel.kGetStartOnBootOpt);
-      if (enableStartOnBoot) {
-        if (!await canStartOnBoot()) {
-          enableStartOnBoot = false;
-          gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, false);
+      if (isAndroid) {
+        _enableStartOnBoot =
+            await gFFI.invokeMethod(AndroidChannel.kGetStartOnBootOpt);
+        if (_enableStartOnBoot) {
+          await checkAndUpdateStartOnBoot();
+          update = true;
         }
-      }
-
-      if (enableStartOnBoot != _enableStartOnBoot) {
-        update = true;
-        _enableStartOnBoot = enableStartOnBoot;
       }
 
       var checkUpdateOnStartup =
@@ -248,7 +239,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         _isUsingPublicServer = isUsingPublicServer;
       }
 
-      if (update) {
+      if (mounted && update) {
         setState(() {});
       }
     });
@@ -263,11 +254,12 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    if (isAndroid && state == AppLifecycleState.resumed) {
       () async {
-        final ibs = await checkAndUpdateIgnoreBatteryStatus();
+        final ibs =
+            _hasIgnoreBattery && await checkAndUpdateIgnoreBatteryStatus();
         final sob = await checkAndUpdateStartOnBoot();
-        if (ibs || sob) {
+        if (mounted && (ibs || sob)) {
           setState(() {});
         }
       }();
@@ -286,15 +278,10 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   }
 
   Future<bool> checkAndUpdateStartOnBoot() async {
-    if (!await canStartOnBoot() && _enableStartOnBoot) {
-      _enableStartOnBoot = false;
-      debugPrint(
-          "checkAndUpdateStartOnBoot and set _enableStartOnBoot -> false");
-      gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, false);
-      return true;
-    } else {
-      return false;
-    }
+    if (!_enableStartOnBoot || await canStartOnBoot() || !mounted) return false;
+    _enableStartOnBoot = false;
+    gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, false);
+    return true;
   }
 
   @override
@@ -620,25 +607,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               style: Theme.of(context).textTheme.bodySmall),
         ]),
         onToggle: (toValue) async {
-          if (toValue) {
-            // 1. request kIgnoreBatteryOptimizations
-            if (!await AndroidPermissionManager.check(
-                kRequestIgnoreBatteryOptimizations)) {
-              if (!await AndroidPermissionManager.request(
-                  kRequestIgnoreBatteryOptimizations)) {
-                return;
-              }
-            }
-
-            // 2. request kSystemAlertWindow
-            if (!await AndroidPermissionManager.check(kSystemAlertWindow)) {
-              if (!await AndroidPermissionManager.request(kSystemAlertWindow)) {
-                return;
-              }
-            }
-
-            // (Optional) 3. request input permission
-          }
+          if (toValue && !await canStartOnBoot(request: true)) return;
+          if (!mounted) return;
           setState(() => _enableStartOnBoot = toValue);
 
           gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, toValue);
@@ -1133,13 +1103,18 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     return settings;
   }
 
-  Future<bool> canStartOnBoot() async {
-    // start on boot depends on ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS and SYSTEM_ALERT_WINDOW
-    if (_hasIgnoreBattery && !_ignoreBatteryOpt) {
-      return false;
-    }
-    if (!await AndroidPermissionManager.check(kSystemAlertWindow)) {
-      return false;
+  Future<bool> canStartOnBoot({bool request = false}) async {
+    // Match BootReceiver even when the separate battery settings tile is hidden.
+    for (final permission in const [
+      kRequestIgnoreBatteryOptimizations,
+      kSystemAlertWindow,
+    ]) {
+      if (await AndroidPermissionManager.check(permission)) continue;
+      if (!request ||
+          !mounted ||
+          !await AndroidPermissionManager.request(permission)) {
+        return false;
+      }
     }
     return true;
   }

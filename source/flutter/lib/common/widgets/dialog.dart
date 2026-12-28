@@ -988,7 +988,7 @@ _connectDialog(
   bool waitForAccept = false,
 }) async {
   final cancelSession = dialogManager.sessionCancel();
-  final active = dialogManager.sessionGuard();
+  final active = dialogManager.sessionGuard(sameAttempt: true);
   final errUsername = ''.obs;
   String? passwordError;
   var rememberPassword = false;
@@ -1197,6 +1197,7 @@ void showWaitUacDialog(
 // Another username && password dialog?
 void showRequestElevationDialog(
     SessionID sessionId, OverlayDialogManager dialogManager) {
+  final active = dialogManager.sessionGuard(sameAttempt: true);
   RxString groupValue = ''.obs;
   RxString errUser = ''.obs;
   RxString errPwd = ''.obs;
@@ -1323,6 +1324,7 @@ void showRequestElevationDialog(
   dialogManager.show(tag: '$sessionId-request-elevation',
       (setState, close, context) {
     void submit() {
+      if (!active()) return close();
       if (groupValue.value == 'logon') {
         if (userController.text.isEmpty) {
           errUser.value = translate('Empty Username');
@@ -1442,6 +1444,7 @@ void showWaitAcceptDialog(SessionID sessionId, String type, String title,
 
 void showRestartRemoteDevice(PeerInfo pi, String id, SessionID sessionId,
     OverlayDialogManager dialogManager) async {
+  final active = dialogManager.sessionGuard(sameAttempt: true);
   final res = await dialogManager
       .show<bool>((setState, close, context) => CustomAlertDialog(
             title: Row(children: [
@@ -1468,31 +1471,32 @@ void showRestartRemoteDevice(PeerInfo pi, String id, SessionID sessionId,
             onCancel: close,
             onSubmit: () => close(true),
           ));
-  if (res == true) bind.sessionRestartRemoteDevice(sessionId: sessionId);
+  if (res == true && active()) {
+    bind.sessionRestartRemoteDevice(sessionId: sessionId);
+  }
 }
 
-showSetOSPassword(
-  SessionID sessionId,
-  bool login,
-  OverlayDialogManager dialogManager,
-  String? osPassword,
-  Function()? closeCallback,
-) async {
-  final controller = TextEditingController();
-  osPassword ??=
+Future<void> showSetOSPassword(FFI ffi, {required bool login}) async {
+  final sessionId = ffi.sessionId;
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
+  bool canInput() => active() && ffi.ffiModel.keyboard;
+  if (!canInput()) return;
+  final osPassword =
       await bind.sessionGetOption(sessionId: sessionId, arg: 'os-password') ??
           '';
+  if (!canInput()) return;
+  if (login && osPassword.isNotEmpty) {
+    await bind.sessionInputOsPassword(sessionId: sessionId, value: osPassword);
+    return;
+  }
   var autoLogin =
       await bind.sessionGetOption(sessionId: sessionId, arg: 'auto-login') !=
           '';
-  controller.text = osPassword;
-  dialogManager.show((setState, close, context) {
-    closeWithCallback([dynamic]) {
-      close();
-      if (closeCallback != null) closeCallback();
-    }
-
+  if (!canInput()) return;
+  final controller = TextEditingController(text: osPassword);
+  await ffi.dialogManager.show((setState, close, context) {
     submit() {
+      if (!canInput()) return close();
       var text = controller.text.trim();
       bind.sessionPeerOption(
           sessionId: sessionId, name: 'os-password', value: text);
@@ -1503,7 +1507,7 @@ showSetOSPassword(
       if (text != '' && login) {
         bind.sessionInputOsPassword(sessionId: sessionId, value: text);
       }
-      closeWithCallback();
+      close();
     }
 
     return CustomAlertDialog(
@@ -1537,7 +1541,7 @@ showSetOSPassword(
         dialogButton(
           "Cancel",
           icon: Icon(Icons.close_rounded),
-          onPressed: closeWithCallback,
+          onPressed: close,
           isOutline: true,
         ),
         dialogButton(
@@ -1547,8 +1551,10 @@ showSetOSPassword(
         ),
       ],
       onSubmit: submit,
-      onCancel: closeWithCallback,
+      onCancel: close,
     );
+  }).whenComplete(() {
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
   });
 }
 
@@ -1599,10 +1605,12 @@ Widget buildNoteTextField({
 }
 
 showAuditDialog(FFI ffi) async {
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
   final controller = TextEditingController(
       text: bind.sessionGetLastAuditNote(sessionId: ffi.sessionId));
   ffi.dialogManager.show((setState, close, context) {
     submit() {
+      if (!active()) return close();
       var text = controller.text;
       bind.sessionSendNote(sessionId: ffi.sessionId, note: text);
       close();
@@ -1926,17 +1934,35 @@ void editAbTagDialog(
 }
 
 void editAbPeerNoteDialog(String id) {
+  final model = gFFI.abModel;
+  final book = model.current;
+  if (book.isLegacy() || !book.canWrite() || !model.isCurrentBook(book)) return;
+  final peer = model.find(id);
+  if (peer == null) return;
+  final controller = TextEditingController(text: peer.note);
+  var closed = false;
   var isInProgress = false;
-  final currentNote = gFFI.abModel.getPeerNote(id);
-  var controller = TextEditingController(text: currentNote);
+  String? error;
 
   gFFI.dialogManager.show((setState, close, context) {
     submit() async {
+      if (closed || isInProgress) return;
+      if (!book.sessionActive) return close();
+      if (!model.isCurrentBook(book)) {
+        setState(() => error = translate('push_ab_failed_tip'));
+        return;
+      }
       setState(() {
         isInProgress = true;
+        error = null;
       });
-      await gFFI.abModel.changeNote(id: id, note: controller.text);
-      close();
+      final saved = await model.changeNote(id: id, note: controller.text);
+      if (closed) return;
+      if (saved || !book.sessionActive) return close();
+      setState(() {
+        isInProgress = false;
+        error = translate('push_ab_failed_tip');
+      });
     }
 
     return CustomAlertDialog(
@@ -1946,12 +1972,15 @@ void editAbPeerNoteDialog(String id) {
         children: [
           TextField(
             controller: controller,
+            readOnly: isInProgress,
             autofocus: true,
             maxLines: 3,
             minLines: 1,
             maxLength: 300,
             decoration: InputDecoration(
               labelText: translate('Note'),
+              errorText: error,
+              errorMaxLines: 3,
             ),
           ).workaroundFreezeLinuxMint(),
           // NOT use Offstage to wrap LinearProgressIndicator
@@ -1960,11 +1989,14 @@ void editAbPeerNoteDialog(String id) {
       ),
       actions: [
         dialogButton("Cancel", onPressed: close, isOutline: true),
-        dialogButton("OK", onPressed: submit),
+        dialogButton("OK", onPressed: isInProgress ? null : submit),
       ],
       onSubmit: submit,
       onCancel: close,
     );
+  }).whenComplete(() {
+    closed = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
   });
 }
 
@@ -2175,7 +2207,7 @@ void enter2FaDialog(
   final RxBool submitReady = false.obs;
   final RxBool trustThisDevice = false.obs;
   final cancelSession = dialogManager.sessionCancel();
-  final active = dialogManager.sessionGuard();
+  final active = dialogManager.sessionGuard(sameAttempt: true);
 
   dialogManager.dismissAll();
   dialogManager.show((setState, close, context) {
@@ -2292,7 +2324,9 @@ void showWindowsSessionsDialog(
 void addPeersToAbDialog(
   List<Peer> peers,
 ) async {
+  final source = gFFI.abModel.current;
   Future<bool> addTo(String abname) async {
+    if (!gFFI.abModel.isCurrentBook(source)) return false;
     final mapList = peers.map((e) {
       var json = e.toJson();
       // remove password when add to another address book to avoid re-share
@@ -2301,6 +2335,7 @@ void addPeersToAbDialog(
       return json;
     }).toList();
     final errMsg = await gFFI.abModel.addPeersTo(mapList, abname);
+    if (!gFFI.abModel.isCurrentBook(source)) return false;
     if (errMsg == null) {
       showToast(translate('Successful'));
       return true;
@@ -2340,6 +2375,7 @@ void addPeersToAbDialog(
       if (isInProgress.value) {
         return;
       }
+      if (!gFFI.abModel.isCurrentBook(source)) return close();
       if (controller.text != gFFI.abModel.translatedName(currentName.value)) {
         BotToast.showText(
             text:
@@ -2349,7 +2385,8 @@ void addPeersToAbDialog(
       }
       isInProgress.value = true;
       try {
-        if (await addTo(currentName.value)) {
+        if (await addTo(currentName.value) ||
+            !gFFI.abModel.isCurrentBook(source)) {
           close();
         }
       } finally {

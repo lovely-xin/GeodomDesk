@@ -38,6 +38,12 @@ struct Profile {
     force_relay: bool,
 }
 
+impl Profile {
+    fn credential_time(&self) -> u64 {
+        self.hash_updated_at.unwrap_or(self.timestamp).min(self.timestamp)
+    }
+}
+
 fn millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
@@ -101,8 +107,7 @@ pub(crate) fn mark_imported_credential(peer: &mut PeerConfig, modified: Option<S
 
 pub(crate) fn mark_saved_credential(peer: &mut PeerConfig) {
     let now = millis(SystemTime::now());
-    let last = peer.options.get(RECENT_CREDENTIAL_AT)
-        .and_then(|s| s.parse::<u64>().ok()).unwrap_or_default();
+    let last = peer.credential_revision().unwrap_or_default();
     set_credential_revision(peer, now.max(last.saturating_add(1)), !peer.password.is_empty());
 }
 
@@ -135,12 +140,21 @@ fn edit_times(peer: &PeerConfig, timestamp: u64) -> HashMap<&'static str, u64> {
         .collect()
 }
 
+// A new save can follow a clear issued by a slightly faster clock. Preserve
+// that ordering even when the file system timestamp has not caught up yet.
+fn record_time(modified: SystemTime, peer: &PeerConfig) -> u64 {
+    let time = millis(modified);
+    edit_time(peer, "hash")
+        .filter(|&at| at > time && at <= time.saturating_add(300_000))
+        .unwrap_or(time)
+}
+
 pub(crate) fn record(id: &str, modified: SystemTime, peer: &PeerConfig) -> Option<String> {
     if !device_id(id) || peer.info.platform.is_empty() {
         return None;
     }
     let profile = Profile {
-        timestamp: millis(modified),
+        timestamp: record_time(modified, peer),
         view_style: preference(&peer.view_style).to_owned(),
         scroll_style: preference(&peer.scroll_style).to_owned(),
         image_quality: preference(&peer.image_quality).to_owned(),
@@ -295,7 +309,7 @@ pub(crate) fn sync_records(raw: &str) -> Option<String> {
                 continue;
             }
             let Some(profile) = record(&id, modified, &peer) else { continue; };
-            let times = edit_times(&peer, millis(modified));
+            let times = edit_times(&peer, record_time(modified, &peer));
             let visited = peer.recent_visit();
             let mut row = crate::ui_interface::peer_to_map(id, peer);
             row.insert(FIELD, profile);
@@ -502,10 +516,22 @@ impl RecentIndex {
         Self { entries, floor }
     }
 
+    // Compacted cloud deletions cannot refer to a local-only address.
+    fn history_floor(&self, id: &str) -> u64 {
+        if self.floor > 0 && device_id(id) {
+            self.floor
+        } else {
+            0
+        }
+    }
+
     fn needs_local(&self, id: &str, ts: u64) -> bool {
         match self.entries.get(id) {
             Some((cloud_ts, row, _)) => ts > *cloud_ts || (ts == *cloud_ts && row.is_some()),
-            None => self.floor == 0 || ts > self.floor,
+            None => {
+                let floor = self.history_floor(id);
+                floor == 0 || ts > floor
+            }
         }
     }
 
@@ -513,7 +539,7 @@ impl RecentIndex {
         let removed = match self.entries.get(&id) {
             Some((when, None, _)) => *when,
             Some(_) => 0,
-            None => self.floor,
+            None => self.history_floor(&id),
         };
         if removed > 0 && visited <= removed {
             return;
@@ -768,6 +794,18 @@ fn cli_recent_history_requires_matching_account() {
     assert!(!cli_account_matches("", "", Some("owner"), "owner"));
 }
 
+#[cfg(any(feature = "flutter", test))]
+pub(crate) fn cached_credential_revision(token: &str, id: &str) -> u64 {
+    let Some((current, peers, _)) = cached_account_peers() else { return 0 };
+    if current != token {
+        return 0;
+    }
+    peers.iter().filter(|peer| peer.id == id)
+        .filter_map(|peer| parse(&peer.geodom_recent))
+        .map(|profile| profile.credential_time())
+        .max().unwrap_or_default()
+}
+
 fn cached_device(id: &str) -> Option<(AbPeer, u64)> {
     if !device_id(id) {
         return None;
@@ -855,13 +893,13 @@ fn apply_peer(peer: AbPeer, local_timestamp: u64, forgotten_at: u64, local: &mut
     let Some(profile) = parse(&peer.geodom_recent) else {
         return;
     };
-    let hash_ts = profile.hash_updated_at.unwrap_or(profile.timestamp);
-    let saved_at = local.options.get(RECENT_CREDENTIAL_AT)
-        .and_then(|value| value.parse::<u64>().ok()).unwrap_or(local_timestamp);
+    let hash_ts = profile.credential_time();
+    let saved_at = local.credential_revision().unwrap_or(local_timestamp);
     let clear = (profile.removed || peer.geodom_recent_hash_present) && peer.hash.is_empty();
     if forgotten_at > 0 && hash_ts <= forgotten_at {
         if saved_at <= forgotten_at {
             local.password.clear();
+            set_credential_revision(local, forgotten_at, false);
         }
     } else if clear && hash_ts >= saved_at {
         local.password.clear();
@@ -1068,6 +1106,38 @@ mod tests {
     }
 
     #[test]
+    fn compacted_cloud_history_does_not_hide_local_only_addresses() {
+        let host = "123456781";
+        let other_server = "123456781@other.example";
+        let ip = "192.0.2.1";
+        let deleted = "192.0.2.2";
+        let stale = "123456782";
+        let ids = [host, other_server, ip, deleted, stale].map(str::to_owned);
+        let at = |ms| UNIX_EPOCH + Duration::from_millis(ms);
+        let mut paths = ids.clone().map(|id| (id, at(10), PathBuf::new())).to_vec();
+        let pending = HashMap::from([(deleted.to_owned(), 20)]);
+        let mut cloud = vec![remote(host, 40, false)];
+        filter_visible(host, &mut paths, &mut cloud, &pending);
+        let mut index = RecentIndex::new(cloud, &pending, 30);
+        paths.retain(|(id, time, _)| index.needs_local(id, millis(*time)));
+        let visible = paths.iter().map(|p| p.0.as_str()).collect::<Vec<_>>();
+        assert_eq!(visible, [other_server, ip]);
+
+        let row = |id: &str| HashMap::from([("id", id.to_owned())]);
+        for (id, time, _) in paths {
+            index.add_local(id.clone(), millis(time), 0, row(&id));
+        }
+        let expected = vec![row(other_server), row(ip)];
+        assert_eq!(index.finish(), expected);
+        let local = ids
+            .iter()
+            .map(|id| (id.clone(), at(50), 0, row(id)))
+            .collect();
+        let favorites = favorite_rows(&ids, host, local, std::iter::empty(), &[], &pending, 30);
+        assert_eq!(favorites, expected);
+    }
+
+    #[test]
     fn unreadable_files_cannot_hide_or_promote_a_cloud_visit() {
         // Only the first file produced a usable local row during batch loading.
         let local = HashMap::from([
@@ -1222,6 +1292,32 @@ mod tests {
     }
 
     #[test]
+    fn forget_beats_the_observed_credential_but_not_a_subsequent_save() {
+        let now = SystemTime::now();
+        let seen = millis(now) + 30_000;
+        let mut peer = remote("123456789", seen + 500, false);
+        peer.geodom_recent = serde_json::json!({
+            "timestamp": seen + 500, "hash_updated_at": seen,
+        }).to_string();
+        peer.hash = hbb_common::sodiumoxide::base64::encode([7; 32], Variant::Original);
+        let mut local = PeerConfig::default();
+        apply_peer(peer.clone(), 0, seen, &mut local);
+        assert!(local.password.is_empty());
+        assert_eq!(local.credential_revision(), Some(seen));
+        local.password = vec![3; 32];
+        mark_saved_credential(&mut local);
+        let edited = edit_times(&local, record_time(now, &local))["hash"];
+        assert!(edited > seen);
+        apply_peer(peer.clone(), millis(now), seen, &mut local);
+        assert_eq!(local.password, vec![3; 32]);
+        peer.geodom_recent = serde_json::json!({
+            "timestamp": edited + 500, "hash_updated_at": edited + 1,
+        }).to_string();
+        apply_peer(peer, millis(now), seen, &mut local);
+        assert_eq!(local.password, vec![7; 32]);
+    }
+
+    #[test]
     fn hash_updated_at_and_forgotten_protect_credentials_and_blank_placeholders_retain_cloud_fields() {
         // Stale empty hash from hash_updated_at=100 must not wipe a local credential saved at 150
         // even when a subsequent alias edit bumps timestamp to 250.
@@ -1249,8 +1345,12 @@ mod tests {
         apply_peer(stale_cached.clone(), 100, 180, &mut local);
         assert!(local.password.is_empty());
 
-        // A newer local credential saved at 200 (> forgotten_at=180) survives stale Ab cache hash.
-        local.password = vec![5; 32];
+        // A pre-upgrade file has no explicit credential clock. Its own mtime
+        // still distinguishes a newer save from the pending clear.
+        let mut local = PeerConfig {
+            password: vec![5; 32],
+            ..PeerConfig::default()
+        };
         apply_peer(stale_cached, 200, 180, &mut local);
         assert_eq!(local.password, vec![5; 32]);
 

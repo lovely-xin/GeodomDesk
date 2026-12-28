@@ -1,5 +1,8 @@
 #[path = "ipc/auth.rs"]
 mod ipc_auth;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[path = "ipc/cm.rs"]
+pub(crate) mod cm;
 #[cfg(all(windows, test))]
 #[path = "ipc/config_tests.rs"]
 pub(crate) mod config_tests;
@@ -26,8 +29,6 @@ mod ipc_drm;
 // payload types.
 #[cfg(all(target_os = "linux", feature = "drm"))]
 pub use ipc_drm::{start_drm, DmabufDesc, DrmDisplayInfo};
-#[cfg(all(target_os = "linux", feature = "drm"))]
-pub(crate) use ipc_drm::DrmConn;
 #[cfg(all(target_os = "linux", feature = "drm"))]
 pub(crate) use ipc_drm::connect_drm;
 
@@ -1122,9 +1123,8 @@ async fn handle(data: Data, stream: &mut Connection) {
             Some(value) => {
                 let _chk = CheckIfRestart::new();
                 let _nat = CheckTestNatType::new();
-                if let Some(v) = value.get("privacy-mode-impl-key") {
-                    crate::privacy_mode::switch(v);
-                }
+                // The privacy implementation is a default for future activations.
+                // Replacing the active instance here would uncover the screen.
                 #[cfg(all(target_os = "linux", feature = "drm"))]
                 let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
                 if let Err(error) = crate::trusted_devices::config::update_options(value).await {
@@ -1354,23 +1354,19 @@ async fn handle(data: Data, stream: &mut Connection) {
                 .map_err(|error| error.to_string());
             allow_err!(stream.send(&Data::TrustedDeviceResponse(result)).await);
         }
-        Data::InstallOption(opt) => match opt {
-            Some((_k, _v)) => {
-                #[cfg(target_os = "windows")]
-                if let Err(e) = crate::platform::windows::update_install_option(&_k, &_v) {
-                    log::error!(
-                        "Failed to update install option \"{}\" to \"{}\", error: {}",
-                        &_k,
-                        &_v,
-                        e
-                    );
-                }
-            }
-            None => {
-                // `None` is usually used to get values.
-                // This branch is left blank for unification and further use.
-            }
-        },
+        #[cfg(windows)]
+        Data::InstallOption(Some((key, value))) => {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::platform::windows::update_install_option(&key, &value)
+            })
+            .await;
+            let reply = match result {
+                Ok(Ok(())) => Data::InstallOption(None),
+                Ok(Err(err)) => Data::SecurityConfigError(err.to_string()),
+                Err(err) => Data::SecurityConfigError(err.to_string()),
+            };
+            allow_err!(stream.send(&reply).await);
+        }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         Data::PortForwardSessionCount(c) => match c {
             None => {
@@ -2563,12 +2559,13 @@ async fn handle_wayland_screencast_restore_token(
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn set_install_option(k: String, v: String) -> ResultType<()> {
-    if let Ok(mut c) = connect(1000, "").await {
-        c.send(&&Data::InstallOption(Some((k, v)))).await?;
-        // do not put below before connect, because we need to check should_exit
-        c.next_timeout(1000).await.ok();
+    let mut c = connect(1000, "").await?;
+    c.send(&Data::InstallOption(Some((k, v)))).await?;
+    match c.next_timeout(1000).await? {
+        Some(Data::InstallOption(None)) => Ok(()),
+        Some(Data::SecurityConfigError(error)) => bail!(error),
+        _ => bail!("Missing installation preference acknowledgement"),
     }
-    Ok(())
 }
 
 #[cfg(test)]

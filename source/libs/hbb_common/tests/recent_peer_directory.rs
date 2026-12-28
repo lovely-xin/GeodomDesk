@@ -41,6 +41,25 @@ fn enumerating_profiles_never_removes_an_unreadable_or_incomplete_file() {
     for p in [&broken, &pending, &encoded] {
         fs::remove_file(p).unwrap();
     }
+    let ids = ["Office01", "office01", "base64_lab", "base64_bGFiOjIxMTE2", "lab:21116"];
+    let legacy = dir.join("Office01.toml");
+    fs::write(&legacy, b"[info]\nplatform='Linux'\n").unwrap();
+    assert_eq!(PeerConfig::path(ids[0]), legacy);
+    for id in ids {
+        let mut row = PeerConfig::load(id);
+        row.info.platform = "Linux".into();
+        row.options.insert("alias".into(), id.into());
+        row.store(id);
+    }
+    let stored = PeerConfig::peers(None);
+    assert_eq!(stored.len(), ids.len());
+    for id in ids {
+        assert_eq!(PeerConfig::load(id).options["alias"], id);
+        assert!(stored.iter().any(|(key, _, peer)| key == id && peer.options["alias"] == id));
+        PeerConfig::try_remove(id).unwrap();
+        assert!(!PeerConfig::exists(id));
+    }
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
     for path in dir.ancestors() {
         if !path
             .components()

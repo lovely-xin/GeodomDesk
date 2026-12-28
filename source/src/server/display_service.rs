@@ -26,7 +26,7 @@ struct ChangedResolution {
 
 lazy_static::lazy_static! {
     static ref IS_CAPTURER_MAGNIFIER_SUPPORTED: bool = is_capturer_mag_supported();
-    static ref CHANGED_RESOLUTIONS: Arc<RwLock<HashMap<String, ChangedResolution>>> = Default::default();
+    static ref CHANGED_RESOLUTIONS: RwLock<HashMap<String, ChangedResolution>> = Default::default();
     static ref SYNC_DISPLAYS: Arc<Mutex<SyncDisplaysInfo>> = Default::default();
 }
 
@@ -600,38 +600,56 @@ pub(super) fn check_display_changed(
     }
 }
 
-#[inline]
-pub fn set_last_changed_resolution(display_name: &str, original: (i32, i32), changed: (i32, i32)) {
-    let mut lock = CHANGED_RESOLUTIONS.write().unwrap();
-    match lock.get_mut(display_name) {
-        Some(res) => res.changed = changed,
-        None => {
-            lock.insert(
-                display_name.to_owned(),
-                ChangedResolution { original, changed },
-            );
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static MODE_CHANGE: Mutex<()> = Mutex::new(());
+
+impl ChangedResolution {
+    fn original_at(&self, current: (i32, i32)) -> (i32, i32) {
+        if current == self.changed {
+            self.original
+        } else {
+            current
         }
     }
 }
 
-#[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn restore_resolutions() {
-    for (name, res) in CHANGED_RESOLUTIONS.read().unwrap().iter() {
-        let (w, h) = res.original;
-        log::info!("Restore resolution of display '{}' to ({}, {})", name, w, h);
-        if let Err(e) = crate::platform::change_resolution(name, w as _, h as _) {
-            log::error!(
-                "Failed to restore resolution of display '{}' to ({},{}): {}",
-                name,
-                w,
-                h,
-                e
-            );
+pub(super) fn set_remote_resolution(name: &str, mode: &Resolution) -> ResultType<()> {
+    hbb_common::anyhow::ensure!(mode.width > 0 && mode.height > 0, "Invalid resolution");
+    // Serialize OS mode switches with last-viewer cleanup. Capture can still
+    // read the last successful mode while the display driver is busy.
+    let _change = MODE_CHANGE.lock().unwrap();
+    #[cfg(windows)]
+    if virtual_display_manager::amyuni_idd::is_my_display(name) {
+        return crate::platform::change_resolution(name, mode.width as _, mode.height as _);
+    }
+    let target = (mode.width, mode.height);
+    let previous =
+        crate::platform::switch_resolution(name, mode.width as _, mode.height as _, None)?;
+    let mut modes = CHANGED_RESOLUTIONS.write().unwrap();
+    let current = previous.unwrap_or(target);
+    let original = modes.get(name).map_or(current, |last| last.original_at(current));
+    if original == target {
+        modes.remove(name);
+    } else {
+        modes.insert(name.to_owned(), ChangedResolution { original, changed: target });
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(super) fn restore_resolutions() {
+    let _change = MODE_CHANGE.lock().unwrap();
+    if AUTHED_CONNS.lock().unwrap().iter().any(|c| c.conn_type == AuthConnType::Remote) {
+        return;
+    }
+    let modes = std::mem::take(&mut *CHANGED_RESOLUTIONS.write().unwrap());
+    for (name, mode) in modes {
+        let (w, h) = mode.original;
+        if let Err(e) = crate::platform::switch_resolution(&name, w as _, h as _, Some(mode.changed)) {
+            log::error!("Failed to restore display '{name}' to {w}x{h}: {e}");
         }
     }
-    // Can be cleared because restore resolutions is called when there is no client connected.
-    CHANGED_RESOLUTIONS.write().unwrap().clear();
 }
 
 #[inline]
@@ -734,14 +752,10 @@ fn get_displays_msg() -> Option<Message> {
 
 fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
     while sp.ok() {
-        sp.snapshot(|sps| {
-            if sps.has_subscribes() {
-                // The poll below sends the layout after the new viewers are
-                // admitted. Restarting this service would only delay it.
-                SYNC_DISPLAYS.lock().unwrap().is_synced = false;
-            }
-            Ok(())
-        })?;
+        if sp.admit_display_viewers() {
+            // The next poll sends the layout to the expanded group.
+            SYNC_DISPLAYS.lock().unwrap().is_synced = false;
+        }
 
         #[cfg(windows)]
         crate::privacy_mode::check_privacy_mode();
@@ -780,24 +794,12 @@ pub(super) fn get_original_resolution(
             ..Default::default()
         }
     } else {
-        let changed_resolutions = CHANGED_RESOLUTIONS.write().unwrap();
-        let (width, height) = match changed_resolutions.get(display_name) {
-            Some(res) => {
-                res.original
-                /*
-                The resolution change may not happen immediately, `changed` has been updated,
-                but the actual resolution is old, it will be mistaken for a third-party change.
-                if res.changed.0 != w as i32 || res.changed.1 != h as i32 {
-                    // If the resolution is changed by third process, remove the record in changed_resolutions.
-                    changed_resolutions.remove(display_name);
-                    (w as _, h as _)
-                } else {
-                    res.original
-                }
-                */
-            }
-            None => (w as _, h as _),
-        };
+        let current = (w as i32, h as i32);
+        let (width, height) = CHANGED_RESOLUTIONS
+            .read()
+            .unwrap()
+            .get(display_name)
+            .map_or(current, |last| last.original_at(current));
         Resolution {
             width,
             height,
@@ -866,7 +868,17 @@ fn wayland_has_compositor() -> bool {
 }
 
 // Return the converted input snapshot while updating the shared display cache.
-pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
+pub(super) fn update_sync_displays(all: &[Display]) -> Vec<DisplayInfo> {
+    let displays = display_infos(all);
+    publish_displays(&displays);
+    displays
+}
+
+pub(super) fn publish_displays(displays: &[DisplayInfo]) {
+    SYNC_DISPLAYS.lock().unwrap().check_changed(displays);
+}
+
+pub(super) fn display_infos(all: &[Display]) -> Vec<DisplayInfo> {
     // For compatibility: if only one display, scale remains 1.0 and we use the physical size for `uinput`.
     // If there are multiple displays, we use the logical size for `uinput` by setting scale to d.scale().
     #[cfg(target_os = "linux")]
@@ -874,8 +886,7 @@ pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
         && crate::is_server()
         && wayland_has_compositor()
         && scrap::wayland::display::get_displays().displays.len() > 1;
-    let displays = all
-        .iter()
+    all.iter()
         .map(|d| {
             let display_name = d.name();
             #[allow(unused_assignments)]
@@ -909,9 +920,7 @@ pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
                 ..Default::default()
             }
         })
-        .collect::<Vec<DisplayInfo>>();
-    SYNC_DISPLAYS.lock().unwrap().check_changed(&displays);
-    displays
+        .collect()
 }
 
 pub fn is_inited_msg() -> Option<Message> {
@@ -1086,6 +1095,17 @@ pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> 
         }
     }
     Ok(displays)
+}
+
+#[cfg(test)]
+#[test]
+fn resolution_restores_only_consecutive_remote_changes() {
+    let selected = ChangedResolution {
+        original: (3840, 2160),
+        changed: (1920, 1080),
+    };
+    assert_eq!(selected.original_at((1920, 1080)), (3840, 2160));
+    assert_eq!(selected.original_at((2560, 1440)), (2560, 1440));
 }
 
 #[cfg(test)]

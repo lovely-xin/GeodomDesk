@@ -85,7 +85,7 @@ impl State {
                 .as_ref()
                 .and_then(|h| h.offer.as_ref())
                 .map(|o| o.seconds()),
-            notice: self.status.clone(),
+            notice: self.notice().to_owned(),
             refreshing,
             links: self.links.iter().map(|(id, l)| Row::read(id, l)).collect(),
         };

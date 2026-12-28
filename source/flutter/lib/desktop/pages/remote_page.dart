@@ -69,6 +69,9 @@ class RemotePage extends StatefulWidget {
 
   FFI get ffi => (_lastState.value! as _RemotePageState)._ffi;
 
+  // A tab may receive a second activation before its first frame.
+  FFI? get mountedFfi => _lastState.value?.mounted == true ? ffi : null;
+
   void releaseMacOSInputForTabTransfer() {
     if (!isMacOS) return;
     // Release before removing the source tab. Its delayed disposal must not
@@ -77,11 +80,7 @@ class RemotePage extends StatefulWidget {
   }
 
   @override
-  State<RemotePage> createState() {
-    final state = _RemotePageState(id);
-    _lastState.value = state;
-    return state;
-  }
+  State<RemotePage> createState() => _RemotePageState(id);
 }
 
 class _RemotePageState extends State<RemotePage>
@@ -152,6 +151,7 @@ class _RemotePageState extends State<RemotePage>
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    widget._lastState.value = this;
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
@@ -244,8 +244,9 @@ class _RemotePageState extends State<RemotePage>
     }
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final tabs = widget.tabController;
-      if (mounted && tabs != null && tabs.length > 0 &&
+      if (tabs != null && tabs.length > 0 &&
           identical(tabs.state.value.selectedTabInfo.page, widget)) {
         tabs.onSelected?.call(widget.id);
       }
@@ -758,6 +759,7 @@ class _RemotePageState extends State<RemotePage>
     }
     _tabStateSubscription?.cancel();
     WidgetsBinding.instance.removeObserver(this);
+    _ffi.canvasModel.disposeEdgeScrollFallback();
     super.dispose();
     debugPrint("REMOTE PAGE dispose session $sessionId ${widget.id}");
 

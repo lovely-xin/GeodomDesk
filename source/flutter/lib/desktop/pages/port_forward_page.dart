@@ -70,6 +70,7 @@ class _PortForwardPageState extends State<PortForwardPage>
   bool _refreshingCli = false;
   bool _adding = false;
   final _configError = false.obs;
+  final _accountChanged = false.obs;
   bool _refreshPending = false;
   String _lastCliJson = '[]';
   final RxnString _cliError = RxnString();
@@ -155,8 +156,17 @@ class _PortForwardPageState extends State<PortForwardPage>
 
   buildPrompt(BuildContext context) {
     return Obx(() {
-      final stale = _cliError.value != null || _configError.value;
+      final stale =
+          _accountChanged.value || _cliError.value != null || _configError.value;
       final listening = !stale && pfs.isEmpty && _hasLiveCliTunnels;
+      var title = listening ? 'Listening ...' : 'TCP tunneling';
+      if (_accountChanged.value) {
+        title = 'Account changed. Close this tab and reconnect.';
+      } else if (_cliError.value != null) {
+        title = 'CLI tunnel status unavailable';
+      } else if (_configError.value) {
+        title = 'Not available';
+      }
       return Offstage(
           offstage: !stale && pfs.isEmpty && !_hasLiveCliTunnels && !widget.isRDP,
           child: Container(
@@ -170,25 +180,26 @@ class _PortForwardPageState extends State<PortForwardPage>
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Text(
-                      translate(_cliError.value != null
-                          ? 'CLI tunnel status unavailable'
-                          : _configError.value ? 'Not available'
-                          : listening ? 'Listening ...' : 'TCP tunneling'),
+                      translate(title),
                       style: const TextStyle(
                         fontSize: 14.5,
                         fontWeight: FontWeight.w600,
                         color: Colors.white,
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      translate(!widget.isRDP && pfs.isEmpty && (_hasLiveCliTunnels || _cliError.value != null)
-                          ? 'CLI tunnel lifetime'
-                          : 'not_close_tcp_tip'),
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                          fontSize: 12, color: Color(0xFFE2F5EA), height: 1.3),
-                    )
+                    if (!_accountChanged.value) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        translate(!widget.isRDP &&
+                                pfs.isEmpty &&
+                                (_hasLiveCliTunnels || _cliError.value != null)
+                            ? 'CLI tunnel lifetime'
+                            : 'not_close_tcp_tip'),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            fontSize: 12, color: Color(0xFFE2F5EA), height: 1.3),
+                      ),
+                    ],
                   ])).marginOnly(bottom: 8),
         );
     });
@@ -292,6 +303,10 @@ class _PortForwardPageState extends State<PortForwardPage>
       return;
     }
     refreshTunnelConfig();
+    if (_accountChanged.value) {
+      showToast(translate('Account changed. Close this tab and reconnect.'));
+      return;
+    }
     if (_configError.value) {
       showToast(translate('Not available'));
       return;
@@ -326,7 +341,11 @@ class _PortForwardPageState extends State<PortForwardPage>
       remoteHostController.clear();
       remotePortController.clear();
     } catch (_) {
-      if (mounted) showToast(translate('Failed'));
+      if (!mounted) return;
+      refreshTunnelConfig();
+      showToast(translate(_accountChanged.value
+          ? 'Account changed. Close this tab and reconnect.'
+          : 'Failed'));
     } finally {
       _adding = false;
     }
@@ -436,9 +455,17 @@ class _PortForwardPageState extends State<PortForwardPage>
           child: IconButton(
             icon: const Icon(Icons.close),
             onPressed: () async {
-              await bind.sessionRemovePortForward(
-                  sessionId: _ffi.sessionId, localPort: pf.localPort);
-              refreshTunnelConfig();
+              try {
+                await bind.sessionRemovePortForward(
+                    sessionId: _ffi.sessionId, localPort: pf.localPort);
+              } catch (_) {
+                if (mounted) {
+                  showToast(translate(
+                      'Could not save the change. The tunnel rule may return next time.'));
+                }
+              } finally {
+                if (mounted) refreshTunnelConfig();
+              }
             },
           ),
         ),
@@ -652,21 +679,24 @@ class _PortForwardPageState extends State<PortForwardPage>
   void refreshTunnelConfig() {
     if (!mounted) return;
     try {
-      final peer = bind.mainGetPeerSync(id: widget.id);
-      _configError.value = false;
-      if (peer.isEmpty) {
-        pfs.clear();
-        return;
+      // The device ID can be the same in two accounts. Only this session
+      // owns the mappings that the close buttons below can stop.
+      final value = bind.sessionGetCommonSync(
+          sessionId: _ffi.sessionId, key: 'port_forwards', param: '');
+      final config = jsonDecode(value ?? '');
+      if (config is! Map<String, dynamic> ||
+          config['current_profile'] is! bool) {
+        throw const FormatException();
       }
-      final config = jsonDecode(peer);
-      if (config is! Map<String, dynamic>) throw const FormatException();
-      final infos = config['port_forwards'] as List? ?? const [];
+      final infos = config['port_forwards'] as List;
       final result = <_PortForward>[];
       for (final e in infos) {
         if (e is! List || e.length < 3) throw const FormatException();
         result.add(_PortForward.fromJson(e));
       }
       pfs.value = result;
+      _accountChanged.value = config['current_profile'] == false;
+      _configError.value = false;
     } catch (error) {
       _configError.value = true;
       debugPrint('Port forward config refresh failed');
@@ -711,8 +741,16 @@ class _PortForwardPageState extends State<PortForwardPage>
                       child: SizedBox(
                         width: 120,
                         child: ElevatedButton(
-                          onPressed: () =>
-                              bind.sessionNewRdp(sessionId: _ffi.sessionId),
+                          onPressed: () async {
+                            try {
+                              await bind.sessionNewRdp(sessionId: _ffi.sessionId);
+                            } catch (_) {
+                              if (mounted) {
+                                showToast(translate(
+                                    'Could not start this session. Close the previous window and try again.'));
+                              }
+                            }
+                          },
                           child: Text(
                             translate('New RDP'),
                           ),

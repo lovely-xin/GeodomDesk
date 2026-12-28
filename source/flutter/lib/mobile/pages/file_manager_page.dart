@@ -8,7 +8,8 @@ import 'package:get/get.dart';
 import 'package:toggle_switch/toggle_switch.dart';
 
 import '../../common.dart';
-import '../../common/widgets/dialog.dart';
+import '../../common/widgets/dialog.dart' show clientClose;
+import '../../utils/download_paths.dart';
 import '../../consts.dart';
 import '../../utils/android_documents.dart';
 
@@ -106,7 +107,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
         final name = selectedName?.replaceAll('\\', '/').split('/').last;
         if (uri == null ||
             name == null ||
-            !PathUtil.validName(name, importIsWindows)) {
+            !DownloadPaths.validName(name, windows: importIsWindows)) {
           failed = true;
           continue;
         }
@@ -116,13 +117,12 @@ class _FileManagerPageState extends State<FileManagerPage> {
         if (await File(destination).exists()) {
           final overwriteResult = await model.showFileConfirmDialog(
               translate('Overwrite'), destination, false, false);
-          if (overwriteResult == false) break;
-          if (overwriteResult != true) continue;
+          if (overwriteResult == null) break;
+          if (!overwriteResult.overwrite) continue;
           overwrite = true;
         }
         try {
-          final success = await gFFI.invokeMethod(
-              AndroidChannel.kImportFile,
+          final success = await gFFI.invokeMethod(AndroidChannel.kImportFile,
               {'uri': uri, 'path': destination, 'overwrite': overwrite});
           if (success == true) {
             imported++;
@@ -196,9 +196,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
           (picked['name'] as String?)?.replaceAll('\\', '/').split('/').last;
       if (uri == null ||
           name == null ||
-          name == '.' ||
-          name == '..' ||
-          !PathUtil.validName(name, importIsWindows)) {
+          !DownloadPaths.validName(name, windows: importIsWindows)) {
         showToast(translate('Failed'));
         return;
       }
@@ -208,7 +206,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
       if (destinationType == FileSystemEntityType.directory) {
         final overwriteResult = await model.showFileConfirmDialog(
             translate('Overwrite'), destination, false, false);
-        if (overwriteResult != true) return;
+        if (overwriteResult?.overwrite != true) return;
         overwrite = true;
       } else if (destinationType != FileSystemEntityType.notFound) {
         showToast(translate('Failed'));
@@ -484,55 +482,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
                     selectMode.toggle(showLocal);
                     setState(() {});
                   } else if (v == "folder") {
-                    final name = TextEditingController();
-                    String? errorText;
-                    gFFI.dialogManager.show((setState, close, context) {
-                      name.addListener(() {
-                        if (errorText != null) {
-                          setState(() {
-                            errorText = null;
-                          });
-                        }
-                      });
-                      return CustomAlertDialog(
-                          title: Text(translate("Create Folder")),
-                          content: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              TextFormField(
-                                decoration: InputDecoration(
-                                  labelText:
-                                      translate("Please enter the folder name"),
-                                  errorText: errorText,
-                                ),
-                                controller: name,
-                              ).workaroundFreezeLinuxMint(),
-                            ],
-                          ),
-                          actions: [
-                            dialogButton("Cancel",
-                                onPressed: () => close(false), isOutline: true),
-                            dialogButton("OK", onPressed: () {
-                              if (name.value.text.isNotEmpty) {
-                                if (!PathUtil.validName(
-                                    name.value.text,
-                                    currentFileController
-                                        .options.value.isWindows)) {
-                                  setState(() {
-                                    errorText =
-                                        translate("Invalid folder name");
-                                  });
-                                  return;
-                                }
-                                currentFileController.createDir(PathUtil.join(
-                                    currentDir.path,
-                                    name.value.text,
-                                    currentOptions.isWindows));
-                                close();
-                              }
-                            })
-                          ]);
-                    });
+                    currentFileController.showNameDialog();
                   } else if (v == "hidden") {
                     currentFileController.toggleShowHidden();
                   }
@@ -739,7 +689,6 @@ class FileManagerView extends StatefulWidget {
 class _FileManagerViewState extends State<FileManagerView> {
   final _listScrollController = ScrollController();
   final _breadCrumbScroller = ScrollController();
-  late final ascending = Rx<bool>(controller.sortAscending);
 
   bool get isLocal => widget.controller.isLocal;
   FileController get controller => widget.controller;
@@ -854,8 +803,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                                 widget.selectMode.toggle(isLocal);
                                 setState(() {});
                               } else if (v == "rename") {
-                                controller.renameAction(
-                                    entries[index], isLocal);
+                                controller.showNameDialog(item: entries[index]);
                               }
                             }),
                 onTap: () {
@@ -951,17 +899,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                             ))
                         .toList();
                   },
-                  onSelected: (sortBy) {
-                    // If selecting the same sort option, flip the order
-                    // If selecting a different sort option, use ascending order
-                    if (controller.sortBy.value == sortBy) {
-                      ascending.value = !controller.sortAscending;
-                    } else {
-                      ascending.value = true;
-                    }
-                    controller.changeSortStyle(sortBy,
-                        ascending: ascending.value);
-                  }),
+                  onSelected: controller.toggleSort),
             ],
           )
         ],

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -19,73 +20,61 @@ class FileManagerTabPage extends StatefulWidget {
   const FileManagerTabPage({Key? key, required this.params}) : super(key: key);
 
   @override
-  State<FileManagerTabPage> createState() => _FileManagerTabPageState(params);
+  State<FileManagerTabPage> createState() => _FileManagerTabPageState();
 }
 
 class _FileManagerTabPageState extends State<FileManagerTabPage> {
-  DesktopTabController get tabController => Get.find<DesktopTabController>();
+  late final DesktopTabController tabController;
+  final _pages = <String, GlobalKey<FileManagerPageState>>{};
 
-  static const IconData selectedIcon = Icons.file_copy_sharp;
-  static const IconData unselectedIcon = Icons.file_copy_outlined;
-
-  _FileManagerTabPageState(Map<String, dynamic> params) {
-    Get.put(DesktopTabController(tabType: DesktopTabType.fileTransfer));
-    tabController.onSelected = (id) {
-      WindowController.fromWindowId(windowId())
-          .setTitle(getWindowNameWithId(id));
-    };
-    tabController.onRemoved = (_, id) => onRemoveId(id);
+  void _openTab(Map<String, dynamic> params) {
+    final String id = params['id'];
+    if (tabController.jumpToByKey(id)) return;
+    final key = GlobalKey<FileManagerPageState>();
+    _pages[id] = key;
     tabController.add(TabInfo(
-        key: params['id'],
-        label: params['id'],
-        selectedIcon: selectedIcon,
-        unselectedIcon: unselectedIcon,
-        onTabCloseButton: () => tabController.closeBy(params['id']),
-        page: FileManagerPage(
-          key: ValueKey(params['id']),
-          id: params['id'],
-          password: params['password'],
-          loginMethod: params['loginMethod'] ?? '',
-          isSharedPassword: params['isSharedPassword'],
-          tabController: tabController,
-          forceRelay: params['forceRelay'],
-          connToken: params['connToken'],
-        )));
+      key: id,
+      label: id,
+      selectedIcon: Icons.file_copy_sharp,
+      unselectedIcon: Icons.file_copy_outlined,
+      onTabCloseButton: () => tabController.closeBy(id),
+      page: FileManagerPage(
+        key: key,
+        id: id,
+        password: params['password'],
+        loginMethod: params['loginMethod'] ?? '',
+        isSharedPassword: params['isSharedPassword'],
+        tabController: tabController,
+        forceRelay: params['forceRelay'],
+        connToken: params['connToken'],
+      ),
+    ));
   }
 
   @override
   void initState() {
     super.initState();
-
+    tabController =
+        Get.put(DesktopTabController(tabType: DesktopTabType.fileTransfer));
+    tabController.onSelected = (id) {
+      WindowController.fromWindowId(windowId())
+          .setTitle(getWindowNameWithId(id));
+    };
+    tabController.onRemoved = (_, id) => _closeTab(id);
+    _openTab(widget.params);
     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
-      // for simplify, just replace connectionId
+      if (!mounted) return;
       if (call.method == kWindowEventNewFileTransfer) {
-        final args = jsonDecode(call.arguments);
-        final id = args['id'];
         windowOnTop(windowId());
-        tabController.add(TabInfo(
-            key: id,
-            label: id,
-            selectedIcon: selectedIcon,
-            unselectedIcon: unselectedIcon,
-            onTabCloseButton: () => tabController.closeBy(id),
-            page: FileManagerPage(
-              key: ValueKey(id),
-              id: id,
-              password: args['password'],
-              loginMethod: args['loginMethod'] ?? '',
-              isSharedPassword: args['isSharedPassword'],
-              tabController: tabController,
-              forceRelay: args['forceRelay'],
-              connToken: args['connToken'],
-            )));
+        _openTab(jsonDecode(call.arguments));
       } else if (call.method == "onDestroy") {
-        tabController.clear();
+        await _closeAll();
       } else if (call.method == kWindowActionRebuild) {
         reloadCurrentWindow();
       }
     });
-    Future.delayed(Duration.zero, () {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       restoreWindowPosition(WindowType.FileTransfer, windowId: windowId());
     });
   }
@@ -120,33 +109,54 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
           );
   }
 
-  void onRemoveId(String id) {
-    if (tabController.state.value.tabs.isEmpty) {
-      WindowController.fromWindowId(windowId()).close();
+  int windowId() => widget.params["windowId"];
+
+  // A minimized window may not draw another frame. Start closing native
+  // sessions when tabs are removed, even if dispose has not run yet.
+  Future<void> _release(Iterable<String> ids) async {
+    final pending = tabController.pendingWindowClose;
+    final closes = <Future<void>>[if (pending != null) pending];
+    for (final id in ids) {
+      final page = _pages.remove(id)?.currentState;
+      if (page != null) closes.add(page.closeSession());
+    }
+    final close = Future.wait(closes).then<void>((_) {}).timeout(
+          const Duration(seconds: 3),
+          onTimeout: () =>
+              debugPrint('File transfer window cleanup timed out.'),
+        );
+    tabController.pendingWindowClose = close;
+    await close;
+    if (identical(tabController.pendingWindowClose, close)) {
+      tabController.pendingWindowClose = null;
     }
   }
 
-  int windowId() {
-    return widget.params["windowId"];
+  Future<void> _closeTab(String id) async {
+    final last = tabController.length == 0;
+    await _release([id]);
+    if (last && mounted && tabController.length == 0) {
+      await WindowController.fromWindowId(windowId()).close();
+    }
+  }
+
+  Future<void> _closeAll() {
+    final closing = _release(_pages.keys.toList());
+    tabController.clear();
+    return closing;
   }
 
   Future<bool> handleWindowCloseButton() async {
-    final connLength = tabController.state.value.tabs.length;
-    if (connLength <= 1) {
-      tabController.clear();
-      return true;
-    } else {
-      final bool res;
-      if (!option2bool(kOptionEnableConfirmClosingTabs,
-          bind.mainGetLocalOption(key: kOptionEnableConfirmClosingTabs))) {
-        res = true;
-      } else {
-        res = await closeConfirmDialog();
-      }
-      if (res) {
-        tabController.clear();
-      }
-      return res;
+    final tabs = tabController.state.value.tabs;
+    if (tabs.length > 1 &&
+        option2bool(kOptionEnableConfirmClosingTabs,
+            bind.mainGetLocalOption(key: kOptionEnableConfirmClosingTabs))) {
+      final requested = tabs.toSet();
+      if (!await closeConfirmDialog() ||
+          !mounted ||
+          !tabs.every(requested.contains)) return false;
     }
+    await _closeAll();
+    return mounted && tabController.length == 0;
   }
 }

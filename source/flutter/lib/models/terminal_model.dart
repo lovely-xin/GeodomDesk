@@ -307,7 +307,7 @@ class TerminalModel with ChangeNotifier {
         // Continue with cleanup even if close fails
       }
       _terminalOpened = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 

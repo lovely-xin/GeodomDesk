@@ -29,12 +29,30 @@ fn tls_acceptor() -> TlsAcceptor {
     TlsAcceptor::from(Arc::new(config))
 }
 
-async fn proxy_connection(bind: &str, tls_type: TlsType, fixed_local_port: bool) {
+fn initialize_proxy() {
     *APP_NAME.write().unwrap() = format!("RustDesk-proxy-review-{}", std::process::id());
     OVERWRITE_SETTINGS
         .write()
         .unwrap()
         .insert("allow-insecure-tls-fallback".into(), "Y".into());
+}
+
+async fn accept_connect(stream: &mut DynTcpStream) {
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        assert!(headers.len() < 4096);
+        headers.push(stream.read_u8().await.unwrap());
+    }
+    assert!(headers.starts_with(b"CONNECT relay.invalid:21117 HTTP/1.1\r\n"));
+    stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+}
+
+async fn proxy_connection(bind: &str, tls_type: TlsType, fixed_local_port: bool) {
+    initialize_proxy();
     let listener = TcpListener::bind(bind).await.unwrap();
     let scheme = if matches!(tls_type, TlsType::Plain) {
         "http"
@@ -55,17 +73,7 @@ async fn proxy_connection(bind: &str, tls_type: TlsType, fixed_local_port: bool)
         if !matches!(tls_type, TlsType::Plain) {
             stream = DynTcpStream(Box::new(tls_acceptor().accept(stream).await.unwrap()));
         }
-        let mut headers = Vec::new();
-        while !headers.ends_with(b"\r\n\r\n") {
-            assert!(headers.len() < 4096);
-            headers.push(stream.read_u8().await.unwrap());
-        }
-        assert!(headers.starts_with(b"CONNECT relay.invalid:21117 HTTP/1.1\r\n"));
-        stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await
-            .unwrap();
-        stream.flush().await.unwrap();
+        accept_connect(&mut stream).await;
         let mut data = [0; 4];
         stream.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"ping");
@@ -122,11 +130,7 @@ async fn https_nativetls_with_fixed_local_port() {
 
 #[tokio::test]
 async fn https_reconnects_for_tls_fallback() {
-    *APP_NAME.write().unwrap() = format!("RustDesk-proxy-review-{}", std::process::id());
-    OVERWRITE_SETTINGS
-        .write()
-        .unwrap()
-        .insert("allow-insecure-tls-fallback".into(), "Y".into());
+    initialize_proxy();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -157,6 +161,27 @@ async fn https_reconnects_for_tls_fallback() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn https_retry_reports_the_socket_that_completed_the_tunnel() {
+    initialize_proxy();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (first, _) = listener.accept().await.unwrap();
+        drop(first);
+        let (retry, peer) = listener.accept().await.unwrap();
+        let mut stream = DynTcpStream(Box::new(tls_acceptor().accept(retry).await.unwrap()));
+        accept_connect(&mut stream).await;
+        peer
+    });
+    let framed = Proxy::new(url, TIMEOUT)
+        .unwrap()
+        .connect("relay.invalid:21117", None)
+        .await
+        .unwrap();
+    assert_eq!(server.await.unwrap(), framed.1);
 }
 
 #[tokio::test]

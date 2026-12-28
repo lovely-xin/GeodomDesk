@@ -137,6 +137,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   RemoteTextInput? _remoteText;
   final _orientation = RemoteOrientation();
   late final int _sessionEpoch;
+  late final String _waylandConnectionId;
   bool get _ownsSession => _sessionEpoch == gFFI.sessionEpoch;
   final _uniqueKey = UniqueKey();
   Timer? _iosKeyboardWorkaroundTimer;
@@ -176,6 +177,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       forceRelay: widget.forceRelay,
     );
     _sessionEpoch = gFFI.sessionEpoch;
+    _waylandConnectionId = waylandKeyboardConnectionId(gFFI);
     if (!isIOS) {
       _remoteText = RemoteTextInput(_textController,
           allowed: () => _showEdit && _maySendText,
@@ -254,8 +256,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     _waylandKeyboardGateWorker?.dispose();
+    clearWaylandKeyboardPromptSuppressedForConnection(_waylandConnectionId);
     if (_ownsSession) {
-      clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
       inputModel.keyboardInputAllowed = true;
     }
     _remoteText?.dispose();
@@ -268,7 +270,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.resumed && _ownsSession && !gFFI.closed) {
       trySyncClipboard();
     }
   }
@@ -286,7 +288,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void _initWaylandKeyboardGateIfNeeded() {
-    if (!mounted) return;
+    if (!mounted || !_ownsSession) return;
     if (_waylandKeyboardGateInitialized) return;
     if (!_shouldGateKeyboardForWayland()) return;
 
@@ -295,7 +297,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final allowWaylandKeyboard =
         mainGetPeerBoolOptionSync(widget.id, kPeerOptionAllowWaylandKeyboard);
     if (!shouldShowWaylandKeyboardPrompt(
-      connectionId: sessionId.toString(),
+      connectionId: _waylandConnectionId,
       isWaylandPeer: _shouldGateKeyboardForWayland(),
       allowWaylandKeyboardRemembered: allowWaylandKeyboard,
     )) {
@@ -327,8 +329,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       );
 
   void onSoftKeyboardChanged(bool visible) {
-    if (!mounted || !_ownsSession) return;
+    if (!mounted || !_ownsSession || gFFI.closed) return;
+    final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
     if (!visible) {
+      if (_showEdit) _timer?.cancel();
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       // [pi.version.isNotEmpty] -> check ready or not, avoid login without soft-keyboard
       if (gFFI.chatModel.chatWindowOverlayEntry == null &&
@@ -342,10 +346,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (isIOS) {
         _iosKeyboardWorkaroundTimer?.cancel();
         _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 100), () {
-          if (!mounted || !_ownsSession || gFFI.chatModel.inputNode.hasFocus) return;
+          if (!mounted || !active() || gFFI.chatModel.inputNode.hasFocus) {
+            return;
+          }
           _physicalFocusNode.unfocus();
           _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 50), () {
-            if (!mounted || !_ownsSession || gFFI.chatModel.inputNode.hasFocus) return;
+            if (!mounted || !active() || gFFI.chatModel.inputNode.hasFocus) {
+              return;
+            }
             _physicalFocusNode.requestFocus();
           });
         });
@@ -355,10 +363,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _iosKeyboardWorkaroundTimer = null;
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
-        if (!mounted || !_ownsSession) return;
+        if (!mounted || !active() || !keyboardVisibilityController.isVisible) {
+          return;
+        }
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
             overlays: SystemUiOverlay.values);
-        _mobileFocusNode.requestFocus();
+        if (_maySendText && _showEdit && !gFFI.chatModel.inputNode.hasFocus) {
+          _mobileFocusNode.requestFocus();
+        }
       });
     }
     // update for Scaffold
@@ -432,17 +444,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void openKeyboard() {
+    if (!mounted || !_ownsSession || gFFI.closed) return;
     final allowWaylandKeyboard =
         mainGetPeerBoolOptionSync(widget.id, kPeerOptionAllowWaylandKeyboard);
     if (shouldShowWaylandKeyboardPrompt(
-      connectionId: sessionId.toString(),
+      connectionId: _waylandConnectionId,
       isWaylandPeer: _shouldGateKeyboardForWayland(),
       allowWaylandKeyboardRemembered: allowWaylandKeyboard,
     )) {
       inputModel.keyboardInputAllowed = false;
       showWaylandKeyboardInputWarningDialog(
         id: widget.id,
-        connectionId: sessionId.toString(),
+        connectionId: _waylandConnectionId,
         ffi: gFFI,
         onEnable: () async {
           _openKeyboardUnlocked();
@@ -454,7 +467,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void _openKeyboardUnlocked() {
-    if (!mounted || !_ownsSession) return;
+    if (!mounted || !_ownsSession || gFFI.closed) return;
+    final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
     inputModel.keyboardInputAllowed = true;
     gFFI.invokeMethod("enable_soft_keyboard", true);
     // destroy first, so that our _value trick can work
@@ -467,13 +481,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     setState(() => _showEdit = false);
     _timer?.cancel();
     _timer = Timer(kMobileDelaySoftKeyboard, () {
-      if (!mounted || !_ownsSession || !inputModel.keyboardInputAllowed) return;
+      if (!mounted ||
+          !active() ||
+          !inputModel.keyboardInputAllowed ||
+          gFFI.chatModel.inputNode.hasFocus) return;
       // show now, and sleep a while to requestFocus to
       // make sure edit ready, so that keyboard won't show/hide/show/hide happen
       setState(() => _showEdit = true);
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
-        if (!_maySendText || !_showEdit || gFFI.chatModel.inputNode.hasFocus) return;
+        if (!_maySendText ||
+            !active() ||
+            !_showEdit ||
+            gFFI.chatModel.inputNode.hasFocus) return;
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
             overlays: SystemUiOverlay.values);
         _mobileFocusNode.requestFocus();
@@ -615,6 +635,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             tooltip: translate('Display Settings'),
             icon: const Icon(Icons.tv),
             onPressed: () {
+              if (!_ownsSession || gFFI.closed) return;
               setState(() => _showEdit = false);
               showOptions(context, widget.id, gFFI.dialogManager);
             },
@@ -808,6 +829,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void showActions(String id) async {
+    if (!mounted || !_ownsSession || gFFI.closed) return;
+    final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
     final size = MediaQuery.of(context).size;
     final x = 120.0;
     final y = size.height;
@@ -837,10 +860,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         items: more,
         elevation: 8,
       );
-      if (index != null) {
+      if (index != null && mounted && active()) {
         if (index < mobileActionMenus.length) {
           mobileActionMenus[index].onPressed?.call();
-        } else if (index < mobileActionMenus.length + more.length) {
+        } else if (index < mobileActionMenus.length + menus.length) {
           menus[index - mobileActionMenus.length].onPressed?.call();
         }
       }
@@ -854,7 +877,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   onPressedTextChat(String id, {bool requestSoftKeyboard = true}) {
+    if (!mounted || !_ownsSession || gFFI.closed) return;
     if (gFFI.chatModel.chatWindowOverlayEntry == null) {
+      _timer?.cancel();
       setState(() => _showEdit = false);
     }
     gFFI.chatModel.changeCurrentKey(MessageKey(id, ChatModel.clientModeID));
@@ -862,6 +887,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   showChatOptions(String id) async {
+    if (!mounted || !_ownsSession || gFFI.closed) return;
+    final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
     onPressVoiceCall() => bind.sessionRequestVoiceCall(sessionId: sessionId);
     onPressEndVoiceCall() => bind.sessionCloseVoiceCall(sessionId: sessionId);
 
@@ -918,6 +945,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         .map((e) => PopupMenuItem<int>(child: e.value.getChild(), value: e.key))
         .toList();
     Future.delayed(Duration.zero, () async {
+      if (!mounted || !active()) return;
       final size = MediaQuery.of(context).size;
       final x = 120.0;
       final y = size.height;
@@ -927,7 +955,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         items: menuItems,
         elevation: 8,
       );
-      if (index != null && index < menus.length) {
+      if (index != null && index < menus.length && mounted && active()) {
         menus[index].onPressed?.call();
       }
     });
@@ -1174,9 +1202,9 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
       }),
     ];
     final space = size.width > 320 ? 4.0 : 2.0;
-    // 500 ms is long enough for this widget to be built!
+    final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
     Future.delayed(Duration(milliseconds: 500), () {
-      _updateRect();
+      if (mounted && active()) _updateRect();
     });
     return Container(
         key: _key,
@@ -1276,6 +1304,7 @@ class CursorPaint extends StatelessWidget {
 
 void showOptions(
     BuildContext context, String id, OverlayDialogManager dialogManager) async {
+  final active = dialogManager.sessionGuard(sameAttempt: true);
   var displays = <Widget>[];
   final pi = gFFI.ffiModel.pi;
   final image = gFFI.ffiModel.getConnectionImageText();
@@ -1300,7 +1329,7 @@ void showOptions(
     for (var i = 0; i < pi.displays.length; ++i) {
       children.add(InkWell(
           onTap: () {
-            if (i == cur) return;
+            if (i == cur || !active()) return;
             openMonitorInTheSameTab(i, gFFI, pi);
             gFFI.dialogManager.dismissAll();
           },
@@ -1332,12 +1361,17 @@ void showOptions(
 
   List<TRadioMenu<String>> viewStyleRadios =
       await toolbarViewStyle(context, id, gFFI);
+  if (!context.mounted || !active()) return;
   List<TRadioMenu<String>> imageQualityRadios =
       await toolbarImageQuality(context, id, gFFI);
+  if (!context.mounted || !active()) return;
   List<TRadioMenu<String>> codecRadios = await toolbarCodec(context, id, gFFI);
+  if (!context.mounted || !active()) return;
   List<TToggleMenu> cursorToggles = await toolbarCursor(context, id, gFFI);
+  if (!context.mounted || !active()) return;
   List<TToggleMenu> displayToggles =
       await toolbarDisplayToggle(context, id, gFFI);
+  if (!context.mounted || !active()) return;
   if (isMobile) {
     displayToggles.insert(
         0,
@@ -1506,7 +1540,7 @@ void showOptions(
               [privacyModeWidget]),
     );
   }, clickMaskDismiss: true, backDismiss: true).then((value) {
-    _disableAndroidSoftKeyboard();
+    if (context.mounted && active()) _disableAndroidSoftKeyboard();
   });
 }
 
@@ -1514,9 +1548,11 @@ TTextMenu? getVirtualDisplayMenu(FFI ffi, String id) {
   if (!showVirtualDisplayMenu(ffi)) {
     return null;
   }
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
   return TTextMenu(
     child: Text(translate("Virtual display")),
     onPressed: () {
+      if (!active()) return;
       ffi.dialogManager.show((setState, close, context) {
         final children = getVirtualDisplayMenuChildren(ffi, id, close);
         return CustomAlertDialog(
@@ -1527,7 +1563,7 @@ TTextMenu? getVirtualDisplayMenu(FFI ffi, String id) {
           ),
         );
       }, clickMaskDismiss: true, backDismiss: true).then((value) {
-        _disableAndroidSoftKeyboard();
+        if (active()) _disableAndroidSoftKeyboard();
       });
     },
   );
@@ -1543,9 +1579,11 @@ TTextMenu? getResolutionMenu(FFI ffi, String id) {
       ffiModel.keyboard && (resolutions.length > 1) && display != null;
   if (!visible) return null;
 
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
   return TTextMenu(
     child: Text(translate("Resolution")),
     onPressed: () {
+      if (!active()) return;
       ffi.dialogManager.show((setState, close, context) {
         final children = resolutions
             .map((e) => getRadio<String>(
@@ -1554,6 +1592,7 @@ TTextMenu? getResolutionMenu(FFI ffi, String id) {
                   '${display.width}x${display.height}',
                   (value) {
                     close();
+                    if (!active()) return;
                     bind.sessionChangeResolution(
                       sessionId: ffi.sessionId,
                       display: pi.currentDisplay,
@@ -1571,7 +1610,7 @@ TTextMenu? getResolutionMenu(FFI ffi, String id) {
           ),
         );
       }, clickMaskDismiss: true, backDismiss: true).then((value) {
-        _disableAndroidSoftKeyboard();
+        if (active()) _disableAndroidSoftKeyboard();
       });
     },
   );

@@ -69,7 +69,8 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
   static const IconData unselectedIcon = Icons.terminal_outlined;
   int _nextTerminalId = 1;
   // Lightweight idempotency guard for async close operations
-  final Set<String> _closingTabs = {};
+  final Map<String, Future<void>> _closingTabs = {};
+  final Map<FFI, Set<int>> _pendingRestores = {};
   // When true, all session cleanup should persist (window-level close in progress)
   bool _windowClosing = false;
   CancelFunc? _terminalClipboardNoticeCancel;
@@ -87,7 +88,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
       onRemoveId(id);
     };
     tabController.onCloseWindow = _closeWindowFromConnection;
-    final terminalId = params['terminalId'] ?? _nextTerminalId++;
+    final terminalId = _allocateTerminalId(params['terminalId']);
     tabController.add(_createTerminalTab(
       peerId: params['id'],
       terminalId: terminalId,
@@ -97,6 +98,12 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
       forceRelay: params['forceRelay'],
       connToken: params['connToken'],
     ));
+  }
+
+  int _allocateTerminalId(int? requested) {
+    final id = requested ?? _nextTerminalId;
+    if (id >= _nextTerminalId) _nextTerminalId = id + 1;
+    return id;
   }
 
   TabInfo _createTerminalTab({
@@ -298,15 +305,17 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
   }
 
   Future<void> _closeTab(String tabKey) async {
-    if (_windowClosing || !_closingTabs.add(tabKey)) return;
+    if (_windowClosing || _closingTabs.containsKey(tabKey)) return;
+    final close = _closeTerminalSessionIfNeeded(tabKey);
+    _closingTabs[tabKey] = close;
     try {
       try {
-        await _closeTerminalSessionIfNeeded(tabKey);
+        await close;
       } catch (e) {
         debugPrint('[TerminalTabPage] Session cleanup failed for $tabKey: $e');
       }
       // Always close the tab from UI, regardless of session cleanup result
-      tabController.closeBy(tabKey);
+      if (mounted && !_windowClosing) tabController.closeBy(tabKey);
     } catch (e) {
       debugPrint('[TerminalTabPage] Error closing tab $tabKey: $e');
     } finally {
@@ -318,8 +327,12 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
   /// Used for window-level close operations (onDestroy, handleWindowCloseButton).
   /// UI tabs are removed immediately; session cleanup runs in parallel with a
   /// bounded timeout so window close is not blocked indefinitely.
-  Future<void> _closeAllTabs() async {
+  Future<void> _closeAllTabs() =>
+      tabController.pendingWindowClose ??= _finishWindowClose();
+
+  Future<void> _finishWindowClose() async {
     _windowClosing = true;
+    _pendingRestores.clear();
     final tabKeys = tabController.state.value.tabs.map((t) => t.key).toList();
     // Remove all UI tabs immediately (same instant behavior as the old tabController.clear())
     // Keep the cleanup target lookup below synchronous before its first await:
@@ -328,26 +341,15 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
     _terminalClipboardNoticeCancel?.call();
     tabController.clear();
     // Run session cleanup in parallel with bounded timeout (closeTerminal() has internal 3s timeout).
-    // Skip tabs already being closed by a concurrent _closeTab() to avoid duplicate FFI calls.
-    final futures = tabKeys
-        .where((tabKey) => !_closingTabs.contains(tabKey))
-        .map((tabKey) async {
+    // Join concurrent single-tab closes before releasing the shared connection.
+    final futures = tabKeys.map((tabKey) async {
       try {
-        await _closeTerminalSessionIfNeeded(tabKey);
+        await (_closingTabs[tabKey] ?? _closeTerminalSessionIfNeeded(tabKey));
       } catch (e) {
         debugPrint('[TerminalTabPage] Session cleanup failed for $tabKey: $e');
       }
     }).toList();
-    if (futures.isNotEmpty) {
-      await Future.wait(futures).timeout(
-        const Duration(seconds: 4),
-        onTimeout: () {
-          debugPrint(
-              '[TerminalTabPage] Session cleanup timed out for batch close');
-          return [];
-        },
-      );
-    }
+    await TerminalConnectionManager.closeWindowConnections(futures);
   }
 
   Future<void> _closeTerminalSessionIfNeeded(String tabKey) async {
@@ -365,8 +367,10 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
 
     if (isPersistent &&
         (_windowClosing ||
-            !hasOpenTerminalSibling(peerId,
-                tabController.state.value.tabs.map((t) => t.key), _closingTabs))) {
+            !hasOpenTerminalSibling(
+                peerId,
+                tabController.state.value.tabs.map((t) => t.key),
+                {..._closingTabs.keys, tabKey}))) {
       return;
     }
 
@@ -442,11 +446,12 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
 
     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
       if (call.method == kWindowEventNewTerminal) {
+        if (!mounted || _windowClosing) return false;
         final args = jsonDecode(call.arguments);
         final id = args['id'];
         windowOnTop(windowId());
         // Allow multiple terminals for the same connection
-        final terminalId = args['terminalId'] ?? _nextTerminalId++;
+        final terminalId = _allocateTerminalId(args['terminalId']);
         tabController.add(_createTerminalTab(
           peerId: id,
           terminalId: terminalId,
@@ -457,14 +462,14 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
           connToken: args['connToken'],
         ));
       } else if (call.method == kWindowEventRestoreTerminalSessions) {
-        _restoreSessions(call.arguments);
+        unawaited(_restoreSessions(call.arguments));
       } else if (call.method == "onDestroy") {
         // Clean up sessions before window destruction (bounded wait)
         await _closeAllTabs();
       } else if (call.method == kWindowActionRebuild) {
         reloadCurrentWindow();
       } else if (call.method == kWindowEventActiveSession) {
-        if (tabController.state.value.tabs.isEmpty) {
+        if (!mounted || _windowClosing || tabController.length == 0) {
           return false;
         }
         final currentTab = tabController.state.value.selectedTabInfo;
@@ -481,12 +486,14 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
       }
     });
     Future.delayed(Duration.zero, () {
+      if (!mounted || _windowClosing) return;
       restoreWindowPosition(WindowType.Terminal, windowId: windowId());
     });
   }
 
   @override
   void dispose() {
+    _pendingRestores.clear();
     HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
     _terminalClipboardNotice.clear();
     _terminalClipboardNoticeCancel?.call();
@@ -494,6 +501,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
   }
 
   Future<void> _restoreSessions(String arguments) async {
+    if (!mounted || _windowClosing || tabController.length == 0) return;
     Map<String, dynamic>? args;
     try {
       args = jsonDecode(arguments) as Map<String, dynamic>;
@@ -517,35 +525,55 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
       if (parsed == null) return;
       peerId = parsed.$1;
     }
-    final existingTerminalIds = tabController.state.value.tabs
+    final seen = tabController.state.value.tabs
         .map((tab) => _parseTabKey(tab.key))
         .where((parsed) => parsed != null && parsed.$1 == peerId)
         .map((parsed) => parsed!.$2)
         .toSet();
-    if (existingTerminalIds.isEmpty) {
+    if (seen.isEmpty) {
       debugPrint(
           '[TerminalTabPage] Skip restore: no seed tab for peer $peerId');
       return;
     }
-    for (final terminalId in sortedSessions) {
-      if (!existingTerminalIds.add(terminalId)) {
-        continue;
+    final connection = TerminalConnectionManager.getExistingConnection(peerId);
+    if (connection == null || connection.closed) return;
+    // Each newly opened shell can send another list. Use one paced restore
+    // per connection and recheck the live tabs after every delay.
+    final pending = _pendingRestores[connection];
+    final queue = pending ?? <int>{};
+    queue.addAll(sortedSessions.where((id) => !seen.contains(id)));
+    if (pending != null) return;
+    _pendingRestores[connection] = queue;
+    try {
+      while (queue.isNotEmpty) {
+        if (!mounted ||
+            _windowClosing ||
+            connection.closed ||
+            !identical(connection,
+                TerminalConnectionManager.getExistingConnection(peerId))) {
+          return;
+        }
+        final terminalId = queue.first;
+        queue.remove(terminalId);
+        // A repeated list must not reopen a tab closed during this restore.
+        if (!seen.add(terminalId)) continue;
+        final key = '${peerId}_$terminalId';
+        if (_closingTabs.containsKey(key) ||
+            tabController.widget(key) != null) {
+          continue;
+        }
+        if (!_addNewTerminal(peerId, terminalId: terminalId)) return;
+        // Mount one page at a time. Back-to-back additions can dispose a page
+        // before its first frame even though its tab is still registered.
+        await Future<void>.delayed(const Duration(milliseconds: 300));
       }
-      _addNewTerminal(peerId, terminalId: terminalId);
-      // A delay is required to ensure the UI has sufficient time to update
-      // before adding the next terminal. Without this delay, `_TerminalPageState::dispose()`
-      // may be called prematurely while the tab widget is still in the tab controller.
-      // This behavior is likely due to a race condition between the UI rendering lifecycle
-      // and the addition of new tabs. Attempts to use `_TerminalPageState::addPostFrameCallback()`
-      // to wait for the previous page to be ready were unsuccessful, as the observed call sequence is:
-      // `initState() 2 -> dispose() 2 -> postFrameCallback() 2`, followed by `initState() 3`.
-      // The `Future.delayed` approach mitigates this issue by introducing a buffer period,
-      // allowing the UI to stabilize before proceeding.
-      await Future.delayed(const Duration(milliseconds: 300));
+    } finally {
+      _pendingRestores.remove(connection);
     }
   }
 
   bool _handleKeyEvent(KeyEvent event) {
+    if (_windowClosing || tabController.length == 0) return false;
     if (event is KeyDownEvent) {
       // Use Cmd+T on macOS, Ctrl+Shift+T on other platforms
       if (event.logicalKey == LogicalKeyboardKey.keyT) {
@@ -633,20 +661,17 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
     return false;
   }
 
-  void _addNewTerminal(String peerId, {int? terminalId}) {
+  bool _addNewTerminal(String peerId, {int? terminalId}) {
+    if (!mounted || _windowClosing) return false;
     // Find first tab for this peer to get connection parameters
-    final firstTab = tabController.state.value.tabs.firstWhere(
-      (tab) {
-        final last = tab.key.lastIndexOf('_');
-        return last > 0 && tab.key.substring(0, last) == peerId;
-      },
+    final firstTab = tabController.state.value.tabs.firstWhereOrNull(
+      (tab) =>
+          !_closingTabs.containsKey(tab.key) &&
+          _parseTabKey(tab.key)?.$1 == peerId,
     );
-    if (firstTab.page is TerminalPage) {
+    if (firstTab != null && firstTab.page is TerminalPage) {
       final page = firstTab.page as TerminalPage;
-      final newTerminalId = terminalId ?? _nextTerminalId++;
-      if (terminalId != null && terminalId >= _nextTerminalId) {
-        _nextTerminalId = terminalId + 1;
-      }
+      final newTerminalId = _allocateTerminalId(terminalId);
       tabController.add(_createTerminalTab(
         peerId: peerId,
         terminalId: newTerminalId,
@@ -656,10 +681,13 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
         forceRelay: page.forceRelay,
         connToken: page.connToken,
       ));
+      return true;
     }
+    return false;
   }
 
   void _addNewTerminalForCurrentPeer({int? terminalId}) {
+    if (!mounted || _windowClosing || tabController.length == 0) return;
     final currentTab = tabController.state.value.selectedTabInfo;
     final parsed = _parseTabKey(currentTab.key);
     if (parsed == null) return;
@@ -704,14 +732,15 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
   }
 
   void onRemoveId(String id) {
-    if (tabController.state.value.tabs.isEmpty) {
-      WindowController.fromWindowId(windowId()).close();
+    if (!_windowClosing && tabController.length == 0) {
+      unawaited(_closeWindowFromConnection());
     }
   }
 
   Future<void> _closeWindowFromConnection() async {
+    if (_windowClosing) return;
     await _closeAllTabs();
-    await WindowController.fromWindowId(windowId()).close();
+    if (mounted) await WindowController.fromWindowId(windowId()).close();
   }
 
   int windowId() {
@@ -730,22 +759,16 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
   }
 
   Future<bool> handleWindowCloseButton() async {
-    final connLength = tabController.state.value.tabs.length;
-    if (connLength <= 1) {
-      await _closeAllTabs();
-      return true;
-    } else {
-      final bool res;
-      if (!option2bool(kOptionEnableConfirmClosingTabs,
-          bind.mainGetLocalOption(key: kOptionEnableConfirmClosingTabs))) {
-        res = true;
-      } else {
-        res = await closeConfirmDialog();
-      }
-      if (res) {
-        await _closeAllTabs();
-      }
-      return res;
+    final tabs = tabController.state.value.tabs;
+    if (tabs.length > 1 &&
+        mainGetLocalBoolOptionSync(kOptionEnableConfirmClosingTabs)) {
+      // Restored shells can arrive while the dialog is up.
+      final requested = tabs.toSet();
+      if (!await closeConfirmDialog() ||
+          !mounted ||
+          !tabs.every(requested.contains)) return false;
     }
+    await _closeAllTabs();
+    return true;
   }
 }

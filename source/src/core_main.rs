@@ -743,67 +743,64 @@ pub fn core_main() -> Option<CoreMainAction> {
     return Some(CoreMainAction::StartUi(args));
 }
 
-/// invoke a new connection
-///
-/// [Note]
-/// this is for invoke new connection from dbus.
-/// If it returns [`None`], then the process will terminate, and flutter gui will not be started.
-/// If it returns [`Some`], then the process will continue, and flutter gui will be started.
-#[cfg(feature = "flutter")]
-fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<String>> {
+#[cfg(any(feature = "flutter", test))]
+fn connection_uri(mut args: impl Iterator<Item = String>) -> Option<String> {
     let mut authority = None;
     let mut id = None;
-    let mut param_array = vec![];
+    let mut params = url::form_urlencoded::Serializer::new(String::new());
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--connect" | "--play" | "--file-transfer" | "--view-camera" | "--port-forward"
             | "--terminal" | "--terminal-admin" | "--rdp" => {
-                authority = Some((&arg.to_string()[2..]).to_owned());
+                authority = Some(arg[2..].to_owned());
                 id = args.next();
             }
             "--password" => {
                 if let Some(password) = args.next() {
-                    param_array.push(format!("password={password}"));
+                    params.append_pair("password", &password);
                 }
             }
             "--relay" => {
-                param_array.push(format!("relay=true"));
+                params.append_pair("relay", "true");
             }
             "--request-approval" => {
-                param_array.push("request-approval=true".to_owned());
+                params.append_pair("request-approval", "true");
             }
             // inner
             "--switch_uuid" => {
                 if let Some(switch_uuid) = args.next() {
-                    param_array.push(format!("switch_uuid={switch_uuid}"));
+                    params.append_pair("switch_uuid", &switch_uuid);
                 }
             }
             _ => {}
         }
     }
-    let mut uni_links = Default::default();
-    if let Some(authority) = authority {
-        if let Some(mut id) = id {
-            let app_name = crate::get_app_name();
-            let ext = format!(".{}", app_name.to_lowercase());
-            if id.ends_with(&ext) {
-                id = id.replace(&ext, "");
-            }
-            let params = param_array.join("&");
-            let params_flag = if params.is_empty() { "" } else { "?" };
-            uni_links = format!(
-                "{}{}/{}{}{}",
-                crate::get_uri_prefix(),
-                authority,
-                id,
-                params_flag,
-                params
-            );
+    let id = id?;
+    // The device ID can already contain an escaped query. Only encode the
+    // extra CLI arguments and insert them before any fragment.
+    let (target, fragment) = id.split_at(id.find('#').unwrap_or(id.len()));
+    let (path, query) = target.split_at(target.find('?').unwrap_or(target.len()));
+    let ext = format!(".{}", crate::get_app_name().to_lowercase());
+    let path = path.strip_suffix(&ext).unwrap_or(path);
+    let mut uri = format!("{}{}/{path}{query}", crate::get_uri_prefix(), authority?);
+    let params = params.finish();
+    if !params.is_empty() {
+        if query.is_empty() {
+            uri.push('?');
+        } else if query != "?" && !query.ends_with('&') {
+            uri.push('&');
         }
+        uri.push_str(&params);
     }
-    if uni_links.is_empty() {
-        return None;
-    }
+    uri.push_str(fragment);
+    Some(uri)
+}
+
+/// Forward the connection to a running Flutter window. Start the UI locally
+/// if the platform transport cannot deliver the link.
+#[cfg(feature = "flutter")]
+fn core_main_invoke_new_connection(args: std::env::Args) -> Option<Vec<String>> {
+    let uni_links = connection_uri(args)?;
 
     #[cfg(target_os = "linux")]
     return try_send_by_dbus(uni_links);
@@ -904,4 +901,49 @@ fn parse_silent_install_args(args: &[String]) -> (Option<bool>, bool) {
 fn is_quick_support_exe(exe: &str) -> bool {
     let exe = exe.to_lowercase();
     exe.contains("-qs-") || exe.contains("-qs.exe") || exe.contains("_qs.exe")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connection_uri;
+
+    #[test]
+    fn connection_arguments_round_trip_alongside_an_escaped_device_query() {
+        let value = "+#&=%2B 雪";
+        let args = [
+            "--connect",
+            "peer/r@host?key=a%2Bb%3D#part",
+            "--switch_uuid",
+            value,
+            "--relay",
+            "--request-approval",
+        ];
+        let link = connection_uri(args.into_iter().map(str::to_owned)).unwrap();
+        assert!(link.contains("connect/peer/r@host?key=a%2Bb%3D&switch_uuid="));
+        let uri = url::Url::parse(&link).unwrap();
+        assert_eq!(uri.fragment(), Some("part"));
+        let mut query = uri.query_pairs();
+        for (name, expected) in [
+            ("key", "a+b="),
+            ("switch_uuid", value),
+            ("relay", "true"),
+            ("request-approval", "true"),
+        ] {
+            let (key, val) = query.next().unwrap();
+            assert_eq!((key.as_ref(), val.as_ref()), (name, expected));
+        }
+        assert!(query.next().is_none());
+    }
+
+    #[test]
+    fn connection_links_preserve_empty_values_and_file_associations() {
+        let id = format!("peer.{}", crate::get_app_name().to_lowercase());
+        let args = ["--play", &id, "--password", ""];
+        let link = connection_uri(args.into_iter().map(str::to_owned)).unwrap();
+        assert!(link.ends_with("play/peer?password="));
+        let args = ["--terminal-admin", "peer"];
+        let link = connection_uri(args.into_iter().map(str::to_owned)).unwrap();
+        assert!(link.ends_with("terminal-admin/peer"));
+        assert!(connection_uri(["--connect"].into_iter().map(str::to_owned)).is_none());
+    }
 }

@@ -43,6 +43,8 @@ struct State {
     bytes: usize,
     sample: QueueSample,
     refresh: Option<Instant>,
+    // A recorder can need a fresh key while the decoder still has every reference.
+    decoder_needs_key: bool,
     // Earlier generations may drain to a recorder across a display reset,
     // but never across a privacy change or a non-recording switch.
     record_from: usize,
@@ -108,6 +110,11 @@ impl State {
     }
 
     fn request_key(&mut self) -> bool {
+        self.decoder_needs_key = true;
+        self.request_refresh()
+    }
+
+    fn request_refresh(&mut self) -> bool {
         if self
             .refresh
             .is_some_and(|last| last.elapsed() < REFRESH_INTERVAL)
@@ -182,7 +189,7 @@ impl VideoQueue {
         if state.closed {
             return false;
         }
-        if !key && state.refresh.is_some() {
+        if !key && state.decoder_needs_key {
             return state.request_key();
         }
         // Never evict just one reference frame. The latest key can start a
@@ -193,7 +200,11 @@ impl VideoQueue {
                 return state.request_key();
             }
         }
-        state.refresh = None;
+        if key {
+            state.decoder_needs_key = false;
+            state.refresh = None;
+        }
+        let refresh = state.refresh.is_some() && state.request_refresh();
         state.bytes += bytes;
         state.pending.push_back(VideoData::Frame(
             frame,
@@ -206,7 +217,7 @@ impl VideoQueue {
         ));
         drop(state);
         self.ready.notify_one();
-        false
+        refresh
     }
 
     pub(super) fn is_current(&self, stamp: &FrameStamp) -> bool {
@@ -216,6 +227,19 @@ impl VideoQueue {
     pub(super) fn can_record(&self, stamp: &FrameStamp) -> bool {
         let state = self.state.lock().unwrap();
         !state.closed && stamp.generation >= state.record_from
+    }
+
+    pub(super) fn request_record_key(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed
+            || state.refresh.is_some()
+            || state.pending.iter().any(|item| {
+                matches!(item, VideoData::Frame(_, s) if s.key && s.generation >= state.record_from)
+            })
+        {
+            return false;
+        }
+        state.request_refresh()
     }
 
     // A privacy transition can reuse the codec. Decode queued references
@@ -316,6 +340,9 @@ impl VideoQueue {
             .unwrap();
         let before = state.pending.len();
         let mut data = state.pending.pop_front()?;
+        if matches!(data, VideoData::RecordScreen(false)) && !state.decoder_needs_key {
+            state.refresh = None;
+        }
         if let VideoData::Frame(frame, stamp) = &mut data {
             state.bytes -= stamp.bytes;
             state.sample.peak_wait = state.sample.peak_wait.max(stamp.arrived.elapsed());
@@ -413,6 +440,42 @@ mod tests {
         assert!(q.can_record(&after));
         q.invalidate_output();
         assert!(!q.can_record(&after));
+    }
+
+    #[test]
+    fn privacy_recording_refresh_keeps_live_deltas_and_respects_queued_keys() {
+        let q = VideoQueue::default();
+        q.push_frame(frame(true, 0));
+        q.invalidate_output();
+        assert!(q.request_record_key()); // The queued key predates the privacy change.
+        assert!(!q.request_record_key());
+        assert!(!q.push_frame(frame(false, 0)));
+        assert_eq!(q.frame_count(), 2);
+        q.state.lock().unwrap().refresh = Some(Instant::now() - REFRESH_INTERVAL);
+        assert!(q.push_frame(frame(false, 0)));
+        assert_eq!(q.frame_count(), 3);
+        assert!(!q.push_frame(frame(true, 0)));
+        assert!(!q.waiting_for_key());
+        assert!(!q.request_record_key());
+    }
+
+    #[test]
+    fn stopping_recording_only_cancels_its_own_refresh() {
+        for decoder_lost_reference in [false, true] {
+            let q = VideoQueue::default();
+            assert!(q.request_record_key());
+            if decoder_lost_reference {
+                assert!(!q.expect_key());
+            }
+            q.control(VideoData::RecordScreen(false));
+            assert!(matches!(
+                q.recv(None),
+                Some((VideoData::RecordScreen(false), _))
+            ));
+            assert_eq!(q.waiting_for_key(), decoder_lost_reference);
+            q.push_frame(frame(false, 0));
+            assert_eq!(q.is_idle(), decoder_lost_reference);
+        }
     }
 
     #[test]

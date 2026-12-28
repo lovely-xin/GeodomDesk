@@ -2,6 +2,7 @@
 
 use super::ipc_auth::active_uid_cached;
 use super::*;
+use hbb_common::anyhow;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]

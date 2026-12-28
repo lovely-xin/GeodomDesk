@@ -1984,21 +1984,22 @@ fn get_reg_of(subkey: &str, name: &str) -> String {
     "".to_owned()
 }
 
-// We can't directly use `RegKey::set_value` to update the registry value, because it will fail with `ERROR_ACCESS_DENIED`
-// So we have to use `run_cmds` to update the registry value.
+// Only the installed service can persist a printer selection for future upgrades.
 pub fn update_install_option(k: &str, v: &str) -> ResultType<()> {
-    // Don't update registry if not installed or not server process.
     if !is_installed() || !crate::is_server() {
-        return Ok(());
+        bail!("Installation preference requires the installed service");
     }
-    if ![REG_NAME_INSTALL_PRINTER].contains(&k) || !["0", "1"].contains(&v) {
-        return Ok(());
+    if k != REG_NAME_INSTALL_PRINTER || !matches!(v, "0" | "1") {
+        bail!("Invalid printer preference");
     }
     let app_name = crate::get_app_name();
     let ext = app_name.to_lowercase();
     let cmds =
         format!("chcp 65001 && reg add HKEY_CLASSES_ROOT\\.{ext} /f /v {k} /t REG_SZ /d \"{v}\"");
     run_cmds(cmds, false, "update_install_option")?;
+    if get_reg_of_hkcr(&format!(".{ext}"), k).as_deref() != Some(v) {
+        bail!("Printer preference was not saved");
+    }
     Ok(())
 }
 

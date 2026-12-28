@@ -37,7 +37,7 @@ use base::{
     config::keys,
     fs::{
         self, can_enable_overwrite_detection, get_job, get_string, new_send_confirm,
-        DigestCheckResult, RemoveJobMeta,
+        DigestCheckResult,
     },
     message_proto::{permission_info::Permission, *},
 };
@@ -76,10 +76,13 @@ use std::{
 
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
-    audio_sender: MediaSender,
+    audio_sender: Option<MediaSender>,
     receiver: mpsc::UnboundedReceiver<Data>,
     sender: mpsc::UnboundedSender<Data>,
     voice_call: VoiceCall,
+    // Each restored job makes an asynchronous round trip through the UI
+    // before it has a live transfer ID. Keep its checkpoint until AddJob arrives.
+    pending_restores: Vec<fs::TransferJobMeta>,
     read_jobs: Vec<fs::TransferJob>,
     // Keep only resume metadata until the peer confirms that it published the file.
     unconfirmed_uploads: std::collections::BTreeMap<i32, fs::TransferJobMeta>,
@@ -93,7 +96,8 @@ pub struct Remote<T: InvokeUiSession> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     initial_clipboard_pending: bool,
     first_frame: bool,
-    first_frame_timer: Option<(u32, Arc<FirstFrameTimer>)>,
+    round: u32,
+    first_frame_timer: Option<Arc<FirstFrameTimer>>,
     confirmed_video_privacy: Option<bool>,
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     client_conn_id: i32, // used for file clipboard
@@ -163,12 +167,15 @@ impl<T: InvokeUiSession> Remote<T> {
         handler: Session<T>,
         receiver: mpsc::UnboundedReceiver<Data>,
         sender: mpsc::UnboundedSender<Data>,
+        round: u32,
     ) -> Self {
         Self {
             handler,
-            audio_sender: crate::client::start_audio_thread(),
+            round,
+            audio_sender: None,
             receiver,
             sender,
+            pending_restores: Vec::new(),
             read_jobs: Vec::new(),
             unconfirmed_uploads: Default::default(),
             write_jobs: Vec::new(),
@@ -204,9 +211,9 @@ impl<T: InvokeUiSession> Remote<T> {
         &mut self,
         key: &str,
         token: &str,
-        round: u32,
         cancel: &CancellationToken,
     ) {
+        let round = self.round;
         #[cfg(target_os = "windows")]
         let _file_clip_context_holder = {
             // `is_port_forward()` will not reach here, but we still check it for clarity.
@@ -246,7 +253,7 @@ impl<T: InvokeUiSession> Remote<T> {
         self.handler.connection_diagnostics(round, None);
         self.first_frame_timer =
             matches!(conn_type, ConnType::DEFAULT_CONN | ConnType::VIEW_CAMERA)
-                .then(|| (round, Arc::new(FirstFrameTimer::new())));
+                .then(|| Arc::new(FirstFrameTimer::new()));
         let Some(result) = cancel
             .run_until_cancelled(Client::start_with_diagnostics(
                 &self.handler.get_id(),
@@ -575,7 +582,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             dispatch!(self.fps_control(direct, &fps, &mut peer));
                             if !frame_times.is_empty() && crate::common::media_timing::trace_enabled() {
                                 log::info!("video receive p95 round={} displays={frame_times:?} cap={:?} adaptive={} submitted_fps={fps:?} traffic={speed}",
-                                    self.first_frame_timer.as_ref().map(|p| p.0).unwrap_or_default(),
+                                    round,
                                     self.last_auto_fps, self.last_adaptive);
                             }
                             let chroma = self.chroma.read().unwrap().clone();
@@ -717,9 +724,14 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    fn can_exchange_text_clipboard(&self) -> bool {
+        self.is_connected && self.handler.is_text_clipboard_required() && self.is_active_round()
+    }
+
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     fn can_exchange_clipboard_files(&self) -> bool {
         self.is_connected
+            && self.is_active_round()
             && self.client_conn_id != 0
             && self.handler.is_default()
             && self.handler.is_file_clipboard_required()
@@ -749,33 +761,46 @@ impl<T: InvokeUiSession> Remote<T> {
         allow_err!(peer.send(&crate::clipboard_file::clip_2_msg(clip)).await);
     }
 
-    fn handle_job_status(&mut self, id: i32, file_num: i32, err: Option<String>) {
-        if let Some(job) = self.remove_jobs.get_mut(&id) {
-            if job.no_confirm {
-                let file_num = (file_num + 1) as usize;
-                if file_num < job.files.len() {
-                    let path = format!("{}{}{}", job.path, job.sep, job.files[file_num].name);
-                    self.sender
-                        .send(Data::RemoveFile((id, path, file_num as i32, job.is_remote)))
-                        .ok();
-                    let elapsed = job.last_update_job_status.elapsed().as_millis() as i32;
-                    if elapsed >= 1000 {
-                        job.last_update_job_status = Instant::now();
-                    } else {
-                        return;
-                    }
-                } else {
-                    self.remove_jobs.remove(&id);
-                }
-            }
+    async fn send_file_action(
+        &mut self,
+        peer: &mut Stream,
+        id: i32,
+        file_num: i32,
+        action: FileAction,
+    ) -> bool {
+        let mut message = Message::new();
+        message.set_file_action(action);
+        if let Err(err) = peer.send(&message).await {
+            self.handle_job_status(id, file_num, Some(err.to_string()));
+            return false;
         }
-        if let Some(err) = err {
-            self.handler.job_error(id, err, file_num);
-        } else {
-            self.handler.job_done(id, file_num);
-        }
+        true
     }
 
+    fn handle_job_status(&mut self, id: i32, file_num: i32, err: Option<String>) {
+        if let Some(err) = err {
+            // A batch failure is final, even during progress throttling.
+            self.remove_jobs.remove(&id);
+            self.handler.job_error(id, err, file_num);
+            return;
+        }
+        if let Some(job) = self.remove_jobs.get_mut(&id) {
+            let next = file_num.saturating_add(1) as usize;
+            if let Some(entry) = job.files.get(next) {
+                if job.no_confirm {
+                    let path = format!("{}{}{}", job.path, job.sep, entry.name);
+                    let _ = self.sender.send(Data::RemoveFile((id, path, next as i32, job.is_remote)));
+                    if job.last_update_job_status.elapsed() < Duration::from_secs(1) {
+                        return;
+                    }
+                    job.last_update_job_status = Instant::now();
+                }
+            } else {
+                self.remove_jobs.remove(&id);
+            }
+        }
+        self.handler.job_done(id, file_num);
+    }
 
     async fn send_close_reason(&mut self, peer: &mut Stream, reason: &str) {
         if self.sent_close_reason {
@@ -916,7 +941,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     return true;
                 }
                 self.initial_clipboard_pending = false;
-                if !self.handler.is_text_clipboard_required() {
+                if !self.can_exchange_text_clipboard() {
                     return true;
                 }
                 if generation != clipboard_listener::current_generation() {
@@ -932,20 +957,13 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             Data::Message(msg) | Data::TimedInput(msg, _) => {
                 let msg = self.trusted_device.outgoing(msg);
-                // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
-                // round's queue before the round has logged in; it is dropped here, on the round
-                // itself.
-                #[cfg(feature = "flutter")]
-                if !self.is_connected
-                    && matches!(
-                        msg.union.as_ref(),
-                        Some(message::Union::Clipboard(_))
-                            | Some(message::Union::MultiClipboards(_))
-                    )
-                {
-                    return true;
-                }
                 match &msg.union {
+                    // A pending update may have crossed a local or remote permission change.
+                    Some(message::Union::Clipboard(_) | message::Union::MultiClipboards(_))
+                        if !self.can_exchange_text_clipboard() =>
+                    {
+                        return true;
+                    }
                     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                     Some(message::Union::Cliprdr(_)) if !self.can_exchange_clipboard_files() => {
                         return true;
@@ -1151,6 +1169,18 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::AddJob((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
+                if r#type == fs::JobType::Generic {
+                    let (remote, local) = if is_remote { (&path, &to) } else { (&to, &path) };
+                    if let Some(index) = self.pending_restores.iter().position(|saved| {
+                        saved.is_remote == is_remote
+                            && saved.file_num == file_num
+                            && saved.show_hidden == include_hidden
+                            && &saved.remote == remote
+                            && &saved.to == local
+                    }) {
+                        self.pending_restores.remove(index);
+                    }
+                }
                 let od = can_enable_overwrite_detection(self.handler.lc.read().unwrap().version);
                 if is_remote {
                     log::debug!("Pending download job {id}");
@@ -1314,7 +1344,6 @@ impl<T: InvokeUiSession> Remote<T> {
             Data::RemoveDirAll((id, path, is_remote, include_hidden)) => {
                 let sep = self.handler.get_path_sep(is_remote);
                 if is_remote {
-                    let mut msg_out = Message::new();
                     let mut file_action = FileAction::new();
                     file_action.set_all_files(ReadAllFiles {
                         id,
@@ -1322,25 +1351,21 @@ impl<T: InvokeUiSession> Remote<T> {
                         include_hidden,
                         ..Default::default()
                     });
-                    msg_out.set_file_action(file_action);
-                    allow_err!(peer.send(&msg_out).await);
-                    self.remove_jobs
-                        .insert(id, RemoveJob::new(Vec::new(), path, sep, is_remote));
+                    // Flutter handles the entire response and owns the confirmation loop.
+                    if self.send_file_action(peer, id, -1, file_action).await
+                        && !cfg!(feature = "flutter")
+                    {
+                        self.remove_jobs
+                            .insert(id, RemoveJob::new(Vec::new(), path, sep, is_remote));
+                    }
                 } else {
-                    #[cfg(target_os = "android")]
-                    let result = if fs::android::is_path(path.as_ref()) {
-                        let path = path.clone();
-                        tokio::task::spawn_blocking(move || {
-                            fs::get_recursive_files(&path, include_hidden)
-                        })
-                        .await
-                        .map_err(hbb_common::anyhow::Error::from)
-                        .and_then(|result| result)
-                    } else {
-                        fs::get_recursive_files(&path, include_hidden)
-                    };
-                    #[cfg(not(target_os = "android"))]
-                    let result = fs::get_recursive_files(&path, include_hidden);
+                    let dir = path.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        fs::files_for_removal(&dir, include_hidden)
+                    })
+                    .await
+                    .map_err(hbb_common::anyhow::Error::from)
+                    .and_then(|result| result);
                     match result {
                         Ok(entries) => {
                             self.handler.update_folder_files(
@@ -1350,8 +1375,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                 !is_remote,
                                 false,
                             );
-                            self.remove_jobs
-                                .insert(id, RemoveJob::new(entries, path, sep, is_remote));
+                        if !cfg!(feature = "flutter") && !entries.is_empty() {
+                                self.remove_jobs
+                                    .insert(id, RemoveJob::new(entries, path, sep, is_remote));
+                            }
                         }
                         Err(err) => {
                             self.handle_job_status(id, -1, Some(err.to_string()));
@@ -1362,8 +1389,18 @@ impl<T: InvokeUiSession> Remote<T> {
             Data::CancelJob(id) => {
                 self.cancel_transfer_job(id, peer).await;
             }
-            Data::RemoveDir((id, path)) => {
-                let mut msg_out = Message::new();
+            Data::RemoveDir((id, path, is_remote)) => {
+                self.remove_jobs.remove(&id);
+                if !is_remote {
+                    let result = tokio::task::spawn_blocking(move || {
+                        fs::remove_all_empty_dir(std::path::Path::new(&path))
+                    })
+                    .await
+                    .map_err(hbb_common::anyhow::Error::from)
+                    .and_then(|result| result);
+                    self.handle_job_status(id, 0, result.err().map(|err| err.to_string()));
+                    return true;
+                }
                 let mut file_action = FileAction::new();
                 file_action.set_remove_dir(FileRemoveDir {
                     id,
@@ -1371,12 +1408,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     recursive: true,
                     ..Default::default()
                 });
-                msg_out.set_file_action(file_action);
-                allow_err!(peer.send(&msg_out).await);
+                self.send_file_action(peer, id, 0, file_action).await;
             }
             Data::RemoveFile((id, path, file_num, is_remote)) => {
                 if is_remote {
-                    let mut msg_out = Message::new();
                     let mut file_action = FileAction::new();
                     file_action.set_remove_file(FileRemoveFile {
                         id,
@@ -1384,8 +1419,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         file_num,
                         ..Default::default()
                     });
-                    msg_out.set_file_action(file_action);
-                    allow_err!(peer.send(&msg_out).await);
+                    self.send_file_action(peer, id, file_num, file_action).await;
                 } else {
                     #[cfg(target_os = "android")]
                     let result = if fs::android::is_path(path.as_ref()) {
@@ -1410,15 +1444,13 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             Data::CreateDir((id, path, is_remote)) => {
                 if is_remote {
-                    let mut msg_out = Message::new();
                     let mut file_action = FileAction::new();
                     file_action.set_create(FileDirCreate {
                         id,
                         path,
                         ..Default::default()
                     });
-                    msg_out.set_file_action(file_action);
-                    allow_err!(peer.send(&msg_out).await);
+                    self.send_file_action(peer, id, -1, file_action).await;
                 } else {
                     #[cfg(target_os = "android")]
                     let result = if fs::android::is_path(path.as_ref()) {
@@ -1443,7 +1475,6 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             Data::RenameFile((id, path, new_name, is_remote)) => {
                 if is_remote {
-                    let mut msg_out = Message::new();
                     let mut file_action = FileAction::new();
                     file_action.set_rename(FileRename {
                         id,
@@ -1451,8 +1482,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         new_name,
                         ..Default::default()
                     });
-                    msg_out.set_file_action(file_action);
-                    allow_err!(peer.send(&msg_out).await);
+                    self.send_file_action(peer, id, -1, file_action).await;
                 } else {
                     #[cfg(target_os = "android")]
                     let err = if fs::android::is_path(path.as_ref()) {
@@ -1473,8 +1503,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::RecordScreen(start) => {
-                self.handler.lc.write().unwrap().record_state = start;
-                self.update_record_state();
+                self.update_record_state(|lc| lc.record_state = start);
             }
             Data::ElevateDirect => {
                 let mut request = ElevationRequest::new();
@@ -1665,6 +1694,10 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         }
         let mut jobs = TransferSerde::default();
+        for saved in &self.pending_restores {
+            let entries = if saved.is_remote { &mut jobs.write_jobs } else { &mut jobs.read_jobs };
+            entries.push(serde_json::to_string(saved)?);
+        }
         for meta in self.unconfirmed_uploads.values() {
             jobs.read_jobs.push(serde_json::to_string(meta)?);
         }
@@ -1685,7 +1718,10 @@ impl<T: InvokeUiSession> Remote<T> {
     pub fn sync_jobs_status_to_local(&self) -> hbb_common::ResultType<()> {
         if let Some(jobs) = self.transfer_snapshot()? {
             let login = self.handler.lc.read().unwrap();
-            login.store_transfer_jobs(login.get_id(), jobs)?;
+            let state = self.handler.connection_round_state.lock().unwrap();
+            if state.owns_transfers(self.round) {
+                login.store_transfer_jobs(login.get_id(), jobs)?;
+            }
         }
         Ok(())
     }
@@ -1979,6 +2015,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(login_response::Union::PeerInfo(pi)) => {
+                        if !self.is_active_round() {
+                            return false;
+                        }
                         if self.handler.is_file_transfer()
                             && pi.username.is_empty()
                             && pi.windows_sessions.sessions.is_empty()
@@ -2005,6 +2044,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         self.handler.handle_peer_info(pi);
+                        if !self.handler.connection_round_state.lock().unwrap().set_logged_in(self.round) {
+                            return false;
+                        }
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
@@ -2047,8 +2089,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             // https://github.com/rustdesk/rustdesk/discussions/9010
                         }
 
-                        if self.handler.is_file_transfer() {
-                            self.handler.load_last_jobs();
+                        if !self.is_connected && self.handler.is_file_transfer() {
+                            self.pending_restores = self.handler.load_last_jobs();
                         }
 
                         self.is_connected = true;
@@ -2087,17 +2129,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handler.set_cursor_position(cp);
                 }
                 Some(message::Union::Clipboard(cb)) => {
-                    let clipboard_allowed = {
-                        let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v && !lc.view_only.v
-                    };
-                    if clipboard_allowed {
+                    if self.can_exchange_text_clipboard() {
                         #[cfg(all(
                             feature = "flutter",
                             not(any(target_os = "android", target_os = "ios"))
                         ))]
-                        if self.handler.is_text_clipboard_required()
-                            && crate::clipboard::is_sync_clipboard_between_sessions_enabled()
+                        if crate::clipboard::is_sync_clipboard_between_sessions_enabled()
                         {
                             let mut msg = Message::new();
                             msg.set_clipboard(cb.clone());
@@ -2125,17 +2162,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::MultiClipboards(_mcb)) => {
-                    let clipboard_allowed = {
-                        let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v && !lc.view_only.v
-                    };
-                    if clipboard_allowed {
+                    if self.can_exchange_text_clipboard() {
                         #[cfg(all(
                             feature = "flutter",
                             not(any(target_os = "android", target_os = "ios"))
                         ))]
-                        if self.handler.is_text_clipboard_required()
-                            && crate::clipboard::is_sync_clipboard_between_sessions_enabled()
+                        if crate::clipboard::is_sync_clipboard_between_sessions_enabled()
                         {
                             let mut msg = Message::new();
                             msg.set_multi_clipboards(_mcb.clone());
@@ -2179,9 +2211,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         Some(file_response::Union::Dir(fd)) => {
                             #[cfg(windows)]
-                            let entries = fd.entries.to_vec();
+                            let entries = fd.entries;
                             #[cfg(not(windows))]
-                            let mut entries = fd.entries.to_vec();
+                            let mut entries = fd.entries;
                             #[cfg(not(windows))]
                             {
                                 if self.handler.peer_platform() == "Windows" {
@@ -2216,12 +2248,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                     );
                                 }
                             } else if let Some(job) = self.remove_jobs.get_mut(&fd.id) {
-                                // Intentionally keep raw entries here:
-                                // - remote remove flow executes deletions on peer side;
-                                // - local remove flow is populated from local get_recursive_files().
                                 job.files = entries;
                                 self.handler
                                     .update_folder_files(fd.id, &job.files, fd.path, false, false);
+                                if job.files.is_empty() {
+                                    self.remove_jobs.remove(&fd.id);
+                                }
                             } else {
                                 self.handler
                                     .update_folder_files(fd.id, &entries, fd.path, false, false);
@@ -2442,6 +2474,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Error(e)) => {
+                            if matches!(e.id, 0 | -1) {
+                                if let Some(path) = &e.directory_path {
+                                    self.handler.directory_error(e.id, path, e.error);
+                                    return true;
+                                }
+                            }
                             self.unconfirmed_uploads.remove(&e.id);
                             self.last_update_jobs_status.1.remove(&e.id);
                             #[cfg(target_os = "android")]
@@ -2476,17 +2514,27 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 Some(message::Union::Misc(misc)) => match misc.union {
                     Some(misc::Union::AudioFormat(f)) => {
-                        self.audio_sender.send(MediaData::AudioFormat(f)).ok();
+                        self.audio_sender
+                            .get_or_insert_with(crate::client::start_audio_thread)
+                            .send(MediaData::AudioFormat(f));
                     }
                     Some(misc::Union::ChatMessage(c)) => {
                         self.handler.new_message(c.text);
                     }
                     Some(misc::Union::PermissionInfo(p)) => {
+                        if !self.is_active_round() {
+                            return false;
+                        }
                         log::info!("Change permission {:?} -> {}", p.permission, p.enabled);
                         // https://github.com/rustdesk/rustdesk/issues/3703#issuecomment-1474734754
                         match p.permission.enum_value() {
                             Ok(Permission::Keyboard) => {
-                                *self.handler.server_keyboard_enabled.write().unwrap() = p.enabled;
+                                if !self.set_permission_flag(
+                                    &self.handler.server_keyboard_enabled,
+                                    p.enabled,
+                                ) {
+                                    return false;
+                                }
                                 #[cfg(feature = "flutter")]
                                 #[cfg(not(target_os = "ios"))]
                                 crate::flutter::update_text_clipboard_required();
@@ -2502,7 +2550,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.set_permission("keyboard", p.enabled);
                             }
                             Ok(Permission::Clipboard) => {
-                                *self.handler.server_clipboard_enabled.write().unwrap() = p.enabled;
+                                if !self.set_permission_flag(
+                                    &self.handler.server_clipboard_enabled,
+                                    p.enabled,
+                                ) {
+                                    return false;
+                                }
                                 #[cfg(feature = "flutter")]
                                 #[cfg(not(target_os = "ios"))]
                                 crate::flutter::update_text_clipboard_required();
@@ -2515,8 +2568,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.set_permission("audio", p.enabled);
                             }
                             Ok(Permission::File) => {
-                                *self.handler.server_file_transfer_enabled.write().unwrap() =
-                                    p.enabled;
+                                if !self.set_permission_flag(
+                                    &self.handler.server_file_transfer_enabled,
+                                    p.enabled,
+                                ) {
+                                    return false;
+                                }
                                 if !p.enabled && self.handler.is_file_transfer() {
                                     return true;
                                 }
@@ -2535,8 +2592,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.set_permission("restart", p.enabled);
                             }
                             Ok(Permission::Recording) => {
-                                self.handler.lc.write().unwrap().record_permission = p.enabled;
-                                self.update_record_state();
+                                self.update_record_state(|lc| lc.record_permission = p.enabled);
                                 self.handler.set_permission("recording", p.enabled);
                             }
                             Ok(Permission::BlockInput) => {
@@ -2709,9 +2765,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 Some(message::Union::AudioFrame(frame)) => {
                     if !self.handler.lc.read().unwrap().disable_audio.v {
-                        self.audio_sender
-                            .send(MediaData::AudioFrame(Box::new(frame)))
-                            .ok();
+                        if let Some(sender) = &self.audio_sender {
+                            sender.send(MediaData::AudioFrame(frame));
+                        }
                     }
                 }
                 Some(message::Union::FileAction(action)) => match action.union {
@@ -2911,20 +2967,26 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    fn is_active_video_round(&self) -> bool {
-        let Some((round, _)) = &self.first_frame_timer else {
-            return true;
-        };
+    fn is_active_round(&self) -> bool {
         self.handler
             .connection_round_state
             .lock()
-            .is_ok_and(|state| state.is_current_connected(*round))
+            .is_ok_and(|state| state.is_current_connected(self.round))
+    }
+
+    fn set_permission_flag(&self, flag: &RwLock<bool>, value: bool) -> bool {
+        let mut flag = flag.write().unwrap();
+        if !self.is_active_round() {
+            return false;
+        }
+        *flag = value;
+        true
     }
 
     fn update_privacy_mode(&mut self, impl_key: String, on: bool) {
         let mut config = self.handler.load_config();
         // The UI callback or config read may have overlapped a reconnect.
-        if !self.is_active_video_round() {
+        if !self.is_active_round() {
             return;
         }
         config.privacy_mode.v = on;
@@ -2952,7 +3014,7 @@ impl<T: InvokeUiSession> Remote<T> {
     ) -> bool {
         // The watchdog lets an in-progress handler finish during cancellation.
         // Leave the close handshake to the loop and ignore the old notification.
-        if !self.is_active_video_round() {
+        if !self.is_active_round() {
             return true;
         }
         update_video_privacy(
@@ -3101,7 +3163,8 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn new_video_thread(&mut self, display: usize) {
-        let Some((round, timer)) = self.first_frame_timer.clone() else {
+        let round = self.round;
+        let Some(timer) = self.first_frame_timer.clone() else {
             return;
         };
         let video_queue = Arc::new(VideoQueue::default());
@@ -3162,19 +3225,20 @@ impl<T: InvokeUiSession> Remote<T> {
         self.video_threads.insert(display, video_thread);
         if self.video_threads.len() == 1 {
             let auto_record = LocalConfig::get_bool_option(keys::OPTION_ALLOW_AUTO_RECORD_OUTGOING);
-            self.handler.lc.write().unwrap().record_state = auto_record;
-            self.update_record_state();
+            self.update_record_state(|lc| lc.record_state = auto_record);
         }
     }
 
-    fn update_record_state(&mut self) {
-        // state
-        let permission = self.handler.lc.read().unwrap().record_permission;
-        if !permission {
-            self.handler.lc.write().unwrap().record_state = false;
-        }
-        let state = self.handler.lc.read().unwrap().record_state;
-        let start = state && permission;
+    fn update_record_state(&mut self, update: impl FnOnce(&mut client::LoginConfigHandler)) {
+        let start = {
+            let mut login = self.handler.lc.write().unwrap();
+            if !self.is_active_round() {
+                return;
+            }
+            update(&mut login);
+            login.record_state = login.record_state && login.record_permission;
+            login.record_state
+        };
         if self.last_record_state == start {
             return;
         }
@@ -3362,13 +3426,6 @@ impl RemoveJob {
         }
     }
 
-    pub fn _gen_meta(&self) -> RemoveJobMeta {
-        RemoveJobMeta {
-            path: self.path.clone(),
-            is_remote: self.is_remote,
-            no_confirm: self.no_confirm,
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -3596,7 +3653,10 @@ mod tests {
         let (accepted, far_addr) = accepted.unwrap();
         let far = Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, far_addr));
         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
-        let remote = Remote::new(Session::<FlutterHandler>::default(), receiver, sender);
+        let session = Session::<FlutterHandler>::default();
+        let (round, _) = session.connection_round_state.lock().unwrap().begin(true).unwrap();
+        assert!(session.connection_round_state.lock().unwrap().set_connected(round));
+        let remote = Remote::new(session, receiver, sender, round);
         (remote, peer.unwrap(), far)
     }
 
@@ -3659,6 +3719,71 @@ mod tests {
                 .is_empty());
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_removal_preview_releases_the_job() {
+        let (mut remote, mut peer, _far) = remote_and_peer().await;
+        remote.remove_jobs.insert(
+            7,
+            RemoveJob::new(Vec::new(), "empty".into(), "/", true),
+        );
+        let listing = fs::new_dir(7, "empty".into(), vec![]);
+        let bytes = listing.write_to_bytes().unwrap();
+        assert!(remote.handle_msg_from_peer(&bytes, &mut peer).await);
+        assert!(!remote.remove_jobs.contains_key(&7));
+        assert!(remote.receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_removal_stops_the_batch_before_scheduling_another_file() {
+        let (mut remote, _peer, _far) = remote_and_peer().await;
+        let files = vec![FileEntry::default(), FileEntry::default()];
+        let mut job = RemoveJob::new(files, "test".into(), "/", true);
+        job.no_confirm = true;
+        remote.remove_jobs.insert(7, job);
+        remote.handle_job_status(7, 0, Some("not removed".into()));
+        assert!(!remote.remove_jobs.contains_key(&7));
+        assert!(remote.receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn interrupted_restore_keeps_only_unclaimed_and_unfinished_transfers() {
+        let (mut remote, mut peer, _far) = remote_and_peer().await;
+        remote.is_connected = true;
+        remote.handler.lc.write().unwrap().conn_type = ConnType::FILE_TRANSFER;
+        remote.pending_restores = vec![
+            fs::TransferJobMeta {
+                remote: "from-peer".into(),
+                to: "to-local".into(),
+                is_remote: true,
+                file_num: 8,
+                ..Default::default()
+            },
+            fs::TransferJobMeta {
+                remote: "to-peer".into(),
+                to: "from-local".into(),
+                paused: true,
+                ..Default::default()
+            },
+        ];
+        let saved = remote.transfer_snapshot().unwrap().unwrap();
+        assert_eq!((saved.write_jobs.len(), saved.read_jobs.len()), (1, 1));
+        let add = Data::AddJob((
+            9, fs::JobType::Generic, "from-peer".into(), "to-local".into(), 8, false, true,
+        ));
+        assert!(remote.handle_msg_from_ui(add, &mut peer).await);
+        let saved = remote.transfer_snapshot().unwrap().unwrap();
+        assert_eq!(saved.write_jobs.len(), 1);
+        let active: fs::TransferJobMeta = serde_json::from_str(&saved.write_jobs[0]).unwrap();
+        assert_eq!((active.id, active.file_num), (9, 8));
+        assert!(remote.handle_msg_from_ui(Data::CancelJob(9), &mut peer).await);
+        let saved = remote.transfer_snapshot().unwrap().unwrap();
+        assert!(saved.write_jobs.is_empty());
+        assert_eq!(saved.read_jobs.len(), 1);
+        let remaining: fs::TransferJobMeta = serde_json::from_str(&saved.read_jobs[0]).unwrap();
+        assert!(remaining.paused);
+        assert_eq!(remaining.remote, "to-peer");
     }
 
     #[tokio::test]
@@ -3854,6 +3979,8 @@ mod tests {
     async fn a_clipboard_queued_before_this_rounds_login_is_dropped() {
         let (mut remote, mut peer, mut far) = remote_and_peer().await;
         assert!(!remote.is_connected);
+        *remote.handler.server_keyboard_enabled.write().unwrap() = true;
+        *remote.handler.server_clipboard_enabled.write().unwrap() = true;
         assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
         assert!(
             !arrives(&mut far).await,
@@ -3868,6 +3995,46 @@ mod tests {
             arrives(&mut far).await,
             "a clipboard after the login was held back"
         );
+    }
+
+    #[tokio::test]
+    async fn clipboard_and_recording_do_not_outlive_their_permissions_or_round() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let session = remote.handler.clone();
+        let keyboard = &session.server_keyboard_enabled;
+        let clipboard_permission = &session.server_clipboard_enabled;
+        remote.is_connected = true;
+        assert!(remote.set_permission_flag(keyboard, true));
+        assert!(remote.set_permission_flag(clipboard_permission, true));
+        assert!(remote.can_exchange_text_clipboard());
+        let mut multi = Message::new();
+        multi.set_multi_clipboards(MultiClipboards::default());
+        let pending = Data::Message(multi);
+        assert!(remote.set_permission_flag(clipboard_permission, false));
+        assert!(remote.handle_msg_from_ui(pending, &mut peer).await);
+        assert!(remote.set_permission_flag(clipboard_permission, true));
+        assert!(remote.set_permission_flag(keyboard, false));
+        assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
+        assert!(remote.set_permission_flag(keyboard, true));
+        let login = &session.lc;
+        login.write().unwrap().config.view_only.v = true;
+        assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
+        login.write().unwrap().config.view_only.v = false;
+        login.write().unwrap().config.disable_clipboard.v = true;
+        assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
+        login.write().unwrap().config.disable_clipboard.v = false;
+        assert!(remote.can_exchange_text_clipboard());
+        let mut state = session.connection_round_state.lock().unwrap();
+        let (next, _) = state.begin(false).unwrap();
+        assert!(state.set_connected(next));
+        drop(state);
+        assert!(!remote.set_permission_flag(keyboard, false));
+        assert!(*keyboard.read().unwrap());
+        login.write().unwrap().record_permission = true;
+        remote.update_record_state(|lc| lc.record_permission = false);
+        assert!(login.read().unwrap().record_permission);
+        assert!(remote.handle_msg_from_ui(clipboard(), &mut peer).await);
+        assert!(!arrives(&mut far).await);
     }
 
     #[test]

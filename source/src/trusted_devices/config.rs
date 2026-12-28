@@ -221,6 +221,9 @@ pub fn set_options(options: HashMap<String, String>) -> ResultType<()> {
     #[cfg(target_os = "android")]
     let preserved = android_keys.as_slice();
     policy::change_options(effective_options(options.clone()), || {
+        if changes_authentication(&options) {
+            return Config::try_set_auth_options(options, preserved);
+        }
         Config::set_options_preserving_keys(options, preserved);
         Ok(())
     })

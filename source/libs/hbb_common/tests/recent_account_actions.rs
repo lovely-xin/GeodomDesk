@@ -242,7 +242,7 @@ fn check_account_migration(file: &std::path::Path) {
     let current = LocalConfig::account_key(&profile(B, cached_id)).unwrap();
     assert!(LocalConfig::set_recent_option("cached", &current, DELETE, FIRST).is_err());
     for action in ["remove", "forget"] {
-        assert!(LocalConfig::edit_devices("cached", &current, action, vec![id.into()], true).is_err());
+        assert!(LocalConfig::edit_devices("cached", &current, action, vec![id.into()], true, 0).is_err());
         assert_eq!(fs::read(&peer).unwrap(), bytes);
         assert_eq!(LocalConfig::get_option(FORGET), "");
     }
@@ -257,20 +257,34 @@ fn check_account_migration(file: &std::path::Path) {
 
 fn check_batch_and_late_ack(account: &str, id: &str) {
     use std::collections::HashMap;
-    let edit = |action, ids| LocalConfig::edit_devices("cached", account, action, ids, true);
+    let edit = |action, ids| LocalConfig::edit_devices("cached", account, action, ids, true, 0);
     let queue = |key| {
         let raw = LocalConfig::get_option(key);
         assert_eq!(raw, LocalConfig::get_option_from_file(key));
         serde_json::from_str::<HashMap<String, u64>>(&raw).unwrap()
     };
     let peer = PeerConfig::path(id);
+    let ahead = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap().as_millis() as u64 + 30_000;
+    let mut prior: PeerConfig = hbb_common::config::load_path(peer.clone());
+    prior.options.insert(hbb_common::config::RECENT_CREDENTIAL_AT.into(), ahead.to_string());
+    hbb_common::config::store_path(peer.clone(), prior).unwrap();
     edit("forget", vec![id.to_owned()]).unwrap();
     let saved: PeerConfig = hbb_common::config::load_path(peer.clone());
     assert!(saved.password.is_empty());
     assert_eq!(saved.trusted_device_v2, "fixture");
     let clear = queue(FORGET);
     assert_eq!(clear.len(), 1);
-    assert!(clear[id] > 0);
+    assert_eq!(clear[id], ahead);
+    assert_eq!(saved.credential_revision(), Some(ahead));
+    let observed = ahead + 1;
+    LocalConfig::edit_devices(
+        "cached", account, "forget", vec!["cloud-only".into()], true, observed,
+    ).unwrap();
+    assert_eq!(queue(FORGET)["cloud-only"], observed);
+    LocalConfig::confirm_recent(
+        "cached", account, HashMap::new(), HashMap::from([("cloud-only".into(), observed)]),
+    ).unwrap();
 
     let blocked = PeerConfig::path("locked");
     fs::create_dir(&blocked).unwrap();

@@ -801,6 +801,11 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue(latest["windows_url"].endswith("windows-x64-setup.exe"))
         self.assertTrue(latest["ubuntu_url"].endswith("ubuntu-amd64.run"))
         self.assertFalse(latest["native_config"])
+        self.assertNotIn("metadata_url", latest)
+        page = (self.public / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("source.tar.gz", page)
+        for name in self.p.download_names("1.5.2", False).values():
+            self.assertIn(f'href="releases/1.5.2/{name}"', page)
         release, _, local = self.build_fixture("1.5.3")
         native = json.loads(local["geodomdesk-build.json"].read_text())
         native.pop("native_config")
@@ -808,6 +813,46 @@ class PublisherTests(unittest.TestCase):
         with self.mocks(release, local), self.assertRaises(ValueError):
             self.p.run(self.config)
         self.assertEqual(latest, json.loads((self.public / "latest.json").read_text()))
+
+    def test_legacy_page_only_links_archives_recorded_in_the_publication(self):
+        release, build, local = self.build_fixture()
+        build.pop("native_config")
+        descriptor = local[channel.DESCRIPTOR]
+        descriptor.write_bytes(channel.stable_json(build))
+        target = self.public / "releases/1.5.2"
+        target.mkdir(parents=True)
+        files = []
+
+        def record(name, content):
+            path = target / name
+            path.write_bytes(content)
+            files.append({"name": name, "size": len(content), "sha256": channel.sha256(path)})
+            (target / "publication.json").write_bytes(channel.stable_json({
+                "version": "1.5.2", "build_sha256": channel.sha256(descriptor), "files": files,
+            }))
+
+        source = build["source"]["file_name"]
+        record(source, local[source].read_bytes())
+        with self.mocks(release, local):
+            with self.assertRaisesRegex(ValueError, "legacy installer"):
+                self.p.run(self.config)
+            self.assertFalse((self.public / "latest.json").exists())
+            for name in self.p.download_names("1.5.2", False).values():
+                record(name, b"previous installer")
+            rows = [channel.artifact(local[i["file_name"]], "1.5.2", i["platform"], i["arch"],
+                                     i["format"]) for i in build["artifacts"]]
+            metadata, sidecar = channel.signed_metadata(
+                "1.5.2", release["published_at"], rows, self.seed.read_bytes()
+            )
+            record(channel.METADATA_NAME, metadata)
+            self.p.run(self.config)
+            self.assertIn(f'href="releases/1.5.2/{source}"',
+                          (self.public / "index.html").read_text(encoding="utf-8"))
+            self.assertNotIn("metadata_url", json.loads((self.public / "latest.json").read_bytes()))
+            record(channel.METADATA_NAME + ".sig", sidecar)
+            self.p.run(self.config)
+        latest = json.loads((self.public / "latest.json").read_bytes())
+        self.assertEqual(latest["metadata_url"], channel.release_url("1.5.2") + channel.METADATA_NAME)
 
     def test_cross_mount_publication_and_failed_copy_preserve_atomicity(self):
         real_replace = self.p.os.replace
@@ -1101,6 +1146,49 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(activation_path.stat().st_mode & 0o777, 0o600)
             self.assertIn("1.5.5-r11", self.portal.read_text())
             self.assertEqual(json.loads(entries[0].read_bytes())["build_number"], 11)
+
+    def test_activation_failure_reports_the_former_builder_state_and_never_restarts_it(self):
+        config = dict(self.config, activate_portal=True)
+        activation = self.state / "config.json"
+        disabled = channel.stable_json(dict(config, enabled=False, activate_portal=False))
+        activation.write_bytes(disabled)
+        release, _, local = self.build_fixture("1.5.5", 11)
+        pointer = self.public / "latest.json"
+        before = self.portal.read_bytes()
+        replace = os.replace
+
+        def reject_pointer(source, target):
+            if target == pointer:
+                raise OSError(errno.ENOSPC, "synthetic disk-full")
+            return replace(source, target)
+
+        def simulate_systemctl(cmd, *, interrupt_stop=False, **kwargs):
+            if interrupt_stop and cmd[1] == "stop":
+                raise subprocess.CalledProcessError(1, cmd)
+            return subprocess.CompletedProcess(cmd, 3 if cmd[1] == "is-active" else 0)
+
+        with self.mocks(release, local), mock.patch.object(self.p.os, "replace", side_effect=reject_pointer):
+            for interrupt_stop, state in ((True, "unconfirmed"), (False, "inactive-or-absent")):
+                with self.subTest(state=state), mock.patch.object(
+                    self.p.subprocess, "run",
+                    side_effect=lambda cmd, **kw: simulate_systemctl(cmd, interrupt_stop=interrupt_stop, **kw)
+                ) as systemctl:
+                    with self.assertRaisesRegex(RuntimeError, "activate.py") as caught:
+                        self.p.run(config, activation_path=activation)
+                    status = json.loads((self.state / "status.json").read_bytes())
+                    self.assertEqual((status["status"], status["stage"]), ("failed", "switch"))
+                    self.assertEqual(status["former_builder"], state)
+                    self.assertEqual(status["recovery"], str(caught.exception))
+                    self.assertEqual(activation.read_bytes(), disabled)
+                    self.assertEqual(self.portal.read_bytes(), before)
+                    self.assertFalse(pointer.exists())
+                    operations = [call.args[0][1] for call in systemctl.call_args_list]
+                    expected = ["disable", "stop"] + ([] if interrupt_stop else ["is-active"] * 2)
+                    self.assertEqual(operations, expected)
+        with self.mocks(release, local), mock.patch.object(self.p.subprocess, "run", side_effect=simulate_systemctl):
+            self.p.run(config, activation_path=activation)
+        self.assertTrue(json.loads(activation.read_bytes())["enabled"])
+        self.assertEqual(json.loads(pointer.read_bytes())["build_number"], 11)
 
     def test_late_switch_failure_restores_all_old_pages_and_retry_commits_once(self):
         config = dict(self.config, activate_portal=True)

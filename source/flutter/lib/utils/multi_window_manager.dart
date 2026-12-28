@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -65,6 +66,7 @@ class RustDeskMultiWindowManager {
   final List<int> _viewCameraWindows = List.empty(growable: true);
   final List<int> _portForwardWindows = List.empty(growable: true);
   final List<int> _terminalWindows = List.empty(growable: true);
+  final Map<int, Future<void>> _closingWindows = {};
 
   moveTabToNewWindow(int windowId, String peerId, String sessionId,
       WindowType windowType) async {
@@ -102,7 +104,8 @@ class RustDeskMultiWindowManager {
     final isCamera = windowType == WindowType.ViewCamera.index;
     final windowIDs = isCamera ? _viewCameraWindows : _remoteDesktopWindows;
     if (windowIDs.length > 1) {
-      for (final windowId in windowIDs) {
+      for (final windowId in windowIDs.toList(growable: false)) {
+        if (!windowIDs.contains(windowId) || _closingWindows.containsKey(windowId)) continue;
         if (await DesktopMultiWindow.invokeMethod(
             windowId,
             kWindowEventActiveDisplaySession,
@@ -199,7 +202,8 @@ class RustDeskMultiWindowManager {
     } else {
       if (_inactiveWindows.isNotEmpty) {
         for (final windowId in windows) {
-          if (_inactiveWindows.contains(windowId)) {
+          if (_inactiveWindows.contains(windowId) &&
+              !_closingWindows.containsKey(windowId)) {
             if (screenRect == null) {
               await restoreWindowPosition(type,
                   windowId: windowId, peerId: remoteId);
@@ -260,7 +264,8 @@ class RustDeskMultiWindowManager {
         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
 
     if (windows.length > 1 || !openInTabs) {
-      for (final windowId in windows) {
+      for (final windowId in windows.toList(growable: false)) {
+        if (!windows.contains(windowId) || _closingWindows.containsKey(windowId)) continue;
         if (await DesktopMultiWindow.invokeMethod(
             windowId, kWindowEventActiveSession, remoteId)) {
           return MultiWindowCallResult(windowId, null);
@@ -370,10 +375,36 @@ class RustDeskMultiWindowManager {
     // Iterate through terminal windows in reverse order to prioritize
     // the most recently added or used windows, as they are more likely
     // to have an active session.
-    for (final windowId in _terminalWindows.reversed) {
-      if (await DesktopMultiWindow.invokeMethod(
-          windowId, kWindowEventActiveSession, remoteId)) {
-        return MultiWindowCallResult(windowId, null);
+    // A terminal can finish closing while another window answers the query.
+    for (final windowId in _terminalWindows.reversed.toList(growable: false)) {
+      if (!_activeWindows.contains(windowId)) {
+        // Retry a failed native close without reusing the retired engine.
+        if (_terminalWindows.contains(windowId)) {
+          unawaited(_closeSubWindow(_terminalWindows, windowId));
+        }
+        continue;
+      }
+      if (_closingWindows.containsKey(windowId)) continue;
+      try {
+        final active = await DesktopMultiWindow.invokeMethod(
+            windowId, kWindowEventActiveSession, remoteId);
+        if (active == true &&
+            _activeWindows.contains(windowId) &&
+            !_closingWindows.containsKey(windowId)) {
+          return MultiWindowCallResult(windowId, null);
+        }
+      } on PlatformException catch (error) {
+        // The plugin uses -1 for both a missing window and a channel that
+        // isn't ready yet. Only the former can be safely forgotten.
+        if (error.code == '-1' &&
+            (error.message == 'target window not found.' ||
+                error.message == 'failed to find target window. $windowId')) {
+          _terminalWindows.remove(windowId);
+          _activeWindows.remove(windowId);
+        }
+        debugPrint('Terminal window $windowId is no longer available.');
+      } on MissingPluginException {
+        debugPrint('Terminal window $windowId has no active handler.');
       }
     }
 
@@ -438,26 +469,11 @@ class RustDeskMultiWindowManager {
   }
 
   void clearWindowType(WindowType type) {
-    switch (type) {
-      case WindowType.Main:
-        return;
-      case WindowType.RemoteDesktop:
-        _remoteDesktopWindows.clear();
-        break;
-      case WindowType.FileTransfer:
-        _fileTransferWindows.clear();
-        break;
-      case WindowType.ViewCamera:
-        _viewCameraWindows.clear();
-        break;
-      case WindowType.PortForward:
-        _portForwardWindows.clear();
-        break;
-      case WindowType.Terminal:
-        _terminalWindows.clear();
-      case WindowType.Unknown:
-        break;
-    }
+    if (type == WindowType.Main) return;
+    final windows = _findWindowsByType(type);
+    _activeWindows.removeAll(windows);
+    _inactiveWindows.removeAll(windows);
+    windows.clear();
   }
 
   void setMethodHandler(
@@ -469,44 +485,42 @@ class RustDeskMultiWindowManager {
     await Future.wait(WindowType.values.map((e) => _closeWindows(e)));
   }
 
-  Future<void> _closeWindows(WindowType type) async {
-    if (type == WindowType.Main) {
-      // skip main window, use window manager instead
-      return;
-    }
-
-    List<int> windows = [];
-    try {
-      windows = _findWindowsByType(type);
-    } catch (e) {
-      debugPrint('Failed to getAllSubWindowIds of $type, $e');
-      return;
-    }
-
-    if (windows.isEmpty) {
-      return;
-    }
-    for (int i = 0; i < windows.length; i++) {
-      final wId = windows[i];
-      final shouldSavePos = type != WindowType.Terminal || i == windows.length - 1;
-      if (shouldSavePos) {
-        debugPrint("closing multi window, type: ${type.toString()} id: $wId");
+  // A hidden terminal must finish its channel reply before its engine closes.
+  // A simultaneous application exit joins the same close request.
+  Future<void> _closeSubWindow(List<int> windows, int id) =>
+      _closingWindows[id] ??= Future<void>.delayed(Duration.zero, () async {
         try {
-          await saveWindowPosition(type, windowId: wId);
-        } catch (e) {
-          debugPrint('Failed to save window position of $wId, $e');
+          final window = WindowController.fromWindowId(id);
+          await window.setPreventClose(false);
+          await window.close();
+          windows.remove(id);
+          _activeWindows.remove(id);
+          _inactiveWindows.remove(id);
+        } catch (error) {
+          debugPrint('Could not close window $id: ${error.runtimeType}');
+        } finally {
+          _closingWindows.remove(id);
+        }
+      });
+
+  Future<void> _closeWindows(WindowType type) async {
+    if (type == WindowType.Main) return;
+    final windows = _findWindowsByType(type);
+    final snapshot = windows.toList(growable: false);
+    for (final id in snapshot) {
+      if (!windows.contains(id)) continue;
+      final savePosition = type != WindowType.Terminal ||
+          (id == snapshot.last && _activeWindows.contains(id));
+      if (savePosition && !_closingWindows.containsKey(id)) {
+        try {
+          await saveWindowPosition(type, windowId: id, flush: true);
+        } catch (error) {
+          debugPrint('Could not save window $id: ${error.runtimeType}');
         }
       }
-      try {
-        await WindowController.fromWindowId(wId).setPreventClose(false);
-        await WindowController.fromWindowId(wId).close();
-        _activeWindows.remove(wId);
-      } catch (e) {
-        debugPrint("$e");
-        return;
-      }
+      // A hide may have retired this window while its position was saved.
+      if (windows.contains(id)) await _closeSubWindow(windows, id);
     }
-    clearWindowType(type);
   }
 
   Future<List<int>> getAllSubWindowIds() async {
@@ -527,12 +541,14 @@ class RustDeskMultiWindowManager {
   }
 
   Future<void> _notifyActiveWindow() async {
-    for (final callback in _windowActiveCallbacks) {
+    for (final callback in _windowActiveCallbacks.toList(growable: false)) {
+      if (!_windowActiveCallbacks.contains(callback)) continue;
       await callback.call();
     }
   }
 
   Future<void> registerActiveWindow(int windowId) async {
+    if (_closingWindows.containsKey(windowId)) return;
     _activeWindows.add(windowId);
     _inactiveWindows.remove(windowId);
     await _notifyActiveWindow();
@@ -545,8 +561,10 @@ class RustDeskMultiWindowManager {
   /// For other windows, please post a unregister(hide) event to main window handler:
   /// `rustDeskWinManager.call(WindowType.Main, kWindowEventHide, {"id": windowId!});`
   Future<void> unregisterActiveWindow(int windowId) async {
-    _activeWindows.remove(windowId);
-    if (windowId != kMainWindowId) {
+    if (!_activeWindows.remove(windowId)) return;
+    if (_terminalWindows.contains(windowId)) {
+      unawaited(_closeSubWindow(_terminalWindows, windowId));
+    } else if (windowId != kMainWindowId) {
       _inactiveWindows.add(windowId);
     }
     await _notifyActiveWindow();
