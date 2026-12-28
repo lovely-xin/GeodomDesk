@@ -97,7 +97,7 @@ geodomdesk-cli session --id DEVICE_ID --transport ssh --ssh-user OS_USER --ssh-s
 
 健康连接优先复用。每条新命令发出前都会重新校验 GeodomDesk 账号。`connection: "fresh"` 或 `op: "reconnect"` 重新建立连接。启动时可用 Ctrl+C 退出凭据输入。收到 `ready` 后，`op: "cancel"` 或 `op: "close"` 可中断本地等待并释放连接，保留进程。无法据此确认远端进程已停。结果为 `execution_state: "unknown"`、输出断流或回执缺失时，先只读核对远端状态，禁止直接重放。`exit` 中断并退出，关闭 stdin 则等待已接受的队列处理完毕。恢复步骤见随包的 `skills/geodomdesk-cli/references/session-recovery.md`。
 
-`tunnel list --id DEVICE_ID` 显示内置 SSH 管理的隧道。`private_stream: true` 表示 SSH 流只在 CLI 进程内使用。访问 HTTP、HTTPS、RDP 等已知服务时，使用 `tunnel open` 管理本地 TCP 端口，并用服务实际握手核验。独立 CLI 会在建立映射和接受新数据连接时核验账号。`tunnel close --id DEVICE_ID --tunnel-id UUID` 在释放监听端口和数据连接后返回关闭确认。
+`tunnel list` 列出当前用户的 CLI 隧道，包括内置 SSH 使用的隧道。加 `--id DEVICE_ID` 可限定设备。查询和关闭时都不能给 `--id` 传空值。以两个连字符开头的设备号用等号传入，如 `--id=--desk01`。`private_stream: true` 表示 SSH 流只在 CLI 进程内使用。访问 HTTP、HTTPS、RDP 等已知服务时，使用 `tunnel open` 管理本地 TCP 端口，并用服务实际握手核验。独立 CLI 会在建立映射和接受新数据连接时核验账号。`tunnel close --id DEVICE_ID --tunnel-id UUID` 在释放监听端口和数据连接后返回关闭确认。
 
 ## 退出登录
 

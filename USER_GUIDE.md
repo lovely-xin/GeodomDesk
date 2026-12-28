@@ -134,6 +134,8 @@ geodomdesk-cli exec --id DEVICE_ID --expect-platform Windows --expect-hostname H
 
 需要复用显式隧道时用 `tunnel open --id DEVICE_ID --remote-port PORT`。保持输入打开，根据 `tunnel_ready` 的端口完成应用握手。退出应用后发送 `{"op":"close"}` 或用 `tunnel close --id DEVICE_ID --tunnel-id UUID` 关闭本次映射，核对 `tunnel list` 和本地端口。手工映射保持独立。
 
+`tunnel list` 省略 `--id` 时列出当前用户的全部 CLI 隧道。`tunnel close` 省略它时按隧道 UUID 关闭。传入 `--id` 时须提供非空设备号。以两个连字符开头的设备号用等号传入，如 `--id=--desk01`。
+
 ### Windows 被控端
 
 新权限申请会弹到前台。核对申请人、设备 ID 和连接类型，再选择「接受」或「取消」。已授权终端共用一个任务栏窗口。要终止一路，从任务栏或托盘打开「连接管理器」，选中对应标签并点击「断开连接」。

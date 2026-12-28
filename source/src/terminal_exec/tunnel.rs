@@ -1,5 +1,5 @@
 //! Process-owned loopback mappings. The control socket, rather than a PID, proves liveness.
-use super::{auth, cli, output, stage};
+use super::{auth, cli, input, output, stage};
 use crate::{
     client::{self, Data, Interface, LoginConfigHandler},
     port_forward_mux::{self, Claim, Tunnel as MuxTunnel, TunnelHandle},
@@ -458,12 +458,18 @@ fn records() -> ResultType<Vec<(PathBuf, Record)>> {
     Ok(result)
 }
 
-pub(crate) async fn list(device: &str) -> ResultType<Value> {
-    let device = cli::normalize_device_id(device).1;
+fn device_filter(device: Option<&str>) -> ResultType<Option<String>> {
+    device
+        .map(|id| cli::parse_device_id(id).map(|(_, key, _)| key))
+        .transpose()
+}
+
+pub(crate) async fn list(device: Option<&str>) -> ResultType<Value> {
+    let device = device_filter(device)?;
     let records = records()?;
     let requests = records
         .into_iter()
-        .filter(|(_, r)| device.is_empty() || r.device_id == device)
+        .filter(|(_, r)| device.as_ref().is_none_or(|id| id == &r.device_id))
         .map(|(path, r)| async move {
             match rpc(&r, "status").await {
                 Ok(value) => Some(value),
@@ -497,8 +503,8 @@ pub(crate) async fn list(device: &str) -> ResultType<Value> {
     Ok(json!(values))
 }
 
-pub(crate) async fn close(device: &str, id: &str) -> ResultType<Value> {
-    let device = cli::normalize_device_id(device).1;
+pub(crate) async fn close(device: Option<&str>, id: &str) -> ResultType<Value> {
+    let device = device_filter(device)?;
     let path = record_path(id)?;
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -508,7 +514,7 @@ pub(crate) async fn close(device: &str, id: &str) -> ResultType<Value> {
         Err(error) => return Err(error.into()),
     };
     let record: Record = serde_json::from_slice(&bytes)?;
-    if !device.is_empty() && record.device_id != device {
+    if device.as_ref().is_some_and(|id| id != &record.device_id) {
         bail!("Tunnel belongs to a different device");
     }
     match rpc(&record, "close").await {
@@ -1350,7 +1356,7 @@ async fn forward(
 }
 
 pub(super) async fn manage(op: &str, mut args: impl Iterator<Item = String>) -> ResultType<i32> {
-    let mut device = String::new();
+    let mut device = None;
     let mut tunnel = None;
     let mut pretty = false;
     while let Some(arg) = args.next() {
@@ -1374,23 +1380,20 @@ pub(super) async fn manage(op: &str, mut args: impl Iterator<Item = String>) -> 
         if !matches!(flag, "--id" | "--tunnel-id") {
             bail!("Unknown option: {flag}");
         }
-        let value = match inline {
-            Some(v) => v,
-            None => args.next().with_context(|| format!("Missing value for {flag}"))?,
-        };
+        let value = input::take_value(flag, inline, &mut args)?;
         match flag {
-            "--id" if device.is_empty() => device = value,
+            "--id" if device.is_none() => device = Some(value),
             "--tunnel-id" if tunnel.is_none() => tunnel = Some(value),
             _ => bail!("Unknown or duplicate tunnel option: {flag}"),
         }
     }
-    let device = cli::normalize_device_id(&device).1;
+    let device = device.as_deref();
     let value = match op {
         "list" if tunnel.is_none() => {
-            json!({"event":"tunnel_list","ok":true,"tunnels":list(&device).await?})
+            json!({"event":"tunnel_list","ok":true,"tunnels":list(device).await?})
         }
         "close" => {
-            let mut value = close(&device, &tunnel.context("Missing --tunnel-id")?).await?;
+            let mut value = close(device, &tunnel.context("Missing --tunnel-id")?).await?;
             value["event"] = json!("tunnel_closed");
             value["ok"] = json!(true);
             value
@@ -1408,6 +1411,16 @@ pub(super) async fn manage(op: &str, mut args: impl Iterator<Item = String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_omitted_device_means_all_tunnels() {
+        assert_eq!(device_filter(None).unwrap(), None);
+        assert_eq!(device_filter(Some("12 34/r")).unwrap().as_deref(), Some("1234"));
+        for id in ["", "  ", "/r", r"\r", "/r/r", "@server", "desk@", "desk@?key=x"] {
+            assert!(device_filter(Some(id)).is_err(), "{id}");
+        }
+    }
+
     fn control_record(port: u16) -> Record {
         Record { tunnel_id: uuid::Uuid::new_v4().to_string(), device_id:"test-device".into(),
             local_port:1, remote_host:"127.0.0.1".into(), remote_port:22, owner_pid:0,

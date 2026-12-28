@@ -68,6 +68,21 @@ pub(super) fn takes_value(flag: &str) -> bool {
     VALUE_FLAGS.contains(&flag)
 }
 
+// An ID that looks like an option must use --id=VALUE. Command text can be any string.
+fn separate_value(flag: &str, value: &str) -> bool {
+    flag != "--id" || !(value.trim_start().starts_with("--") || value.trim() == "-h")
+}
+
+pub(super) fn take_value(
+    flag: &str,
+    inline: Option<String>,
+    args: &mut impl Iterator<Item = String>,
+) -> ResultType<String> {
+    inline
+        .or_else(|| args.next().filter(|value| separate_value(flag, value)))
+        .with_context(|| format!("Missing value for {flag}"))
+}
+
 pub(super) fn wants_json(args: &[String]) -> bool {
     let mut index = 0;
     while index < args.len() {
@@ -80,7 +95,10 @@ pub(super) fn wants_json(args: &[String]) -> bool {
         {
             return true;
         }
-        if !arg.contains('=') && takes_value(flag) {
+        if !arg.contains('=')
+            && takes_value(flag)
+            && args.get(index + 1).is_some_and(|v| separate_value(flag, v))
+        {
             index += 2;
         } else {
             index += 1;
@@ -133,6 +151,7 @@ mod json_flag_tests {
         for args in [
             vec!["--json", "--help"],
             vec!["exec", "--ask-ssh-password", "--json"],
+            vec!["exec", "--id", "--json"],
             vec!["exec", "--ssh-strict-host-key", "--json"],
             vec!["exec", "--unknown-flag", "--json"],
             vec!["account", "status", "--pretty"],
@@ -140,6 +159,7 @@ mod json_flag_tests {
         ] {
             assert!(wants_json(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()));
         }
+        assert!(!wants_json(&["exec", "--id=--json"].map(str::to_owned)));
         assert!(!wants_json(&["exec","--command","--json"].into_iter().map(str::to_owned).collect::<Vec<_>>()));
         assert!(!wants_json(&["exec","--ssh-host","--json"].into_iter().map(str::to_owned).collect::<Vec<_>>()));
         #[cfg(feature = "embedded-ssh")]

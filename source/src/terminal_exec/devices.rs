@@ -199,7 +199,7 @@ impl ListOptions {
                         bail!("--query requires non-empty text");
                     }
                     if value.chars().all(|c| c.is_ascii_digit() || c.is_whitespace()) {
-                        options.numeric_id = Some(cli::normalize_device_id(value).0);
+                        options.numeric_id = Some(cli::parse_device_id(value)?.0);
                     }
                     options.query = Some(value.to_lowercase());
                 }
