@@ -17,7 +17,7 @@ import 'package:flutter_hbb/main.dart'
     show kWindowId, kWindowType, showSessionWindow;
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
-import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_test/flutter_test.dart' hide isLinux;
 import 'package:get/get.dart';
 
 import 'fixtures/client_binding.dart';
@@ -278,7 +278,10 @@ void main() {
 
   test('new desktop restores one peer frame in native display order', () async {
     const screens = MethodChannel('flutter/windowsize');
-    messenger.setMockMethodCallHandler(screens, (_) async => []);
+    const area = [0.0, 0.0, 1660.0, 1060.0];
+    messenger.setMockMethodCallHandler(screens, (_) async => [
+          {'frame': area, 'visibleFrame': area, 'scaleFactor': 1.0},
+        ]);
     addTearDown(() => messenger.setMockMethodCallHandler(screens, null));
     binding.startupFrame =
         '{"width":1180,"height":790,"offsetWidth":260,"offsetHeight":160}';
@@ -298,6 +301,14 @@ void main() {
     await showSessionWindow(WindowType.RemoteDesktop, 43,
         {'id': 'peer', 'screen_rect': {'l': 0, 't': 0, 'r': 1920, 'b': 1080}});
     expect(native.map((c) => c.method), ['show']);
+
+    // The display that previously held this window has been unplugged.
+    native.clear();
+    binding.startupFrame =
+        '{"width":1180,"height":790,"offsetWidth":-1460,"offsetHeight":160}';
+    await showSessionWindow(WindowType.RemoteDesktop, 44, {'id': 'peer'});
+    expect(native.map((c) => c.method),
+        isLinux ? ['show', 'center'] : ['center', 'show']);
   });
 
   test('saved frames accept whole pixels and reject invalid JSON', () {
