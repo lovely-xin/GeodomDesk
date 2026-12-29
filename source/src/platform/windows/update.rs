@@ -254,6 +254,8 @@ fn record_version(
     let key = open(subkey)?;
     let version = crate::VERSION.replace('-', ".");
     if !msi {
+        // Legacy EXE installers did not always write this marker.
+        key.set_value(super::REG_NAME_WINDOWS_INSTALLER, &0u32)?;
         key.set_value(
             "DisplayIcon",
             &get_custom_icon("", exe).unwrap_or_else(|| exe.to_owned()),
@@ -343,8 +345,11 @@ fn replace(debug: bool, reinstall: Option<Reinstall<'_>>) -> ResultType<()> {
         return Ok(());
     }
 
-    let is_msi = is_msi_installed().ok();
-    let reg_msi_key = get_reg_msi_key(&subkey, is_msi)?;
+    let is_msi = is_msi_installed()?;
+    if is_msi && (reinstall.is_some() || !crate::is_custom_client()) {
+        bail!("Cannot install the EXE package over an existing MSI installation");
+    }
+    let reg_msi_key = is_msi.then(|| get_reg_msi_key(&subkey)).transpose()?;
     // GeodomDesk uses a shared signed driver. An update leaves the queue,
     // its settings and pending jobs intact unless a reinstall requests a change.
     let refresh_printer = reinstall.is_none()
@@ -360,7 +365,7 @@ fn replace(debug: bool, reinstall: Option<Reinstall<'_>>) -> ResultType<()> {
             Path::new(win_topmost_window::ORIGIN_PROCESS_EXE),
             win_topmost_window::INJECTED_PROCESS_EXE,
         )),
-        is_msi.unwrap_or(true) && crate::is_custom_client(),
+        is_msi,
         directory::create,
     )?;
 
@@ -390,7 +395,7 @@ fn replace(debug: bool, reinstall: Option<Reinstall<'_>>) -> ResultType<()> {
         if let Err(e) = record_version(
             &subkey,
             reg_msi_key.as_deref(),
-            is_msi.unwrap_or(false),
+            is_msi,
             &exe,
             get_directory_size_kb(&path),
         ) {

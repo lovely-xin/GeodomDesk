@@ -361,10 +361,13 @@ fn update_new_version(
     }
     if update_msi {
         log::debug!("Installed MSI update {version}.");
+        Ok(CheckOutcome::Complete)
     } else {
+        // A successful EXE update stops this host. If it is still running at
+        // the next check, recheck the release and active sessions as usual.
         log::debug!("Launched EXE update {version}.");
+        Ok(CheckOutcome::Deferred)
     }
-    Ok(CheckOutcome::Complete)
 }
 
 /// Queries all active connections (remote, file-transfer, port-forward, camera, terminal)

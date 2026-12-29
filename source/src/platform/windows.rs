@@ -1336,21 +1336,37 @@ pub fn get_install_options() -> String {
     serde_json::to_string(&opts).unwrap_or("{}".to_owned())
 }
 
+enum Installation {
+    Missing,
+    Exe(String),
+    Msi,
+}
+
 // An absent uninstall key means first install. Treat a broken registration as
 // a repair case rather than removing the default installation directory.
-fn registered_exe() -> ResultType<Option<String>> {
+fn registered_installation() -> ResultType<Installation> {
     let (key, path, _, exe) = get_install_info();
     let msi = get_windows_installer_state(&key)?;
     if msi == Some(true) || get_msi_product_code(&key, msi)?.is_some() {
-        bail!("Cannot install the EXE package over an existing MSI installation");
+        return Ok(Installation::Msi);
     }
     match get_reg_string_of(&key, "InstallLocation")? {
-        None if msi.is_none() && !Path::new(&exe).try_exists()? => Ok(None),
+        None if msi.is_none() && !Path::new(&exe).try_exists()? => Ok(Installation::Missing),
         Some(actual) if actual.trim_end_matches('\\') == path && Path::new(&exe).is_file() => {
             validate_install_value(&exe)?;
-            Ok(Some(exe))
+            Ok(Installation::Exe(exe))
         }
         _ => bail!("The existing GeodomDesk installation needs repair"),
+    }
+}
+
+fn registered_exe() -> ResultType<Option<String>> {
+    match registered_installation()? {
+        Installation::Exe(exe) => Ok(Some(exe)),
+        Installation::Missing => Ok(None),
+        Installation::Msi => {
+            bail!("Cannot install the EXE package over an existing MSI installation")
+        }
     }
 }
 
@@ -3592,21 +3608,10 @@ fn get_msi_uninstall_subkey(product_code: &str) -> ResultType<String> {
     bail!("Matching native MSI uninstall entry {product_code} was not found")
 }
 
-fn get_reg_msi_key(subkey: &str, is_msi: Option<bool>) -> ResultType<Option<String>> {
-    // Only proceed if it's a custom client and MSI is installed.
-    // `is_msi.unwrap_or(true)` is intentional: subsequent code validates the registry,
-    // hence no early return is required upon MSI detection failure.
-    if !(crate::common::is_custom_client() && is_msi.unwrap_or(true)) {
-        return Ok(None);
-    }
-
-    let Some(product_code) = get_msi_product_code(subkey, is_msi)? else {
-        if is_msi == Some(true) {
-            bail!("MSI product code was not found in {subkey}");
-        }
-        return Ok(None);
-    };
-    Ok(Some(get_msi_uninstall_subkey(&product_code)?))
+fn get_reg_msi_key(subkey: &str) -> ResultType<String> {
+    let product_code = get_msi_product_code(subkey, Some(true))?
+        .ok_or_else(|| anyhow!("MSI product code was not found in {subkey}"))?;
+    get_msi_uninstall_subkey(&product_code)
 }
 
 // Don't launch tray app when running with `\qn`.
@@ -4424,12 +4429,12 @@ fn get_pids<S: AsRef<str>>(name: S) -> ResultType<Vec<u32>> {
     Ok(pids)
 }
 
-pub fn is_msi_installed() -> std::io::Result<bool> {
-    let (subkey, _, _, _) = get_install_info();
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let install_key = hklm.open_subkey(subkey.strip_prefix(HKLM_PREFIX).unwrap_or(&subkey))?;
-    Ok(MSI_WINDOWS_INSTALLER_VALUE
-        == install_key.get_value::<u32, _>(REG_NAME_WINDOWS_INSTALLER)?)
+pub fn is_msi_installed() -> io::Result<bool> {
+    match registered_installation().map_err(io::Error::other)? {
+        Installation::Exe(_) => Ok(false),
+        Installation::Msi => Ok(true),
+        Installation::Missing => Err(io::ErrorKind::NotFound.into()),
+    }
 }
 
 pub fn is_cur_exe_the_installed() -> bool {
