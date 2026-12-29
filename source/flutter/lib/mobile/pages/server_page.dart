@@ -190,6 +190,7 @@ class _ServerPageState extends State<ServerPage> {
       await gFFI.serverModel.fetchID();
     });
     gFFI.serverModel.checkAndroidPermission();
+    gFFI.invokeMethod('check_service');
   }
 
   @override
@@ -200,7 +201,6 @@ class _ServerPageState extends State<ServerPage> {
 
   @override
   Widget build(BuildContext context) {
-    checkService();
     return ChangeNotifierProvider.value(
         value: gFFI.serverModel,
         child: Consumer<ServerModel>(
@@ -224,10 +224,6 @@ class _ServerPageState extends State<ServerPage> {
   }
 }
 
-void checkService() async {
-  gFFI.invokeMethod("check_service");
-}
-
 class ServiceNotRunningNotification extends StatelessWidget {
   ServiceNotRunningNotification({Key? key}) : super(key: key);
 
@@ -248,15 +244,7 @@ class ServiceNotRunningNotification extends StatelessWidget {
                 .marginOnly(bottom: 8),
             ElevatedButton.icon(
                 icon: const Icon(Icons.play_arrow),
-                onPressed: () {
-                  if (gFFI.userModel.userName.value.isEmpty &&
-                      bind.mainGetLocalOption(key: "show-scam-warning") !=
-                          "N") {
-                    showScamWarning(context, serverModel);
-                  } else {
-                    serverModel.toggleService();
-                  }
-                },
+                onPressed: () => _requestScreenCapture(context, serverModel),
                 label: Text(translate("Start service")))
           ],
         ));
@@ -400,7 +388,7 @@ class ScamWarningDialogState extends State<ScamWarningDialog> {
                             ? null
                             : () {
                                 Navigator.of(context).pop();
-                                _serverModel.toggleService();
+                                _serverModel.requestScreenCapture();
                                 if (show_warning) {
                                   bind.mainSetLocalOption(
                                       key: "show-scam-warning", value: "N");
@@ -615,7 +603,7 @@ class _PermissionCheckerState extends State<PermissionChecker> {
   @override
   Widget build(BuildContext context) {
     final serverModel = Provider.of<ServerModel>(context);
-    final hasAudioPermission = androidVersion >= 30;
+    final audioAvailable = serverModel.supportsAudioCapture;
     final hideStopService = isAndroid &&
         bind.mainGetBuildinOption(key: kOptionHideStopService) == 'Y';
     final allowPermChangeInAcceptWindow = option2bool(
@@ -629,25 +617,20 @@ class _PermissionCheckerState extends State<PermissionChecker> {
     return PaddingCard(
         title: translate("Permissions"),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          serverModel.mediaOk && !hideStopService
-              ? ElevatedButton.icon(
-                      style: ButtonStyle(
-                          backgroundColor:
-                              MaterialStateProperty.all(Colors.red)),
-                      icon: const Icon(Icons.stop),
-                      onPressed: serverModel.toggleService,
-                      label: Text(translate("Stop service")))
-                  .marginOnly(bottom: 8)
-              : SizedBox.shrink(),
+          if (serverModel.isStart && !hideStopService)
+            ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+                    icon: const Icon(Icons.stop),
+                    onPressed: serverModel.confirmStopService,
+                    label: Text(translate("Stop service")))
+                .marginOnly(bottom: 8),
           if (!hideStopService || !serverModel.mediaOk)
             PermissionRow(
                 translate("Screen Capture"),
                 serverModel.mediaOk,
-                !serverModel.mediaOk &&
-                        gFFI.userModel.userName.value.isEmpty &&
-                        bind.mainGetLocalOption(key: "show-scam-warning") != "N"
-                    ? () => showScamWarning(context, serverModel)
-                    : serverModel.toggleService),
+                serverModel.mediaOk
+                    ? serverModel.confirmStopService
+                    : () => _requestScreenCapture(context, serverModel)),
           PermissionRow(
             translate("Input Control"),
             serverModel.inputOk,
@@ -672,18 +655,14 @@ class _PermissionCheckerState extends State<PermissionChecker> {
               enabled: !permissionChangeLocked,
               onTap: _selectFolder,
             ),
-          hasAudioPermission
-              ? PermissionRow(translate("Audio Capture"), serverModel.audioOk,
-                  serverModel.toggleAudio,
-                  enabled: !permissionChangeLocked)
-              : Row(children: [
-                  Icon(Icons.info_outline).marginOnly(right: 15),
-                  Expanded(
-                      child: Text(
-                    translate("android_version_audio_tip"),
-                    style: const TextStyle(color: MyTheme.darkGray),
-                  ))
-                ]),
+          PermissionRow(
+            audioAvailable
+                ? translate('Audio Capture')
+                : '${translate("Audio Capture")} (${androidAudioCapture.requirement})',
+            audioAvailable && serverModel.audioOk,
+            serverModel.toggleAudio,
+            enabled: audioAvailable && !permissionChangeLocked,
+          ),
           PermissionRow(
             translate("Enable clipboard"),
             serverModel.clipboardOk,
@@ -776,7 +755,7 @@ class ConnectionManager extends StatelessWidget {
 
   Widget _buildDisconnectButton(Client client) {
     final disconnectButton = ElevatedButton.icon(
-      style: ButtonStyle(backgroundColor: MaterialStatePropertyAll(Colors.red)),
+      style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
       icon: const Icon(Icons.close),
       onPressed: () {
         bind.cmCloseConnection(connId: client.id);
@@ -789,8 +768,7 @@ class ConnectionManager extends StatelessWidget {
       buttons.insert(
         0,
         ElevatedButton.icon(
-          style: ButtonStyle(
-              backgroundColor: MaterialStatePropertyAll(Colors.red)),
+          style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
           icon: const Icon(Icons.phone),
           label: Text(translate("Stop")),
           onPressed: () {
@@ -951,21 +929,14 @@ class ClientInfo extends StatelessWidget {
 
 void androidChannelInit() {
   gFFI.setMethodCallHandler((method, arguments) {
-    debugPrint("flutter got android msg,$method,$arguments");
     try {
       switch (method) {
-        case "start_capture":
-          {
-            gFFI.dialogManager.dismissAll();
-            gFFI.serverModel.updateClientState();
-            break;
-          }
         case "on_state_changed":
           {
             var name = arguments["name"] as String;
             var value = arguments["value"] as String == "true";
-            debugPrint("from jvm:on_state_changed,$name:$value");
-            gFFI.serverModel.changeStatue(name, value);
+            gFFI.serverModel.updateAndroidState(name, value,
+                running: arguments['running'] as bool?);
             break;
           }
         case "on_android_permission_result":
@@ -975,9 +946,9 @@ void androidChannelInit() {
             AndroidPermissionManager.complete(type, result);
             break;
           }
-        case "on_media_projection_canceled":
+        case "screen_capture_failed":
           {
-            gFFI.serverModel.stopService();
+            gFFI.serverModel.showScreenCaptureError();
             break;
           }
         case "msgbox":
@@ -991,11 +962,7 @@ void androidChannelInit() {
           }
         case "stop_service":
           {
-            print(
-                "stop_service by kotlin, isStart:${gFFI.serverModel.isStart}");
-            if (gFFI.serverModel.isStart) {
-              gFFI.serverModel.stopService();
-            }
+            gFFI.serverModel.stopService();
             break;
           }
       }
@@ -1006,7 +973,12 @@ void androidChannelInit() {
   });
 }
 
-void showScamWarning(BuildContext context, ServerModel serverModel) {
+void _requestScreenCapture(BuildContext context, ServerModel serverModel) {
+  if (gFFI.userModel.userName.value.isNotEmpty ||
+      bind.mainGetLocalOption(key: 'show-scam-warning') == 'N') {
+    serverModel.requestScreenCapture();
+    return;
+  }
   showDialog(
     context: context,
     builder: (BuildContext context) {

@@ -37,7 +37,6 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import io.flutter.embedding.android.FlutterActivity
 import org.json.JSONException
 import org.json.JSONObject
 import kotlin.math.max
@@ -56,6 +55,7 @@ class MainService : Service() {
     @Keep
     @RequiresApi(Build.VERSION_CODES.N)
     fun rustPointerInput(kind: Int, mask: Int, x: Int, y: Int) {
+        if (!isReady) return
         // turn on screen with LEFT_DOWN when screen off
         if (!powerManager.isInteractive && (kind == 0 || mask == LEFT_DOWN)) {
             if (wakeLock.isHeld) {
@@ -122,9 +122,6 @@ class MainService : Service() {
                         else -> translate("Share screen")
                     }
                     if (authorized) {
-                        if (!fileTransfer && !terminal && !tunnel && !isStart) {
-                            startCapture()
-                        }
                         onClientAuthorizedNotification(id, type, username, peerId)
                     } else {
                         requestNotification(id, type, username, peerId)
@@ -160,10 +157,7 @@ class MainService : Service() {
                     e.printStackTrace()
                 }
             }
-            "stop_capture" -> {
-                Log.d(logTag, "from rust:stop_capture")
-                stopCapture()
-            }
+            "refresh_capture" -> serviceHandler.post { refreshCapture() }
             "half_scale" -> {
                 val halfScale = arg1.toBoolean()
                 if (isHalfScale != halfScale) {
@@ -183,6 +177,9 @@ class MainService : Service() {
     private val wakeLock: PowerManager.WakeLock by lazy { powerManager.newWakeLock(PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "rustdesk:wakelock")}
 
     companion object {
+        // The host can still serve files after Android revokes projection.
+        @Volatile var isRunning = false
+            private set
         @Volatile private var _isReady = false
         @Volatile private var _isStart = false
         val isReady: Boolean
@@ -199,15 +196,7 @@ class MainService : Service() {
     // video
     private var mediaProjection: MediaProjection? = null
     private var mediaProjectionCallback: MediaProjection.Callback? = null
-    private var captureRestartPending = false
-    private val mediaProjectionResultReceiver =
-        object : ResultReceiver(Handler(Looper.getMainLooper())) {
-            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
-                if (resultCode == RES_FAILED) {
-                    cancelMediaProjectionRecovery()
-                }
-            }
-        }
+    private var projectionRequest: ProjectionRequest? = null
     private var mediaProjectionForegroundService = false
     private var microphoneForegroundService = false
     private var surface: Surface? = null
@@ -221,16 +210,16 @@ class MainService : Service() {
     override fun onCreate() {
         super.onCreate()
         Log.d(logTag,"MainService onCreate, sdk int:${Build.VERSION.SDK_INT} reuseVirtualDisplay:$reuseVirtualDisplay")
-        FFI.init(this)
         val captureThread = HandlerThread("ScreenCapture", Process.THREAD_PRIORITY_DEFAULT)
         captureThread.start()
         serviceHandler = Handler(captureThread.looper)
-        updateScreenInfo(resources.configuration.orientation)
         initNotification()
-        AudioRecordHandle.attach(this)
+        // init publishes this service to callbacks from existing Rust threads.
+        FFI.init(this)
+        updateScreenInfo(resources.configuration.orientation)
 
         // keep the config dir same with flutter
-        val prefs = applicationContext.getSharedPreferences(KEY_SHARED_PREFERENCES, FlutterActivity.MODE_PRIVATE)
+        val prefs = applicationContext.getSharedPreferences(KEY_SHARED_PREFERENCES, Context.MODE_PRIVATE)
         val configPath = prefs.getString(KEY_APP_DIR_CONFIG_PATH, "") ?: ""
         val homePath = applicationContext.getExternalFilesDir(null)?.absolutePath
             ?: applicationContext.filesDir.absolutePath
@@ -241,7 +230,7 @@ class MainService : Service() {
     }
 
     override fun onDestroy() {
-        _isReady = false
+        invalidateProjectionRequest()
         AudioRecordHandle.detach(this)
         stopCapture()
         virtualDisplay?.release()
@@ -313,7 +302,7 @@ class MainService : Service() {
             SCREEN_INFO.scale = scale
             SCREEN_INFO.dpi = dpi
             FFI.refreshScreen()
-            if (restart) startCapture()
+            if (restart) refreshCapture()
 
         }
     }
@@ -335,20 +324,17 @@ class MainService : Service() {
         Log.d("whichService", "this service: ${Thread.currentThread()}")
         super.onStartCommand(intent, flags, startId)
         if (intent?.action == ACT_INIT_MEDIA_PROJECTION_AND_SERVICE) {
-            // A bound service may be started again without another onCreate().
-            AudioRecordHandle.attach(this)
-            if (intent.getBooleanExtra(EXT_INIT_FROM_BOOT, false)) {
+            if (!isRunning) {
+                isRunning = true
+                AudioRecordHandle.attach(this)
                 FFI.startService()
             }
-            Log.d(logTag, "service starting: ${startId}:${Thread.currentThread()}")
-            val mediaProjectionManager =
-                getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-
-            intent.getParcelableExtra<Intent>(EXT_MEDIA_PROJECTION_RES_INTENT)?.let {
-                replaceMediaProjection(mediaProjectionManager, it)
-            } ?: let {
-                Log.d(logTag, "getParcelableExtra intent null, invoke requestMediaProjection")
-                requestMediaProjection()
+            val grant = intent.getParcelableExtra<Intent>(EXT_MEDIA_PROJECTION_RES_INTENT)
+            if (grant != null) {
+                replaceMediaProjection(grant)
+            } else {
+                checkMediaPermission()
+                requestScreenCapture()
             }
         }
         return START_NOT_STICKY // don't use sticky (auto restart), the new service (from auto restart) will lose control
@@ -359,20 +345,57 @@ class MainService : Service() {
         updateScreenInfo(newConfig.orientation)
     }
 
-    private fun requestMediaProjection(recovery: Boolean = false) {
-        val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
-            action = ACT_REQUEST_MEDIA_PROJECTION
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-            if (recovery) {
-                putExtra(EXT_MEDIA_PROJECTION_RESULT_RECEIVER, mediaProjectionResultReceiver)
+    @Synchronized
+    private fun invalidateProjectionRequest() {
+        isRunning = false
+        _isReady = false
+        projectionRequest = null
+    }
+
+    // A result belongs to this service instance and this request only. A late
+    // grant must never restart a stopped service or replace a newer projection.
+    private inner class ProjectionRequest(val fromUi: Boolean) :
+        ResultReceiver(Handler(Looper.getMainLooper())) {
+        override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+            synchronized(this@MainService) {
+                if (projectionRequest !== this) return
+                try {
+                    if (resultCode == Activity.RESULT_OK && isRunning && !isReady) {
+                        resultData?.getParcelable<Intent>(EXT_MEDIA_PROJECTION_RES_INTENT)
+                            ?.let { replaceMediaProjection(it) }
+                    }
+                } finally {
+                    projectionRequest = null
+                }
             }
         }
-        startActivity(intent)
     }
 
     @Synchronized
-    private fun cancelMediaProjectionRecovery() {
-        captureRestartPending = false
+    fun requestScreenCapture(activity: Activity? = null): Boolean {
+        if (!isRunning) return false
+        if (isReady) return true
+        // Android can silently suppress a background launch. An explicit tap
+        // in the foreground may replace it, but cannot stack two dialogs.
+        val pending = projectionRequest
+        if (pending != null && (activity == null || pending.fromUi)) return true
+        val request = ProjectionRequest(activity != null)
+        val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
+            action = ACT_REQUEST_MEDIA_PROJECTION
+            if (activity == null) flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            putExtra(EXT_MEDIA_PROJECTION_RESULT_RECEIVER, request)
+        }
+        projectionRequest = request
+        try {
+            (activity ?: this).startActivity(intent)
+            return true
+        } catch (error: SecurityException) {
+            Log.w(logTag, "Screen capture request blocked", error)
+        } catch (error: android.content.ActivityNotFoundException) {
+            Log.w(logTag, "Screen capture activity unavailable", error)
+        }
+        projectionRequest = null
+        return false
     }
 
     @SuppressLint("WrongConstant")
@@ -423,47 +446,40 @@ class MainService : Service() {
             return
         }
         Log.d(logTag, "MediaProjection stopped")
+        _isReady = false
+        InputService.ctx?.cancelPendingInput()
+        pauseCapture()
         setMediaProjectionForegroundService(false)
-        stopCapture()
         virtualDisplay?.release()
         virtualDisplay = null
         mediaProjection = null
         mediaProjectionCallback = null
-        _isReady = false
         checkMediaPermission()
     }
 
     @Synchronized
-    private fun replaceMediaProjection(
-        mediaProjectionManager: MediaProjectionManager,
-        resultIntent: Intent,
-    ) {
-        val wasCapturing = isStart
-        val restartCapture = wasCapturing || captureRestartPending
-        val hadProjection = mediaProjection != null
+    private fun replaceMediaProjection(resultIntent: Intent) {
+        if (!isRunning) return
         if (!setMediaProjectionForegroundService(true)) {
-            if (!hadProjection) {
-                cancelMediaProjectionRecovery()
-                _isReady = false
-                checkMediaPermission()
-            }
+            reportProjectionFailure()
             return
         }
-        val projection =
-            mediaProjectionManager.getMediaProjection(Activity.RESULT_OK, resultIntent)
+        val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = try {
+            manager.getMediaProjection(Activity.RESULT_OK, resultIntent)
+        } catch (error: SecurityException) {
+            Log.w(logTag, "Screen capture permission expired", error)
+            null
+        } catch (error: IllegalStateException) {
+            Log.w(logTag, "Screen capture unavailable", error)
+            null
+        }
         if (projection == null) {
-            if (!hadProjection) {
-                cancelMediaProjectionRecovery()
-                _isReady = false
-                setMediaProjectionForegroundService(false)
-                checkMediaPermission()
-            }
+            if (mediaProjection == null) setMediaProjectionForegroundService(false)
+            reportProjectionFailure()
             return
         }
-        if (wasCapturing) {
-            pauseCapture()
-        }
-        captureRestartPending = restartCapture
+        if (isStart) pauseCapture()
         virtualDisplay?.release()
         virtualDisplay = null
         releaseMediaProjection()
@@ -477,9 +493,15 @@ class MainService : Service() {
         mediaProjectionCallback = callback
         _isReady = true
         checkMediaPermission()
-        if (restartCapture) {
-            captureRestartPending = false
-            startCapture()
+        refreshCapture()
+    }
+
+    private fun reportProjectionFailure() {
+        checkMediaPermission()
+        Handler(Looper.getMainLooper()).post {
+            if (isRunning && !isReady) {
+                MainActivity.flutterMethodChannel?.invokeMethod("screen_capture_failed", null)
+            }
         }
     }
 
@@ -492,18 +514,26 @@ class MainService : Service() {
         }
     }
 
+    // Both permission results and connection callbacks can arrive out of order.
+    // A file transfer or a late approval cannot keep the screen streaming.
     @Synchronized
-    fun startCapture(): Boolean {
-        if (isStart) {
-            return true
+    private fun refreshCapture() {
+        if (!isRunning || !isReady) return
+        if (FFI.hasDesktopViewer()) {
+            if (!isStart) startCapture()
+        } else if (isStart) {
+            stopCapture()
         }
-        val projection = mediaProjection ?: return false
+    }
+
+    private fun startCapture() {
+        val projection = mediaProjection ?: return
         updateScreenInfo(resources.configuration.orientation)
         val captureSurface = createSurface()
         surface = captureSurface
         if (!createOrSetVirtualDisplay(projection, captureSurface)) {
             releaseVideoCapture()
-            return false
+            return
         }
 
         // The first image can be the only one produced by a static desktop.
@@ -514,8 +544,6 @@ class MainService : Service() {
         if (!AudioRecordHandle.share(this, projection)) {
             Log.d(logTag, "Audio capture unavailable")
         }
-        checkMediaPermission()
-        return true
     }
 
     private fun releaseVideoCapture() {
@@ -527,7 +555,7 @@ class MainService : Service() {
     }
 
     @Synchronized
-    fun stopCapture() {
+    private fun stopCapture() {
         InputService.ctx?.cancelPendingInput()
         pauseCapture()
     }
@@ -535,7 +563,6 @@ class MainService : Service() {
     // Rotation and replacement of a live projection keep the same input session.
     private fun pauseCapture() {
         Log.d(logTag, "Stop Capture")
-        captureRestartPending = false
         _isStart = false
         FFI.setFrameRawEnable("video", false)
         MainActivity.rdClipboardManager?.setCaptureStarted(false)
@@ -552,7 +579,7 @@ class MainService : Service() {
 
     fun destroy() {
         Log.d(logTag, "destroy service")
-        _isReady = false
+        invalidateProjectionRequest()
         AudioRecordHandle.detach(this)
 
         stopCapture()
@@ -572,18 +599,7 @@ class MainService : Service() {
     }
 
     fun checkMediaPermission(): Boolean {
-        Handler(Looper.getMainLooper()).post {
-            MainActivity.flutterMethodChannel?.invokeMethod(
-                "on_state_changed",
-                mapOf("name" to "media", "value" to isReady.toString())
-            )
-        }
-        Handler(Looper.getMainLooper()).post {
-            MainActivity.flutterMethodChannel?.invokeMethod(
-                "on_state_changed",
-                mapOf("name" to "input", "value" to InputService.isOpen.toString())
-            )
-        }
+        Handler(Looper.getMainLooper()).post { MainActivity.notifyServiceState() }
         return isReady
     }
 
@@ -611,20 +627,26 @@ class MainService : Service() {
                 }
             }
         } catch (e: SecurityException) {
-            Log.w(logTag, "createOrSetVirtualDisplay: got SecurityException", e)
+            Log.w(logTag, "Screen capture permission expired", e)
+            handleVirtualDisplayFailure()
+        } catch (e: IllegalStateException) {
+            Log.w(logTag, "Screen capture display unavailable", e)
             handleVirtualDisplayFailure()
         }
     }
 
     private fun handleVirtualDisplayFailure(): Boolean {
-        captureRestartPending = true
+        _isReady = false
+        InputService.ctx?.cancelPendingInput()
         virtualDisplay?.release()
         virtualDisplay = null
         releaseMediaProjection()
         setMediaProjectionForegroundService(false)
-        _isReady = false
-        checkMediaPermission()
-        requestMediaProjection(true)
+        if (projectionRequest == null && requestScreenCapture()) {
+            checkMediaPermission()
+        } else {
+            reportProjectionFailure()
+        }
         return false
     }
 

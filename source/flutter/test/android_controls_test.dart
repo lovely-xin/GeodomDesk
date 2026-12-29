@@ -12,8 +12,11 @@ import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/mobile/pages/connection_page.dart';
 import 'package:flutter_hbb/mobile/remote_session.dart' show MobileSessionBar;
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/models/model.dart' show QualityMonitorModel;
+import 'package:flutter_hbb/mobile/pages/server_page.dart'
+    show PermissionChecker;
+import 'package:flutter_hbb/models/model.dart' show FFI, QualityMonitorModel;
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/server_model.dart' show Client;
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
@@ -29,7 +32,29 @@ class _VisibleMonitor extends QualityMonitorModel {
   bool get show => true;
 }
 
+class _SharingSession extends FFI {
+  _SharingSession() : super.global();
+  final calls = <String>[];
+
+  @override
+  Future<bool> invokeMethod(String method, [dynamic arguments]) async {
+    calls.add(method);
+    return true;
+  }
+}
+
 class _AndroidBinding extends ClientBinding {
+  int stops = 0;
+
+  @override
+  Future<void> mainStopService({dynamic hint}) async {
+    stops++;
+  }
+
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) =>
+      key == 'show-scam-warning' ? 'N' : super.mainGetLocalOption(key: key);
+
   final sortWrites = <String>[];
 
   @override
@@ -66,6 +91,109 @@ void main() {
       visibility.updateInterval = interval;
     });
   });
+
+  Future<void> showPermissions(
+      WidgetTester tester, _SharingSession session, int sdk) async {
+    final previous = androidVersion;
+    androidVersion = sdk;
+    addTearDown(() => androidVersion = previous);
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      home: Scaffold(
+          body: SingleChildScrollView(
+        child: ChangeNotifierProvider.value(
+          value: session.serverModel,
+          child: PermissionChecker(key: ValueKey(sdk)),
+        ),
+      )),
+    ));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+      'screen capture can be requested again without stopping file transfers',
+      (tester) async {
+    final session = _SharingSession();
+    final model = session.serverModel;
+    addTearDown(binding.disconnected.clear);
+    final file =
+        Client(42, true, true, false, 'files', 'fixture', false, false, false);
+    model.clients.add(file);
+    model.updateAndroidState('media', true);
+    model.updateAndroidState('media', false);
+    await showPermissions(tester, session, 30);
+    await tester.tap(find.text('Screen Capture'));
+    await tester.pumpAndSettle();
+    expect(session.calls, ['request_screen_capture']);
+    expect(find.byType(CustomAlertDialog), findsNothing);
+    expect(find.text('Stop service'), findsOneWidget);
+    expect(model.clients.single, same(file));
+    expect(binding.disconnected, isEmpty);
+    expect(model.isStart, isTrue);
+    expect(model.mediaOk, isFalse);
+    model.updateAndroidState('media', true);
+    await tester.pump();
+    expect(
+        tester
+            .widget<SwitchListTile>(
+                find.widgetWithText(SwitchListTile, 'Screen Capture'))
+            .value,
+        isTrue);
+    await tester.tap(find.text('Stop service'));
+    await tester.pumpAndSettle();
+    expect(find.text('android_stop_service_tip'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(session.calls, ['request_screen_capture']);
+    expect(model.clients.single, same(file));
+    await tester.tap(find.text('Stop service'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+    expect(session.calls, ['request_screen_capture', 'stop_service']);
+    expect(binding.disconnected, [file.id]);
+    expect(model.isStart, isFalse);
+    expect(find.text('Stop service'), findsNothing);
+  }, variant: android);
+
+  testWidgets(
+      'screen capture reattaches to a running host but ignores stale state while stopping',
+      (tester) async {
+    final session = _SharingSession();
+    final model = session.serverModel;
+    model.updateAndroidState('media', false, running: true);
+    await showPermissions(tester, session, 30);
+    expect(find.text('Stop service'), findsOneWidget);
+    expect(session.calls, isEmpty);
+    await tester.tap(find.text('Screen Capture'));
+    await tester.pumpAndSettle();
+    expect(session.calls, ['request_screen_capture']);
+    final previousStops = binding.stops;
+    final stop = model.stopService();
+    model.updateAndroidState('media', true, running: true);
+    expect(model.isStart, isFalse);
+    expect(model.mediaOk, isFalse);
+    await stop;
+    expect(binding.stops, previousStops + 1);
+    await tester.pumpAndSettle();
+    expect(find.text('Stop service'), findsNothing);
+    expect(session.calls, ['request_screen_capture', 'stop_service']);
+  }, variant: android);
+
+  testWidgets('screen capture shows the Android audio requirement on API 29',
+      (tester) async {
+    final session = _SharingSession();
+    await showPermissions(tester, session, 29);
+    final audioSwitch = find.ancestor(
+        of: find.textContaining('Audio Capture'),
+        matching: find.byType(SwitchListTile));
+    expect(find.textContaining('Android 11+'), findsOneWidget);
+    expect(tester.widget<SwitchListTile>(audioSwitch).onChanged, isNull);
+    await showPermissions(tester, session, 30);
+    expect(find.textContaining('Android 11+'), findsNothing);
+    expect(find.text('Audio Capture'), findsOneWidget);
+    expect(tester.widget<SwitchListTile>(audioSwitch).onChanged, isNotNull);
+  }, variant: android);
 
   testWidgets('Android device search and view controls stay touch sized',
       (tester) async {

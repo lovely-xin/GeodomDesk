@@ -372,21 +372,6 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             crate::clipboard::try_empty_clipboard_files(ClipboardSide::Host, id);
         }
 
-        #[cfg(target_os = "android")]
-        if !CLIENTS.read().unwrap().values().any(|c| {
-            c.authorized
-                && !c.disconnected
-                && !c.is_file_transfer
-                && !c.is_terminal
-                && c.port_forward.is_empty()
-        }) {
-            if let Err(e) =
-                scrap::android::call_main_service_set_by_name("stop_capture", None, None)
-            {
-                log::debug!("stop_capture err:{}", e);
-            }
-        }
-
         self.ui_handler.remove_connection(id, close);
     }
 

@@ -28,8 +28,11 @@ const kUseTemporaryPassword = "use-temporary-password";
 const kUsePermanentPassword = "use-permanent-password";
 const kUseBothPasswords = "use-both-passwords";
 
+const androidAudioCapture = (minSdk: 30, requirement: 'Android 11+');
+
 class ServerModel with ChangeNotifier {
-  bool _isStart = false; // Android MainService status
+  bool _isStart = false;
+  bool _stoppingService = false;
   bool _mediaOk = false;
   bool _inputOk = false;
   bool _audioOk = false;
@@ -89,6 +92,8 @@ class ServerModel with ChangeNotifier {
   bool get mediaOk => _mediaOk;
 
   bool get inputOk => _inputOk;
+
+  bool get supportsAudioCapture => androidVersion >= androidAudioCapture.minSdk;
 
   bool get audioOk => _audioOk;
 
@@ -252,13 +257,8 @@ class ServerModel with ChangeNotifier {
     super.dispose();
   }
 
-  /// 1. check android permission
-  /// 2. check config
-  /// audio true by default (if permission on) (false default < Android 10)
-  /// file true by default (if permission on)
-  checkAndroidPermission() async {
-    // audio
-    if (androidVersion < 30 ||
+  Future<void> checkAndroidPermission() async {
+    if (!supportsAudioCapture ||
         !await AndroidPermissionManager.check(kRecordAudio)) {
       _audioOk = false;
       bind.mainSetOption(key: kOptionEnableAudio, value: "N");
@@ -276,7 +276,7 @@ class ServerModel with ChangeNotifier {
     final clipOption = await bind.mainGetOption(key: kOptionEnableClipboard);
     _clipboardOk = clipOption != 'N';
 
-    notifyListeners();
+    if (!_disposed) notifyListeners();
   }
 
   Future<void> updatePasswordModel() async {
@@ -340,7 +340,8 @@ class ServerModel with ChangeNotifier {
     }
   }
 
-  toggleAudio() async {
+  Future<void> toggleAudio() async {
+    if (!supportsAudioCapture || _disposed) return;
     if (clients.any((c) => !c.disconnected)) {
       await showClientsMayNotBeChangedAlert(parent.target);
     }
@@ -352,6 +353,7 @@ class ServerModel with ChangeNotifier {
       }
     }
 
+    if (_disposed) return;
     _audioOk = !_audioOk;
     bind.mainSetOption(
         key: kOptionEnableAudio, value: _audioOk ? defaultOptionYes : 'N');
@@ -387,7 +389,7 @@ class ServerModel with ChangeNotifier {
     } else {
       if (parent.target != null) {
         /// the result of toggle-on depends on user actions in the settings page.
-        /// handle result, see [ServerModel.changeStatue]
+        /// The accessibility settings report the result via [updateAndroidState].
         showInputWarnAlert(parent.target!);
       }
     }
@@ -421,92 +423,117 @@ class ServerModel with ChangeNotifier {
     return res;
   }
 
-  /// Toggle the screen sharing service.
-  toggleService() async {
+  Future<void> confirmStopService() async {
+    if (!_isStart || _disposed) return;
+    if (await _confirmServiceChange('android_stop_service_tip') &&
+        _isStart &&
+        !_disposed) {
+      await stopService();
+    }
+  }
+
+  Future<void> requestScreenCapture() async {
+    if (_disposed || _mediaOk || _stoppingService) return;
     if (_isStart) {
-      final res = await parent.target?.dialogManager
-          .show<bool>((setState, close, context) {
-        submit() => close(true);
-        return CustomAlertDialog(
-          title: Row(children: [
-            const Icon(Icons.warning_amber_sharp,
-                color: Colors.redAccent, size: 28),
-            const SizedBox(width: 10),
-            Text(translate("Warning")),
-          ]),
-          content: Text(translate("android_stop_service_tip")),
-          actions: [
-            TextButton(onPressed: close, child: Text(translate("Cancel"))),
-            TextButton(onPressed: submit, child: Text(translate("OK"))),
-          ],
-          onSubmit: submit,
-          onCancel: close,
-        );
-      });
-      if (res == true) {
-        stopService();
+      // Android can revoke projection while file transfers are still active.
+      final sent = await parent.target?.invokeMethod('request_screen_capture');
+      if (sent != true && _isStart) {
+        showScreenCaptureError();
       }
-    } else {
-      if (isAndroid) {
-        try {
-          await AndroidDocuments.requireLogFolder();
-          await showAndroidFileTransferSetup(gFFI);
-        } catch (_) {
-          debugPrint('Folder setup failed; continuing service startup');
-        }
-      }
-      await checkRequestNotificationPermission();
-      if (bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) != 'Y') {
-        await checkFloatingWindowPermission();
-      }
-      final res = await parent.target?.dialogManager
-          .show<bool>((setState, close, context) {
-        submit() => close(true);
-        return CustomAlertDialog(
-          title: Row(children: [
-            const Icon(Icons.warning_amber_sharp,
-                color: Colors.redAccent, size: 28),
-            const SizedBox(width: 10),
-            Text(translate("Warning")),
-          ]),
-          content: Text(translate("android_service_will_start_tip")),
-          actions: [
-            dialogButton("Cancel", onPressed: close, isOutline: true),
-            dialogButton("OK", onPressed: submit),
-          ],
-          onSubmit: submit,
-          onCancel: close,
-        );
-      });
-      if (res == true) {
-        startService();
-      }
+      return;
     }
-  }
-
-  /// Start the screen sharing service.
-  Future<void> startService() async {
-    _isStart = true;
-    notifyListeners();
-    parent.target?.ffiModel.updateEventListener(parent.target!.sessionId, "");
-    await parent.target?.invokeMethod("init_service");
-    // ugly is here, because for desktop, below is useless
-    await bind.mainStartService();
-    updateClientState();
     if (isAndroid) {
-      androidUpdatekeepScreenOn();
+      try {
+        await AndroidDocuments.requireLogFolder();
+        await showAndroidFileTransferSetup(gFFI);
+      } catch (_) {
+        debugPrint('Folder setup failed; continuing service startup');
+      }
+    }
+    await checkRequestNotificationPermission();
+    if (bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) != 'Y') {
+      await checkFloatingWindowPermission();
+    }
+    if (_disposed || _isStart || _stoppingService) return;
+    if (await _confirmServiceChange('android_service_will_start_tip') &&
+        !_disposed &&
+        !_isStart &&
+        !_stoppingService) {
+      // Android starts the host after consent and reports the service state.
+      await parent.target?.invokeMethod('init_service');
     }
   }
 
-  /// Stop the screen sharing service.
-  Future<void> stopService() async {
-    _isStart = false;
-    closeAll();
-    await parent.target?.invokeMethod("stop_service");
-    await bind.mainStopService();
+  void showScreenCaptureError() {
+    if (!_disposed && !_mediaOk && !_stoppingService) {
+      showToast('${translate("Screen Capture")} · ${translate("Failed")}');
+    }
+  }
+
+  Future<bool> _confirmServiceChange(String message) async {
+    final confirmed = await parent.target?.dialogManager
+        .show<bool>((setState, close, context) {
+      submit() => close(true);
+      return CustomAlertDialog(
+        title: Row(children: [
+          const Icon(Icons.warning_amber_sharp,
+              color: Colors.redAccent, size: 28),
+          const SizedBox(width: 10),
+          Flexible(child: Text(translate('Warning'))),
+        ]),
+        content: Text(translate(message)),
+        actions: [
+          dialogButton('Cancel', onPressed: close, isOutline: true),
+          dialogButton('OK', onPressed: submit),
+        ],
+        onSubmit: submit,
+        onCancel: close,
+      );
+    });
+    return confirmed == true;
+  }
+
+  void attachService() {
+    if (_isStart || _disposed || _stoppingService) return;
+    _isStart = true;
+    final ffi = parent.target;
+    ffi?.ffiModel.updateEventListener(ffi.sessionId, '');
+    updateClientState();
+    if (isAndroid) androidUpdatekeepScreenOn();
     notifyListeners();
-    // for androidUpdatekeepScreenOn only
-    WakelockManager.disable(_wakelockKey);
+  }
+
+  Future<void> stopService() async {
+    if (_disposed || _stoppingService) return;
+    _stoppingService = true;
+    _isStart = false;
+    _mediaOk = false;
+    final ffi = parent.target;
+    var stopped = false;
+    try {
+      // A stale client must not prevent capture or signaling from stopping.
+      await Future.wait<void>([
+        closeAll(),
+        if (ffi != null)
+          ffi.invokeMethod('stop_service').then((ok) {
+            stopped = ok;
+          }),
+        bind.mainStopService(),
+      ]);
+    } catch (error) {
+      debugPrint('Could not stop sharing: ${error.runtimeType}');
+      stopped = false;
+    } finally {
+      _stoppingService = false;
+      WakelockManager.disable(_wakelockKey);
+    }
+    if (_disposed) return;
+    notifyListeners();
+    if (!stopped) {
+      showToast('${translate("Stop service")} · ${translate("Failed")}');
+      ffi?.invokeMethod('check_service');
+      updateClientState();
+    }
   }
 
   fetchID() async {
@@ -524,21 +551,29 @@ class ServerModel with ChangeNotifier {
     }
   }
 
-  changeStatue(String name, bool value) {
-    debugPrint("changeStatue value $value");
+  void updateAndroidState(String name, bool value, {bool? running}) {
+    if (_disposed) return;
     switch (name) {
       case "media":
-        _mediaOk = value;
-        if (value && !_isStart) {
-          startService();
+        // Old hosts only report whether capture is available.
+        final active = running ?? (_isStart || value);
+        if (_stoppingService || (_isStart == active && _mediaOk == value)) {
+          return;
+        }
+        _mediaOk = active && value;
+        if (active && !_isStart) {
+          attachService();
+          return;
+        }
+        if (!active) {
+          _isStart = false;
+          WakelockManager.disable(_wakelockKey);
         }
         break;
       case "input":
-        if (_inputOk != value) {
-          bind.mainSetOption(
-              key: kOptionEnableKeyboard,
-              value: value ? defaultOptionYes : 'N');
-        }
+        if (_inputOk == value) return;
+        bind.mainSetOption(
+            key: kOptionEnableKeyboard, value: value ? defaultOptionYes : 'N');
         _inputOk = value;
         break;
       default:
@@ -935,11 +970,6 @@ class ServerModel with ChangeNotifier {
     _clientRevision++;
     if (res) {
       bind.cmLoginRes(connId: client.id, res: res);
-      if (!client.isFileTransfer &&
-          !client.isTerminal &&
-          client.portForward.isEmpty) {
-        parent.target?.invokeMethod("start_capture");
-      }
       parent.target?.invokeMethod("cancel_notification", client.id);
       client.authorized = true;
       _updateCmAttention();

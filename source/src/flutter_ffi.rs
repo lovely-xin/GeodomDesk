@@ -3315,15 +3315,17 @@ pub mod server_side {
                 crate::read_custom_client(&custom_client_config);
             }
         }
-        std::thread::spawn(move || start_server(true));
+        // Stopping the Android service pauses registration. The server loop
+        // and LAN listener live until the process exits, even if the UI closes.
+        static SERVER: std::sync::Once = std::sync::Once::new();
+        SERVER.call_once(|| {
+            std::thread::spawn(|| start_server(true));
+        });
     }
 
     #[no_mangle]
     pub unsafe extern "system" fn Java_ffi_FFI_startService(_env: JNIEnv, _class: JClass) {
-        log::debug!("startService from jvm");
-        config::Config::set_option("stop-service".into(), "".into());
-        crate::rendezvous_mediator::reset_needs_deploy_notification();
-        crate::rendezvous_mediator::RendezvousMediator::restart();
+        super::main_start_service();
     }
 
     /// The floating window can outlive the Flutter engine that normally stops the host.
@@ -3396,6 +3398,15 @@ pub mod server_side {
             "".into()
         };
         return env.new_string(res).unwrap_or_default().into_raw();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_ffi_FFI_hasDesktopViewer(_env: JNIEnv, _class: JClass) -> jboolean {
+        jboolean::from(
+            crate::server::AUTHED_CONNS
+                .lock()
+                .is_ok_and(|active| crate::server::has_desktop_viewer(&active)),
+        )
     }
 
     #[no_mangle]
