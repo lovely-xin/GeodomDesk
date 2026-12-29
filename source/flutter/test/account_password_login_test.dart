@@ -1869,6 +1869,7 @@ void main() {
     expect(sent['hash'], saved);
     expect(jsonDecode(sent['geodom_recent']), {
       'timestamp': 401,
+      'visit': {'at': 400, 'revision': 401},
       'view_style': 'adaptive',
       'edit_fields': ['view_style'],
       'edit_times': {'view_style': 270, 'hash': 190},
@@ -1925,6 +1926,42 @@ void main() {
     expect(jsonDecode(visit['geodom_recent'])['base_revision'], 300);
   });
 
+  testWidgets('an offline visit before a cloud rename updates only the order',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = 'device-a';
+    binding.recentRows = jsonEncode([
+      {...localRow(id, 250), 'geodom_visited_at': '220'}
+    ]);
+    final cloud = {
+      'id': id,
+      'alias': 'Current',
+      'geodom_recent': jsonEncode({
+        'timestamp': 300,
+        'visit': {'at': 100, 'revision': 300},
+      }),
+    };
+    recent.schedule(force: true);
+    await snapshot(tester, [cloud]);
+    final sent = await acknowledge(tester);
+    expect({...sent, 'geodom_recent': jsonDecode(sent['geodom_recent'])}, {
+      'id': id,
+      'geodom_recent': {
+        'timestamp': 301,
+        'base_revision': 300,
+        'visit': {'at': 220, 'revision': 301},
+      },
+    });
+    final saved = {...cloud, ...sent};
+    await snapshot(tester, [saved]);
+    recent.schedule(force: true);
+    await snapshot(tester, [saved]);
+    expect(binding.requestPaths.where((p) => p == '/api/recent/peer'),
+        hasLength(1));
+    expect(recent.syncing.value, isFalse);
+  });
+
   testWidgets('offline edits retain the cloud host and untouched fields',
       (tester) async {
     final recent = await startRecent();
@@ -1964,6 +2001,7 @@ void main() {
           if (field == 'view_style') 'view_style': 'adaptive',
           if (edits) 'edit_fields': [field],
           if (edits && revisions) 'base_revision': 200,
+          if (edits && revisions) 'visit': {'at': 200, 'revision': 300},
           if (edits && revisions) 'edit_times': {field: 290},
         },
       });
@@ -1984,6 +2022,7 @@ void main() {
     expect(sent['alias'], '本机别名');
     expect(jsonDecode(sent['geodom_recent']), {
       'timestamp': 401,
+      'visit': {'at': 400, 'revision': 401},
       'base_revision': 400,
       'edit_fields': ['alias'],
       'edit_times': {'alias': 148},
@@ -2094,6 +2133,44 @@ void main() {
     expect(sent.containsKey('geodom_visited_at'), isFalse);
     expect(sent['id'], removed);
     await snapshot(tester, [sent, localRow(active, 60)]);
+    expect(recent.syncing.value, isFalse);
+  });
+
+  testWidgets('clearing a credential cannot reuse a visit before deletion',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = 'device-a';
+    binding.options['geodom-recent-sync-forgotten'] = jsonEncode({id: 350});
+    binding.recentRows = jsonEncode([localRow(id, 350)]);
+    recent.schedule(force: true);
+    await snapshot(tester, [
+      {
+        'id': id,
+        'hash': base64Encode(List.filled(32, 4)),
+        'geodom_recent': jsonEncode({
+          'timestamp': 300,
+          'reset_at': 200,
+          'visit': {'at': 100, 'revision': 300},
+        }),
+      },
+    ]);
+    final sent = await acknowledge(tester);
+    final profile = jsonDecode(sent['geodom_recent']);
+    final revision = profile['timestamp'];
+    expect(revision, greaterThanOrEqualTo(350));
+    expect({...sent, 'geodom_recent': profile}, {
+      'id': id,
+      'hash': '',
+      'geodom_recent': {
+        'timestamp': revision,
+        'visit': {'at': 300, 'revision': revision},
+        'edit_times': {'hash': 350},
+        'base_revision': 300,
+      },
+    });
+    await snapshot(tester, [sent]);
+    expect(binding.options['geodom-recent-sync-forgotten'], '{}');
     expect(recent.syncing.value, isFalse);
   });
 
@@ -2250,6 +2327,7 @@ void main() {
     expect(update.containsKey('hash'), isFalse);
     expect(jsonDecode(update['geodom_recent']), {
       'timestamp': 350,
+      'visit': {'at': 300, 'revision': 350},
       'base_revision': 300,
       'edit_fields': ['alias'],
       'edit_times': {'alias': 340},

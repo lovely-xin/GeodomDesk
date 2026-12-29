@@ -7,6 +7,19 @@ void main() {
   const first = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const second = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
+  test('only an active visit from this row revision changes display order', () {
+    final read = RecentPeerSnapshot.lastVisit;
+    final row = {
+      'timestamp': 300,
+      'visit': {'at': 100, 'revision': 300},
+    };
+    expect(read(row), 100);
+    expect(read({...row, 'timestamp': 350}), 350);
+    expect(read({...row, 'reset_at': 100}), 300);
+    expect(read({...row, 'removed': true}), 0);
+    expect(read({...row, 'visit': 'invalid'}), 300);
+  });
+
   test('a failed write releases later device edits in order', () async {
     final writes = RecentLocalWrites();
     final active = Completer<void>();
