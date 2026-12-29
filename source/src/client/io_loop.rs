@@ -465,31 +465,29 @@ impl<T: InvokeUiSession> Remote<T> {
                         };
                     }
                     tokio::select! {
-                            // A long upload flush may have delayed a reply already in
-                            // the socket. Poll that read before treating it as a timeout.
-                            res = time::timeout_at(
-                                if conn_type == ConnType::FILE_TRANSFER {
-                                    self.file_activity.deadline(last_recv_time, SEC30)
-                                } else {
-                                    last_recv_time + SEC30
-                                },
-                                peer.next(),
-                            ) => {
-                                let Ok(res) = res else {
-                                    self.handler.msgbox("error", "Connection Error", "Timeout", "");
-                                    break;
-                                };
-                                if let Some(res) = res {
-                                    match res {
-                                        Err(err) => {
-                                            if kcp.is_some() && err.kind() == std::io::ErrorKind::BrokenPipe
-                                                && self.legacy_approval_session()
-                                            {
-                                                self.offer_manual_reconnect();
-                                            } else {
-                                                self.handler.on_establish_connection_error(err.to_string());
-                                            }
-                                            break;
+                        // A long upload flush may have delayed a reply already in
+                        // the socket. Poll that read before treating it as a timeout.
+                        res = time::timeout_at(
+                            if conn_type == ConnType::FILE_TRANSFER {
+                                self.file_activity.deadline(last_recv_time, SEC30)
+                            } else {
+                                last_recv_time + SEC30
+                            },
+                            peer.next(),
+                        ) => {
+                            let Ok(res) = res else {
+                                self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                break;
+                            };
+                            if let Some(res) = res {
+                                match res {
+                                    Err(err) => {
+                                        if kcp.is_some() && err.kind() == std::io::ErrorKind::BrokenPipe
+                                            && self.legacy_approval_session()
+                                        {
+                                            self.offer_manual_reconnect();
+                                        } else {
+                                            self.handler.on_establish_connection_error(err.to_string());
                                         }
                                         break;
                                     }
