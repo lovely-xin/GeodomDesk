@@ -5,6 +5,7 @@
 - **账号。** 独立版用 `account login --user USER` 持久登录。`account logout` 清除并请求撤销独立 CLI 的登录令牌。桌面会话仍有效时，后续调用可以复用它。用 `account status --json` 核对账号来源。旧版缺少该命令时，仅在已获设备授权的情况下用 `probe --id DEVICE_ID` 核验。普通 `probe` 会发起终端认证，可能需要对端审批。连接命令用 `--account-user` 临时登录，退出时尝试撤销本次新令牌。独立版建连检查在进程内短暂复用，发送新会话命令和接纳新映射连接时仍复核。切换登录后新建连接。
 - **同名账号。** 服务端支持多公司登录时，可用 `服务端约定的中文公司名：姓名` 指定公司。操作前核对当前身份。切换公司后重新选择该账号的设备并建立连接，不复用上一账号的凭据、会话或隧道。
 - **目标 SSH。** 按需指定 `--ssh-user`、`--ssh-port`、`--ssh-identity`，或用 `--ask-ssh-password`。独立版的加密私钥使用无回显提示，非交互时由受控环境提供 `GEODOMDESK_SSH_KEY_PASSPHRASE`。随包版通过本机 OpenSSH 的密钥与 agent 机制解锁。GeodomDesk 账号、设备密码、SSH 密码和私钥口令分别核对。
+- **主机信任。** CLI 默认在 `cli-ssh-known_hosts` 中查找自动生成的主机密钥别名。严格校验找不到匹配项时，先核对目标指纹或信任文件。首次核验时保留 `--ssh-host` 的原用法，省略和显式指定回环地址对应不同记录。
 - **经 A 到 B。** 使用独立 CLI 内置 SSH 时，`--id` 和预期主机信息用于 A，显式指定 `--ssh-host B` 时同时传 `--ssh-user` 和 `--shell`。用已核验的 `--ssh-host-fingerprint` 或 `--ssh-known-hosts` 核对 B。密钥变化时先通过可信渠道复核。
 
 独立版内部 SSH 隧道的 `private_stream: true` 表示数据流留在 CLI 进程内。结束 `session` 后，用 `tunnel list` 核对所属记录已释放。

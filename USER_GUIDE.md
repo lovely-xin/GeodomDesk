@@ -19,7 +19,9 @@ Windows 标准版首次安装时可选目录，覆盖安装沿用原目录。若
 
 用 EXE 覆盖安装或更新时，安装程序会先准备好文件，再停止正在运行的服务。如果新版服务启动失败，会尝试恢复旧文件并重启原服务。若提示回滚未完成，请保留安装目录下的 `.geodomdesk-update`，暂停重试，交由管理员核对被占用或改动的文件。该目录可能包含恢复所需的原文件。
 
-批量部署时请等待 `--silent-install` 退出。对已安装的 EXE 版执行 `--update` 时，也要等安装包退出后再检查结果。覆盖安装保留已停止的服务和现有快捷方式。省略 `printer` 或 `FIREWALLRULES` 时保留对应设置。若返回非零退出码，先确认已装版本和服务状态，再检查安装日志。打印机或防火墙设置失败时，主程序可能已经更新。
+批量部署 EXE 版时，`--update` 只更新程序。要同时调整打印机或防火墙，请用覆盖安装命令，例如 `--silent-install printer=1 FIREWALLRULES=1`。这两个选项可单独指定，`1` 启用，`0` 停用，省略则保留原值。覆盖安装保留已有快捷方式，原本停止的服务仍保持停止。
+
+两种命令都要等待安装包退出。退出码非零时，先确认已装版本和服务状态，再检查安装日志。打印机或防火墙设置失败时，主程序可能已经更新。
 
 ## 第一次连接
 
@@ -117,7 +119,9 @@ geodomdesk-cli tunnel run --id DEVICE_ID --expect-hostname HOST --remote-port 22
 
 ### 执行脚本
 
-下例第一条适用于两版，第二条使用独立版。目标设备应允许 TCP 转发，目标服务应已配置 SSH 和可信密钥。SSH 用户、设备密码与 GeodomDesk 账号分别验证。无回显输入可用 `--ask-ssh-password`、`--ask-device-password`，密钥文件用 `--ssh-identity`。自动化时使用受控环境和 `--non-interactive`。
+下例第一条适用于两版，第二条使用独立版。目标设备应允许 TCP 转发，目标服务应已配置 SSH。SSH 用户、设备密码与 GeodomDesk 账号分别验证。无回显输入可用 `--ask-ssh-password`、`--ask-device-password`，密钥文件用 `--ssh-identity`。自动化时使用受控环境和 `--non-interactive`。
+
+下面的 `--ssh-strict-host-key` 要求已有与设备别名匹配的主机密钥。`exec` 默认查 `cli-ssh-known_hosts`，系统 OpenSSH 按主机名保存的记录无法直接匹配。独立版首次连接可用[管理员提供的主机指纹](docs/standalone-cli.md#中转到下游设备)核验目标。
 
 ```text
 geodomdesk-cli exec --id DEVICE_ID --expect-platform Linux --expect-hostname HOST --transport ssh --ssh-user OS_USER --ssh-strict-host-key --shell bash --script check.sh --json
