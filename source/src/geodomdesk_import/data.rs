@@ -136,6 +136,27 @@ fn device(path: &Path, source_key: &str, expected: &[u8]) -> ResultType<Device> 
     })
 }
 
+// A profile can keep its only devices in per-account directories.
+pub(super) fn has_peer_records(root: &Path) -> std::io::Result<bool> {
+    if !root.try_exists()? {
+        return Ok(false);
+    }
+    for entry in root.read_dir()? {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|ext| ext == "toml") {
+            return Ok(true);
+        }
+        if entry.file_type()?.is_dir() {
+            for peer in entry.path().read_dir()? {
+                if peer?.path().extension().is_some_and(|ext| ext == "toml") {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn read(source: &Path, expected_key: &str) -> ResultType<UserData> {
     if !source.is_dir() {
         bail!("RustDesk user data was not found");
@@ -147,19 +168,19 @@ pub(super) fn read(source: &Path, expected_key: &str) -> ResultType<UserData> {
         bail!("Invalid configured ID-server public key");
     }
     let server = source.join("RustDesk2.toml");
-    let source_key = if server.is_file() {
+    let source_key = if server.try_exists()? {
         read_toml::<Server>(&server)?.options.key
     } else {
         String::new()
     };
     let local = source.join("RustDesk_local.toml");
     let mut data = UserData::default();
-    if local.is_file() {
+    if local.try_exists()? {
         let local: Local = read_toml(&local)?;
         data.favorites = local.fav.into_iter().filter(|id| valid_id(id)).collect();
     }
     let peers = source.join("peers");
-    if peers.is_dir() {
+    if peers.try_exists()? {
         for entry in fs::read_dir(peers)? {
             let entry = entry?;
             if entry.path().extension().and_then(|s| s.to_str()) != Some("toml") {
@@ -171,6 +192,8 @@ pub(super) fn read(source: &Path, expected_key: &str) -> ResultType<UserData> {
             }
             match device(&entry.path(), &source_key, &expected) {
                 Ok(device) => data.devices.push(device),
+                // Keep the import pending when a source file is temporarily unavailable.
+                Err(error) if error.is::<std::io::Error>() => return Err(error),
                 Err(_) => data.skipped += 1,
             }
         }
@@ -186,6 +209,21 @@ pub(super) fn read(source: &Path, expected_key: &str) -> ResultType<UserData> {
 mod tests {
     use super::*;
     const KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+    #[test]
+    fn upgrades_detect_devices_in_account_directories_without_favorites() {
+        let root = std::env::temp_dir().join(format!("desk-upgrade-{}", std::process::id()));
+        let account = root.join("account-test");
+        fs::create_dir_all(&account).unwrap();
+        fs::write(account.join("ignored.tmp"), "").unwrap();
+        assert!(!has_peer_records(&root).unwrap());
+        let file = account.join("123456.toml");
+        fs::write(&file, "").unwrap();
+        assert!(has_peer_records(&root).unwrap());
+        fs::rename(file, root.join("123456.toml")).unwrap();
+        assert!(has_peer_records(&root).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn reads_saved_connection_password_without_host_or_account_settings() {
