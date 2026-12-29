@@ -38,6 +38,8 @@ import 'package:get/get.dart';
 import 'package:uuid/uuid.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:file_selector_platform_interface/file_selector_platform_interface.dart'
+    as selector;
 import 'package:vector_math/vector_math.dart' show Vector2;
 
 import '../common.dart';
@@ -181,6 +183,7 @@ class FfiModel with ChangeNotifier {
   RxBool waitForFirstImage = true.obs;
 
   Timer? timerScreenshot;
+  int _screenshotGeneration = 0;
 
   int get connectionAttempt => _attempt;
   Rect? get rect => _rect;
@@ -320,7 +323,6 @@ class FfiModel with ChangeNotifier {
     _androidDocumentPickerActive = false;
     _androidDocumentPickerInterruptedConnection = false;
     clearPermissions();
-    timerScreenshot?.cancel();
   }
 
   setConnectionType(
@@ -551,7 +553,7 @@ class FfiModel with ChangeNotifier {
       } else if (name == "printer_request") {
         _handlePrinterRequest(evt, sessionId, peerId);
       } else if (name == 'screenshot') {
-        _handleScreenshot(evt, sessionId, peerId);
+        _handleScreenshot(evt, sessionId);
       } else if (name == 'exit_relative_mouse_mode') {
         // Handle exit shortcut from rdev grab loop (Ctrl+Alt on Win/Linux, Cmd+G on macOS)
         parent.target?.inputModel.exitRelativeMouseModeWithKeyRelease();
@@ -566,71 +568,116 @@ class FfiModel with ChangeNotifier {
     };
   }
 
-  _handleScreenshot(
-      Map<String, dynamic> evt, SessionID sessionId, String peerId) {
+  Future<String?> _screenshotPath() async {
+    final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final name = 'screenshot_$ts.png';
+    if (!isLinux) {
+      return FilePicker.platform.saveFile(
+        dialogTitle: '${translate('Save as')}...',
+        fileName: name,
+        allowedExtensions: ['png'],
+        type: FileType.custom,
+      );
+    }
+
+    // The bundled GTK selector works without zenity, kdialog or qarma.
+    final location = await selector.FileSelectorPlatform.instance.getSaveLocation(
+      acceptedTypeGroups: const [
+        selector.XTypeGroup(label: 'PNG', extensions: ['png'])
+      ],
+      options: selector.SaveDialogOptions(
+          suggestedName: name, confirmButtonText: translate('Save')),
+    );
+    if (location == null) return null;
+    return location.path.toLowerCase().endsWith('.png')
+        ? location.path
+        : '${location.path}.png';
+  }
+
+  Future<void> _handleScreenshot(
+      Map<String, dynamic> evt, SessionID sessionId) async {
     timerScreenshot?.cancel();
     timerScreenshot = null;
-    final msg = evt['msg'] ?? '';
-    final msgBoxType = 'custom-nook-nocancel-hasclose';
-    final msgBoxTitle = 'Take screenshot';
-    final dialogManager = parent.target!.dialogManager;
+    final generation = ++_screenshotGeneration;
+    final dialogs = parent.target?.dialogManager;
+    bool current() =>
+        generation == _screenshotGeneration && parent.target?.closed == false;
+    if (dialogs == null || !dialogs.hasOverlay || !current()) return;
+    const type = 'custom-nook-nocancel-hasclose';
+    const title = 'Take screenshot';
+    final String msg = evt['msg'] ?? '';
     if (msg.isNotEmpty) {
-      msgBox(sessionId, msgBoxType, msgBoxTitle, msg, '', dialogManager);
-    } else {
-      final msgBoxText = 'screenshot-action-tip';
+      msgBox(sessionId, type, title, msg, '', dialogs);
+      return;
+    }
 
-      close() {
-        dialogManager.dismissAll();
-      }
-
-      saveAs() {
-        close();
-        Future.delayed(Duration.zero, () async {
-          final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-          String? outputFile = await FilePicker.platform.saveFile(
-            dialogTitle: '${translate('Save as')}...',
-            fileName: 'screenshot_$ts.png',
-            allowedExtensions: ['png'],
-            type: FileType.custom,
-          );
-          if (outputFile == null) {
-            bind.sessionHandleScreenshot(sessionId: sessionId, action: '2');
-          } else {
-            final res = await bind.sessionHandleScreenshot(
-                sessionId: sessionId, action: '0:$outputFile');
-            if (res.isNotEmpty) {
-              msgBox(sessionId, 'custom-nook-nocancel-hasclose-error',
-                  'Take screenshot', res, '', dialogManager);
-            }
-          }
-        });
-      }
-
-      copyToClipboard() {
-        bind.sessionHandleScreenshot(sessionId: sessionId, action: '1');
-        close();
-      }
-
-      cancel() {
-        bind.sessionHandleScreenshot(sessionId: sessionId, action: '2');
-        close();
-      }
-
-      final List<Widget> buttons = [
-        dialogButton('${translate('Save as')}...', onPressed: saveAs),
-        dialogButton('Copy to clipboard', onPressed: copyToClipboard),
-        dialogButton('Cancel', onPressed: cancel),
-      ];
-      dialogManager.dismissAll();
-      dialogManager.show(
+    // Saving can fail while the session still holds the PNG. Let the user
+    // choose another destination or copy it without requesting a second frame.
+    var prompt = 'screenshot-action-tip';
+    while (current() && dialogs.hasOverlay) {
+      final choice = await dialogs.show<String>(
         (setState, close, context) => CustomAlertDialog(
-          title: null,
-          content: SelectionArea(
-              child: msgboxContent(msgBoxType, msgBoxTitle, msgBoxText)),
-          actions: buttons,
+          content: SelectionArea(child: msgboxContent(type, title, prompt)),
+          actions: [
+            dialogButton('${translate('Save as')}...',
+                onPressed: () => close('save')),
+            dialogButton('Copy to clipboard', onPressed: () => close('copy')),
+            dialogButton('Cancel', onPressed: () => close('cancel')),
+          ],
+          onCancel: () => close('cancel'),
         ),
-        tag: '$msgBoxType-$msgBoxTitle-$msgBoxTitle',
+        tag: '$type-$title',
       );
+      if (!current()) return;
+      String? path;
+      if (choice == 'save') {
+        try {
+          path = await _screenshotPath();
+        } on Exception {
+          prompt = 'Failed: Save as';
+          continue;
+        }
+        if (!current()) return;
+      }
+      if (path == null) {
+        final error = await bind.sessionHandleScreenshot(
+            sessionId: sessionId, action: choice == 'copy' ? '1' : '2');
+        if (choice == 'copy' && error.isNotEmpty && current()) {
+          showToast(translate(error));
+        }
+        return;
+      }
+
+      // GTK's selector does not confirm replacement. Try creating the file
+      // first, so a file created while the chooser was open is also protected.
+      Future<String> save(String action) => bind.sessionHandleScreenshot(
+          sessionId: sessionId, action: '$action:$path');
+      var error = await save(isLinux ? 'new' : '0');
+      if (!current()) return;
+      if (error == 'file-exists' && dialogs.hasOverlay) {
+        final replace = await dialogs.show<bool>((setState, close, context) =>
+            CustomAlertDialog(
+              content: Text(
+                  "${translate('This file exists, skip or overwrite this file?')}\n$path"),
+              actions: [
+                dialogButton('Cancel', onPressed: () => close(false)),
+                dialogButton('Overwrite', onPressed: () => close(true)),
+              ],
+              onCancel: () => close(false),
+            ));
+        if (!current()) return;
+        if (replace != true) {
+          await bind.sessionHandleScreenshot(sessionId: sessionId, action: '2');
+          return;
+        }
+        error = await save('0');
+      }
+      if (!current() || error.isEmpty) return;
+      if (error == 'No cached screenshot') {
+        showToast(translate(error));
+        return;
+      }
+      prompt = error;
     }
   }
 
@@ -1125,6 +1172,9 @@ class FfiModel with ChangeNotifier {
 
   void _resetAttempt({bool resetBackoff = false}) {
     _attempt++;
+    _screenshotGeneration++;
+    timerScreenshot?.cancel();
+    timerScreenshot = null;
     _accountLoginPending = false;
     _privacyFailure?.cancel();
     _privacyFailure = null;

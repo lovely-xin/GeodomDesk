@@ -122,6 +122,11 @@ pub trait EncoderApi {
         Ok(())
     }
 
+    /// Allow screen encoders to defer refinements of unchanged blocks under congestion.
+    fn set_cyclic_refresh(&mut self, _enabled: bool) -> ResultType<()> {
+        Ok(())
+    }
+
     fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
 
     fn bitrate(&self) -> u32;

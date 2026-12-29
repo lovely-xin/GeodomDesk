@@ -134,7 +134,7 @@ pub trait TraitCapturer {
     #[cfg(not(any(target_os = "ios")))]
     fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>>;
 
-    #[cfg(feature = "wayland")]
+    #[cfg(any(x11, feature = "wayland"))]
     fn reset_frame_comparison(&mut self) {}
 
     // Allow a shared capture slot to be reused before waiting for network feedback.

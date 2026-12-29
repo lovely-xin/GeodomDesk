@@ -127,6 +127,11 @@ impl State {
     }
 }
 
+pub(super) struct FrameStatus {
+    pub slow: bool,
+    pub refresh: bool,
+}
+
 #[derive(Default)]
 pub(super) struct VideoQueue {
     state: Mutex<State>,
@@ -172,8 +177,7 @@ impl VideoQueue {
         self.state.lock().unwrap().pending.len()
     }
 
-    // Return true only when the producer needs to request a fresh key frame.
-    pub(super) fn push_frame(&self, frame: VideoFrame) -> bool {
+    pub(super) fn push_frame(&self, frame: VideoFrame) -> FrameStatus {
         let (key, bytes) = match &frame.union {
             Some(
                 Union::Vp8s(f)
@@ -188,17 +192,29 @@ impl VideoQueue {
         };
         let mut state = self.state.lock().unwrap();
         if state.closed {
-            return false;
+            return FrameStatus {
+                slow: true,
+                refresh: false,
+            };
         }
+        // Measure pressure under the queue lock. A discarded delta is still
+        // congestion even while another refresh request is rate-limited.
+        let slow = !state.pending.is_empty();
         if !key && state.decoder_needs_key {
-            return state.request_key();
+            return FrameStatus {
+                slow: true,
+                refresh: state.request_key(),
+            };
         }
         // Never evict just one reference frame. The latest key can start a
         // new sequence immediately, even if the previous sequence filled up.
         if state.pending.len() >= VIDEO_QUEUE_SIZE || state.bytes + bytes > MAX_QUEUED_BYTES {
             state.discard_frames();
             if !key {
-                return state.request_key();
+                return FrameStatus {
+                    slow: true,
+                    refresh: state.request_key(),
+                };
             }
         }
         if key {
@@ -219,7 +235,10 @@ impl VideoQueue {
         ));
         drop(state);
         self.ready.notify_one();
-        refresh
+        FrameStatus {
+            slow: slow || refresh,
+            refresh,
+        }
     }
 
     pub(super) fn is_current(&self, stamp: &FrameStamp) -> bool {
@@ -412,7 +431,7 @@ mod tests {
             let mut next = frame(i == 0, 0);
             next.mut_vp9s().frames[0].pts = i;
             next.mut_vp9s().frames[0].data = vec![1, 2, 3].into();
-            assert!(!queue.push_frame(next));
+            assert!(!queue.push_frame(next).refresh);
         }
         queue.control(VideoData::RecordScreen(true));
         queue.push_frame(frame(false, 0));
@@ -476,7 +495,7 @@ mod tests {
         q.recv(None).unwrap();
         assert!(q.request_hidden_frame_replacement());
         assert!(!q.request_hidden_frame_replacement());
-        assert!(!q.push_frame(frame(false, 0)));
+        assert!(!q.push_frame(frame(false, 0)).refresh);
         assert!(!q.take_refresh_request());
         assert_eq!(q.frame_count(), 1);
 
@@ -500,12 +519,12 @@ mod tests {
         q.invalidate_output();
         assert!(q.request_record_key()); // The queued key predates the privacy change.
         assert!(!q.request_record_key());
-        assert!(!q.push_frame(frame(false, 0)));
+        assert!(!q.push_frame(frame(false, 0)).refresh);
         assert_eq!(q.frame_count(), 2);
         q.state.lock().unwrap().refresh = Some(Instant::now() - REFRESH_INTERVAL);
-        assert!(q.push_frame(frame(false, 0)));
+        assert!(q.push_frame(frame(false, 0)).refresh);
         assert_eq!(q.frame_count(), 3);
-        assert!(!q.push_frame(frame(true, 0)));
+        assert!(!q.push_frame(frame(true, 0)).refresh);
         assert!(!q.take_refresh_request());
         assert!(!q.request_record_key());
     }
@@ -696,7 +715,7 @@ mod tests {
                 _ => packet.set_h265s(data),
             }
             for _ in 0..5 {
-                assert!(!queue.push_frame(packet.clone()));
+                assert!(!queue.push_frame(packet.clone()).refresh);
             }
             assert!(matches!(queue.recv(None), Some((VideoData::Frame(..), 1))));
             assert!(matches!(
@@ -712,18 +731,31 @@ mod tests {
     }
 
     #[test]
+    fn missing_reference_reports_backpressure_even_if_the_queue_is_empty() {
+        let q = VideoQueue::default();
+        q.expect_key();
+        let _ = q.push_frame(frame(false, 1));
+        assert!(q.is_idle());
+        let dropped = q.push_frame(frame(false, 2));
+        assert!(dropped.slow && !dropped.refresh);
+        let key = q.push_frame(frame(true, 3));
+        assert!(!key.slow && !key.refresh);
+    }
+
+    #[test]
     fn overflow_preserves_controls_and_waits_for_a_new_reference() {
         let queue = VideoQueue::default();
         queue.control(VideoData::RecordScreen(true));
-        assert!(!queue.push_frame(frame(true, 1)));
+        assert!(!queue.push_frame(frame(true, 1)).refresh);
         queue.control(VideoData::Reset);
         for _ in 3..VIDEO_QUEUE_SIZE {
-            assert!(!queue.push_frame(frame(false, 2)));
+            assert!(!queue.push_frame(frame(false, 2)).refresh);
         }
-        assert!(queue.push_frame(frame(false, 3)));
-        assert!(!queue.push_frame(frame(false, 4)));
-        assert!(!queue.push_frame(frame(true, 5)));
-        assert!(!queue.push_frame(frame(false, 6)));
+        assert!(queue.push_frame(frame(false, 3)).refresh);
+        let discarded = queue.push_frame(frame(false, 4));
+        assert!(discarded.slow && !discarded.refresh);
+        assert!(!queue.push_frame(frame(true, 5)).refresh);
+        assert!(!queue.push_frame(frame(false, 6)).refresh);
         assert_eq!(queue.len(), 4);
         assert!(matches!(
             queue.recv(None),
@@ -756,7 +788,7 @@ mod tests {
     fn key_frame_burst_is_bounded_and_a_closed_decoder_cannot_restart() {
         let queue = VideoQueue::default();
         for i in 0..=VIDEO_QUEUE_SIZE {
-            assert!(!queue.push_frame(frame(true, i as i32)));
+            assert!(!queue.push_frame(frame(true, i as i32)).refresh);
         }
         assert_eq!(queue.len(), 1);
         assert!(
@@ -765,7 +797,7 @@ mod tests {
         assert!(queue.expect_key());
         assert!(!queue.expect_key());
         queue.close();
-        assert!(!queue.push_frame(frame(true, 1)));
+        assert!(!queue.push_frame(frame(true, 1)).refresh);
         assert!(queue.recv(None).is_none());
     }
 }

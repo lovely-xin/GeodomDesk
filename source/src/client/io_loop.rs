@@ -87,6 +87,7 @@ pub struct Remote<T: InvokeUiSession> {
     // Keep only resume metadata until the peer confirms that it published the file.
     unconfirmed_uploads: std::collections::BTreeMap<i32, fs::TransferJobMeta>,
     write_jobs: Vec<fs::TransferJob>,
+    file_activity: fs::FileActivity,
     remove_jobs: HashMap<i32, RemoveJob>,
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
     // Set after PeerInfo for this round, not when the transport connects.
@@ -125,9 +126,19 @@ struct ParsedPeerInfo {
     support_view_camera: bool,
     support_terminal: bool,
     adaptive_video: bool,
+    numbered_receipts: bool,
 }
 
 impl ParsedPeerInfo {
+    fn take_receipt(&self, frame: &mut VideoFrame) -> Option<VideoReceipt> {
+        frame.receipt.take().filter(|ack| {
+            self.numbered_receipts
+                && ack.display == frame.display
+                && ack.epoch != 0
+                && ack.sequence != 0
+        })
+    }
+
     fn is_support_virtual_display(&self) -> bool {
         self.is_installed
             && self.platform == "Windows"
@@ -179,6 +190,7 @@ impl<T: InvokeUiSession> Remote<T> {
             read_jobs: Vec::new(),
             unconfirmed_uploads: Default::default(),
             write_jobs: Vec::new(),
+            file_activity: Default::default(),
             remove_jobs: Default::default(),
             last_update_jobs_status: (Instant::now(), Default::default()),
             is_connected: false,
@@ -453,7 +465,20 @@ impl<T: InvokeUiSession> Remote<T> {
                         };
                     }
                     tokio::select! {
-                        res = peer.next() => {
+                        // A long upload flush may have delayed a reply already in
+                        // the socket. Poll that read before treating it as a timeout.
+                        res = time::timeout_at(
+                            if conn_type == ConnType::FILE_TRANSFER {
+                                self.file_activity.deadline(last_recv_time, SEC30)
+                            } else {
+                                last_recv_time + SEC30
+                            },
+                            peer.next(),
+                        ) => {
+                            let Ok(res) = res else {
+                                self.handler.msgbox("error", "Connection Error", "Timeout", "");
+                                break;
+                            };
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
@@ -526,10 +551,6 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.update_jobs_status();
                         }
                         _ = status_timer.tick() => {
-                            if last_recv_time.elapsed() >= SEC30 {
-                                self.handler.msgbox("error", "Connection Error", "Timeout", "");
-                                break;
-                            }
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -787,6 +808,15 @@ impl<T: InvokeUiSession> Remote<T> {
             self.initial_clipboard_pending = false;
         }
         allow_err!(peer.send(&crate::clipboard_file::clip_2_msg(clip)).await);
+    }
+
+    async fn send_feedback(&mut self, peer: &mut Stream, message: Message) -> bool {
+        if let Err(err) = peer.send(&message).await {
+            self.sent_close_reason = true; // Never append to a partially written frame.
+            self.handler.on_establish_connection_error(err.to_string());
+            return false;
+        }
+        true
     }
 
     async fn send_file_action(
@@ -1598,9 +1628,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 {
                     return true;
                 }
-                if let Err(err) = peer.send(&msg).await {
-                    self.sent_close_reason = true;
-                    self.handler.on_establish_connection_error(err.to_string());
+                if !self.send_feedback(peer, msg).await {
                     return false;
                 }
                 self.handler.on_voice_call_waiting();
@@ -1669,8 +1697,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.unconfirmed_uploads.insert(job.id(), meta);
             }
         }
-        peer.send(&event.into_message()).await?;
-        Ok(())
+        self.file_activity.send(peer, event).await
     }
 
     fn update_job_status(
@@ -2025,7 +2052,8 @@ impl<T: InvokeUiSession> Remote<T> {
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
-                Some(message::Union::VideoFrame(vf)) => {
+                Some(message::Union::VideoFrame(mut vf)) => {
+                    let receipt = self.peer_info.take_receipt(&mut vf);
                     if !self.first_frame {
                         self.first_frame = true;
                         log::info!("Received first video frame");
@@ -2040,11 +2068,22 @@ impl<T: InvokeUiSession> Remote<T> {
                     if !self.video_threads.contains_key(&display) {
                         self.new_video_thread(display);
                     }
-                    let Some(thread) = self.video_threads.get_mut(&display) else {
-                        return true;
+                    let slow = if let Some(thread) = self.video_threads.get(&display) {
+                        let status = thread.video_queue.push_frame(vf);
+                        if status.refresh {
+                            self.handler.send(Data::RecoverVideo(display));
+                        }
+                        status.slow
+                    } else {
+                        true
                     };
-                    if thread.video_queue.push_frame(vf) {
-                        self.handler.send(Data::RecoverVideo(display));
+                    if let Some(mut ack) = receipt {
+                        ack.slow = slow;
+                        let mut misc = Misc::new();
+                        misc.set_video_receipt(ack);
+                        let mut msg = Message::new();
+                        msg.set_misc(misc);
+                        return self.send_feedback(peer, msg).await;
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
@@ -2430,10 +2469,21 @@ impl<T: InvokeUiSession> Remote<T> {
                             let mut job_type = fs::JobType::Generic;
                             if let Some(job) = fs::get_job(block.id, &mut self.write_jobs) {
                                 job_type = job.r#type;
+                                let has_data = !block.data.is_empty();
                                 let result = job.write(block).await;
                                 write_error = result.err().map(|err| err.to_string());
                                 if job_type == fs::JobType::Generic {
                                     self.update_jobs_status();
+                                    if has_data
+                                        && write_error.is_none()
+                                        && self.handler.is_file_transfer()
+                                    {
+                                        if let Some(msg) =
+                                            self.file_activity.on_block(Instant::now())
+                                        {
+                                            return self.send_feedback(peer, msg).await;
+                                        }
+                                    }
                                 }
                             }
                             if let Some(err) = write_error {
@@ -2881,13 +2931,13 @@ impl<T: InvokeUiSession> Remote<T> {
         self.last_adaptive = false;
         self.adaptive = AdaptiveVideo::default();
         self.display_set = None;
-        self.peer_info.adaptive_video = pi.features.as_ref().is_some_and(|f| f.adaptive_video);
+        let offered = self.handler.lc.read().unwrap().video_receipt_window();
+        let features = pi.features.as_ref();
+        self.peer_info.adaptive_video = features.is_some_and(|f| f.adaptive_video);
+        self.peer_info.numbered_receipts =
+            features.is_some_and(|f| (1..=offered).contains(&f.video_receipt_window));
+        self.peer_info.support_terminal = features.is_some_and(|f| f.terminal);
         self.peer_info.platform = pi.platform.clone();
-
-        // Check features field for terminal support
-        if let Some(features) = pi.features.as_ref() {
-            self.peer_info.support_terminal = features.terminal;
-        }
 
         if let Ok(platform_additions) =
             serde_json::from_str::<HashMap<String, serde_json::Value>>(&pi.platform_additions)
@@ -4160,6 +4210,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn video_receipts_require_both_endpoints_and_report_decoder_backlog() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let offered = client::adaptive_video::RECEIPT_WINDOW;
+        let info = |window| PeerInfo {
+            features: Some(Features {
+                video_receipt_window: window,
+                adaptive_video: true,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        for kind in [
+            ConnType::FILE_TRANSFER,
+            ConnType::VIEW_CAMERA,
+            ConnType::TERMINAL,
+        ] {
+            remote.handler.lc.write().unwrap().conn_type = kind;
+            remote.set_peer_info(&info(offered));
+            assert!(!remote.peer_info.numbered_receipts);
+        }
+        remote.handler.lc.write().unwrap().conn_type = ConnType::DEFAULT_CONN;
+        remote.handler.lc.write().unwrap().cli_identity = Some("test".into());
+        remote.set_peer_info(&info(offered));
+        assert!(!remote.peer_info.numbered_receipts);
+        remote.handler.lc.write().unwrap().cli_identity = None;
+        remote.set_peer_info(&info(offered + 1));
+        assert!(!remote.peer_info.numbered_receipts);
+        remote.set_peer_info(&info(offered));
+        assert_eq!(
+            remote.peer_info.numbered_receipts,
+            client::adaptive_video::mode().enabled
+        );
+        if !remote.peer_info.numbered_receipts {
+            return;
+        }
+
+        remote.first_frame = true;
+        remote.video_threads.insert(
+            1,
+            VideoThread {
+                video_queue: Default::default(),
+                decode_fps: Default::default(),
+                frame_stats: Default::default(),
+                fps_control: Default::default(),
+            },
+        );
+        let frame = |display, sequence| {
+            let mut msg = Message::new();
+            msg.set_video_frame(VideoFrame {
+                display: 1,
+                receipt: Some(VideoReceipt {
+                    display,
+                    sequence,
+                    epoch: 7,
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            });
+            msg
+        };
+        for seq in 1..=2 {
+            let data = frame(1, seq).write_to_bytes().unwrap();
+            assert!(remote.handle_msg_from_peer(&data, &mut peer).await);
+            let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+            let message = Message::parse_from_bytes(&bytes).unwrap();
+            let ack = message.misc().video_receipt();
+            assert_eq!((ack.display, ack.epoch, ack.sequence), (1, 7, seq));
+            assert_eq!(ack.slow, seq == 2);
+        }
+        for bad in [frame(2, 3), frame(1, 0)] {
+            assert!(remote
+                .peer_info
+                .take_receipt(&mut bad.video_frame().clone())
+                .is_none());
+        }
+        remote.set_peer_info(&PeerInfo::default());
+        assert!(!remote.peer_info.numbered_receipts);
+        assert!(remote
+            .peer_info
+            .take_receipt(&mut frame(1, 3).video_frame().clone())
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn paired_auto_limit_travels_over_tcp_and_old_peers_stay_at_thirty() {
         let (mut remote, mut peer, mut far) = remote_and_peer().await;
         remote.handler.lc.write().unwrap().display_hz = 60;
@@ -4304,7 +4440,7 @@ mod decode_feedback_tests {
             (PrvOnSucceeded, false),
             (PrvOnByOther, false),
         ] {
-            assert!(!queue.push_frame(VideoFrame::new()));
+            assert!(!queue.push_frame(VideoFrame::new()).refresh);
             let (VideoData::Frame(_, stamp), _) = queue.recv(None).unwrap() else {
                 unreachable!()
             };

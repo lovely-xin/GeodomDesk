@@ -299,5 +299,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("unicode-input-tip", "Capture Unicode text sent by tools such as KeePassXC Auto-Type. Requires input source 1."),
         ("CLI tunnel lifetime", "Closing this window does not stop tunnels managed by the CLI."),
         ("Skip this version", "Mute this update alert"),
+        ("Display no longer active.", "The selected display is no longer active. Select a display and take another screenshot."),
+        ("Please change codec and try again.", "Choose another codec in Display settings and take another screenshot."),
+        ("No cached screenshot", "No screenshot is available. Take another screenshot."),
     ].iter().cloned().collect();
 }

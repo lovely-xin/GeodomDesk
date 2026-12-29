@@ -1,6 +1,7 @@
 //! Per-connection flow control. Processing an encoded packet is distinct from
 //! submitting a decoded picture to a renderer. Old clients have only a boolean.
 use super::FrameReceipt;
+use crate::client::adaptive_video::RECEIPT_WINDOW as MAX_WINDOW;
 use base::message_proto::{message, Message, VideoReceipt};
 use hbb_common::protobuf::Message as _;
 use std::{
@@ -9,14 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_WINDOW: u32 = 3;
 // One indivisible packet may cross this watermark. Never split a reference frame.
 const BYTE_WATERMARK: u64 = 4 * 1024 * 1024;
 pub(super) const ACK_TIMEOUT: Duration = Duration::from_millis(1400);
 
 #[derive(Default)]
 pub(in crate::server) struct VideoReceipts {
-    required: bool,
+    legacy_ack_required: bool,
     capacity: u32,
     next_epoch: u32,
     legacy: HashMap<i32, FrameReceipt>,
@@ -39,6 +39,10 @@ struct Window {
     limit: u32,
     clean: u8,
     period: Duration,
+    delay_budget: Duration,
+    byte_budget: u64,
+    // Only the newest AV1 frame can authorize additional quiet-time refinements.
+    latest: Option<(std::sync::Weak<super::VideoFrameController>, u64)>,
     held: Option<FrameReceipt>,
 }
 
@@ -53,15 +57,18 @@ impl Window {
             limit: 1,
             clean: 0,
             period: Duration::ZERO,
+            delay_budget: ACK_TIMEOUT / 2,
+            byte_budget: BYTE_WATERMARK,
+            latest: None,
             held: None,
         }
     }
 
     fn full(&self) -> bool {
-        self.packets.len() >= self.limit as usize || self.bytes >= BYTE_WATERMARK
+        self.packets.len() >= self.limit as usize || self.bytes >= self.byte_budget
     }
 
-    fn ack(&mut self, ack: VideoReceipt, now: Instant, capacity: u32) {
+    fn ack(&mut self, ack: VideoReceipt, now: Instant, capacity: u32, native: bool) {
         if ack.epoch != self.epoch {
             return;
         }
@@ -73,11 +80,21 @@ impl Window {
         }
         packet.acked = true;
         let elapsed = now.saturating_duration_since(packet.sent);
-        if ack.slow || elapsed >= ACK_TIMEOUT / 2 {
+        // A long propagation time can justify more packets in flight.
+        // Serialization or decoder backlog should shrink the window instead.
+        let congested = ack.slow || elapsed >= self.delay_budget;
+        if congested {
             self.limit = 1;
             self.clean = 0;
         } else if self.packets.front().is_some_and(|p| p.acked) {
-            let needed = elapsed
+            // Native receipts include scheduler jitter on both machines. Keep
+            // half a capture period in reserve across frame boundaries.
+            let horizon = if native {
+                elapsed + self.period / 2
+            } else {
+                elapsed
+            };
+            let needed = horizon
                 .as_micros()
                 .div_ceil(self.period.as_micros().max(1))
                 .clamp(1, capacity as u128) as u32;
@@ -97,6 +114,16 @@ impl Window {
                 self.bytes -= p.bytes;
             }
         }
+        if self.packets.is_empty() && ack.sequence == self.sequence && !congested {
+            if let Some((owner, generation)) = self.latest.take() {
+                if let Some(owner) = owner.upgrade() {
+                    let mut pending = owner.pending.lock().unwrap();
+                    if pending.generation == generation {
+                        pending.delivery = Some(elapsed);
+                    }
+                }
+            }
+        }
         if !self.full() {
             self.held = None;
         }
@@ -104,15 +131,14 @@ impl Window {
 }
 
 impl VideoReceipts {
-    pub(in crate::server) fn negotiate(required: bool, requested: u32) -> Self {
-        let capacity = if required && (1..=MAX_WINDOW).contains(&requested) {
-            requested
-        } else {
-            0
-        };
+    pub(in crate::server) fn negotiate(legacy_ack_required: bool, requested: u32) -> Self {
         Self {
-            required,
-            capacity,
+            legacy_ack_required,
+            capacity: if requested <= MAX_WINDOW {
+                requested
+            } else {
+                0
+            },
             ..Self::default()
         }
     }
@@ -127,7 +153,7 @@ impl VideoReceipts {
         receipt: &mut Option<FrameReceipt>,
         now: Instant,
     ) -> Arc<Message> {
-        if !self.required {
+        if !self.legacy_ack_required && self.capacity == 0 {
             return msg;
         }
         let Some(receipt) = receipt.take() else {
@@ -159,7 +185,27 @@ impl VideoReceipts {
                 entry.insert_entry(new).into_mut()
             }
         };
-        window.period = receipt.owner.qos.lock().unwrap().spf();
+        let (period, budget, kbps) = receipt
+            .owner
+            .qos
+            .lock()
+            .unwrap()
+            .receipt_timing(receipt.conn_id);
+        window.period = period;
+        window.delay_budget = budget.min(ACK_TIMEOUT / 2);
+        if !self.legacy_ack_required {
+            // Allow a full desktop update, but wait for it to drain before
+            // capturing more deltas. kbps * milliseconds gives bits.
+            window.byte_budget = if kbps == 0 {
+                BYTE_WATERMARK
+            } else {
+                (kbps as u64 * window.delay_budget.as_millis() as u64 / 8)
+                    .clamp(64 * 1024, BYTE_WATERMARK)
+            };
+            window.latest = frame
+                .has_av1s()
+                .then(|| (Arc::downgrade(&receipt.owner), receipt.generation));
+        }
         window.sequence += 1;
         if let Some(message::Union::VideoFrame(frame)) = &mut Arc::make_mut(&mut msg).union {
             frame.receipt = Some(VideoReceipt {
@@ -190,24 +236,27 @@ impl VideoReceipts {
 
     pub(in crate::server) fn ack(&mut self, ack: VideoReceipt, now: Instant) {
         if let Some(window) = self.windows.get_mut(&ack.display) {
-            window.ack(ack, now, self.capacity);
+            window.ack(ack, now, self.capacity, !self.legacy_ack_required);
         }
     }
 
     pub(in crate::server) fn expire(&mut self, now: Instant) -> Vec<usize> {
         let mut overdue = Vec::new();
+        let legacy_ack_required = self.legacy_ack_required;
         self.windows.retain(|display, window| {
             if window
                 .packets
                 .front()
                 .is_some_and(|p| now.saturating_duration_since(p.sent) >= ACK_TIMEOUT)
             {
-                // A paused viewer already has an in-stream recovery path.
-                if !window
+                // Native receipts gate capture on a reliable stream. A delayed
+                // packet does not break the reference chain. Forcing a keyframe
+                // here can keep a narrow link permanently behind.
+                let paused = window
                     .held
                     .as_ref()
-                    .is_some_and(|receipt| receipt.retry_paused(now))
-                {
+                    .is_some_and(|receipt| receipt.retry_paused(now));
+                if legacy_ack_required && !paused {
                     overdue.push(*display as usize);
                 }
                 return false;
@@ -355,8 +404,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_and_native_do_not_pay_for_or_require_numbered_receipts() {
-        for (required, requested) in [(false, 3), (true, 0), (true, 4)] {
+    fn a_zero_or_unknown_window_preserves_the_legacy_flag() {
+        for (required, requested) in [(false, 0), (false, 4), (true, 0), (true, 4)] {
             let mut v = VideoReceipts::negotiate(required, requested);
             assert_eq!(v.capacity(), 0);
             let c = Arc::new(VideoFrameController::default());
@@ -365,6 +414,93 @@ mod tests {
             v.legacy_ack();
             assert!(c.wait(Duration::ZERO));
         }
+    }
+
+    #[test]
+    fn native_window_limits_a_burst_and_late_packets_do_not_force_keyframes() {
+        let mut v = VideoReceipts::negotiate(false, MAX_WINDOW);
+        let c = Arc::new(VideoFrameController::default());
+        let now = Instant::now();
+        for _ in 0..4 {
+            let r = send(&mut v, &c, 0, now).unwrap();
+            v.windows.get_mut(&0).unwrap().period = Duration::from_millis(30);
+            v.ack(r, now + Duration::from_millis(65));
+        }
+        assert_eq!(v.windows[&0].limit, MAX_WINDOW);
+        let r = send(&mut v, &c, 0, now).unwrap();
+        v.ack(r, now + Duration::from_millis(450));
+        assert_eq!(v.windows[&0].limit, 1);
+        let stale = send(&mut v, &c, 0, now).unwrap();
+        assert!(!c.wait(Duration::ZERO));
+        let end = now + ACK_TIMEOUT;
+        assert!(v.expire(end).is_empty());
+        assert!(c.wait(Duration::ZERO));
+        let next = send(&mut v, &c, 0, end).unwrap();
+        v.ack(stale, end);
+        assert!(!c.wait(Duration::ZERO));
+        v.ack(next, end);
+        assert!(c.wait(Duration::ZERO));
+    }
+
+    #[test]
+    fn jitter_near_two_periods_keeps_a_native_slot_without_expanding_the_web_window() {
+        for legacy in [true, false] {
+            let mut v = VideoReceipts::negotiate(legacy, MAX_WINDOW);
+            let c = Arc::new(VideoFrameController::default());
+            let now = Instant::now();
+            for ms in [63, 65, 68, 64, 67, 62] {
+                let r = send(&mut v, &c, 0, now).unwrap();
+                v.windows.get_mut(&0).unwrap().period = Duration::from_millis(33);
+                v.ack(r, now + Duration::from_millis(ms));
+            }
+            assert_eq!(v.windows[&0].limit, if legacy { 2 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn a_large_native_frame_waits_for_delivery_and_only_the_latest_can_refine() {
+        use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames};
+
+        let (mut v, c, now) = open_three_packet_window();
+        v.legacy_ack_required = false;
+        {
+            let mut qos = c.qos.lock().unwrap();
+            qos.new_display("monitor0".into());
+            qos.on_connection_open(5);
+            qos.store_bitrate("monitor0", 1200);
+        }
+        let enqueue = |v: &mut VideoReceipts, size| {
+            let mut msg = Message::new();
+            msg.mut_video_frame().set_av1s(EncodedVideoFrames {
+                frames: vec![EncodedVideoFrame {
+                    data: vec![42; size].into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            let r = c.receipt(c.begin([5].into_iter()), 5);
+            let msg = v.prepare(Arc::new(msg), &mut Some(r), now);
+            msg.video_frame().receipt.as_ref().unwrap().clone()
+        };
+        let first = enqueue(&mut v, 900);
+        assert!(c.wait(Duration::ZERO));
+        let large = enqueue(&mut v, 256 * 1024);
+        let rtt = Duration::from_millis(65);
+        v.ack(first, now + rtt);
+        assert!(!c.wait(Duration::ZERO));
+        assert!(c.pending.lock().unwrap().delivery.is_none());
+        v.ack(large, now + rtt);
+        assert!(c.wait(Duration::ZERO));
+        assert_eq!(c.pending.lock().unwrap().delivery, Some(rtt));
+        let slow = enqueue(&mut v, 512);
+        v.ack(VideoReceipt { slow: true, ..slow }, now + rtt);
+        assert!(c.pending.lock().unwrap().delivery.is_none());
+
+        // A shared source still uses the original byte limit so that a single
+        // slow viewer does not impose its drain time on the other viewer.
+        c.qos.lock().unwrap().on_connection_open(6);
+        let _ = enqueue(&mut v, 256 * 1024);
+        assert_eq!(v.windows[&0].byte_budget, BYTE_WATERMARK);
     }
 
     fn open_three_packet_window() -> (VideoReceipts, Arc<VideoFrameController>, Instant) {

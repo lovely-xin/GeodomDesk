@@ -84,6 +84,7 @@ pub(super) struct StaticRefresh<'a> {
     #[cfg(test)]
     elapsed_since_encode: Duration,
     motion_frames: u8,
+    recovering: bool,
     repeat_output_counter: usize,
     repeat_output_limit: usize,
     refined_quality: f32,
@@ -139,6 +140,7 @@ impl<'a> StaticRefresh<'a> {
             #[cfg(test)]
             elapsed_since_encode: Duration::ZERO,
             motion_frames: 0,
+            recovering: false,
             repeat_output_counter: 0,
             repeat_output_limit: 0,
             refined_quality: 0.0,
@@ -154,6 +156,7 @@ impl<'a> StaticRefresh<'a> {
         self.repeat_output_counter = 0;
         self.repeat_output_limit = 0;
         self.refined_quality = 0.0;
+        self.recovering = false;
         self.repeat_no_outputs = 0;
         self.source_ready = false;
         #[cfg(all(windows, feature = "vram"))]
@@ -251,14 +254,23 @@ impl<'a> StaticRefresh<'a> {
         self.repeat_output_counter = self.repeat_output_limit.saturating_sub(remaining);
     }
 
-    // A single low-bitrate update earns no motion budget. If the link has
-    // recovered while that image is still current, try it once at the new
-    // quality. Spend the opportunity before encoding, even on failure.
+    // AV1 rotates the blocks it refines. Allow a first attempt on recovery,
+    // then continue only while each packet reaches the viewer within one
+    // interval. A new capture supersedes the entire sequence.
     pub(super) fn recover_idle_quality(
         &mut self,
         quality: f32,
-        quiet: impl FnOnce(Duration, usize, Duration) -> bool,
+        quiet: impl FnOnce(Duration, Option<usize>, Duration) -> bool,
     ) {
+        if self.recovering {
+            if self.repeat_output_counter < self.repeat_output_limit
+                && self.elapsed() >= INITIAL_REPEAT_INTERVAL
+                && !quiet(SWITCH_SETTLE, None, INITIAL_REPEAT_INTERVAL)
+            {
+                self.repeat_output_limit = 0;
+            }
+            return;
+        }
         // Reserve up to one repeat interval for a dense text update
         // (~325 kB for a 1080p I444 screen). Never discard an encoded delta.
         let bytes = self.width.saturating_mul(self.height).div_ceil(6);
@@ -267,12 +279,12 @@ impl<'a> StaticRefresh<'a> {
             && self.refined_quality > 0.0
             && self.refined_quality < BR_SPEED
             && quality >= BR_BALANCED
-            && quality >= self.refined_quality * REFINEMENT_RATIO
             && self.repeat_output_limit <= self.repeat_output_counter
             && self.elapsed() >= SWITCH_SETTLE
-            && quiet(SWITCH_SETTLE, bytes, INITIAL_REPEAT_INTERVAL)
+            && quiet(SWITCH_SETTLE, Some(bytes), INITIAL_REPEAT_INTERVAL)
         {
-            self.repeat_output_limit = self.repeat_output_counter + 1;
+            self.recovering = true;
+            self.repeat_output_limit = self.repeat_output_counter + 1 + EXTRA_REFINEMENTS;
             self.refined_quality = quality;
         }
     }
@@ -743,11 +755,21 @@ mod tests {
             assert_eq!(refresh.repeat_output_limit, 0);
             for q in [BR_BALANCED, BR_BEST, BR_BALANCED] {
                 refresh.elapsed_since_encode = SWITCH_SETTLE;
-                refresh.recover_idle_quality(q, |_, _, _| true);
+                // A slow or missing receipt cancels the rest, even if QoS improves again.
+                refresh.recover_idle_quality(q, |_, estimate, _| estimate.is_some());
                 attempt(&mut refresh, &calls, &[1], spf);
             }
             assert_eq!(calls.get(), 1);
         }
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        // One 30% cut reaches 0.469; returning to Balanced must also restore this frame.
+        refresh.on_frame_encoded(&frame, false, BR_BALANCED * 0.7);
+        for _ in 0..10 {
+            refresh.elapsed_since_encode = SWITCH_SETTLE;
+            refresh.recover_idle_quality(BR_BALANCED, |_, _, _| true);
+            attempt(&mut refresh, &calls, &[1], spf);
+        }
+        assert_eq!(calls.get(), 2 + EXTRA_REFINEMENTS);
     }
 
     #[test]

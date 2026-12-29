@@ -934,5 +934,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Could not open the folder. Check permissions and try again.", "無法開啟資料夾，請檢查存取權限後再試。"),
         ("Folder request timed out. Refresh or reconnect.", "讀取資料夾逾時，請重新整理或重新連線。"),
         ("File transfer service failed. Reconnect to try again.", "對方的檔案傳輸服務已中斷，請重新連線。"),
+        ("Display busy or unavailable, please try again later.", "目前的螢幕忙碌中或暫時無法使用，請稍後再擷取畫面。"),
+        ("Display no longer active.", "選取的螢幕已無法使用，請重新選擇螢幕後再擷取畫面。"),
+        ("Please change codec and try again.", "請在「顯示設定」中切換編解碼器後再擷取畫面。"),
+        ("Failed to take screenshot, please try again later.", "擷取畫面失敗，請稍後再試。"),
+        ("No cached screenshot", "沒有可用的截圖，請重新擷取畫面。"),
     ].iter().cloned().collect();
 }

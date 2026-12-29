@@ -19,7 +19,7 @@ type Sample = Option<(i32, Duration)>;
 pub(super) struct VideoOutput {
     pending: Option<(Instant, Sample)>,
     timings: HashMap<i32, (Durations, Durations)>,
-    av1: Option<FrameWrite>,
+    write: Option<FrameWrite>,
     local: Option<FrameReceipt>,
 }
 
@@ -46,11 +46,14 @@ impl VideoOutput {
         receipt: Option<FrameReceipt>,
         now: Instant,
     ) -> Arc<Message> {
-        self.av1 = receipt.as_ref().and_then(|r| {
-            let Some(video_frame::Union::Av1s(frames)) = &msg.video_frame().union else {
-                return None;
+        self.write = receipt.as_ref().map(|r| {
+            let bytes = match &msg.video_frame().union {
+                Some(video_frame::Union::Av1s(frames)) => {
+                    frames.frames.iter().map(|f| f.data.len()).sum()
+                }
+                _ => 0,
             };
-            Some(r.track_write(frames.frames.iter().map(|f| f.data.len()).sum()))
+            r.track_write(bytes)
         });
         // Peers without protocol ACKs use the local flush as their receipt.
         // A blocked writer must not queue another stale desktop behind it.
@@ -72,6 +75,9 @@ impl VideoOutput {
         // on their original message-oriented path.
         if let Stream::Tcp(tcp) = stream {
             if !tcp.start_frame(msg).await? {
+                if let Some(write) = &mut self.write {
+                    write.blocked();
+                }
                 self.pending = Some((now, sample));
                 return Ok(());
             }
@@ -113,7 +119,7 @@ impl VideoOutput {
     }
 
     fn sample(&mut self, started: Instant, sample: Sample) {
-        if let Some(write) = self.av1.take() {
+        if let Some(write) = self.write.take() {
             write.complete();
         }
         self.local = None;
@@ -180,6 +186,11 @@ mod tests {
                 .await
                 .unwrap();
             assert!(!out.idle());
+            let late = Duration::from_secs(4);
+            assert!(!capture.wait_remaining(late).is_zero());
+            assert!(capture
+                .wait_remaining(Duration::from_millis(SEND_TIMEOUT_VIDEO))
+                .is_zero());
             assert!(out.feedback_age(None).is_some());
             let probe = Duration::from_secs(5);
             assert_eq!(out.feedback_age(Some(probe)), Some(probe));
@@ -219,6 +230,7 @@ mod tests {
             );
             assert!(out.idle());
             assert_eq!(out.feedback_age(None), None);
+            assert!(capture.wait_remaining(late).is_zero());
             assert!(out.timings.get_mut(&2).unwrap().1.take_p95_us().is_some());
             let mut last = Message::new();
             last.mut_video_frame().set_vp9s(EncodedVideoFrames::new());
@@ -335,6 +347,7 @@ mod tests {
             };
             assert_eq!(e.kind() == io::ErrorKind::TimedOut, expired);
             drop(out);
+            assert!(capture.wait_remaining(Duration::from_secs(4)).is_zero());
             assert!(capture.wait(Duration::ZERO));
         }
     }

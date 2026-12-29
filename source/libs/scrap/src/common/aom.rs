@@ -264,6 +264,16 @@ impl EncoderApi for AomEncoder {
         false
     }
 
+    fn set_cyclic_refresh(&mut self, enabled: bool) -> ResultType<()> {
+        // AQ 3 refines a rotating set of blocks, including regions with no damage.
+        call_aom!(aom_codec_control(
+            &mut self.ctx,
+            aome_enc_control_id::AV1E_SET_AQ_MODE as i32,
+            if enabled { 3u32 } else { 0u32 }
+        ));
+        Ok(())
+    }
+
     fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
         let mut c = unsafe { *self.ctx.config.enc.to_owned() };
         let (q_min, q_max) = Self::calc_q_values(ratio);

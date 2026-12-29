@@ -16,6 +16,7 @@ use serde_derive::{Deserialize, Serialize};
 use serde_json;
 use sodiumoxide::crypto::sign;
 
+mod import;
 pub mod peer_file;
 mod peer_scope;
 pub use peer_scope::PeerTrustStore;
@@ -534,7 +535,8 @@ fn patch(path: PathBuf) -> PathBuf {
 
 impl Config2 {
     fn load() -> Config2 {
-        let mut config = Config::load_::<Config2>("2");
+        let (mut config, can_migrate) =
+            Config::load_profile::<Self>(Config::file(), Self::file(), true);
         let mut store = false;
         if let Some(mut socks) = config.socks {
             let (password, _, store2) =
@@ -547,7 +549,7 @@ impl Config2 {
             decrypt_str_or_original(&config.unlock_pin, PASSWORD_ENC_VERSION);
         config.unlock_pin = unlock_pin;
         store |= store2;
-        if store {
+        if store && can_migrate {
             config.store();
         }
         config
@@ -801,7 +803,47 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
 
 impl Config {
     fn load_<T: serde::Serialize + serde::de::DeserializeOwned + Default>(suffix: &str) -> T {
-        load_path(Self::file_(suffix))
+        if matches!(suffix, "" | "2") {
+            Self::load_profile(Self::file(), Config2::file(), suffix == "2").0
+        } else {
+            load_path(Self::file_(suffix))
+        }
+    }
+
+    // Called under KEY_PAIR too. Only read raw files here, never decrypt them.
+    // A read during a stalled commit must not migrate data back over its writer.
+    fn load_profile<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
+        identity: PathBuf,
+        settings: PathBuf,
+        read_settings: bool,
+    ) -> (T, bool) {
+        let can_migrate = Self::recover_import(&identity, &settings).is_ok();
+        if !can_migrate && read_settings {
+            if let Ok(snapshot) = import::pending_settings(&identity, &settings) {
+                return (snapshot, false);
+            }
+        }
+        (
+            load_path(if read_settings { settings } else { identity }),
+            can_migrate,
+        )
+    }
+
+    fn recover_import(identity: &Path, settings: &Path) -> Result<()> {
+        if let Err(error) = import::recover(identity, settings) {
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+            {
+                return Err(error);
+            }
+            crate::throttled_log!(
+                CONFIG_STORE_LOG_INTERVAL,
+                warn,
+                "Could not resume configuration import, keeping existing files"
+            );
+        }
+        Ok(())
     }
 
     pub fn import(source: &Path) -> crate::ResultType<()> {
@@ -816,11 +858,13 @@ impl Config {
     ) -> crate::ResultType<()> {
         use crate::get_modified_time;
 
+        Self::recover_import(&target, &settings)?;
         let identity: Self = load_import(source)?;
         if identity.is_empty() {
             return Ok(());
         }
 
+        let observed = [get_modified_time(&target), get_modified_time(&settings)];
         // Validate both inputs before replacing the service's identity or settings.
         let mut updated_settings = None;
         if let (Some(stem), Some(ext)) = (source.file_stem(), source.extension()) {
@@ -829,7 +873,7 @@ impl Config {
                 name.push("2.");
                 name.push(ext);
                 let companion = source.with_file_name(name);
-                if get_modified_time(&companion) > get_modified_time(&settings) {
+                if get_modified_time(&companion) > observed[1] {
                     let options: Config2 = load_import(&companion)?;
                     options.trusted_devices_v2()?;
                     if options != Config2::default() {
@@ -840,33 +884,21 @@ impl Config {
         }
 
         let modified = get_modified_time(source);
-        let replace_identity = modified > get_modified_time(&target) && modified < installed;
-        if !replace_identity && updated_settings.is_none() {
-            return Ok(());
-        }
-
-        // Stage and sync both selected files before replacing either. The final
-        // renames are independent and the second one can still fail.
-        let staging = Self::staging_dir(&target)?;
-        let new_identity = replace_identity
-            .then(|| Self::stage_file(&staging, &target, &identity))
-            .transpose()?;
-        let new_settings = updated_settings
-            .map(|options| Self::stage_file(&staging, &settings, &options))
-            .transpose()?;
-
-        if let Some(file) = new_identity {
-            fs::rename(file, target)?;
-            log::info!("Imported device identity");
-        }
-        if let Some(file) = new_settings {
-            if let Err(err) = fs::rename(file, settings) {
-                if replace_identity {
-                    return Err(anyhow!("Imported identity but could not replace settings: {err}"));
-                }
-                return Err(err.into());
+        let replace_identity = modified > observed[0] && modified < installed;
+        match (replace_identity, updated_settings) {
+            (true, Some(options)) => {
+                import::commit(&target, &settings, observed, &identity, &options)?;
+                log::info!("Imported device identity and settings");
             }
-            log::info!("Imported device settings");
+            (true, None) => {
+                Self::store_atomic(target, &identity)?;
+                log::info!("Imported device identity");
+            }
+            (false, Some(options)) => {
+                Self::store_atomic(settings, &options)?;
+                log::info!("Imported device settings");
+            }
+            (false, None) => {}
         }
         Ok(())
     }
@@ -879,7 +911,8 @@ impl Config {
     }
 
     fn load() -> Config {
-        let mut config = Config::load_::<Config>("");
+        let (mut config, can_migrate) =
+            Self::load_profile::<Self>(Self::file(), Config2::file(), false);
         let mut store = false;
         if let Err(err) = Self::validate_or_decrypt_permanent_password_storage(&mut config) {
             log::error!("Failed to validate or decrypt permanent password storage: {err}");
@@ -923,7 +956,7 @@ impl Config {
             config.default_id = default_id;
             store = true;
         }
-        if store {
+        if store && can_migrate {
             config.store();
         }
         config
@@ -3582,6 +3615,442 @@ mod tests {
         .join()
         .unwrap();
         assert!(!other.parent().unwrap().exists());
+    }
+
+    // Exercise the actual import path and stop at the selected rename boundary.
+    thread_local! {
+        pub(super) static AFTER_PUBLISH: std::cell::Cell<Option<fn(&Path, &Path)>> =
+            const { std::cell::Cell::new(None) };
+        pub(super) static BEFORE_IDENTITY_RENAME: std::cell::Cell<Option<fn()>> =
+            const { std::cell::Cell::new(None) };
+        pub(super) static BEFORE_SETTINGS_RENAME: std::cell::Cell<Option<Box<dyn FnOnce(&Path)>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn import_fixture(root: &Path, fault: impl FnOnce(&Path) + 'static) -> Result<()> {
+        let source = root.join("backup").join("Desk.toml");
+        let companion = source.with_file_name("Desk2.toml");
+        fs::create_dir_all(source.parent().unwrap())?;
+        fs::write(&source, "id = 'incoming'\nkey_pair = [[3], [4]]")?;
+        fs::write(&companion, "[options]\nlanguage = 'en'")?;
+        let newer = SystemTime::now() + Duration::from_secs(60);
+        for file in [&source, &companion] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(file)?
+                .set_modified(newer)?;
+        }
+        BEFORE_SETTINGS_RENAME.set(Some(Box::new(fault)));
+        let result = Config::import_files(
+            &source,
+            root.join("Desk.toml"),
+            root.join("Desk2.toml"),
+            newer + Duration::from_secs(60),
+        );
+        BEFORE_SETTINGS_RENAME.set(None);
+        result
+    }
+
+    #[test]
+    fn import_second_failure_restores_identity_and_allows_retry() {
+        for (existing, copy_previous) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("Desk.toml");
+            let settings = dir.path().join("Desk2.toml");
+            let old = b"id = 'original'\nkey_pair = [[1], [2]]";
+            if existing {
+                fs::write(&target, old).unwrap();
+            }
+            if copy_previous {
+                BEFORE_IDENTITY_RENAME.set(Some(|| {}));
+            }
+            // An incompatible destination makes the real rename fail.
+            let error =
+                import_fixture(dir.path(), |path| fs::create_dir(path).unwrap()).unwrap_err();
+            assert!(error.downcast_ref::<std::io::Error>().is_some());
+            assert!(settings.is_dir());
+            if existing {
+                assert_eq!(fs::read(&target).unwrap(), old);
+            } else {
+                assert!(!target.exists());
+            }
+            fs::remove_dir(&settings).unwrap();
+            import_fixture(dir.path(), |_| {}).unwrap();
+            assert_eq!(try_load_path::<Config>(&target).unwrap().id, "incoming");
+            assert_eq!(
+                try_load_path::<Config2>(&settings).unwrap().options["language"],
+                "en"
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+        }
+    }
+
+    const IMPORT_CHILD: &str = "GEODOMDESK_TEST_EXIT_AFTER_IDENTITY";
+
+    fn interrupt_import(root: &Path, copy_previous: bool) {
+        fs::write(root.join("Desk.toml"), "id = 'previous'").unwrap();
+        fs::write(root.join("Desk2.toml"), "[options]\nlanguage = 'es'").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::tests::import_recovers_after_process_exit_without_source",
+            ])
+            .env(IMPORT_CHILD, root)
+            .env(
+                "GEODOMDESK_TEST_COPY_IDENTITY",
+                if copy_previous { "1" } else { "0" },
+            )
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42));
+        let backup = root.join("backup");
+        for name in ["Desk.toml", "Desk2.toml"] {
+            fs::remove_file(backup.join(name)).unwrap();
+        }
+        fs::remove_dir(backup).unwrap();
+    }
+
+    #[test]
+    fn import_recovers_after_process_exit_without_source() {
+        if let Some(path) = std::env::var_os(IMPORT_CHILD) {
+            // Terminate at a real replacement boundary without running destructors.
+            if std::env::var("GEODOMDESK_TEST_COPY_IDENTITY").as_deref() == Ok("1") {
+                BEFORE_IDENTITY_RENAME.set(Some(|| std::process::exit(42)));
+            }
+            import_fixture(Path::new(&path), |_| std::process::exit(42)).unwrap();
+            panic!("did not reach second replacement");
+        }
+        for (before_replace, completed) in [(false, false), (true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            interrupt_import(dir.path(), before_replace);
+            let target = dir.path().join("Desk.toml");
+            let settings = dir.path().join("Desk2.toml");
+            if before_replace {
+                assert_eq!(try_load_path::<Config>(&target).unwrap().id, "previous");
+            } else {
+                assert_eq!(try_load_path::<Config>(&target).unwrap().id, "incoming");
+            }
+            assert_eq!(
+                try_load_path::<Config2>(&settings).unwrap().options["language"],
+                "es"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let staged = dir.path().join("Desk.toml.import-v1");
+                assert_eq!(
+                    fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                assert_eq!(
+                    fs::metadata(staged.join("Desk2.toml"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
+            if completed {
+                // Both replacements succeeded, but the journal was not yet cleaned up.
+                fs::rename(dir.path().join("Desk.toml.import-v1/Desk2.toml"), &settings).unwrap();
+            }
+            for _ in 0..2 {
+                Config::recover_import(&target, &settings).unwrap();
+                assert_eq!(try_load_path::<Config>(&target).unwrap().id, "incoming");
+                assert_eq!(
+                    try_load_path::<Config2>(&settings).unwrap().options["language"],
+                    "en"
+                );
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn import_recovery_respects_external_edits_and_unrelated_files() {
+        for (edit_identity, before_replace) in [(true, false), (false, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            interrupt_import(dir.path(), before_replace);
+            let target = dir.path().join("Desk.toml");
+            let settings = dir.path().join("Desk2.toml");
+            let changed = if edit_identity { &target } else { &settings };
+            fs::write(changed, "# newer external file").unwrap();
+            let neighbor = dir.path().join("Desk.toml.import-v1").join("other");
+            fs::write(&neighbor, "unrelated").unwrap();
+            Config::recover_import(&target, &settings).unwrap();
+            assert_eq!(
+                fs::read_to_string(changed).unwrap(),
+                "# newer external file"
+            );
+            assert_eq!(fs::read_to_string(neighbor).unwrap(), "unrelated");
+            if edit_identity {
+                assert_eq!(
+                    try_load_path::<Config2>(&settings).unwrap().options["language"],
+                    "es"
+                );
+            } else {
+                assert_eq!(try_load_path::<Config>(&target).unwrap().id, "previous");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_journal_never_leaves_a_gap_for_identity_regeneration() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        interrupt_import(root, true);
+        fs::remove_file(root.join("Desk.toml.import-v1/pair.json")).unwrap();
+        let target = root.join("Desk.toml");
+        Config::recover_import(&target, &root.join("Desk2.toml")).unwrap();
+        assert_eq!(try_load_path::<Config>(&target).unwrap().id, "previous");
+    }
+
+    #[test]
+    fn lost_journal_after_identity_install_requires_matching_settings() {
+        for (missing, modified, installed) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            interrupt_import(root, false);
+            let pending = root.join("Desk.toml.import-v1");
+            let journal = pending.join("pair.json");
+            if missing {
+                fs::remove_file(journal).unwrap();
+            } else {
+                fs::write(journal, "{").unwrap();
+            }
+            let target = root.join("Desk.toml");
+            let settings = root.join("Desk2.toml");
+            if modified {
+                fs::write(&settings, "[options]\nlanguage = 'fr'").unwrap();
+                assert!(import::recover(&target, &settings).is_err());
+                assert_eq!(
+                    try_load_path::<Config2>(&settings).unwrap().options["language"],
+                    "fr"
+                );
+                assert!(pending.join("pair.receipt").exists());
+            } else {
+                if installed {
+                    fs::rename(pending.join("Desk2.toml"), &settings).unwrap();
+                }
+                import::recover(&target, &settings).unwrap();
+                assert_eq!(try_load_path::<Config>(&target).unwrap().id, "incoming");
+                assert_eq!(
+                    try_load_path::<Config2>(&settings).unwrap().options["language"],
+                    "en"
+                );
+                assert!(!pending.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn import_lost_or_corrupted_staging_restores_the_original_pair() {
+        for (before_replace, corrupt) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            interrupt_import(dir.path(), before_replace);
+            let target = dir.path().join("Desk.toml");
+            let settings = dir.path().join("Desk2.toml");
+            let pending = dir.path().join("Desk.toml.import-v1");
+            let next = pending.join(if before_replace {
+                "Desk.toml"
+            } else {
+                "Desk2.toml"
+            });
+            if before_replace {
+                assert_eq!(
+                    fs::read(&target).unwrap(),
+                    fs::read(pending.join("previous")).unwrap()
+                );
+            }
+            if corrupt {
+                fs::write(&next, "unrelated").unwrap();
+            } else {
+                fs::remove_file(&next).unwrap();
+            }
+            Config::recover_import(&target, &settings).unwrap();
+            assert_eq!(try_load_path::<Config>(&target).unwrap().id, "previous");
+            assert_eq!(
+                try_load_path::<Config2>(&settings).unwrap().options["language"],
+                "es"
+            );
+            if corrupt {
+                assert_eq!(fs::read_to_string(next).unwrap(), "unrelated");
+            }
+        }
+    }
+
+    #[test]
+    fn import_handles_a_reader_finishing_before_the_publisher() {
+        let dir = tempfile::tempdir().unwrap();
+        AFTER_PUBLISH.set(Some(|target, settings| {
+            import::recover(target, settings).unwrap();
+            assert!(!target.with_extension("toml.import-v1").exists());
+        }));
+        import_fixture(dir.path(), |_| {}).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn import_unreadable_staged_settings_roll_back_the_first_file() {
+        let dir = tempfile::tempdir().unwrap();
+        interrupt_import(dir.path(), false);
+        let target = dir.path().join("Desk.toml");
+        let settings = dir.path().join("Desk2.toml");
+        let next = dir.path().join("Desk.toml.import-v1/Desk2.toml");
+        fs::remove_file(&next).unwrap();
+        fs::create_dir(&next).unwrap();
+        Config::recover_import(&target, &settings).unwrap();
+        assert!(next.is_dir());
+        assert_eq!(try_load_path::<Config>(&target).unwrap().id, "previous");
+        assert_eq!(
+            try_load_path::<Config2>(&settings).unwrap().options["language"],
+            "es"
+        );
+    }
+
+    #[test]
+    fn import_reader_waits_for_a_live_writer() {
+        use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Desk.toml");
+        let settings = dir.path().join("Desk2.toml");
+        fs::write(&target, "id = 'previous'").unwrap();
+        fs::write(&settings, "[options]\nlanguage = 'es'").unwrap();
+        let (start, wait) = sync_channel(0);
+        let (done, completed) = channel();
+        let reader = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            Config::recover_import(&target, &settings).unwrap();
+            let id = try_load_path::<Config>(&target).unwrap().id;
+            let language = try_load_path::<Config2>(&settings).unwrap().options["language"].clone();
+            let _ = done.send(());
+            (id, language)
+        });
+        import_fixture(dir.path(), move |_| {
+            start.send(()).unwrap();
+            assert_eq!(
+                completed.recv_timeout(Duration::from_millis(100)),
+                Err(RecvTimeoutError::Timeout)
+            );
+        })
+        .unwrap();
+        assert_eq!(reader.join().unwrap(), ("incoming".into(), "en".into()));
+    }
+
+    #[test]
+    fn stalled_import_exposes_only_the_settings_matching_the_installed_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Desk.toml");
+        fs::write(&target, "id = 'previous'").unwrap();
+        fs::write(dir.path().join("Desk2.toml"), "[options]\nlanguage = 'es'").unwrap();
+        import_fixture(dir.path(), move |settings| {
+            let (snapshot, can_migrate) =
+                Config::load_profile::<Config2>(target.clone(), settings.to_owned(), true);
+            assert!(!can_migrate);
+            assert_eq!(try_load_path::<Config>(&target).unwrap().id, "incoming");
+            assert_eq!(snapshot.options["language"], "en");
+            let (_, can_migrate) =
+                Config::load_profile::<Config>(target.clone(), settings.to_owned(), false);
+            assert!(!can_migrate);
+            assert_eq!(
+                try_load_path::<Config2>(settings).unwrap().options["language"],
+                "es"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn import_rechecks_both_files_selected_for_replacement() {
+        for change_identity in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("Desk.toml");
+            let settings = dir.path().join("Desk2.toml");
+            fs::write(&target, "id = 'previous'").unwrap();
+            fs::write(&settings, "[options]\nlanguage = 'es'").unwrap();
+            let observed = [
+                crate::get_modified_time(&target),
+                crate::get_modified_time(&settings),
+            ];
+            let changed = if change_identity { &target } else { &settings };
+            fs::write(changed, "# external edit").unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(changed)
+                .unwrap()
+                .set_modified(SystemTime::now() + Duration::from_secs(60))
+                .unwrap();
+            assert!(import::commit(
+                &target,
+                &settings,
+                observed,
+                &Config::default(),
+                &Config2::default()
+            )
+            .is_err());
+            assert_eq!(fs::read_to_string(changed).unwrap(), "# external edit");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn import_missing_journal_only_cleans_an_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pending = root.join("Desk.toml.import-v1");
+        fs::create_dir(&pending).unwrap();
+        let other = pending.join("unrelated");
+        fs::write(&other, "keep").unwrap();
+        Config::recover_import(&root.join("Desk.toml"), &root.join("Desk2.toml")).unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+        fs::remove_file(other).unwrap();
+        // Same disk state as an exit between removing pair.json and its directory.
+        import_fixture(root, |_| {}).unwrap();
+        assert!(!pending.exists());
+        assert_eq!(
+            try_load_path::<Config>(root.join("Desk.toml")).unwrap().id,
+            "incoming"
+        );
+        assert_eq!(
+            try_load_path::<Config2>(root.join("Desk2.toml"))
+                .unwrap()
+                .options["language"],
+            "en"
+        );
+    }
+
+    #[test]
+    fn import_stale_journal_does_not_block_single_file_or_touch_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pending = root.join("Desk.toml.import-v1");
+        fs::create_dir(&pending).unwrap();
+        fs::write(pending.join("pair.json"), "bad data").unwrap();
+        let source = root.join("backup.toml");
+        let target = root.join("Desk.toml");
+        let settings = root.join("Desk2.toml");
+        fs::write(&source, "id = 'incoming'\nkey_pair = [[3], [4]]").unwrap();
+        fs::write(&settings, "[options]\nlanguage = 'fr'").unwrap();
+        let installed = crate::get_modified_time(&source) + Duration::from_secs(60);
+        Config::import_files(&source, target.clone(), settings.clone(), installed).unwrap();
+        Config::recover_import(&target, &settings).unwrap();
+        assert_eq!(try_load_path::<Config>(&target).unwrap().id, "incoming");
+        assert_eq!(
+            try_load_path::<Config2>(&settings).unwrap().options["language"],
+            "fr"
+        );
+        assert_eq!(
+            fs::read_to_string(pending.join("pair.json")).unwrap(),
+            "bad data"
+        );
     }
 
     #[test]

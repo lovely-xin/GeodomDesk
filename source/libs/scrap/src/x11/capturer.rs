@@ -62,6 +62,14 @@ impl Capturer {
         &self.display
     }
 
+    pub(crate) fn reset_frame_comparison(&mut self) {
+        match &mut self.source {
+            Source::Pair { ready, .. } => *ready = false,
+            Source::Single(_, last) => last.clear(),
+            Source::Xcb(last) => *last = None,
+        }
+    }
+
     pub fn frame(&mut self) -> io::Result<&[u8]> {
         match &mut self.source {
             Source::Pair {
@@ -256,6 +264,13 @@ mod tests {
         }
     }
 
+    fn check_still_capture(c: &mut Capturer, image: &[u8]) {
+        assert_eq!(c.frame().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        c.reset_frame_comparison();
+        assert_eq!(c.frame().unwrap(), image);
+        assert_eq!(c.frame().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
     // The build job runs this on its own synthetic X11 display.
     #[test]
     fn checked_frames_repeat_cleanly_and_reject_a_lost_output() {
@@ -267,13 +282,14 @@ mod tests {
         let mut c = Capturer::new(display).unwrap();
         if std::env::var("DESK_EXPECT_NO_SHM").as_deref() == Ok("1") {
             assert!(matches!(c.source, Source::Xcb(None)));
-            assert_eq!(c.frame().unwrap().len(), c.size);
-            assert_eq!(c.frame().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            let first = c.frame().unwrap().to_vec();
+            assert_eq!(first.len(), c.size);
+            check_still_capture(&mut c, &first);
             return;
         }
         assert!(matches!(c.source, Source::Pair { .. }));
         let first = c.frame().unwrap().to_vec();
-        assert_eq!(c.frame().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        check_still_capture(&mut c, &first);
         let mut r = c.display.rect();
         r.x = i16::MAX;
         let missing = unsafe {
@@ -293,9 +309,9 @@ mod tests {
         assert_eq!(c.frame().unwrap_err().kind(), io::ErrorKind::WouldBlock);
         c.source = Source::Single(Segment::new(&c.display, c.size).unwrap(), Vec::new());
         assert_eq!(c.frame().unwrap(), first.as_slice());
-        assert_eq!(c.frame().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        check_still_capture(&mut c, &first);
         c.source = Source::Xcb(None);
         assert_eq!(c.frame().unwrap(), first.as_slice());
-        assert_eq!(c.frame().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        check_still_capture(&mut c, &first);
     }
 }

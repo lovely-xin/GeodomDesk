@@ -422,6 +422,7 @@ pub struct Connection<'a> {
     read_jobs: Vec<fs::TransferJob>,
     timer: crate::RustDeskInterval,
     file_transfer: Option<(String, bool)>,
+    file_activity: fs::FileActivity,
     view_camera: bool,
     terminal: bool,
     port_forward_socket: Option<TcpStream>,
@@ -696,6 +697,7 @@ impl Connection<'_> {
             read_jobs: Vec::new(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_transfer: None,
+            file_activity: Default::default(),
             view_camera: false,
             terminal: false,
             port_forward_socket: None,
@@ -821,6 +823,7 @@ impl Connection<'_> {
             conn.send_permission(Permission::PrivacyMode, false).await;
         }
         let mut media_writes = video_output::VideoOutput::default();
+        let mut probe_due = false;
         let trace_video = crate::common::media_timing::trace_enabled();
         let mut test_delay_timer =
             crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
@@ -874,6 +877,31 @@ impl Connection<'_> {
                 mux_writer = crate::port_forward_mux::spawn_mux_writer(
                     conn.stream, &mut conn.mux_ctrl_rx, &mut conn.mux_data_rx,
                 );
+            }
+            // A blocked video write can span several timer ticks. Coalesce
+            // them and send one probe before admitting the next picture.
+            if probe_due && media_writes.idle() {
+                probe_due = false;
+                conn.last_test_delay = Some(Instant::now());
+                let mut msg = Message::new();
+                msg.set_test_delay(TestDelay {
+                    last_delay: conn.network_delay,
+                    target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(id),
+                    ..Default::default()
+                });
+                if let (Some(_), Some(mux)) = (&mux_writer, &conn.port_forward_mux) {
+                    allow_err!(mux.send_control(msg));
+                } else if conn.is_authed_remote_conn() || conn.view_camera {
+                    if let Err(err) = media_writes
+                        .start(conn.stream, &msg, std::time::Instant::now(), None)
+                        .await
+                    {
+                        conn.on_close(&err.to_string(), false).await;
+                        break;
+                    }
+                } else {
+                    conn.send(msg).await;
+                }
             }
             tokio::select! {
                 _ = stop.cancelled() => {
@@ -1198,15 +1226,26 @@ impl Connection<'_> {
                     let input = conn.tx_input.get();
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     let cm = &conn.tx_to_cm;
-                    media_writes.next(conn.stream, async {
+                    let read = media_writes.next(conn.stream, async {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         cm.ready().await;
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         if let Some(input) = input {
                             input.ready().await;
                         }
-                    }).await
+                    });
+                    // The peer may already have answered while a file write was blocked.
+                    let deadline = if conn.file_transfer.is_some() {
+                        conn.file_activity.deadline(last_recv_time, SEC30)
+                    } else {
+                        last_recv_time + SEC30
+                    };
+                    time::timeout_at(deadline, read).await
                 } => {
+                    let Ok(res) = res else {
+                        conn.on_close("Timeout", true).await;
+                        break;
+                    };
                     let video_output::Read::Packet(res) = res else { continue };
                     if let Some(res) = res {
                         match res {
@@ -1235,7 +1274,7 @@ impl Connection<'_> {
                     if let Some(log) = progress.snapshot(&conn.read_jobs) {
                         conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), log)));
                     }
-                    match fs::handle_read_jobs(&mut conn.read_jobs, conn.stream).await {
+                    match fs::handle_read_jobs(&mut conn.read_jobs, conn.stream, &mut conn.file_activity).await {
                         Ok(log) if !log.is_empty() => {
                             conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), log)));
                         }
@@ -1452,25 +1491,7 @@ impl Connection<'_> {
                             conn.refresh_video_display(Some(display));
                         }
                     }
-                    if last_recv_time.elapsed() >= SEC30 {
-                        conn.on_close("Timeout", true).await;
-                        break;
-                    }
-                    // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
-                    if media_writes.idle() && conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
-                        conn.last_test_delay = Some(Instant::now());
-                        let mut msg_out = Message::new();
-                        msg_out.set_test_delay(TestDelay{
-                            last_delay: conn.network_delay,
-                            target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(id),
-                            ..Default::default()
-                        });
-                        if let (Some(_), Some(mux)) = (&mux_writer, &conn.port_forward_mux) {
-                            allow_err!(mux.send_control(msg_out));
-                        } else {
-                            conn.send(msg_out.into()).await;
-                        }
-                    }
+                    probe_due = conn.last_test_delay.is_none();
                     if conn.is_authed_remote_conn() || conn.view_camera {
                         let probe = conn.last_test_delay.map(|t| t.elapsed());
                         if let Some(age) = media_writes.feedback_age(probe) {
@@ -2396,7 +2417,11 @@ impl Connection<'_> {
         pi.sas_enabled = sas_enabled;
         self.video_receipts = video_service::VideoReceipts::negotiate(
             self.lr.video_ack_required,
-            if self.is_remote() && crate::client::adaptive_video::mode().enabled {
+            if self.supports_adaptive_video()
+                || (self.lr.video_ack_required
+                    && self.is_remote()
+                    && crate::client::adaptive_video::mode().enabled)
+            {
                 self.lr.video_receipt_window
             } else {
                 0
@@ -4149,6 +4174,7 @@ impl Connection<'_> {
                 }
                 Some(message::Union::FileResponse(fr)) => match fr.union {
                     Some(file_response::Union::Block(block)) => {
+                        let has_data = !block.data.is_empty();
                         if self.tx_to_cm.send(Data::FS(ipc::FS::WriteBlock {
                             id: block.id,
                             file_num: block.file_num,
@@ -4157,6 +4183,11 @@ impl Connection<'_> {
                         })).is_err() {
                             self.on_close("File transfer connection closed", true).await;
                             return false;
+                        }
+                        if has_data && self.file_transfer.is_some() {
+                            if let Some(msg) = self.file_activity.on_block(Instant::now()) {
+                                self.inner.send(msg.into());
+                            }
                         }
                     }
                     Some(file_response::Union::Done(d)) => {
@@ -4381,14 +4412,17 @@ impl Connection<'_> {
                 Some(message::Union::ScreenshotRequest(request)) => {
                     if let Some(tx) = &self.inner.tx {
                         let display = request.display as usize;
-                        let name = video_service::get_service_name(self.video_source(), display);
+                        let source = self.video_source();
+                        let name = video_service::get_service_name(source, display);
                         let accepted = self.server.upgrade().is_some_and(|server| {
                             server.read().unwrap().services.get(&name).is_some_and(|s| {
                                 s.request_screenshot(self.inner.id(), &request.sid, tx)
                             })
                         });
                         if accepted {
-                            self.refresh_video_display(Some(display));
+                            if !source.can_capture_still() {
+                                self.refresh_video_display(Some(display));
+                            }
                         } else {
                             let mut msg = Message::new();
                             msg.set_screenshot_response(ScreenshotResponse {

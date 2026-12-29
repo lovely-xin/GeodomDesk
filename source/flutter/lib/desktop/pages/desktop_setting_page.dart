@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:file_selector_platform_interface/file_selector_platform_interface.dart'
+    as selector;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
@@ -1023,9 +1025,20 @@ class _GeneralState extends State<_General> {
                                   .exists()) {
                                 initialDirectory = user_dir;
                               }
-                              String? selectedDirectory =
-                                  await FilePicker.platform.getDirectoryPath(
-                                      initialDirectory: initialDirectory);
+                              String? selectedDirectory;
+                              try {
+                                selectedDirectory = isLinux
+                                    ? await selector.FileSelectorPlatform
+                                        .instance
+                                        .getDirectoryPath(
+                                            initialDirectory: initialDirectory)
+                                    : await FilePicker.platform
+                                        .getDirectoryPath(
+                                            initialDirectory: initialDirectory);
+                              } on Exception {
+                                if (mounted) showToast(translate('Failed'));
+                                return;
+                              }
                               if (selectedDirectory != null) {
                                 await bind.mainSetLocalOption(
                                     key: kOptionVideoSaveDirectory,

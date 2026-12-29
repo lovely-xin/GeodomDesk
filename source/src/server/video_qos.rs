@@ -31,14 +31,11 @@ d. second timeout / TestDelay reply => real fps is the minimum over all users;
 ratio adjust:
 a. user set image quality => update to the maximum ratio of the latest quality
 b. 3 seconds timeout => update ratio according to network delay
-    With an idle display, refine only after three clean replies per viewer in the
-   current window. Limit each idle increase to 150 kbps and the selected preset;
-    When a user calls for a reduction (two bad replies in a row, or a probe still
-    out at the second tick past two seconds), decrease ratio by the step that user's
-    own delay and confirmation call for, the most conservative step over all users;
-    one slow reply or one short stall does not, and one user's spike is never paired
-    with another user's confirmation.
-c. confirmed congestion => decrease ratio at once, when the 3 seconds cooldown allows
+   An idle display needs three fresh clean replies per viewer. A single
+   healthy automatic viewer may recover proportionally up to Balanced.
+c. two consecutive bad replies or a three-second stall => take the strongest
+   pending reduction over all viewers. Only actual cuts start the three-second
+   cooldown. A timer tick and the eventual reply cannot spend a stall twice.
 
 delay:
     TestDelay shares the video stream, so it measures the queue in front of it rather
@@ -72,7 +69,8 @@ const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon
 
 #[derive(Default, Debug, Clone)]
 struct UserDelay {
-    stall_ticks: u8, // timer ticks the outstanding probe has been out beyond two seconds
+    stall_cut_requested: bool,
+    pending_bitrate_cut: Option<f32>, // latest confirmed sample, consumed once per source
     delay_history: VecDeque<u32>,
     fps: Option<u32>,
     rtt_calculator: RttCalculator,
@@ -227,18 +225,11 @@ impl UserDelay {
         }
     }
 
-    // Bitrate is cut on confirmation only: two bad replies in a row, or a probe still
-    // outstanding at the second tick past two seconds.  One slow reply or one short
-    // stall is jitter, so it must not trigger an unnecessary quality cut.
-    fn needs_bitrate_reduction(&self) -> bool {
-        self.consecutive_bad_samples >= 2 || self.stall_ticks >= 2
-    }
-
     // The bitrate step this viewer's own evidence calls for, None when it calls for
     // none.  Severity and confirmation come from the same viewer; the controller
     // never pairs one viewer's spike with another viewer's confirmation.
     fn ratio_reduction(&self) -> Option<f32> {
-        if !self.needs_bitrate_reduction() {
+        if self.consecutive_bad_samples < 2 {
             return None;
         }
         let excess = self.avg_delay();
@@ -310,7 +301,8 @@ pub struct VideoQoS {
     ratio: f32,
     users: HashMap<i32, UserData>,
     displays: HashMap<String, DisplayData>,
-    adjust_ratio_instant: Instant,
+    ratio_window_start: Instant,
+    last_bitrate_cut: Option<Instant>,
     abr_config: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
     #[cfg(test)]
@@ -325,7 +317,8 @@ impl Default for VideoQoS {
             ratio: BR_BALANCED,
             users: Default::default(),
             displays: Default::default(),
-            adjust_ratio_instant: Instant::now(),
+            ratio_window_start: Instant::now(),
+            last_bitrate_cut: None,
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
             #[cfg(test)]
@@ -401,6 +394,36 @@ impl VideoQoS {
             self.ratio = BR_BALANCED;
         }
         self.ratio
+    }
+
+    pub(super) fn receipt_timing(&self, id: i32) -> (Duration, Duration, u32) {
+        let period = self.spf();
+        let base = self
+            .users
+            .get(&id)
+            .and_then(|user| user.delay.rtt_calculator.get_rtt())
+            .unwrap_or_default();
+        let budget = Duration::from_millis(base as u64) + period * 2;
+        (
+            period,
+            budget.max(Duration::from_millis(DELAY_THRESHOLD_150MS as u64)),
+            if self.users.len() == 1 && !self.record() {
+                self.bitrate()
+            } else {
+                0
+            },
+        )
+    }
+
+    pub(super) fn defer_detail(&self) -> bool {
+        self.ratio < BR_SPEED
+            && self.in_vbr_state()
+            && self.users.len() == 1
+            && self
+                .users
+                .values()
+                .all(|user| user.adaptive && !user.record)
+            && matches!(self.latest_quality(), Quality::Balanced)
     }
 
     pub(super) fn allow_input_wake(&self) -> bool {
@@ -580,7 +603,6 @@ impl VideoQoS {
         if let Some(user) = self.users.get_mut(&id) {
             let delay = delay.max(10);
             // The reply closes the outstanding probe, braked or not.
-            user.delay.stall_ticks = 0;
             let braked = user.delay.stall_reference_fps.take().is_some();
             let old_avg_delay = user.delay.avg_delay();
             if !braked {
@@ -660,9 +682,14 @@ impl VideoQoS {
             fps = user
                 .delay
                 .accelerate_startup(current_fps, fps, user_cap, delay, braked);
-            reduce_bitrate = bitrate_first
-                && user.delay.needs_bitrate_reduction()
-                && user.delay.replies_after_bitrate_reduction.is_none();
+            // A late reply cannot request another cut for the same stall. A
+            // recovered path cancels any request still waiting for the cooldown.
+            if !std::mem::take(&mut user.delay.stall_cut_requested)
+                || user.delay.consecutive_bad_samples == 0
+            {
+                user.delay.pending_bitrate_cut = user.delay.ratio_reduction();
+            }
+            reduce_bitrate = bitrate_first && user.delay.pending_bitrate_cut.is_some();
             fps = fps.clamp(MIN_FPS, user_cap);
             // first network delay message
             adjust_ratio = user.delay.fps.is_none();
@@ -678,17 +705,8 @@ impl VideoQoS {
             );
         }
         self.adjust_fps();
-        // A viewer's first reply is one more trigger of the periodic adjustment and
-        // keeps its cooldown: a viewer joining right after a cut must not spend the
-        // other viewers' evidence a second time.
-        if adjust_ratio
-            && self.first_reply_adjusts_ratio
-            && self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64
-        {
-            self.adjust_ratio(false);
-        }
         if reduce_bitrate
-            && self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64
+            || (adjust_ratio && self.first_reply_adjusts_ratio && self.ratio_window_due())
         {
             self.adjust_ratio(false);
         }
@@ -701,7 +719,12 @@ impl VideoQoS {
         if elapsed <= 2000 {
             return;
         }
-        user.delay.stall_ticks = user.delay.stall_ticks.saturating_add(1);
+        // Use elapsed time: an exact 2000 ms tick does not start the FPS brake.
+        // A stalled writer can prevent the capture loop from reporting a window.
+        if elapsed >= 3000 && !user.delay.stall_cut_requested {
+            user.delay.stall_cut_requested = true;
+            user.delay.pending_bitrate_cut = Some(0.5);
+        }
         user.delay.clean_replies = 0;
         user.delay.clean_in_window = 0;
         user.delay.add_delay(elapsed.min(u32::MAX as u128) as u32);
@@ -728,7 +751,12 @@ impl VideoQoS {
             "qos_trace t={} id={id} timeout={elapsed} fps={fps}",
             hbb_common::get_time()
         );
+        // Another viewer may have cut the shared rate just before this stall.
+        let pending = user.delay.stall_cut_requested && user.delay.pending_bitrate_cut.is_some();
         self.adjust_fps();
+        if pending && self.can_reduce_bitrate() {
+            self.adjust_ratio(false);
+        }
     }
 }
 
@@ -750,7 +778,7 @@ impl VideoQoS {
         self.adjust_fps();
         let abr_enabled = self.in_vbr_state();
         if abr_enabled {
-            if self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64 {
+            if self.ratio_window_due() {
                 let dynamic_screen = self
                     .displays
                     .iter()
@@ -827,6 +855,10 @@ impl VideoQoS {
         }
     }
 
+    fn ratio_window_due(&self) -> bool {
+        self.since(self.ratio_window_start).as_secs() >= ADJUST_RATIO_INTERVAL as u64
+    }
+
     // Adjust quality ratio based on network delay and screen changes
     fn adjust_ratio(&mut self, dynamic_screen: bool) {
         if !self.in_vbr_state() {
@@ -842,8 +874,15 @@ impl VideoQoS {
         let reduction = self
             .users
             .values()
-            .filter_map(|u| u.delay.ratio_reduction())
+            .filter_map(|u| u.delay.pending_bitrate_cut)
             .reduce(f32::min);
+        if reduction.is_some()
+            && self
+                .last_bitrate_cut
+                .is_some_and(|at| self.since(at).as_secs() < ADJUST_RATIO_INTERVAL as u64)
+        {
+            return;
+        }
         if reduction.is_none() && max_delay >= DELAY_THRESHOLD_150MS {
             // Elevated but unconfirmed: no change, and no cooldown either, so a
             // confirmation on the next reply is acted on at once.
@@ -869,9 +908,7 @@ impl VideoQoS {
 
         let mut v = current_ratio;
 
-        // Three bad replies in a row confirm congestion; with a bitrate-targeted
-        // encoder the bitrate is then the only thing that drains the queue, so it
-        // comes down hard.  Increases need every viewer below the threshold.
+        // Increases need every viewer below the threshold.
         if let Some(factor) = reduction {
             v = current_ratio * factor;
         } else if max_delay < 50 {
@@ -888,34 +925,39 @@ impl VideoQoS {
             v = current_ratio * 1.05;
         }
 
-        // Limit quality increase rate for better stability
-        if let Some(ratio_add_150kbps) = ratio_add_150kbps {
-            if v > ratio_add_150kbps
-                && ratio_add_150kbps > current_ratio
-                && (!dynamic_screen || current_ratio >= BR_SPEED)
-            {
-                v = ratio_add_150kbps;
+        // A fixed 150 kbit/s step can leave a still 4K screen below the
+        // refinement threshold for minutes. Keep the existing proportional
+        // step on a recovered single-viewer link, only up to Balanced.
+        if let Some(step) = ratio_add_150kbps {
+            let recovering = if dynamic_screen {
+                current_ratio < BR_SPEED
+            } else {
+                current_ratio < BR_BALANCED && self.allow_idle_quality()
+            };
+            if v > step && step > current_ratio && !recovering {
+                v = step;
+            } else if recovering && !dynamic_screen {
+                v = v.min(BR_BALANCED);
             }
         }
 
+        self.ratio = v.clamp(min, max);
         if reduction.is_some() {
+            let lowered = self.ratio < current_ratio;
+            if lowered {
+                self.last_bitrate_cut = Some(self.now());
+            }
             for user in self.users.values_mut() {
-                if user.delay.needs_bitrate_reduction()
-                    && user.delay.replies_after_bitrate_reduction.is_none()
-                {
+                if user.delay.pending_bitrate_cut.take().is_some() {
                     // One outstanding probe may have started before the bitrate change.
-                    user.delay.replies_after_bitrate_reduction =
-                        Some(if v.clamp(min, max) < current_ratio {
-                            0
-                        } else {
-                            2
-                        });
+                    user.delay
+                        .replies_after_bitrate_reduction
+                        .get_or_insert(if lowered { 0 } else { 2 });
                 }
             }
         }
-        self.ratio = v.clamp(min, max);
         self.reset_send_counters();
-        self.adjust_ratio_instant = self.now();
+        self.ratio_window_start = self.now();
     }
 
     // Adjust fps based on network delay and user response time

@@ -37,6 +37,13 @@ impl Capturer {
 }
 
 impl TraitCapturer for Capturer {
+    fn reset_frame_comparison(&mut self) {
+        match self {
+            Capturer::X11(d) => d.reset_frame_comparison(),
+            Capturer::WAYLAND(d) => d.reset_frame_comparison(),
+        }
+    }
+
     fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
         match self {
             Capturer::X11(d) => d.frame(timeout),

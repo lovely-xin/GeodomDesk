@@ -13,6 +13,7 @@ use serde_json::json;
 use tokio::{
     fs::{File, OpenOptions},
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufStream as TokioBufStream},
+    time::Instant,
 };
 
 use crate::message_proto::*;
@@ -1434,6 +1435,7 @@ pub async fn next_read_event(jobs: &mut Vec<TransferJob>) -> Option<ReadEvent> {
 pub async fn handle_read_jobs(
     jobs: &mut Vec<TransferJob>,
     stream: &mut Stream,
+    activity: &mut FileActivity,
 ) -> ResultType<String> {
     let Some(event) = next_read_event(jobs).await else {
         return Ok(String::new());
@@ -1444,7 +1446,7 @@ pub async fn handle_read_jobs(
         }
         _ => String::new(),
     };
-    stream.send(&event.into_message()).await?;
+    activity.send(stream, event).await?;
     Ok(log)
 }
 
@@ -1626,6 +1628,46 @@ fn check_destination(
     }
 }
 
+#[derive(Default)]
+pub struct FileActivity {
+    sent: Option<Instant>,
+    notified: Option<Instant>,
+}
+
+impl FileActivity {
+    pub async fn send(&mut self, stream: &mut Stream, event: ReadEvent) -> ResultType<()> {
+        let data = matches!(&event, ReadEvent::Block(block) if !block.data.is_empty());
+        stream.send(&event.into_message()).await?;
+        if data {
+            self.sent = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    /// Older receivers only answer a ping after the preceding file data drains.
+    /// Allow one extra interval, always bounded by the last real peer response.
+    pub fn deadline(&self, received: Instant, timeout: Duration) -> Instant {
+        // A reply may correspond to a ping ahead of the final block. Allow
+        // the tail to drain too, without renewing the grace on every packet.
+        let idle = received + timeout;
+        self.sent
+            .map_or(idle, |sent| idle.max(sent.min(received) + timeout * 2))
+    }
+
+    /// An empty FileResponse keeps older senders alive without acknowledging a
+    /// write, completing a job or eliciting a reply.
+    pub fn on_block(&mut self, now: Instant) -> Option<Message> {
+        let last = self.notified.get_or_insert(now);
+        if now.saturating_duration_since(*last) < Duration::from_secs(5) {
+            return None;
+        }
+        *last = now;
+        let mut msg = Message::new();
+        msg.set_file_response(FileResponse::new());
+        Some(msg)
+    }
+}
+
 /// Emit a queue snapshot on changes and at most four times per second
 /// between them. Completions, errors and cancellations have their own events.
 #[derive(Default)]
@@ -1660,6 +1702,48 @@ pub fn serialize_transfer_job(job: &TransferJob, done: bool, cancel: bool, error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_file_blocks_can_only_extend_one_receive_interval() {
+        let mut activity = FileActivity::default();
+        let start = Instant::now();
+        let timeout = Duration::from_secs(30);
+        assert_eq!(activity.deadline(start, timeout), start + timeout);
+        for second in [1, 29, 59, 61] {
+            activity.sent = Some(start + Duration::from_secs(second));
+            assert_eq!(activity.deadline(start, timeout), start + timeout * 2);
+        }
+        let reply = start + Duration::from_secs(62);
+        assert_eq!(
+            activity.deadline(reply, timeout),
+            start + Duration::from_secs(121)
+        );
+        let drained = reply + timeout;
+        assert_eq!(activity.deadline(drained, timeout), drained + timeout);
+    }
+
+    #[test]
+    fn sustained_file_activity_is_rate_limited_and_never_confirms_a_job() {
+        use hbb_common::protobuf::Message as _;
+        let mut activity = FileActivity::default();
+        let start = tokio::time::Instant::now();
+        let mut notices = 0;
+        for n in 0..=180 {
+            let now = start + Duration::from_millis(500 * n);
+            if let Some(notice) = activity.on_block(now) {
+                let wire = notice.write_to_bytes().unwrap();
+                let decoded = Message::parse_from_bytes(&wire).unwrap();
+                assert!(decoded.has_file_response());
+                assert!(decoded.file_response().union.is_none());
+                notices += 1;
+                assert_eq!(n, notices * 10);
+            }
+        }
+        assert_eq!(notices, 18);
+        // A new session must not inherit a previous sender's activity.
+        let mut other = FileActivity::default();
+        assert!(other.on_block(start + Duration::from_secs(90)).is_none());
+    }
 
     struct TestTempDir {
         path: PathBuf,
