@@ -153,7 +153,8 @@ pub fn core_main() -> Option<CoreMainAction> {
         std::process::exit(match result {
             Ok(code) => code,
             Err(error) => {
-                eprintln!("geodomdesk-cli: {error:#}");
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "geodomdesk-cli: {error:#}");
                 1
             }
         });

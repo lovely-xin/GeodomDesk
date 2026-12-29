@@ -109,10 +109,11 @@ pub(super) fn admin_credentials(
 
 // A peer's request must never cause an implicit read of ADMIN_PASSWORD.
 pub(super) fn prompt_prelogin_admin(id: &str) -> ResultType<Option<Credentials>> {
-    eprint!(
+    write!(
+        std::io::stderr(),
         "No Windows user signed in on {id:?}. Run this command with administrator privileges?\n\
          Windows administrator name (Enter to cancel): "
-    );
+    )?;
     std::io::stderr().flush()?;
     let mut name = String::new();
     std::io::stdin().read_line(&mut name)?;
@@ -499,7 +500,7 @@ Options:
 pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> ResultType<i32> {
     match args.next().as_deref() {
         None | Some("--help" | "-h" | "help") => {
-            println!("{ACCOUNT_USAGE}");
+            super::output::line(ACCOUNT_USAGE)?;
         }
         Some("login") => {
             let mut username = None;
@@ -514,7 +515,7 @@ pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> Re
                         if inline.is_some() {
                             bail!("Option {flag} does not take a value");
                         }
-                        println!("{ACCOUNT_LOGIN_USAGE}");
+                        super::output::line(ACCOUNT_LOGIN_USAGE)?;
                         return Ok(0);
                     }
                     "--user" if username.is_none() => {
@@ -544,7 +545,7 @@ pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> Re
                     if non_interactive || !std::io::stdin().is_terminal() {
                         bail!("Use account login --user USER");
                     }
-                    eprint!("GeodomDesk account username: ");
+                    write!(std::io::stderr(), "GeodomDesk account username: ")?;
                     std::io::stderr().flush()?;
                     let mut input = String::new();
                     std::io::stdin().read_line(&mut input)?;
@@ -566,7 +567,7 @@ pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> Re
                 release_temporary(&token).await;
                 return Err(error);
             }
-            println!("GeodomDesk CLI signed in.");
+            super::output::line("GeodomDesk CLI signed in.")?;
         }
         Some("status" | "whoami") => {
             let mut json = false;
@@ -574,7 +575,7 @@ pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> Re
             while let Some(flag) = args.next() {
                 match flag.as_str() {
                     "--help" | "-h" => {
-                        println!("{ACCOUNT_USAGE}");
+                        super::output::line(ACCOUNT_USAGE)?;
                         return Ok(0);
                     }
                     "--json" => json = true,
@@ -611,14 +612,14 @@ pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> Re
                 }
             } else {
                 let label = account_label(name, display_name);
-                println!("Signed in as {label} via {source} session.");
+                super::output::line(format_args!("Signed in as {label} via {source} session."))?;
             }
         }
         Some("logout") => {
             while let Some(flag) = args.next() {
                 match flag.as_str() {
                     "--help" | "-h" => {
-                        println!("{ACCOUNT_USAGE}");
+                        super::output::line(ACCOUNT_USAGE)?;
                         return Ok(0);
                     }
                     _ => bail!("Unknown account logout option: {flag}"),
@@ -633,9 +634,9 @@ pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> Re
                 }
             }
             if LocalConfig::get_option_from_file("access_token").is_empty() {
-                println!("GeodomDesk CLI signed out.");
+                super::output::line("GeodomDesk CLI signed out.")?;
             } else {
-                println!("GeodomDesk CLI signed out. The desktop sign-in remains available. Check account status before connecting.");
+                super::output::line("GeodomDesk CLI signed out. The desktop sign-in remains available. Check account status before connecting.")?;
             }
         }
         _ => bail!("Use account login, account status, or account logout"),
@@ -653,12 +654,12 @@ pub(super) async fn release_temporary(token: &str) {
     }
     #[cfg(feature = "embedded-ssh")]
     if !saved_cli_account().is_ok_and(|saved| saved.is_none_or(|(_, saved)| saved != token)) {
-        eprintln!("Cannot confirm exclusive ownership of the new CLI token, skipping revocation");
+        super::output::notice("Cannot confirm exclusive ownership of the new CLI token, skipping revocation");
         return;
     }
     if !matches!(tokio::time::timeout(Duration::from_secs(3), revoke_account(token)).await, Ok(Ok(()))) {
         // The caller may already have committed a command. Keep its outcome.
-        eprintln!("Account service did not confirm cleanup of the new CLI token");
+        super::output::notice("Account service did not confirm cleanup of the new CLI token");
     }
 }
 
@@ -804,7 +805,7 @@ async fn save_cli_account(token: &str) -> ResultType<()> {
     if let Some(previous) = previous {
         if !desktop_token(&previous) {
             if let Err(error) = revoke_account(&previous).await {
-                eprintln!("Signed in, but the previous CLI token could not be revoked: {error:#}");
+                super::output::notice(format_args!("Signed in, but the previous CLI token could not be revoked: {error:#}"));
             }
         }
     }

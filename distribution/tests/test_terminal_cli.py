@@ -89,6 +89,21 @@ fn main() {
         self.assertIn(b"cannot run GeodomDesk", result.stderr)
         self.assertEqual(result.stdout, b"")
 
+        def check_closed_stderr():
+            reader, writer = os.pipe()
+            with os.fdopen(writer, "wb") as closed_pipe:
+                os.close(reader)
+                result = subprocess.run(
+                    [str(cli), "--help"], stdout=subprocess.PIPE, stderr=closed_pipe, timeout=10
+                )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, b"")
+
+        check_closed_stderr()
+        if os.name == "posix":
+            (isolated / self.main.name).touch(mode=0o600)
+            check_closed_stderr()
+
     @unittest.skipUnless(os.name == "nt", "Windows process job")
     def test_inherited_job_policy(self):
         subprocess.run([str(self.job_tests)], check=True, timeout=10)

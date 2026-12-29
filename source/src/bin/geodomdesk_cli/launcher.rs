@@ -12,16 +12,9 @@ fn run() -> io::Result<i32> {
         "geodomdesk"
     };
     let current = env::current_exe()?;
-    let mut executable = current.clone();
-    executable.set_file_name(name);
+    let mut executable = current.with_file_name(name);
     if !executable.is_file() {
-        if let Ok(resolved) = std::fs::canonicalize(&current) {
-            let mut candidate = resolved;
-            candidate.set_file_name(name);
-            if candidate.is_file() {
-                executable = candidate;
-            }
-        }
+        executable = std::fs::canonicalize(current)?.with_file_name(name);
     }
     let mut command = Command::new(executable);
     command
@@ -33,7 +26,20 @@ fn run() -> io::Result<i32> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        Err(command.exec())
+        let error = command.exec();
+        // exec resets SIGPIPE before loading the companion, even if that
+        // fails. Restore Rust's disposition before reporting to a closed pipe.
+        const SIGPIPE: i32 = 13;
+        const SIG_IGN: usize = 1;
+        extern "C" {
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        // SAFETY: The Linux launcher is single-threaded and is about to exit.
+        // SIG_IGN installs no callback. A successful exec never gets here.
+        unsafe {
+            signal(SIGPIPE, SIG_IGN);
+        }
+        Err(error)
     }
     #[cfg(windows)]
     {
@@ -54,8 +60,8 @@ fn run() -> io::Result<i32> {
 
 #[cfg(any(windows, target_os = "linux"))]
 pub(super) fn main() {
+    use std::io::Write;
     if env::var("GEODOMDESK_CLI_SSH_ASKPASS").as_deref()==Ok("1") {
-        use std::io::Write;
         let prompt=env::args().nth(1).unwrap_or_default().to_ascii_lowercase();
         if !prompt.contains("password")
             || prompt.contains("passphrase")
@@ -69,11 +75,17 @@ pub(super) fn main() {
         std::process::exit(if writeln!(io::stdout().lock(),"{password}").is_ok(){0}else{1});
     }
     #[cfg(windows)]
-    if let Err(error)=own_process_tree() {eprintln!("geodomdesk-cli: cannot manage child process lifetime: {error}");std::process::exit(1);}
+    if let Err(error) = own_process_tree() {
+        let _ = writeln!(
+            io::stderr(),
+            "geodomdesk-cli: cannot manage child process lifetime: {error}"
+        );
+        std::process::exit(1);
+    }
     std::process::exit(match run() {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("geodomdesk-cli: cannot run GeodomDesk: {error}");
+            let _ = writeln!(io::stderr(), "geodomdesk-cli: cannot run GeodomDesk: {error}");
             1
         }
     });

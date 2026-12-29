@@ -278,10 +278,17 @@ class FileManagerPageState extends State<FileManagerPage>
                                       color: MyTheme.darkGray,
                                     )).marginOnly(top: 6),
                               ),
-                              Offstage(
-                                offstage: item.type != JobType.transfer ||
-                                    item.state != JobState.inProgress,
-                                child: LinearPercentIndicator(
+                              if (item.waitingForReceiver)
+                                Container(
+                                  alignment: AlignmentDirectional.centerStart,
+                                  constraints: const BoxConstraints(
+                                    minHeight: kDesktopFileTransferRowHeight,
+                                  ),
+                                  child: Text(item.display()),
+                                ).paddingSymmetric(vertical: 8)
+                              else if (item.type == JobType.transfer &&
+                                  item.state == JobState.inProgress)
+                                LinearPercentIndicator(
                                   animateFromLastPercent: true,
                                   center: SizedBox.expand(
                                     child: ShaderMask(
@@ -298,12 +305,9 @@ class FileManagerPageState extends State<FileManagerPage>
                                         fit: BoxFit.scaleDown,
                                         child: Text.rich(
                                           TextSpan(
-                                            text: item.waitingForReceiver
-                                                ? item.display()
-                                                : item.percentText,
+                                            text: item.percentText,
                                             children: [
-                                              if (item.recvJobRes &&
-                                                  !item.waitingForReceiver)
+                                              if (item.recvJobRes)
                                                 TextSpan(
                                                   text:
                                                       ' ${readableFileSize(item.speed)}/s',
@@ -325,7 +329,6 @@ class FileManagerPageState extends State<FileManagerPage>
                                   backgroundColor: Theme.of(context).hoverColor,
                                   lineHeight: kDesktopFileTransferRowHeight,
                                 ).paddingSymmetric(vertical: 8),
-                              ),
                             ],
                           ),
                         ),

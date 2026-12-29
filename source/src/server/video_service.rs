@@ -262,14 +262,14 @@ impl InputWake {
 
     // A regular poll during a drag can fall just before the next paint.
     // Re-arm on the first empty tick after a sent frame, never on the early
-    // input probe itself. Preserve input dispatched while reading the screen.
+    // input probe itself. Keep queued input and any edge received mid-capture.
     fn rearm_after_empty(&mut self, started: Instant, period: Duration) {
         if self
             .last_wake
             .is_some_and(|at| started.saturating_duration_since(at) >= period)
         {
             self.last_wake = None;
-            self.pending = self.last_input.filter(|at| *at >= started);
+            self.pending = self.last_input.filter(|at| *at >= started).or(self.pending);
         }
     }
 
@@ -1442,10 +1442,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                 if !sent && (!sampling_tail || frame_controller.wait(Duration::ZERO)) {
                     sampling_tail = false;
                     if allow_detail {
-                        static_refresh.recover_idle_quality(quality, |quiet, bytes, interval| {
-                            last_av1_work < (spf * 2).min(Duration::from_millis(50))
-                                && frame_controller.idle_for(quiet, bytes, interval)
-                        });
+                        let spare = last_av1_work < (spf * 2).min(Duration::from_millis(50));
+                        static_refresh.recover_idle_quality(
+                            quality,
+                            spare,
+                            |quiet, bytes, interval| {
+                                frame_controller.idle_for(quiet, bytes, interval)
+                            },
+                        );
                     }
                     sent = static_refresh.try_encode(&yuv, spf, quality, now, ms, &mut encoder);
                 }
@@ -2434,6 +2438,22 @@ mod tests {
         wake.rearm_after_empty(drag + period, period);
         assert!(wake.take(during_capture, period));
         assert!(!wake.take(during_capture, period));
+    }
+
+    #[test]
+    fn empty_capture_preserves_an_input_queued_while_waiting_for_a_frame_receipt() {
+        let start = Instant::now();
+        let period = Duration::from_millis(33);
+        let mut wake = InputWake::default();
+        assert!(wake.signal(start));
+        assert!(wake.take(start, period));
+
+        let release = start + Duration::from_millis(125);
+        let capture = release + Duration::from_millis(5);
+        assert!(wake.signal(release));
+        wake.rearm_after_empty(capture, period);
+        assert!(wake.take(capture, period));
+        assert!(!wake.take(capture, period));
     }
 
     #[test]

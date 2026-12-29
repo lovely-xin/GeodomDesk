@@ -1365,7 +1365,7 @@ pub(super) async fn manage(op: &str, mut args: impl Iterator<Item = String>) -> 
             None => (arg.as_str(), None),
         };
         if matches!(flag, "--help" | "-h") {
-            println!("{}", super::cli::USAGE);
+            super::output::line(super::cli::USAGE)?;
             return Ok(0);
         }
         if matches!(flag, "--json" | "--pretty" | "--non-interactive") {

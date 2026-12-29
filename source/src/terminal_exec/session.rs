@@ -257,7 +257,7 @@ pub(super) async fn execute_with_setup_recovery_stage(
     }
     let failed_prepare = stage::SetupError::new(&error, started.elapsed());
     let mut history=connection.setup_errors.clone();history.push(failed_prepare);
-    eprintln!("Terminal preparation disconnected before script upload; opening a new connection once: {error:#}");
+    super::output::notice(format_args!("Terminal preparation disconnected before script upload; opening a new connection once: {error:#}"));
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut next = match options.open().await {
         Ok(connection) => connection,

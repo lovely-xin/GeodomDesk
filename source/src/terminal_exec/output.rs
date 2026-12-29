@@ -3,6 +3,18 @@ use hbb_common::{anyhow, ResultType};
 use serde_json::{json, Value};
 use std::{io::Write, time::Duration};
 
+pub(super) fn line(message: impl std::fmt::Display) -> ResultType<()> {
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "{message}")
+        .and_then(|_| output.flush())
+        .map_err(|error| super::stage::wrap(error.into(), "output", "finished"))
+}
+
+// Losing a diagnostic stream must not cancel a running command or its cleanup.
+pub(super) fn notice(message: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
 pub(super) fn write(value: Value) -> ResultType<()> {
     write_to(std::io::stdout().lock(), &value, false)
 }

@@ -13,7 +13,8 @@ fn main() -> std::process::ExitCode {
         Ok(code) if (0..=255).contains(&code) => std::process::ExitCode::from(code as u8),
         Ok(_) => std::process::ExitCode::FAILURE,
         Err(error) => {
-            eprintln!("geodomdesk-cli: {error:#}");
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "geodomdesk-cli: {error:#}");
             std::process::ExitCode::FAILURE
         }
     }
