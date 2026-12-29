@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/common/widgets/peers_view.dart' show clearPeerSearch;
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:get/get.dart';
 
@@ -59,6 +60,7 @@ class UserModel {
     networkError.value = '';
     networkErrorFromServer.value = false;
     if (token == '') {
+      if (!isWeb && isLogin) _clearCurrentUser();
       await updateOtherModels();
       return;
     }
@@ -105,7 +107,7 @@ class UserModel {
       // a name-based directory. A fresh login never inherits this value.
       if (user.name == userName.value) user.accountId ??= _accountId;
       await _storeSession(token, token, user, refresh: true);
-      if (current()) _parseAndUpdateUser(user);
+      if (current()) _parseAndUpdateUser(user, refresh: true);
     } catch (e) {
       if (!current()) return;
       debugPrint('Failed to refresh current account (${e.runtimeType})');
@@ -136,11 +138,23 @@ class UserModel {
     return null;
   }
 
-  _updateLocalUserInfo() {
+  bool _setIdentity(String name, String? id, {bool refresh = false}) {
+    final previous = accountKey;
+    // A refresh may add the stable ID to a legacy name-only session.
+    final upgraded = refresh && _accountId == null && name == userName.value;
+    _accountId = id;
+    userName.value = name;
+    final changed = previous != accountKey;
+    if (!isWeb && changed && !upgraded) clearPeerSearch();
+    return changed;
+  }
+
+  void _updateLocalUserInfo() {
     final userInfo = getLocalUserInfo();
     if (userInfo != null) {
-      _accountId = UserPayload.parseAccountId(userInfo['account_id']);
-      userName.value = (userInfo['name'] ?? '').toString();
+      _setIdentity((userInfo['name'] ?? '').toString(),
+          UserPayload.parseAccountId(userInfo['account_id']),
+          refresh: true);
       displayName.value = (userInfo['display_name'] ?? '').toString();
       avatar.value = (userInfo['avatar'] ?? '').toString();
     }
@@ -177,28 +191,31 @@ class UserModel {
       return;
     }
     if (bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return;
-    parent.target?.abModel.discardStaleSession();
-    isAdmin.value = false;
-    _accountId = null;
-    gFFI.recentPeersModel.clearAccountData();
-    gFFI.favoritePeersModel.clearAccountData();
-    userName.value = '';
-    displayName.value = '';
-    avatar.value = '';
+    _clearCurrentUser();
     if (resetOther) {
       await Future.wait([gFFI.abModel.reset(), gFFI.groupModel.reset()]);
     }
   }
 
-  void _parseAndUpdateUser(UserPayload user) {
+  void _clearCurrentUser() {
     parent.target?.abModel.discardStaleSession();
-    final previous = accountKey;
-    _accountId = user.accountId;
-    userName.value = user.name;
+    isAdmin.value = false;
+    _accountId = null;
+    if (!isWeb) clearPeerSearch();
+    gFFI.recentPeersModel.clearAccountData();
+    gFFI.favoritePeersModel.clearAccountData();
+    userName.value = '';
+    displayName.value = '';
+    avatar.value = '';
+  }
+
+  void _parseAndUpdateUser(UserPayload user, {bool refresh = false}) {
+    parent.target?.abModel.discardStaleSession();
+    final changed = _setIdentity(user.name, user.accountId, refresh: refresh);
     displayName.value = user.displayName;
     avatar.value = user.avatar;
     isAdmin.value = user.isAdmin;
-    if (previous != accountKey && !isWeb) {
+    if (changed && !isWeb) {
       gFFI.recentPeersModel.clearAccountData();
       gFFI.favoritePeersModel.clearAccountData();
       unawaited(bind.mainLoadRecentPeers());

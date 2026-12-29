@@ -278,7 +278,7 @@ impl<T: InvokeUiSession> Remote<T> {
         else {
             return;
         };
-        match result {
+        let start_error = match result {
             Ok((
                 (mut peer, direct, pk, kcp, stream_type),
                 (feedback, rendezvous_server),
@@ -669,14 +669,24 @@ impl<T: InvokeUiSession> Remote<T> {
                     // 1ms works in my test, but 30ms is more reliable.
                     tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
                 }
+                None
             }
-            Err(err) => {
-                if !cancel.is_cancelled() {
-                    self.handler.on_establish_connection_error(err.to_string());
-                }
+            Err(err) => Some(err),
+        };
+        // A click in the error dialog can start the next round immediately.
+        self.handle_disconnected(round);
+        if let Some(err) = start_error.filter(|_| !cancel.is_cancelled()) {
+            let manual = client::manual_retry_for_start_error(&err)
+                && !self.handler.is_restarting_remote_device();
+            let text = Client::start_error(err).to_string();
+            if manual {
+                log::error!("Connection failed: {text}");
+                self.handler
+                    .msgbox("error-manual-reconnect", "Connection Error", &text, "");
+            } else {
+                self.handler.on_establish_connection_error(text);
             }
         }
-        self.handle_disconnected(round);
         #[cfg(target_os = "android")]
         for job in &mut self.write_jobs {
             if let Err(error) = job.cancel_document().await {
@@ -1682,6 +1692,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let Some(event) = fs::next_read_event(&mut self.read_jobs).await else {
             return Ok(());
         };
+        let mut awaiting_confirmation = None;
         if let fs::ReadEvent::Finished {
             job,
             file_num,
@@ -1695,9 +1706,16 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut meta = job.gen_meta();
                 meta.paused = true;
                 self.unconfirmed_uploads.insert(job.id(), meta);
+                awaiting_confirmation = Some((job.id(), *file_num, job.finished_size()));
             }
         }
-        self.file_activity.send(peer, event).await
+        self.file_activity.send(peer, event).await?;
+        if let Some((id, count, size)) = awaiting_confirmation {
+            // The batch cursor is one past the last progress index. Only the
+            // receiver's reply can complete the upload.
+            self.handler.job_progress(id, count, 0., size as f64);
+        }
+        Ok(())
     }
 
     fn update_job_status(

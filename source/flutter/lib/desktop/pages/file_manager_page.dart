@@ -210,6 +210,9 @@ class FileManagerPageState extends State<FileManagerPage>
   Widget statusList() {
     Widget getIcon(JobProgress job) {
       final color = Theme.of(context).tabBarTheme.labelColor;
+      if (job.waitingForReceiver) {
+        return Icon(Icons.upload_outlined, color: color);
+      }
       switch (job.type) {
         case JobType.deleteDir:
         case JobType.deleteFile:
@@ -295,9 +298,12 @@ class FileManagerPageState extends State<FileManagerPage>
                                         fit: BoxFit.scaleDown,
                                         child: Text.rich(
                                           TextSpan(
-                                            text: item.percentText,
+                                            text: item.waitingForReceiver
+                                                ? item.display()
+                                                : item.percentText,
                                             children: [
-                                              if (item.recvJobRes)
+                                              if (item.recvJobRes &&
+                                                  !item.waitingForReceiver)
                                                 TextSpan(
                                                   text:
                                                       ' ${readableFileSize(item.speed)}/s',

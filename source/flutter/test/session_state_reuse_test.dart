@@ -224,6 +224,42 @@ void main() {
     await view.close();
   });
 
+  testWidgets('IME and helper resize preserve touch coordinates and manual pan',
+      (tester) async {
+    final view = mobileView()..start('A');
+    await tester.pump();
+    final canvas = view.canvasModel;
+    final cursor = view.cursorModel;
+    const bar = Rect.fromLTWH(0, 0, 360, 40);
+    canvas.update(7, 9, 1.5);
+    cursor.keyHelpToolsVisibilityChanged(bar, true,
+        viewport: const Size(360, 420));
+    expect(canvas.size, const Size(360, 380));
+    expect(canvas.getAdjustY(), 40);
+    canvas.panY(20);
+    final panned = canvas.y;
+    cursor.keyHelpToolsVisibilityChanged(bar, true,
+        viewport: const Size(360, 250));
+    expect(canvas.size, const Size(360, 210));
+    cursor.keyHelpToolsVisibilityChanged(
+        const Rect.fromLTWH(0, 0, 360, 70), true,
+        viewport: const Size(360, 250));
+    expect(canvas.getAdjustY(), 70);
+    expect(canvas.size, const Size(360, 180));
+    expect(canvas.y, panned);
+
+    cursor.keyHelpToolsVisibilityChanged(null, false);
+    cursor.keyHelpToolsVisibilityChanged(bar, true,
+        viewport: const Size(360, 420));
+    await tester.pump(const Duration(milliseconds: 110));
+    expect(canvas.getSize(), const Size(360, 380));
+    cursor.keyHelpToolsVisibilityChanged(null, false);
+    await tester.pump(const Duration(milliseconds: 110));
+    expect(canvas.getAdjustY(), 0);
+    expect((canvas.x, canvas.y, canvas.scale), (7.0, 9.0, 1.5));
+    await view.close();
+  });
+
   testWidgets('replacing a mobile view cancels its keyboard restore',
       (tester) async {
     final view = mobileView()..start('A');

@@ -16,7 +16,7 @@ use hbb_common::{
     log, ResultType,
 };
 use base::message_proto::{Chroma, EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
-use std::{ptr, slice};
+use std::{ptr, slice, time::Instant};
 
 generate_call_macro!(call_aom, false);
 generate_call_macro!(call_aom_allow_err, true);
@@ -55,6 +55,8 @@ pub struct AomEncoder {
     i444: bool,
     yuvfmt: EncodeYuvFormat,
     force_keyframe: bool,
+    encoded_at: Option<Instant>,
+    speed: Option<u32>,
 }
 
 // https://webrtc.googlesource.com/src/+/refs/heads/main/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
@@ -66,10 +68,7 @@ mod webrtc {
     const kLagInFrames: u32 = 0; // No look ahead.
     pub(super) const kTimeBaseDen: i64 = 1000;
 
-    // Only positive speeds, range for real-time coding currently is: 6 - 8.
-    // Lower means slower/better quality, higher means fastest/lower quality.
-    fn get_cpu_speed(width: u32, height: u32) -> u32 {
-        // aux_config_ = nullptr, kComplexityHigh
+    pub(super) fn get_cpu_speed(width: u32, height: u32) -> u32 {
         if width * height <= 320 * 180 {
             8
         } else if width * height <= 640 * 360 {
@@ -230,6 +229,8 @@ impl EncoderApi for AomEncoder {
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
                     force_keyframe: false,
+                    encoded_at: None,
+                    speed: Some(webrtc::get_cpu_speed(config.width, config.height)),
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -325,6 +326,29 @@ impl AomEncoder {
             stride_align as _,
             data.as_ptr() as _,
         ));
+        // Speed 10 can skip small high-contrast changes on an otherwise
+        // static screen. Spend more work only after an idle gap. Measure from
+        // encode completion so a busy CPU doesn't trigger the slower mode.
+        let base = webrtc::get_cpu_speed(self.width as _, self.height as _);
+        let speed = if !self.force_keyframe
+            && self
+                .encoded_at
+                .is_some_and(|t| t.elapsed().as_millis() >= 70)
+        {
+            base.min(9)
+        } else {
+            base
+        };
+        if self.speed.is_some_and(|current| current != speed) {
+            // Some system builds only accept the control at initialization.
+            // Keep encoding at the existing speed if the runtime change fails.
+            let status = call_aom_allow_err!(aom_codec_control(
+                &mut self.ctx,
+                aome_enc_control_id::AOME_SET_CPUUSED as i32,
+                speed as i32
+            ));
+            self.speed = (status == aom_codec_err_t::AOM_CODEC_OK).then_some(speed);
+        }
         let pts = webrtc::kTimeBaseDen / 1000 * ms;
         let duration = webrtc::kTimeBaseDen / 1000;
         let flags = if std::mem::take(&mut self.force_keyframe) {
@@ -340,6 +364,7 @@ impl AomEncoder {
             flags as _,
         ));
 
+        self.encoded_at = Some(Instant::now());
         Ok(EncodeFrames {
             ctx: &mut self.ctx,
             iter: ptr::null(),

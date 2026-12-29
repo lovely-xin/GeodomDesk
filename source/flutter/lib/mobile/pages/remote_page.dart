@@ -305,17 +305,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       // https://github.com/flutter/flutter/issues/39900
       // https://github.com/rustdesk/rustdesk/discussions/11843#discussioncomment-13499698 - Virtual keyboard issue
       if (isIOS) {
+        bool canRestoreFocus() =>
+            mounted &&
+            active() &&
+            !keyboardVisibilityController.isVisible &&
+            !gFFI.chatModel.inputNode.hasFocus;
         _iosKeyboardWorkaroundTimer?.cancel();
         _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 100), () {
-          if (!mounted || !active() || gFFI.chatModel.inputNode.hasFocus) {
-            return;
-          }
+          if (!canRestoreFocus()) return;
           _physicalFocusNode.unfocus();
           _iosKeyboardWorkaroundTimer = Timer(Duration(milliseconds: 50), () {
-            if (!mounted || !active() || gFFI.chatModel.inputNode.hasFocus) {
-              return;
-            }
-            _physicalFocusNode.requestFocus();
+            if (canRestoreFocus()) _physicalFocusNode.requestFocus();
           });
         });
       }
@@ -430,6 +430,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void _openKeyboardUnlocked() {
     if (!mounted || !_ownsSession || gFFI.closed) return;
     final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
+    _iosKeyboardWorkaroundTimer?.cancel();
     inputModel.keyboardInputAllowed = true;
     gFFI.invokeMethod("enable_soft_keyboard", true);
     // destroy first, so that our _value trick can work
@@ -534,8 +535,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     child: isWebDesktop
                         ? getBodyForDesktopWithListener()
                         : SafeArea(
-                            child:
-                                OrientationBuilder(builder: (ctx, orientation) {
+                            child: LayoutBuilder(builder: (ctx, _) {
+                              // A tall IME can make a portrait body wider than
+                              // it is high. Only a window rotation resets zoom.
+                              final orientation = MediaQuery.orientationOf(ctx);
                               _orientation.update(orientation, () {
                                 if (!mounted || !_ownsSession || gFFI.closed) return;
                                 gFFI.dialogManager
@@ -976,7 +979,7 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
   var _more = true;
   var _fn = false;
   var _pin = false;
-  final _keyboardVisibilityController = KeyboardVisibilityController();
+  int _layoutRevision = 0;
   final _key = GlobalKey();
 
   InputModel get inputModel => gFFI.inputModel;
@@ -1002,18 +1005,24 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
         onPressed: onPressed);
   }
 
-  _updateRect() {
-    RenderObject? renderObject = _key.currentContext?.findRenderObject();
-    if (renderObject == null) {
-      return;
-    }
-    if (renderObject is RenderBox) {
-      final size = renderObject.size;
-      Offset pos = renderObject.localToGlobal(Offset.zero);
+  void _reportLayout(bool shown) {
+    final revision = ++_layoutRevision;
+    final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || revision != _layoutRevision || !active()) return;
+      final stack = context.findAncestorRenderObjectOfType<RenderBox>();
+      if (stack == null || !stack.hasSize) return;
+      Rect? rect;
+      if (shown) {
+        final box = _key.currentContext?.findRenderObject();
+        if (box is! RenderBox || !box.hasSize) return;
+        // Touches and paints use the Stack's origin, below the safe area.
+        rect = box.localToGlobal(Offset.zero, ancestor: stack) & box.size;
+      }
       gFFI.cursorModel.keyHelpToolsVisibilityChanged(
-          Rect.fromLTWH(pos.dx, pos.dy, size.width, size.height),
-          widget.keyboardIsVisible);
-    }
+          rect, widget.keyboardIsVisible,
+          viewport: stack.size);
+    });
   }
 
   @override
@@ -1024,11 +1033,9 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
         (inputModel.alt && !keyboard.isAltPressed) ||
         (inputModel.shift && !keyboard.isShiftPressed) ||
         (inputModel.command && !keyboard.isMetaPressed);
-    if (!_pin && !hasTouchModifier && !widget.requestShow) {
-      gFFI.cursorModel
-          .keyHelpToolsVisibilityChanged(null, widget.keyboardIsVisible);
-      return Offstage();
-    }
+    final shown = _pin || hasTouchModifier || widget.requestShow;
+    _reportLayout(shown);
+    if (!shown) return Offstage();
     final size = MediaQuery.of(context).size;
 
     final pi = gFFI.ffiModel.pi;
@@ -1161,15 +1168,11 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
       }),
     ];
     final space = size.width > 320 ? 4.0 : 2.0;
-    final active = gFFI.dialogManager.sessionGuard(sameAttempt: true);
-    Future.delayed(Duration(milliseconds: 500), () {
-      if (mounted && active()) _updateRect();
-    });
     return Container(
         key: _key,
         color: Color(0xAA000000),
         padding: EdgeInsets.only(
-            top: _keyboardVisibilityController.isVisible ? 24 : 4, bottom: 8),
+            top: widget.keyboardIsVisible ? 24 : 4, bottom: 8),
         child: Wrap(
           spacing: space,
           runSpacing: space,

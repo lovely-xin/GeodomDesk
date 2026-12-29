@@ -1468,6 +1468,7 @@ class JobController {
 
     final start = data['auto_start'] == true && previous != null;
     final job = previous ?? (JobProgress()..id = jobID.next());
+    if (!isRemote) job.finishedSize = 0;
     job
       ..type = JobType.transfer
       ..fileName = path.basename(source)
@@ -1904,8 +1905,21 @@ class JobProgress {
   var err = "";
   int lastTransferredSize = 0;
 
-  double get percent =>
-      totalSize > 0 ? (finishedSize / totalSize).clamp(0.0, 1.0).toDouble() : 0;
+  bool get _uploading =>
+      !isWeb &&
+      type == JobType.transfer &&
+      !isRemoteToLocal &&
+      state == JobState.inProgress;
+
+  // Native progress uses zero-based indices until the batch end is sent.
+  bool get waitingForReceiver =>
+      _uploading && recvJobRes && fileNum == fileCount;
+
+  String get sentSize => readableFileSize(finishedSize.toDouble());
+
+  double get percent => totalSize > 0
+      ? (finishedSize / totalSize).clamp(0.0, _uploading ? 0.99 : 1.0).toDouble()
+      : 0;
   String get percentText => '${(percent * 100).toStringAsFixed(0)}%';
 
   clear() {
@@ -1926,6 +1940,9 @@ class JobProgress {
 
   String display() {
     if (type == JobType.transfer) {
+      if (waitingForReceiver) {
+        return translate("Waiting for receiver confirmation");
+      }
       if (state == JobState.done && err == "cancel") {
         return translate("Cancel");
       }
@@ -1951,6 +1968,7 @@ class JobProgress {
       finishedSize = totalSize;
     }
     final filesStr = "$handledFileCount/$fileCount files";
+    if (waitingForReceiver) return fileCount == 0 ? '' : "$filesStr, $sentSize";
     final sizeStr = totalSize > 0 ? readableFileSize(totalSize.toDouble()) : "";
     final sizePercentStr = totalSize > 0 && finishedSize > 0
         ? "${readableFileSize(finishedSize.toDouble())} / ${readableFileSize(totalSize.toDouble())}"

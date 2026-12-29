@@ -238,12 +238,12 @@ impl ServiceTmpl<ConnInner> {
         }
         let controller = lock.video.get_or_init(Default::default);
         let msg: Arc<Message> = msg.into();
-        let (generation, paused) = controller.begin_frame(lock.subscribes.keys().copied(), &msg);
+        let (batch, paused) = controller.begin_frame(lock.subscribes.keys().copied(), &msg);
         for (&id, subscriber) in &lock.subscribes {
             if paused.contains(&id) {
                 continue;
             }
-            subscriber.send_video(msg.clone(), Some(controller.receipt(generation, id)));
+            subscriber.send_video(msg.clone(), Some(controller.receipt(batch, id)));
         }
         paused.len() < lock.subscribes.len()
     }

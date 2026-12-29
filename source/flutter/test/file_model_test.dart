@@ -318,6 +318,80 @@ void main() {
     expect(jobs.jobTable.last.state, JobState.done);
   });
 
+  void progress(JobController jobs, JobProgress job, int fileNum, int bytes) {
+    jobs.tryUpdateJobProgress({
+      'id': '${job.id}',
+      'file_num': '$fileNum',
+      'finished_size': '$bytes',
+      'speed': '0',
+    });
+  }
+
+  test('only a sent upload batch waits for the receiver', () async {
+    platformFFI.setBindingForTesting(_FileBinding());
+    final jobs = JobController(() => _sessionId, () => null);
+    final upload = jobs.addTransferJob(Entry()..path = '/folder', false)
+      ..fileCount = 2
+      ..totalSize = 1000;
+    final download = jobs.addTransferJob(Entry()..path = '/download', true)
+      ..fileCount = 1;
+    progress(jobs, upload, 0, 999);
+    expect(upload.percentText, '99%');
+    expect(upload.waitingForReceiver, isFalse);
+    progress(jobs, download, 1, 0);
+    expect(download.waitingForReceiver, isFalse);
+
+    final folder = jobs.addTransferJob(Entry()..path = '/empty-dir', false);
+    expect(folder.waitingForReceiver, isFalse);
+    progress(jobs, folder, -1, 0);
+    expect(folder.waitingForReceiver, isFalse);
+    progress(jobs, folder, 0, 0);
+    expect(folder.waitingForReceiver, isTrue);
+    expect(folder.getStatus(), isEmpty);
+
+    // Skipping the last file can leave the sent size below the batch size.
+    progress(jobs, upload, 2, 999);
+    expect(upload.waitingForReceiver, isTrue);
+    expect(upload.display(), 'Waiting for receiver confirmation');
+    expect(upload.finishedSize, 999);
+    final directories = Completer<bool>();
+    upload.pendingDirectories = directories.future;
+    final done = jobs.jobDone({'id': '${upload.id}', 'file_num': '2'});
+    expect(upload.state, JobState.inProgress);
+    directories.complete(true);
+    await done;
+    expect(upload.state, JobState.done);
+    expect(upload.waitingForReceiver, isFalse);
+  });
+
+  test('document read errors and cancellation override upload progress',
+      () async {
+    final binding = _ConflictBinding();
+    platformFFI.setBindingForTesting(binding);
+    final jobs = JobController(() => _sessionId, () => null);
+    final document = Entry()..path = '/@rustdesk/tree/a';
+    final failed = jobs.addTransferJob(document, false)..fileCount = 1;
+    jobs.jobError({
+      'id': '${failed.id}',
+      'file_num': '0',
+      'err': 'Provider read failed',
+    });
+    progress(jobs, failed, 1, 0);
+    expect(failed.waitingForReceiver, isFalse);
+    expect(failed.state, JobState.error);
+    expect(failed.err, 'Provider read failed');
+
+    final empty = jobs.addTransferJob(Entry()..path = '/empty', false)
+      ..fileCount = 1;
+    progress(jobs, empty, 1, 0);
+    expect(empty.waitingForReceiver, isTrue);
+    expect(empty.getStatus(), endsWith('0.00 B'));
+    jobs.dismissJob(empty);
+    await jobs.jobDone({'id': '${empty.id}', 'file_num': '1'});
+    expect(binding.cancelled, [empty.id]);
+    expect(jobs.jobTable.single, failed);
+  });
+
   test('an uncertain upload pauses on reconnect without duplicating a row',
       () async {
     final binding = _FileBinding();
@@ -336,6 +410,9 @@ void main() {
             'auto_start': start,
           }),
         });
+    final upload = jobs.jobTable.first..fileCount = 1;
+    progress(jobs, upload, 1, 512);
+    expect(upload.waitingForReceiver, isTrue);
     await restore(id, '/upload', false);
     await restore(running, '/next', true);
     expect(jobs.jobTable.length, 2);
@@ -347,6 +424,10 @@ void main() {
     await jobs.resumeJob(id);
     await jobs.resumeJob(id);
     expect(binding.resumed, [running, id]);
+    expect(upload.waitingForReceiver, isFalse);
+    expect(upload.finishedSize, 0);
+    progress(jobs, upload, -1, 128);
+    expect(upload.finishedSize, 128);
     jobs.jobError({'id': '$id', 'file_num': '0', 'err': 'Denied'});
     await jobs.jobDone({'id': '$id', 'file_num': '1'});
     expect(jobs.jobTable.first.state, JobState.error);

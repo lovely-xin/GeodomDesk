@@ -81,7 +81,8 @@ if-addrs = "0.15"
 wol-rs = "1.0"
 flutter_rust_bridge = { version = "=1.80", features = ["uuid"], optional = true}
 errno = "0.3"
-rdev = { git = "https://github.com/rustdesk-org/rdev" }
+# deps/rdev keeps X11 key events active after suspend or SIGCONT.
+rdev = { git = "https://github.com/lovely-xin/GeodomDesk", rev = "e908a405c8cb654638ce176e4fa9d1b61fc5bd69" }
 url = { version = "2.3", features = ["serde"] }
 crossbeam-queue = "0.3"
 hex = "0.4"

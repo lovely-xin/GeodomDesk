@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/common/widgets/peers_view.dart'
+    show clearPeerSearch, peerSearchText, peerSearchTextController;
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
@@ -652,6 +654,56 @@ void main() {
     expect(binding.token, 'next');
     expect(binding.writes, isEmpty);
     expect(gFFI.userModel.networkError.value, isEmpty);
+  });
+
+  testWidgets('peer search follows the account, not its display name',
+      (tester) async {
+    const id = '12345678-1234-1234-1234-123456789abc';
+    const other = '12345678-1234-1234-1234-123456789abd';
+    final model = gFFI.userModel;
+    addTearDown(clearPeerSearch);
+    addTearDown(() => model.reset());
+    void search() {
+      peerSearchTextController.text = 'device';
+      peerSearchText.value = 'device';
+    }
+
+    void expectSearch(String text) {
+      expect(peerSearchTextController.text, text);
+      expect(peerSearchText.value, text);
+    }
+
+    binding.token = 'established';
+    binding.disablePanels = true;
+    binding.options['user_info'] = jsonEncode({'name': 'account'});
+    model.refreshCurrentUser();
+    await tester.pump();
+    search();
+    binding.requests.single
+        .complete(response({'name': 'account', 'account_id': id}));
+    await tester.pump();
+    expectSearch('device');
+
+    model.refreshCurrentUser();
+    await tester.pump();
+    binding.requests.last
+        .complete(response({'name': 'renamed', 'account_id': id}));
+    await tester.pump();
+    expectSearch('device');
+
+    binding.options['user_info'] =
+        jsonEncode({'name': 'renamed', 'account_id': other});
+    model.refreshCurrentUser();
+    await tester.pump();
+    expectSearch('');
+    search();
+    binding.requests.last
+        .complete(response({'name': 'renamed', 'account_id': id}));
+    await tester.pump();
+    expectSearch('');
+    search();
+    await model.reset();
+    expectSearch('');
   });
 
   testWidgets('a legacy refresh cannot downgrade a verified UUID to a name',

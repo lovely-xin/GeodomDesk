@@ -2550,6 +2550,13 @@ class CanvasModel with ChangeNotifier {
 
   Size getSize() {
     if (_desktopViewport case final viewport?) return viewport.size;
+    if (isMobile) {
+      // The measured body has already excluded the keyboard and safe area.
+      final body = parent.target?.cursorModel._keyboardViewport;
+      if (body != null) {
+        return Size(body.width, max(0.0, body.height - getAdjustY()));
+      }
+    }
     final mediaData = MediaQueryData.fromView(ui.window);
     final size = mediaData.size;
     // If minimized, w or h may be negative here.
@@ -2558,12 +2565,7 @@ class CanvasModel with ChangeNotifier {
     if (isMobile) {
       // Account for horizontal safe area insets on both orientations.
       w = w - mediaData.padding.left - mediaData.padding.right;
-      // Vertically, subtract the bottom keyboard inset (viewInsets.bottom) and any
-      // bottom overlay (e.g. key-help tools) so the canvas is not covered.
-      h = h -
-          mediaData.viewInsets.bottom -
-          (parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ??
-              0);
+      h -= mediaData.viewInsets.bottom + getAdjustY();
       // Orientation-specific handling:
       //  - Portrait: additionally subtract top padding (e.g. status bar / notch)
       //  - Landscape: does not subtract mediaData.padding.top/bottom (home indicator auto-hides)
@@ -2587,11 +2589,8 @@ class CanvasModel with ChangeNotifier {
   }
 
   // mobile only
-  double getAdjustY() {
-    final bottom =
-        parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ?? 0;
-    return max(bottom - MediaQueryData.fromView(ui.window).padding.top, 0);
-  }
+  double getAdjustY() =>
+      parent.target?.cursorModel.keyHelpToolsRectToAdjustCanvas?.bottom ?? 0;
 
   updateSize() => _size = getSize();
 
@@ -3067,10 +3066,25 @@ class CanvasModel with ChangeNotifier {
     });
   }
 
+  void _keyboardLayoutChanged(bool visible, bool toggled) {
+    if (visible && toggled) {
+      saveMobileOffsetBeforeSoftKeyboard();
+      isMobileCanvasChanged = false;
+    }
+    updateSize();
+    if (!visible) {
+      restoreMobileOffsetAfterSoftKeyboard();
+    } else if (!isMobileCanvasChanged && !locked) {
+      _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
+    }
+    notifyListeners();
+  }
+
   void saveMobileOffsetBeforeSoftKeyboard() {
     _timerMobileRestoreCanvasOffset?.cancel();
-    _offsetBeforeMobileSoftKeyboard = Offset(_x, _y);
-    _scaleBeforeMobileSoftKeyboard = _scale;
+    // Reopening before the hide timer runs must keep the original offset.
+    _offsetBeforeMobileSoftKeyboard ??= Offset(_x, _y);
+    _scaleBeforeMobileSoftKeyboard ??= _scale;
   }
 
   void restoreMobileOffsetAfterSoftKeyboard() {
@@ -3389,6 +3403,7 @@ class CursorModel with ChangeNotifier {
   // But we're now using a Container(child: Stack(...)) to wrap the KeyHelpTools,
   // and the listener is on the Container.
   Rect? _keyHelpToolsRect;
+  Size? _keyboardViewport;
   bool _lastKeyboardIsVisible = false;
 
   bool get lastKeyboardIsVisible => _lastKeyboardIsVisible;
@@ -3411,18 +3426,18 @@ class CursorModel with ChangeNotifier {
 
   set blockEvents(bool v) => _blockEvents = v;
 
-  keyHelpToolsVisibilityChanged(Rect? rect, bool keyboardIsVisible) {
+  void keyHelpToolsVisibilityChanged(Rect? rect, bool keyboardIsVisible,
+      {Size? viewport}) {
+    final toggled = _lastKeyboardIsVisible != keyboardIsVisible;
+    final body = keyboardIsVisible ? viewport : null;
+    final resized = _keyboardViewport != body || _keyHelpToolsRect != rect;
     _keyHelpToolsRect = rect;
-    if (isMobile && _lastKeyboardIsVisible != keyboardIsVisible) {
-      if (keyboardIsVisible) {
-        parent.target?.canvasModel.saveMobileOffsetBeforeSoftKeyboard();
-        parent.target?.canvasModel.mobileFocusCanvasCursor();
-        parent.target?.canvasModel.isMobileCanvasChanged = false;
-      } else {
-        parent.target?.canvasModel.restoreMobileOffsetAfterSoftKeyboard();
-      }
-    }
+    _keyboardViewport = body;
     _lastKeyboardIsVisible = keyboardIsVisible;
+    if (isMobile && (toggled || (keyboardIsVisible && resized))) {
+      parent.target?.canvasModel
+          ._keyboardLayoutChanged(keyboardIsVisible, toggled);
+    }
   }
 
   addBlockedRect(Rect rect) {
@@ -4101,6 +4116,7 @@ class CursorModel with ChangeNotifier {
     _image = null;
     _firstUpdateMouseTime = null;
     _keyHelpToolsRect = null;
+    _keyboardViewport = null;
     _lastKeyboardIsVisible = false;
     gotMouseControl = true;
     disposeImages();

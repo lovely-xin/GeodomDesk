@@ -2841,7 +2841,6 @@ dependencies = [
  "log",
  "objc",
  "pkg-config",
- "rdev",
  "serde 1.0.228",
  "serde_derive",
  "tfc",
@@ -7510,7 +7509,7 @@ dependencies = [
 [[package]]
 name = "rdev"
 version = "0.5.0-2"
-source = "git+https://github.com/rustdesk-org/rdev#bfb285414f04be94a98063e645c334a9966758ea"
+source = "git+https://github.com/lovely-xin/GeodomDesk?rev=e908a405c8cb654638ce176e4fa9d1b61fc5bd69#e908a405c8cb654638ce176e4fa9d1b61fc5bd69"
 dependencies = [
  "cocoa 0.24.1",
  "core-foundation 0.9.4",

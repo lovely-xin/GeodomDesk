@@ -156,25 +156,37 @@ impl VideoReceipts {
         if !self.legacy_ack_required && self.capacity == 0 {
             return msg;
         }
-        let Some(receipt) = receipt.take() else {
-            return msg;
-        };
         let Some(message::Union::VideoFrame(frame)) = &msg.union else {
             return msg;
         };
         let display = frame.display;
+        // A shared encoder cannot pace all viewers by one decoder's receipt.
+        // Keep the local ticket through the write, as for pre-window peers.
+        // A new single-viewer window starts in a fresh epoch.
+        if !self.legacy_ack_required && receipt.as_ref().is_some_and(|r| r.batch.shared) {
+            self.windows.remove(&display);
+            return msg;
+        }
+        let Some(receipt) = receipt.take() else {
+            return msg;
+        };
         if self.capacity == 0 {
             self.legacy.insert(display, receipt);
             return msg;
         }
 
         // A slow acknowledgement may shrink the window after the next frame
-        // was admitted. Only a held receipt signals a capture timeout here.
+        // was admitted. A held ticket normally signals a capture timeout.
+        // One trailing change can still share the live window and its deadline.
         let slot = self.windows.entry(display);
         let window = match slot {
             std::collections::hash_map::Entry::Occupied(e)
                 if e.get().stream == receipt.stream
-                    && e.get().held.is_none()
+                    && (e.get().held.is_none()
+                        || (receipt.batch.tail
+                            && e.get().packets.front().is_some_and(|p| {
+                                now.saturating_duration_since(p.sent) < ACK_TIMEOUT
+                            })))
                     && e.get().sequence < u32::MAX =>
             {
                 e.into_mut()
@@ -204,7 +216,13 @@ impl VideoReceipts {
             };
             window.latest = frame
                 .has_av1s()
-                .then(|| (Arc::downgrade(&receipt.owner), receipt.generation));
+                .then(|| (Arc::downgrade(&receipt.owner), receipt.batch.generation));
+        }
+        if receipt.batch.tail {
+            // Keep both packets ordered, even if the last ACK arrives first.
+            // Do not admit another capture until both have drained.
+            window.limit = 1;
+            window.clean = 0;
         }
         window.sequence += 1;
         if let Some(message::Union::VideoFrame(frame)) = &mut Arc::make_mut(&mut msg).union {
@@ -224,6 +242,23 @@ impl VideoReceipts {
             });
             window.bytes += bytes;
             if window.full() {
+                // A large scroll can occupy most of the ACK timeout. Allow
+                // one newer delta behind it after the socket has drained.
+                if !self.legacy_ack_required
+                    && self.capacity >= 2
+                    && kbps > 0
+                    && window.sequence > 1
+                    && window.packets.len() == 1
+                    && !receipt.batch.tail
+                    && (window.byte_budget..BYTE_WATERMARK).contains(&bytes)
+                    && frame.has_av1s()
+                    && frame.av1s().frames.first().is_some_and(|f| !f.key)
+                {
+                    let mut pending = receipt.owner.pending.lock().unwrap();
+                    if pending.isolate_slow && pending.generation == receipt.batch.generation {
+                        pending.allow_tail = true;
+                    }
+                }
                 window.held = Some(receipt);
             }
         }
@@ -501,6 +536,91 @@ mod tests {
         c.qos.lock().unwrap().on_connection_open(6);
         let _ = enqueue(&mut v, 256 * 1024);
         assert_eq!(v.windows[&0].byte_budget, BYTE_WATERMARK);
+    }
+
+    #[test]
+    fn one_written_delta_can_be_followed_by_one_change_before_its_ack() {
+        use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames};
+        for reversed in [false, true] {
+            let c = Arc::new(VideoFrameController::default());
+            c.set_isolation(true);
+            {
+                let mut qos = c.qos.lock().unwrap();
+                qos.new_display("monitor0".into());
+                qos.on_connection_open(5);
+                qos.store_bitrate("monitor0", 1200);
+            }
+            let mut v = VideoReceipts::negotiate(false, 2);
+            let now = Instant::now();
+            let enqueue = |v: &mut VideoReceipts, at: Instant, key: bool| {
+                let mut msg = Message::new();
+                msg.mut_video_frame().set_av1s(EncodedVideoFrames {
+                    frames: vec![EncodedVideoFrame {
+                        data: vec![42; 128 * 1024].into(),
+                        key,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                let r = c.receipt(c.begin([5].into_iter()), 5);
+                let mut write = r.track_write(128 * 1024);
+                let msg = v.prepare(Arc::new(msg), &mut Some(r), at);
+                write.blocked(None);
+                assert!(!c.can_sample_tail());
+                write.complete();
+                msg.video_frame().receipt.as_ref().unwrap().clone()
+            };
+            for (legacy, capacity, key) in [(true, 2, false), (false, 1, false), (false, 2, true)] {
+                let mut other = VideoReceipts::negotiate(legacy, capacity);
+                let start = send(&mut other, &c, 0, now).unwrap();
+                other.ack(start, now);
+                let receipt = enqueue(&mut other, now, key);
+                assert!(!c.can_sample_tail());
+                other.ack(receipt, now);
+            }
+            let start = enqueue(&mut v, now, false);
+            assert!(!c.can_sample_tail());
+            v.ack(start, now);
+            // A full one-packet window isn't necessarily over the byte budget.
+            c.qos.lock().unwrap().store_bitrate("monitor0", 16000);
+            let ordinary = enqueue(&mut v, now, false);
+            assert!(v.windows[&0].bytes < v.windows[&0].byte_budget);
+            assert!(!c.can_sample_tail());
+            v.ack(ordinary, now);
+            c.qos.lock().unwrap().store_bitrate("monitor0", 1200);
+            c.set_isolation(false);
+            let recorded = enqueue(&mut v, now, false);
+            assert!(!c.can_sample_tail());
+            v.ack(recorded, now);
+            c.set_isolation(true);
+            let scroll = enqueue(&mut v, now, false);
+            assert!(c.can_sample_tail());
+            assert!(!c.wait(Duration::ZERO));
+            let tail = enqueue(&mut v, now + Duration::from_millis(300), false);
+            assert!(!c.can_sample_tail());
+            assert_eq!(tail.epoch, scroll.epoch);
+            assert_eq!(tail.sequence, scroll.sequence + 1);
+            assert_eq!(v.windows[&0].packets.len(), 2);
+            let (first, last) = if reversed {
+                (tail, scroll)
+            } else {
+                (scroll, tail)
+            };
+            v.ack(first, now + Duration::from_millis(400));
+            assert!(!c.wait(Duration::ZERO));
+            v.ack(last, now + Duration::from_millis(420));
+            assert!(c.wait(Duration::ZERO));
+
+            let next = enqueue(&mut v, now, false);
+            assert!(c.can_sample_tail());
+            let _ = enqueue(&mut v, now + Duration::from_millis(300), false);
+            assert!(v.expire(now + ACK_TIMEOUT).is_empty());
+            assert!(c.wait(Duration::ZERO));
+            let fresh = enqueue(&mut v, now + ACK_TIMEOUT, true);
+            assert_ne!(fresh.epoch, next.epoch);
+            v.ack(next, now + ACK_TIMEOUT);
+            assert!(!c.wait(Duration::ZERO));
+        }
     }
 
     fn open_three_packet_window() -> (VideoReceipts, Arc<VideoFrameController>, Instant) {
