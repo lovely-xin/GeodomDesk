@@ -3754,6 +3754,17 @@ impl LoginConfigHandler {
         serde_json::to_string::<HashMap<String, String>>(&x).unwrap_or_default()
     }
 
+    fn video_receipt_window(&self) -> u32 {
+        if self.conn_type == ConnType::DEFAULT_CONN
+            && self.cli_identity.is_none()
+            && adaptive_video::mode().enabled
+        {
+            adaptive_video::RECEIPT_WINDOW
+        } else {
+            0
+        }
+    }
+
     /// Create a [`Message`] for login.
     fn create_login_msg(
         &self,
@@ -3847,6 +3858,9 @@ impl LoginConfigHandler {
             option: self.get_option_message(true).into(),
             session_id: self.session_id,
             version: crate::VERSION.to_string(),
+            // Old hosts only understand the boolean. Leave it clear so they
+            // continue to release frames on local write completion.
+            video_receipt_window: self.video_receipt_window(),
             os_login,
             hwid,
             avatar,

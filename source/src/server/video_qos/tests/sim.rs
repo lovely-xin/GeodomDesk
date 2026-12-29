@@ -816,9 +816,9 @@ pub fn bound_violations(s: &Summary) -> Vec<&'static str> {
         );
     } else if let Some((queue_p95_bound_ms, below_half_bound_pct)) = match name {
         // Real congestion must be detected, drained and recovered from.  With a CBR
-        // encoder only the bitrate drains the queue, and three probe replies at one
-        // second cadence plus a three second ratio cooldown are needed before a
-        // confirmed cut, so a few seconds of queue are inherent there.  Without
+        // encoder only the bitrate drains the queue. Two consecutive bad replies
+        // or a three-second stall confirm a cut, and further cuts are spaced at
+        // least three seconds apart, so queues can last a few seconds. Without
         // ABR nothing drains a CBR queue at all, so that combination is reported
         // but not asserted.
         "bandwidth_halved_30" => Some((3000, 40.0)),

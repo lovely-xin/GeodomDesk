@@ -47,7 +47,7 @@ fn unavailable_abr_or_minimum_bitrate_does_not_prevent_fps_reduction() {
 #[test]
 fn severe_delay_and_timeout_bypass_bitrate_cooldown() {
     let mut qos = abr_session();
-    qos.adjust_ratio_instant = qos.now();
+    qos.last_bitrate_cut = Some(qos.now());
     qos.user_network_delay(1, 1200);
     assert_eq!(qos.fps(), 15);
     qos.user_delay_response_elapsed(1, 2500);
@@ -70,16 +70,97 @@ fn a_single_stall_does_not_cut_bitrate() {
 }
 
 #[test]
-fn a_stall_beyond_three_seconds_cuts_bitrate() {
+fn idle_accounting_does_not_delay_a_cut_but_real_cuts_are_spaced() {
     let mut qos = abr_session();
     let ratio = qos.ratio();
-    qos.user_delay_response_elapsed(1, 2001);
+    qos.update_display_data("test", 0);
+    for _ in 0..2 {
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 400);
+    }
+    let first = qos.ratio();
+    assert!(first < ratio, "the idle window did not reduce bitrate");
+
+    qos.advance_ms(2999);
+    qos.user_network_delay(1, 400);
+    assert_eq!(qos.ratio(), first);
+    qos.advance_ms(1);
     qos.update_display_data("test", 30);
+    let second = qos.ratio();
+    assert!(second < first, "confirmed congestion survived the cooldown");
+    qos.advance_ms(3000);
+    qos.update_display_data("test", 30);
+    assert_eq!(qos.ratio(), second, "no new measurement");
+}
+
+#[test]
+fn sustained_stall_brakes_once_without_waiting_for_capture() {
+    for first_tick in [2000, 2001] {
+        let mut qos = abr_session();
+        let ratio = qos.ratio();
+        qos.user_delay_response_elapsed(1, first_tick);
+        qos.update_display_data("test", 30);
+        assert_eq!(qos.ratio(), ratio);
+        qos.advance_ms(1000);
+        qos.user_delay_response_elapsed(1, first_tick + 1000);
+        assert_eq!(qos.ratio(), ratio / 2.0);
+        for elapsed in [4001, 5001, 6001] {
+            qos.advance_ms(1000);
+            qos.user_delay_response_elapsed(1, elapsed);
+            qos.update_display_data("test", 30);
+        }
+        qos.user_network_delay(1, 6100);
+        qos.update_display_data("test", 30);
+        assert_eq!(qos.ratio(), ratio / 2.0, "one stalled probe and its reply");
+    }
+}
+
+#[test]
+fn stall_during_another_viewers_cooldown_needs_no_capture_tick() {
+    for recovered in [true, false] {
+        let mut qos = abr_session();
+        qos.users.insert(2, UserData::default());
+        qos.user_network_delay(2, 10);
+        qos.user_network_delay(1, 400);
+        qos.user_network_delay(1, 400);
+        let first = qos.ratio();
+        qos.advance_ms(2000);
+        qos.user_delay_response_elapsed(2, 3000);
+        assert_eq!(qos.ratio(), first);
+        if recovered {
+            qos.user_network_delay(2, 10);
+        }
+        qos.advance_ms(1000);
+        if recovered {
+            qos.update_display_data("test", 30);
+            assert_eq!(qos.ratio(), first);
+        } else {
+            qos.user_delay_response_elapsed(2, 4000);
+            assert_eq!(qos.ratio(), first / 2.0);
+        }
+    }
+}
+
+#[test]
+fn viewers_do_not_combine_spikes_or_keep_a_recovered_cut() {
+    let mut qos = abr_session();
+    qos.users.insert(2, UserData::default());
+    qos.user_network_delay(2, 10);
+    let ratio = qos.ratio();
+    qos.user_network_delay(1, 400);
+    qos.user_network_delay(2, 1200);
     assert_eq!(qos.ratio(), ratio);
+    qos.user_network_delay(1, 400);
+    let first = qos.ratio();
+    assert_eq!(first, ratio * 0.85, "only viewer 1 confirmed");
+
     qos.advance_ms(1000);
-    qos.user_delay_response_elapsed(1, 3001);
+    qos.user_network_delay(2, 1200);
+    assert_eq!(qos.ratio(), first);
+    qos.user_network_delay(2, 10);
+    qos.advance_ms(2000);
     qos.update_display_data("test", 30);
-    assert!(qos.ratio() < ratio, "still out at the next tick");
+    assert_eq!(qos.ratio(), first, "viewer 2 recovered before the next cut");
 }
 
 #[test]

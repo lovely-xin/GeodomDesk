@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 pub(super) const BASE: usize = 30;
+pub(crate) const RECEIPT_WINDOW: u32 = 3;
 
 pub(crate) struct VideoMode {
     pub enabled: bool,

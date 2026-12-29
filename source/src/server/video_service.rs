@@ -218,6 +218,9 @@ struct PendingFrame {
     remaining: HashSet<i32>,
     input: InputWake,
     last_write: Option<(usize, Duration)>,
+    // A receipt window may admit the next frame before the current write
+    // stalls. Track blocked transports across capture generations.
+    blocked_writes: usize,
     progressed: bool,
     paused: HashMap<i32, PausedViewer>,
     next_repair: Option<Instant>,
@@ -227,24 +230,34 @@ struct PendingFrame {
 // with entry into the pacing wait. Never use an input as a frame receipt.
 #[derive(Default)]
 struct InputWake {
-    last: Option<Instant>,
+    last_input: Option<Instant>,
+    last_wake: Option<Instant>,
     pending: Option<Instant>,
 }
 
 impl InputWake {
     fn signal(&mut self, now: Instant) -> bool {
-        let previous = self.last.replace(now);
-        if previous.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120)) {
+        self.last_input = Some(now);
+        // Rate-limit actual wakes. Updating the cooldown on every keystroke
+        // would suppress an entire burst of typing or scrolling.
+        if self
+            .last_wake
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120))
+        {
             return false;
         }
-        self.pending = Some(now);
-        true
+        self.pending.replace(now).is_none()
     }
 
     fn take(&mut self, now: Instant, period: Duration) -> bool {
-        self.pending
+        let fresh = self
+            .pending
             .take()
-            .is_some_and(|t| now.saturating_duration_since(t) < period)
+            .is_some_and(|t| now.saturating_duration_since(t) < period);
+        if fresh {
+            self.last_wake = Some(now);
+        }
+        fresh
     }
 }
 
@@ -275,6 +288,7 @@ impl Drop for FrameReceipt {
 
 // Record the AV1 flush even when an ACK window owns the capture receipt.
 pub(super) struct FrameWrite {
+    blocked: bool,
     owner: Arc<VideoFrameController>,
     generation: u64,
     enqueued: Instant,
@@ -298,6 +312,7 @@ impl FrameReceipt {
 
     pub(super) fn track_write(&self, bytes: usize) -> FrameWrite {
         FrameWrite {
+            blocked: false,
             owner: self.owner.clone(),
             generation: self.generation,
             enqueued: self.enqueued,
@@ -307,10 +322,27 @@ impl FrameReceipt {
 }
 
 impl FrameWrite {
+    pub(super) fn blocked(&mut self) {
+        if !self.blocked {
+            self.owner.pending.lock().unwrap().blocked_writes += 1;
+            self.blocked = true;
+        }
+    }
+
     pub(super) fn complete(self) {
-        let mut pending = self.owner.pending.lock().unwrap();
-        if pending.generation == self.generation {
-            pending.last_write = Some((self.bytes, self.enqueued.elapsed()));
+        if self.bytes != 0 {
+            let mut pending = self.owner.pending.lock().unwrap();
+            if pending.generation == self.generation {
+                pending.last_write = Some((self.bytes, self.enqueued.elapsed()));
+            }
+        }
+    }
+}
+
+impl Drop for FrameWrite {
+    fn drop(&mut self) {
+        if self.blocked {
+            self.owner.pending.lock().unwrap().blocked_writes -= 1;
         }
     }
 }
@@ -471,7 +503,9 @@ impl VideoFrameController {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub(super) fn signal_input(&self) {
         let mut pending = self.pending.lock().unwrap();
-        if pending.remaining.is_empty() && pending.input.signal(Instant::now()) {
+        // Remember a recent input even if the previous frame still has a
+        // receipt in flight. Only its receipt may release the capture wait.
+        if pending.input.signal(Instant::now()) && pending.remaining.is_empty() {
             self.ready.notify_one();
         }
     }
@@ -485,7 +519,7 @@ impl VideoFrameController {
             if wait.is_zero() {
                 return false;
             }
-            if pending.input.take(now, period) && pending.remaining.is_empty() {
+            if pending.remaining.is_empty() && pending.input.take(now, period) {
                 return true;
             }
             pending = self.ready.wait_timeout(pending, wait).unwrap().0;
@@ -498,7 +532,11 @@ impl VideoFrameController {
             return false;
         };
         if !pending.remaining.is_empty()
-            || pending.input.last.is_some_and(|t| t.elapsed() < period)
+            || pending.blocked_writes > 0
+            || pending
+                .input
+                .last_input
+                .is_some_and(|t| t.elapsed() < period)
             || sent == 0
             || elapsed > budget
             || elapsed.as_nanos() * bytes as u128 > budget.as_nanos() * sent as u128
@@ -507,6 +545,16 @@ impl VideoFrameController {
         }
         drop(pending);
         self.qos.lock().unwrap().allow_idle_quality()
+    }
+
+    pub(super) fn wait_remaining(&self, elapsed: Duration) -> Duration {
+        let limit =
+            if elapsed >= FRAME_WAIT_LIMIT && self.pending.lock().unwrap().blocked_writes > 0 {
+                Duration::from_millis(connection::SEND_TIMEOUT_VIDEO)
+            } else {
+                FRAME_WAIT_LIMIT
+            };
+        limit.saturating_sub(elapsed)
     }
 
     pub(super) fn wait(&self, timeout: Duration) -> bool {
@@ -1270,7 +1318,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
                 }
                 if !sent {
-                    if allow_detail && last_av1_work < spf * 4 / 5 {
+                    // One refinement after a quiet interval has more headroom
+                    // than a full burst after motion. Limit its input cost too.
+                    if allow_detail && last_av1_work < (spf * 2).min(Duration::from_millis(50)) {
                         static_refresh.recover_idle_quality(quality, |quiet, bytes, interval| {
                             frame_controller.idle_for(quiet, bytes, interval)
                         });
@@ -1353,13 +1403,13 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         if sent {
             let wait_started = Instant::now();
-            let deadline = wait_started + FRAME_WAIT_LIMIT;
             loop {
                 if vs.source.is_monitor() && check_privacy_mode_changed(&sp, display_idx, &c) {
                     return Ok(());
                 }
                 let now = Instant::now();
-                let remaining = deadline.saturating_duration_since(now);
+                let remaining =
+                    frame_controller.wait_remaining(now.saturating_duration_since(wait_started));
                 let mut interval = remaining.min(Duration::from_millis(300));
                 if isolate_slow {
                     let grace =
@@ -2218,6 +2268,18 @@ mod tests {
     }
 
     #[test]
+    fn sustained_input_can_still_advance_capture_without_renewing_the_cooldown() {
+        let mut wake = InputWake::default();
+        let start = Instant::now();
+        for offset in (0..=500).step_by(10) {
+            let now = start + Duration::from_millis(offset);
+            assert_eq!(wake.signal(now), offset % 120 == 0);
+            assert_eq!(wake.take(now, Duration::from_millis(16)), offset % 120 == 0);
+        }
+        assert_eq!(wake.last_input, Some(start + Duration::from_millis(500)));
+    }
+
+    #[test]
     fn input_advances_one_capture_and_never_acknowledges_a_frame() {
         let now = Instant::now();
         let mut wake = InputWake::default();
@@ -2230,6 +2292,11 @@ mod tests {
         assert!(!wake.take(now + Duration::from_millis(16), period));
         assert!(wake.signal(now + Duration::from_millis(150)));
         assert!(!wake.take(now + Duration::from_millis(200), period));
+        // An expired hint did not wake capture. Coalesce newer input while
+        // waiting for a receipt and use the newest timestamp on release.
+        assert!(wake.signal(now + Duration::from_millis(201)));
+        assert!(!wake.signal(now + Duration::from_millis(240)));
+        assert!(wake.take(now + Duration::from_millis(245), period));
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let controller = VideoFrameController::default();
@@ -2237,7 +2304,6 @@ mod tests {
             controller.signal_input();
             assert!(!controller.wait(Duration::ZERO));
             controller.acknowledge(7, None);
-            controller.signal_input();
             assert!(controller.wait_for_input(period, Duration::from_secs(1)));
             assert!(controller.pending.lock().unwrap().input.pending.is_none());
         }

@@ -934,5 +934,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Could not open the folder. Check permissions and try again.", "无法打开文件夹，请检查访问权限后重试。"),
         ("Folder request timed out. Refresh or reconnect.", "读取文件夹超时，请刷新或重新连接。"),
         ("File transfer service failed. Reconnect to try again.", "对方的文件传输服务已中断，请重新连接。"),
+        ("Display busy or unavailable, please try again later.", "当前屏幕正忙或暂时不可用，请稍后重新截屏。"),
+        ("Display no longer active.", "所选屏幕已不可用，请重新选择屏幕后再截屏。"),
+        ("Please change codec and try again.", "请在“显示设置”中更换编解码器后重新截屏。"),
+        ("Failed to take screenshot, please try again later.", "截屏失败，请稍后重试。"),
+        ("No cached screenshot", "没有可用的截图，请重新截屏。"),
     ].iter().cloned().collect();
 }

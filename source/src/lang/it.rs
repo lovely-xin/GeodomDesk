@@ -911,5 +911,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Could not open the folder. Check permissions and try again.", ""),
         ("Folder request timed out. Refresh or reconnect.", ""),
         ("File transfer service failed. Reconnect to try again.", ""),
+        ("Display busy or unavailable, please try again later.", ""),
+        ("Display no longer active.", ""),
+        ("Please change codec and try again.", ""),
+        ("Failed to take screenshot, please try again later.", ""),
+        ("No cached screenshot", ""),
    ].iter().cloned().collect();
 }

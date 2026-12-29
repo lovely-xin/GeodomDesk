@@ -51,6 +51,29 @@ fn idle_refinement_requires_fresh_clean_replies_from_every_viewer() {
 }
 
 #[test]
+fn healthy_idle_high_resolution_recovers_detail_without_a_motion_burst() {
+    for (adaptive, recording) in [(true, false), (false, false), (true, true)] {
+        let mut qos = session(true);
+        let viewer = qos.users.get_mut(&1).unwrap();
+        viewer.adaptive = adaptive;
+        viewer.record = recording;
+        qos.ratio = 0.30;
+        for _ in 0..24 {
+            // A quiet 4K screen: no new damage or frames to drive restoration.
+            qos.advance_ms(1000);
+            qos.store_bitrate(DISPLAY, (24_000.0 * qos.ratio) as u32);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data(DISPLAY, 0);
+        }
+        if adaptive && !recording {
+            assert_eq!(qos.ratio(), BR_BALANCED);
+        } else {
+            assert!(qos.ratio() < BR_SPEED);
+        }
+    }
+}
+
+#[test]
 fn static_to_dynamic_ratio_recovery() {
     println!("Static recovery: 90 s healthy video, 12 s confirmed 800 ms delay, 60 s healthy static screen, then 90 s video. Bitrate is modeled as ratio * 6000 kbps.");
     println!("| restart profile | ratio after cut | ratio after static | time to 90% | time to 95% | final ratio | final FPS | modeled bitrate |");

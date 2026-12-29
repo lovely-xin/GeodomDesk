@@ -334,12 +334,17 @@ async fn missing_source_fails_once_and_does_not_skip_the_next_job() {
     let next = dir.0.join("next.txt");
     std::fs::write(&next, b"next").unwrap();
     let mut jobs = vec![failed, sender(next, 8, false)];
-    let log = handle_read_jobs(&mut jobs, &mut stream).await.unwrap();
+    let mut activity = FileActivity::default();
+    let log = handle_read_jobs(&mut jobs, &mut stream, &mut activity)
+        .await
+        .unwrap();
     let status: serde_json::Value = serde_json::from_str(&log).unwrap();
     assert_eq!(status["done"], false);
     assert!(!status["error"].as_str().unwrap().is_empty());
     assert_eq!(jobs.len(), 1);
-    handle_read_jobs(&mut jobs, &mut stream).await.unwrap();
+    handle_read_jobs(&mut jobs, &mut stream, &mut activity)
+        .await
+        .unwrap();
     let mut events = Vec::new();
     for _ in 0..2 {
         let bytes = tokio::time::timeout(Duration::from_secs(3), peer.next())
