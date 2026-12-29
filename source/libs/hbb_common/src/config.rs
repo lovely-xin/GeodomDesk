@@ -738,6 +738,10 @@ thread_local! {
 fn load_import<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
     path: &Path,
 ) -> crate::ResultType<T> {
+    strict_fields(|| try_load_path(path))
+}
+
+fn strict_fields<T>(read: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -746,7 +750,13 @@ fn load_import<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
     }
 
     let _restore = Restore(STRICT_CONFIG_IMPORT.replace(true));
-    try_load_path(path)
+    read()
+}
+
+fn malformed_config(error: &confy::ConfyError) -> bool {
+    matches!(error, confy::ConfyError::BadTomlData(_))
+        || matches!(error, confy::ConfyError::ReadConfigurationFileError(e)
+            if e.kind() == std::io::ErrorKind::InvalidData)
 }
 
 fn try_load_path_for_store<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
@@ -754,11 +764,7 @@ fn try_load_path_for_store<T: serde::Serialize + serde::de::DeserializeOwned + D
 ) -> crate::ResultType<T> {
     match confy::load_path(path) {
         Ok(config) => Ok(config),
-        Err(error)
-            if matches!(&error, confy::ConfyError::BadTomlData(_))
-                || matches!(&error, confy::ConfyError::ReadConfigurationFileError(error)
-                    if error.kind() == std::io::ErrorKind::InvalidData) =>
-        {
+        Err(error) if malformed_config(&error) => {
             crate::throttled_log!(
                 CONFIG_STORE_LOG_INTERVAL,
                 warn,
@@ -2114,30 +2120,48 @@ impl PeerConfig {
         Self::load_file(id, scope, &path)
     }
 
+    /// A damaged profile must never look like an empty password slot during migration.
+    /// Skip malformed files, but propagate I/O errors so a later launch can retry.
+    pub fn load_for_import(id: &str) -> Result<Option<Self>> {
+        let scope = Self::scope();
+        let path = Self::scoped_path(id, scope.as_deref());
+        let _lock = CONFIG.read().unwrap();
+        let mut config = match strict_fields(|| confy::load_path::<Self>(&path)) {
+            Ok(peer) => peer,
+            Err(error) if malformed_config(&error) => return Ok(None),
+            Err(confy::ConfyError::GeneralLoadError(e))
+                if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => return Err(error.into()),
+        };
+        config.loaded_scope = scope;
+        config.decode_fields();
+        Ok(Some(config))
+    }
+
+    fn decode_fields(&mut self) -> bool {
+        let (password, _, mut migrate) =
+            decrypt_vec_or_original(&self.password, PASSWORD_ENC_VERSION);
+        self.password = password;
+        for opt in ["rdp_password", "os-username", "os-password"] {
+            if let Some(value) = self.options.get_mut(opt) {
+                let (plain, _, update) = decrypt_str_or_original(value, PASSWORD_ENC_VERSION);
+                *value = plain;
+                migrate |= update;
+            }
+        }
+        // Trust credentials stay in their dedicated store.
+        self.trusted_device_v2.clear();
+        migrate
+    }
+
     fn load_file(id: &str, scope: Option<String>, path: &Path) -> PeerConfig {
         let _lock = CONFIG.read().unwrap();
-        match confy::load_path(path) {
-            Ok(config) => {
-                let mut config: PeerConfig = config;
+        match confy::load_path::<Self>(path) {
+            Ok(mut config) => {
                 config.loaded_scope = scope;
-                let mut store = false;
-                let (password, _, store2) =
-                    decrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION);
-                config.password = password;
-                store = store || store2;
-                for opt in ["rdp_password", "os-username", "os-password"] {
-                    if let Some(v) = config.options.get_mut(opt) {
-                        let (encrypted, _, store2) =
-                            decrypt_str_or_original(v, PASSWORD_ENC_VERSION);
-                        *v = encrypted;
-                        store = store || store2;
-                    }
-                }
-                if store {
+                if config.decode_fields() {
                     config.store_(id);
                 }
-                // Credentials must not reach general-purpose peer settings or UI data.
-                config.trusted_device_v2.clear();
                 config
             }
             Err(err) => {

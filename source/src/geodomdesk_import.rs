@@ -8,7 +8,6 @@ use serde_derive::Serialize;
 use std::{collections::HashSet, fs};
 
 mod data;
-const INITIAL_IMPORT: &str = "geodomdesk-initial-import";
 
 #[derive(Default, Serialize)]
 pub(crate) struct ImportReport {
@@ -21,7 +20,10 @@ pub(crate) struct ImportReport {
 }
 
 pub(crate) fn import() -> ResultType<ImportReport> {
-    let scope = PeerConfig::scope();
+    import_for(PeerConfig::scope())
+}
+
+fn import_for(scope: Option<String>) -> ResultType<ImportReport> {
     let project = ProjectDirs::from("", "", "RustDesk")
         .ok_or_else(|| hbb_common::anyhow::anyhow!("RustDesk user directory is unavailable"))?;
     let key = Config::get_option("key");
@@ -36,8 +38,14 @@ fn import_devices(data: data::UserData, key: &str, scope: Option<String>) -> Res
     };
     let mut known = HashSet::new();
     for device in data.devices {
+        let Some(mut peer) = PeerConfig::load_for_import(&device.id)? else {
+            report.skipped += 1;
+            if !device.password.is_empty() {
+                report.passwords_skipped += 1;
+            }
+            continue;
+        };
         known.insert(device.id.clone());
-        let mut peer = PeerConfig::load(&device.id);
         if peer.loaded_scope != scope {
             hbb_common::bail!("Account changed during device import");
         }
@@ -100,9 +108,6 @@ fn import_devices(data: data::UserData, key: &str, scope: Option<String>) -> Res
     }
     let favorites = data.favorites.into_iter().filter(|id| known.contains(id)).collect();
     report.favorites_added = LocalConfig::import_favorites(&scope, favorites)?;
-    if matches!(LocalConfig::get_option(INITIAL_IMPORT).as_str(), "pending" | "failed") {
-        LocalConfig::set_option(INITIAL_IMPORT.to_owned(), "Y".to_owned());
-    }
     Ok(report)
 }
 
@@ -129,38 +134,35 @@ fn preserve_modified(path: &std::path::Path, modified: Option<std::time::SystemT
 pub(crate) fn import_on_first_run() {
     static FIRST_RUN: std::sync::Once = std::sync::Once::new();
     FIRST_RUN.call_once(|| {
-        let state = LocalConfig::get_option(INITIAL_IMPORT);
-        if !state.is_empty() && state != "pending" {
-            return;
+        if let Err(error) = initial_import() {
+            hbb_common::log::warn!("Initial device import failed: {error}");
         }
-        // Upgrades with existing user data retain their explicit import choice.
-        if state.is_empty() {
-            let has_peers = fs::read_dir(Config::path("peers"))
-                .map(|entries| {
-                    entries.filter_map(Result::ok).any(|entry| {
-                        entry.path().extension().and_then(|s| s.to_str()) == Some("toml")
-                    })
-                })
-                .unwrap_or(false);
-            if has_peers || !LocalConfig::get_fav().is_empty() {
-                LocalConfig::set_option(INITIAL_IMPORT.to_owned(), "Y".to_owned());
-                return;
-            }
-        }
-        let source_exists = ProjectDirs::from("", "", "RustDesk")
-            .map(|project| project.config_dir().is_dir())
-            .unwrap_or(false);
-        if source_exists {
-            // Persist before the first device write so a stopped migration can resume.
-            LocalConfig::set_option(INITIAL_IMPORT.to_owned(), "pending".to_owned());
-            if let Err(error) = import() {
-                hbb_common::log::warn!("Initial device import failed: {error}");
-                LocalConfig::set_option(INITIAL_IMPORT.to_owned(), "failed".to_owned());
-                return;
-            }
-        } else if state == "pending" {
-            return;
-        }
-        LocalConfig::set_option(INITIAL_IMPORT.to_owned(), "Y".to_owned());
     });
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn initial_import() -> ResultType<()> {
+    let state = LocalConfig::get_option(LocalConfig::INITIAL_IMPORT);
+    if state.is_empty() {
+        // An upgrade with existing records leaves migration to the user.
+        if !LocalConfig::get_fav().is_empty() || data::has_peer_records(&Config::path("peers"))? {
+            return LocalConfig::skip_initial_import();
+        }
+    } else if state != "pending" {
+        return Ok(());
+    }
+
+    let Some(project) = ProjectDirs::from("", "", "RustDesk") else {
+        return Ok(());
+    };
+    if !project.config_dir().try_exists()? {
+        if state.is_empty() {
+            LocalConfig::skip_initial_import()?;
+        }
+        return Ok(());
+    }
+
+    // Without a durable marker a partial import looks like an upgrade on restart.
+    let owner = LocalConfig::begin_initial_import()?;
+    import_for(owner).map(|_| ())
 }

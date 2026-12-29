@@ -111,10 +111,66 @@ impl LocalConfig {
         })
     }
 
-    pub fn import_favorites(expected: &Option<String>, ids: Vec<String>) -> Result<usize> {
+    pub const INITIAL_IMPORT: &str = "geodomdesk-initial-import";
+    const IMPORT_SCOPE: &str = "geodomdesk-initial-import-scope";
+
+    fn commit_import<T>(update: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         Self::commit_local_update(|config| {
+            // Startup can fall back to defaults. Never save them over an unreadable
+            // profile or another process's more recent account and favorites.
+            let stored: Self = super::load_import(&Config::file_("_local"))?;
+            ensure!(
+                stored.options == config.options && stored.fav == config.fav,
+                "Local settings changed during device import"
+            );
+            update(config)
+        })
+    }
+
+    pub fn skip_initial_import() -> Result<()> {
+        Self::commit_import(|config| {
+            config.options.entry(Self::INITIAL_IMPORT.into()).or_insert_with(|| "Y".into());
+            Ok(())
+        })
+    }
+
+    pub fn begin_initial_import() -> Result<Option<String>> {
+        Self::commit_import(|config| {
+            let owner = scope(&config.options);
+            ensure!(
+                !matches!(owner.as_deref(), Some("pending" | "signed-out")),
+                "Device account unavailable during import"
+            );
+            if config.options.get(Self::INITIAL_IMPORT).is_some_and(|s| s == "pending") {
+                // Old pending records without an owner belong to the unscoped directory.
+                ensure!(
+                    config.options.get(Self::IMPORT_SCOPE) == owner.as_ref(),
+                    "Device import pending for a different account"
+                );
+            } else {
+                ensure!(!config.options.contains_key(Self::INITIAL_IMPORT), "Import already handled");
+                config.options.insert(Self::INITIAL_IMPORT.into(), "pending".into());
+                if let Some(key) = &owner {
+                    config.options.insert(Self::IMPORT_SCOPE.into(), key.clone());
+                }
+            }
+            Ok(owner)
+        })
+    }
+
+    pub fn import_favorites(expected: &Option<String>, ids: Vec<String>) -> Result<usize> {
+        Self::commit_import(|config| {
             ensure!(&scope(&config.options) == expected, "Account changed during import");
-            config.edit_favorites(ids, true)
+            let added = config.edit_favorites(ids, true)?;
+            // Completion and favorites must survive a restart together.
+            let state = config.options.get(Self::INITIAL_IMPORT).map(String::as_str);
+            if state == Some("failed")
+                || (state == Some("pending") && config.options.get(Self::IMPORT_SCOPE) == expected.as_ref())
+            {
+                config.options.insert(Self::INITIAL_IMPORT.into(), "Y".into());
+                config.options.remove(Self::IMPORT_SCOPE);
+            }
+            Ok(added)
         })
     }
 

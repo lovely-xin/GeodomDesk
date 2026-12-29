@@ -211,7 +211,35 @@ fn check_account_migration(file: &std::path::Path) {
     LocalConfig::set_account_session("shared", "cached", &profile(B, cached_id), false).unwrap();
     assert_eq!(PeerConfig::path(id), secondary_directory);
     assert_eq!(LocalConfig::get_fav(), [id]);
+    let marker = LocalConfig::INITIAL_IMPORT;
+    let saved = fs::read(file).unwrap();
+    fs::write(file, b"[options").unwrap();
+    assert!(LocalConfig::begin_initial_import().is_err());
+    assert!(LocalConfig::get_option(marker).is_empty());
+    assert_eq!(fs::read(file).unwrap(), b"[options");
+    fs::write(file, saved).unwrap();
+    let backup = file.with_extension("original");
+    fs::rename(file, &backup).unwrap();
+    fs::create_dir(file).unwrap();
+    assert!(LocalConfig::begin_initial_import().is_err());
+    assert!(LocalConfig::get_option(marker).is_empty());
+    fs::remove_dir(file).unwrap();
+    fs::rename(backup, file).unwrap();
+    let owner = LocalConfig::begin_initial_import().unwrap();
+    assert_eq!(owner, PeerConfig::scope());
+    LocalConfig::set_account_session("cached", "legacy", legacy, false).unwrap();
+    assert!(LocalConfig::begin_initial_import().is_err());
+    LocalConfig::set_account_session("legacy", "cached", &profile(B, cached_id), false).unwrap();
+    assert_eq!(LocalConfig::begin_initial_import().unwrap(), owner);
+    let pending = fs::read(file).unwrap();
+    fs::write(file, b"fav = ['changed-by-another-writer']").unwrap();
+    assert!(LocalConfig::import_favorites(&PeerConfig::scope(), vec!["999999999".into()]).is_err());
+    assert_eq!(LocalConfig::get_option(marker), "pending");
+    assert_eq!(LocalConfig::get_fav(), [id]);
+    assert_eq!(fs::read(file).unwrap(), b"fav = ['changed-by-another-writer']");
+    fs::write(file, pending).unwrap();
     assert!(LocalConfig::import_favorites(&None, vec!["999999999".into()]).is_err());
+    assert_eq!(LocalConfig::get_option_from_file(marker), "pending");
     assert_eq!(LocalConfig::get_fav(), [id]);
     assert_eq!(
         LocalConfig::import_favorites(&PeerConfig::scope(), vec![id.into(), "999999999".into()])
@@ -219,6 +247,7 @@ fn check_account_migration(file: &std::path::Path) {
         1
     );
     assert_eq!(LocalConfig::get_fav(), [id, "999999999"]);
+    assert_eq!(LocalConfig::get_option_from_file(marker), "Y");
     LocalConfig::set_account_session("cached", "legacy", legacy, false).unwrap();
     assert_ne!(PeerConfig::path(id), secondary_directory);
     assert!(LocalConfig::get_fav().is_empty());
@@ -231,6 +260,20 @@ fn check_account_migration(file: &std::path::Path) {
     // pending edits nor logout may appear committed to readers.
     let peer = PeerConfig::path(id);
     fs::create_dir_all(peer.parent().unwrap()).unwrap();
+    for damaged in [
+        &b"[options]\nalias = 'retained'\ninvalid = ["[..],
+        b"password = 'invalid type'",
+        b"password = []\n[options]\nalias = 7",
+        b"\xff\xfe",
+    ] {
+        fs::write(&peer, damaged).unwrap();
+        assert!(PeerConfig::load_for_import(id).unwrap().is_none());
+        assert_eq!(fs::read(&peer).unwrap(), damaged);
+    }
+    fs::remove_file(&peer).unwrap();
+    fs::create_dir(&peer).unwrap();
+    assert!(PeerConfig::load_for_import(id).is_err());
+    fs::remove_dir(&peer).unwrap();
     let mut original = PeerConfig::default();
     original.password = vec![2; 32];
     original.trusted_device_v2 = "fixture".to_owned();
