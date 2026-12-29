@@ -6933,6 +6933,10 @@ pub enum FileAuditType {
     RemoteReceive = 1,
 }
 
+pub(crate) fn has_desktop_viewer(active: &[AuthedConn]) -> bool {
+    active.iter().any(|c| c.conn_type == AuthConnType::Remote)
+}
+
 fn start_wakelock_thread() -> std_mpsc::SyncSender<()> {
     use crate::platform::{get_wakelock, WakeLock};
     let (tx, rx) = std_mpsc::sync_channel(1);
@@ -6944,10 +6948,7 @@ fn start_wakelock_thread() -> std_mpsc::SyncSender<()> {
                 Ok(()) => {
                     let (empty, remote) = {
                         let active = AUTHED_CONNS.lock().unwrap();
-                        (
-                            active.is_empty(),
-                            active.iter().any(|c| c.conn_type == AuthConnType::Remote),
-                        )
+                        (active.is_empty(), has_desktop_viewer(&active))
                     };
                     let keep_awake = config::Config::get_bool_option(
                         keys::OPTION_KEEP_AWAKE_DURING_INCOMING_SESSIONS,
@@ -7199,6 +7200,8 @@ mod raii {
                 sender,
                 printer,
             });
+            #[cfg(target_os = "android")]
+            Self::notify_capture_change(conn_type);
             Self::check_wake_lock();
             use std::sync::Once;
             static _ONCE: Once = Once::new();
@@ -7212,6 +7215,19 @@ mod raii {
                     .on_connection_open(conn_id);
             }
             Self(conn_id, conn_type)
+        }
+
+        // The host can outlive the UI. Signal a change after releasing the
+        // registry lock and let Android read the current viewers when ready.
+        #[cfg(target_os = "android")]
+        fn notify_capture_change(kind: AuthConnType) {
+            if kind == AuthConnType::Remote {
+                if let Err(err) =
+                    scrap::android::call_main_service_set_by_name("refresh_capture", None, None)
+                {
+                    log::debug!("Could not notify Android capture service: {err}");
+                }
+            }
         }
 
         fn check_wake_lock() {
@@ -7329,14 +7345,14 @@ mod raii {
             // Clear per-connection state to avoid stale behavior if conn ids are reused.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             clear_relative_mouse_active(self.0);
-            AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);
-            let remote_count = AUTHED_CONNS
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|c| c.conn_type == AuthConnType::Remote)
-                .count();
-            if remote_count == 0 {
+            let no_desktop_viewers = {
+                let mut active = AUTHED_CONNS.lock().unwrap();
+                active.retain(|c| c.conn_id != self.0);
+                !has_desktop_viewer(&active)
+            };
+            #[cfg(target_os = "android")]
+            Self::notify_capture_change(self.1);
+            if no_desktop_viewers {
                 // The connection loop still owns its Remote entry until this drop.
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if self.1 == AuthConnType::Remote {
@@ -8353,6 +8369,46 @@ mod test {
         assert_eq!(violation, Some("login.option"));
     }
 
+    fn test_connection(
+        conn_id: i32,
+        conn_type: AuthConnType,
+        session_key: SessionKey,
+    ) -> AuthedConn {
+        AuthedConn {
+            conn_id,
+            conn_type,
+            session_key,
+            sender: mpsc::unbounded_channel().0,
+            printer: false,
+        }
+    }
+
+    #[test]
+    fn only_desktop_viewers_keep_screen_capture_active() {
+        use AuthConnType::*;
+        let session = |id| SessionKey {
+            peer_id: String::new(),
+            name: String::new(),
+            session_id: id,
+        };
+        let mut active = [
+            FileTransfer,
+            PortForward,
+            Terminal,
+            ViewCamera,
+            Remote,
+            Remote,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, kind)| test_connection(id as i32, kind, session(id as u64)))
+        .collect::<Vec<_>>();
+        active.pop();
+        assert!(has_desktop_viewer(&active));
+        active.pop();
+        assert!(!has_desktop_viewer(&active));
+    }
+
     #[test]
     fn only_a_newer_remote_control_of_the_same_session_keeps_the_screen_unlocked() {
         let replaced_by = super::raii::AuthedConnID::is_newer_session_remote;
@@ -8362,13 +8418,7 @@ mod test {
             name: "".to_owned(),
             session_id,
         };
-        let conn = |conn_id, conn_type, session_key| AuthedConn {
-            conn_id,
-            conn_type,
-            session_key,
-            sender: mpsc::unbounded_channel().0,
-            printer: false,
-        };
+        let conn = test_connection;
         let mine = key(7, "peer");
         let remote = AuthConnType::Remote;
 

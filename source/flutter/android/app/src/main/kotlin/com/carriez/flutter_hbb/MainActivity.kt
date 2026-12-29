@@ -44,14 +44,38 @@ import kotlin.concurrent.thread
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.lang.ref.WeakReference
 
 
 class MainActivity : FlutterActivity() {
     companion object {
-        var flutterMethodChannel: MethodChannel? = null
+        private var current: WeakReference<MainActivity>? = null
+        val flutterMethodChannel: MethodChannel?
+            get() = current?.get()?.activityChannel
         private var _rdClipboardManager: RdClipboardManager? = null
         val rdClipboardManager: RdClipboardManager?
-            get() = _rdClipboardManager;
+            get() = _rdClipboardManager
+
+        fun notifyServiceState() {
+            val host = current?.get() ?: return
+            val channel = host.activityChannel ?: return
+            if (MainService.isRunning && host.mainService == null) {
+                host.bindMainService()
+                if (host.serviceBound) return // Publish when the host controls are bound.
+            }
+            channel.invokeMethod(
+                "on_state_changed",
+                mapOf("name" to "input", "value" to InputService.isOpen.toString())
+            )
+            channel.invokeMethod(
+                "on_state_changed",
+                mapOf(
+                    "name" to "media",
+                    "value" to MainService.isReady.toString(),
+                    "running" to MainService.isRunning
+                )
+            )
+        }
     }
 
     private val channelTag = "mChannel"
@@ -82,10 +106,9 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        if (MainService.isReady) bindMainService()
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelTag)
         activityChannel = channel
-        flutterMethodChannel = channel
+        current = WeakReference(this)
         initFlutterChannel(channel)
         thread {
             try {
@@ -98,13 +121,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
-        val inputPer = InputService.isOpen
-        activity.runOnUiThread {
-            flutterMethodChannel?.invokeMethod(
-                "on_state_changed",
-                mapOf("name" to "input", "value" to inputPer.toString())
-            )
-        }
+        notifyServiceState()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -120,7 +137,7 @@ class MainActivity : FlutterActivity() {
         val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
             action = ACT_REQUEST_MEDIA_PROJECTION
         }
-        startActivityForResult(intent, REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION)
+        startActivity(intent)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -236,9 +253,6 @@ class MainActivity : FlutterActivity() {
             }
             return
         }
-        if (requestCode == REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION && resultCode == RES_FAILED) {
-            flutterMethodChannel?.invokeMethod("on_media_projection_canceled", null)
-        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -252,7 +266,7 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         documentPicker.close()
         activityChannel?.setMethodCallHandler(null)
-        if (flutterMethodChannel === activityChannel) flutterMethodChannel = null
+        if (current?.get() === this) current = null
         activityChannel = null
         // The process can outlive the UI whenever something keeps it alive:
         // MainService, or the accessibility InputService on its own. Only the
@@ -284,6 +298,7 @@ class MainActivity : FlutterActivity() {
             Log.d(logTag, "onServiceConnected")
             val binder = service as MainService.LocalBinder
             mainService = binder.getService()
+            notifyServiceState()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -298,20 +313,11 @@ class MainActivity : FlutterActivity() {
             // make sure result will be invoked, otherwise flutter will await forever
             when (call.method) {
                 "init_service" -> {
-                    bindMainService()
-                    if (MainService.isReady) {
-                        result.success(false)
-                        return@setMethodCallHandler
-                    }
-                    requestMediaProjection()
+                    if (MainService.isRunning) notifyServiceState() else requestMediaProjection()
                     result.success(true)
                 }
-                "start_capture" -> {
-                    mainService?.let {
-                        result.success(it.startCapture())
-                    } ?: let {
-                        result.success(false)
-                    }
+                "request_screen_capture" -> {
+                    result.success(mainService?.requestScreenCapture(this) == true)
                 }
                 "stop_service" -> {
                     Log.d(logTag, "Stop service")
@@ -353,14 +359,7 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "check_service" -> {
-                    Companion.flutterMethodChannel?.invokeMethod(
-                        "on_state_changed",
-                        mapOf("name" to "input", "value" to InputService.isOpen.toString())
-                    )
-                    Companion.flutterMethodChannel?.invokeMethod(
-                        "on_state_changed",
-                        mapOf("name" to "media", "value" to MainService.isReady.toString())
-                    )
+                    notifyServiceState()
                     result.success(true)
                 }
                 "stop_input" -> {

@@ -143,7 +143,7 @@ class InputService : AccessibilityService() {
     @RequiresApi(Build.VERSION_CODES.N)
     @Synchronized
     fun onMouseInput(mask: Int, _x: Int, _y: Int) {
-        if (ctx !== this) return
+        if (ctx !== this || !MainService.isReady) return
         // Older devices still support Back, Home and Recents.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N &&
             mask != BACK_UP && mask != WHEEL_BUTTON_DOWN && mask != WHEEL_BUTTON_UP
@@ -298,7 +298,7 @@ class InputService : AccessibilityService() {
     @RequiresApi(Build.VERSION_CODES.N)
     @Synchronized
     fun onTouchInput(mask: Int, _x: Int, _y: Int) {
-        if (ctx !== this || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        if (ctx !== this || !MainService.isReady || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         when (mask) {
             TOUCH_PAN_UPDATE -> {
                 mouseX -= _x * SCREEN_INFO.scale
@@ -465,7 +465,7 @@ class InputService : AccessibilityService() {
     @RequiresApi(Build.VERSION_CODES.N)
     fun onKeyEvent(data: ByteArray) {
         val generation = inputGeneration
-        if (ctx !== this) return
+        if (ctx !== this || !MainService.isReady) return
         val key = KeyEvent.parseFrom(data)
         val text = when {
             key.hasSeq() -> key.getSeq()

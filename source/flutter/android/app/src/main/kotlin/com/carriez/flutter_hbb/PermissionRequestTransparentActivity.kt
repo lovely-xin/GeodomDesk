@@ -16,6 +16,8 @@ class PermissionRequestTransparentActivity: Activity() {
         super.onCreate(savedInstanceState)
         Log.d(logTag, "onCreate PermissionRequestTransparentActivity: intent.action: ${intent.action}")
 
+        // Android delivers the original result to a recreated activity.
+        if (savedInstanceState != null) return
         when (intent.action) {
             ACT_REQUEST_MEDIA_PROJECTION -> {
                 val mediaProjectionManager =
@@ -36,19 +38,19 @@ class PermissionRequestTransparentActivity: Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_REQUEST_MEDIA_PROJECTION) {
+            val receiver = intent.getParcelableExtra<ResultReceiver>(EXT_MEDIA_PROJECTION_RESULT_RECEIVER)
             if (resultCode == RESULT_OK && data != null) {
-                launchService(data)
-            } else {
-                val resultReceiver =
-                    intent.getParcelableExtra<ResultReceiver>(EXT_MEDIA_PROJECTION_RESULT_RECEIVER)
-                if (resultReceiver != null) {
-                    resultReceiver.send(RES_FAILED, null)
+                if (receiver == null) {
+                    launchService(data)
                 } else {
-                    setResult(RES_FAILED)
+                    receiver.send(RESULT_OK, Bundle().apply {
+                        putParcelable(EXT_MEDIA_PROJECTION_RES_INTENT, data)
+                    })
                 }
+            } else {
+                receiver?.send(RESULT_CANCELED, null)
             }
         }
-
         finish()
     }
 
