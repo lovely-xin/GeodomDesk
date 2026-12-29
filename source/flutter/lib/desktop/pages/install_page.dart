@@ -47,7 +47,7 @@ class _InstallPageState extends State<InstallPage> {
       enableResizeEdges: windowManagerEnableResizeEdges,
       child: Container(
         child: Scaffold(
-            backgroundColor: Theme.of(context).colorScheme.background,
+            backgroundColor: Theme.of(context).colorScheme.surface,
             body: DesktopTab(controller: tabController)),
       ),
     );
@@ -69,6 +69,8 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   final RxBool startmenu = true.obs;
   final RxBool desktopicon = true.obs;
   final RxBool printer = false.obs;
+  final bool _reinstall = bind.mainIsInstalled();
+  bool _initialPrinter = false;
   final RxBool showProgress = false.obs;
   final RxBool btnEnabled = true.obs;
   final RxBool cancelEnabled = true.obs;
@@ -84,26 +86,27 @@ class _InstallPageBodyState extends State<_InstallPageBody>
     final installOptions = jsonDecode(bind.installInstallOptions());
     startmenu.value = installOptions['STARTMENUSHORTCUTS'] != '0';
     desktopicon.value = installOptions['DESKTOPSHORTCUTS'] != '0';
-    printer.value = installOptions['PRINTER'] == '1';
+    _initialPrinter = installOptions['PRINTER'] == '1';
+    printer.value = _initialPrinter;
   }
 
   Future<void> _loadPrinterStatus() async {
-    btnEnabled.value = false;
-    showProgress.value = true;
     try {
       final status = await bind
           .mainGetCommon(key: 'is-printer-installed')
           .timeout(_printerStatusTimeout);
-      printer.value = status == 'true';
-      if (status != 'true' && status != 'false') {
+      // A slow spooler must not delay installation or undo a manual choice.
+      if (!mounted || !btnEnabled.value || printer.value != _initialPrinter) {
+        return;
+      }
+      if (status == 'true' || status == 'false') {
+        _initialPrinter = status == 'true';
+        printer.value = _initialPrinter;
+      } else {
         debugPrint('Failed to check printer installation status: $status');
       }
     } catch (e) {
-      printer.value = false;
       debugPrint('Failed to check printer installation status: $e');
-    } finally {
-      showProgress.value = false;
-      btnEnabled.value = true;
     }
   }
 
@@ -111,7 +114,7 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   void initState() {
     windowManager.addListener(this);
     super.initState();
-    if (printer.value) {
+    if (_reinstall || printer.value) {
       _loadPrinterStatus();
     }
   }
@@ -119,6 +122,7 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   @override
   void dispose() {
     windowManager.removeListener(this);
+    controller.dispose();
     super.dispose();
   }
 
@@ -183,15 +187,21 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                           contentPadding: EdgeInsets.all(0.75 * em),
                         ),
                       ).workaroundFreezeLinuxMint().marginOnly(right: 10),
-                      Obx(
-                        () => OutlinedButton.icon(
-                          icon: Icon(Icons.folder_outlined, size: 16),
-                          onPressed:
-                              btnEnabled.value ? selectInstallPath : null,
-                          style: buttonStyle,
-                          label: Text(translate('Change Path')),
+                      if (_reinstall)
+                        Tooltip(
+                          message: translate('reinstall-directory-tip'),
+                          child: const Icon(Icons.lock_outline, size: 18),
+                        )
+                      else
+                        Obx(
+                          () => OutlinedButton.icon(
+                            icon: const Icon(Icons.folder_outlined, size: 16),
+                            onPressed:
+                                btnEnabled.value ? selectInstallPath : null,
+                            style: buttonStyle,
+                            label: Text(translate('Change Path')),
+                          ),
                         ),
-                      ),
                     ],
                   ),
                   TableRow(
@@ -235,7 +245,8 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                             onTap: () => launchUrlString(
                                 'https://github.com/lovely-xin/GeodomDesk/blob/main/LICENSE'),
                             child: Tooltip(
-                              message: 'https://github.com/lovely-xin/GeodomDesk/blob/main/LICENSE',
+                              message:
+                                  'https://github.com/lovely-xin/GeodomDesk/blob/main/LICENSE',
                               child: Row(children: [
                                 Icon(Icons.launch_outlined, size: 16)
                                     .marginOnly(right: 5),
@@ -307,7 +318,11 @@ class _InstallPageBodyState extends State<_InstallPageBody>
       String args = '';
       if (startmenu.value) args += ' startmenu';
       if (desktopicon.value) args += ' desktopicon';
-      if (printer.value) args += ' printer';
+      if (_reinstall && _initialPrinter == printer.value) {
+        args += ' keep-printer';
+      } else if (printer.value) {
+        args += ' printer';
+      }
       bind.installInstallMe(options: args, path: installPath);
     }
 

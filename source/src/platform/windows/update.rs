@@ -36,17 +36,47 @@ fn check_root(path: &Path) -> ResultType<()> {
     Ok(())
 }
 
-fn running_service(name: &str) -> ResultType<Option<Service>> {
+fn service_uses_exe(command: &Path, expected: &str) -> bool {
+    let value = command.to_string_lossy();
+    let path = value
+        .trim()
+        .strip_suffix(" --service")
+        .unwrap_or(value.trim());
+    let path = path
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(path);
+    Path::new(path)
+        .as_os_str()
+        .eq_ignore_ascii_case(Path::new(expected).as_os_str())
+}
+
+fn running_service(name: &str, expected: Option<&str>) -> ResultType<Option<Service>> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    let service = match manager.open_service(name, ServiceAccess::QUERY_STATUS) {
+    let mut access = ServiceAccess::QUERY_STATUS;
+    if expected.is_some() {
+        access |= ServiceAccess::QUERY_CONFIG;
+    }
+    let service = match manager.open_service(name, access) {
         Ok(service) => service,
         Err(windows_service::Error::Winapi(e))
             if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
         {
-            return Ok(None)
+            if expected.is_some()
+                && !super::config::is_outgoing_only()
+                && super::Config::get_option("stop-service") != "Y"
+            {
+                bail!("The installed service is missing. Repair the installation before updating");
+            }
+            return Ok(None);
         }
         Err(e) => return Err(e.into()),
     };
+    if let Some(exe) = expected {
+        if !service_uses_exe(&service.query_config()?.executable_path, exe) {
+            bail!("The installed service points to a different application");
+        }
+    }
     match service.query_status()?.current_state {
         ServiceState::Running => Ok(Some(manager.open_service(
             name,
@@ -224,6 +254,8 @@ fn record_version(
     let key = open(subkey)?;
     let version = crate::VERSION.replace('-', ".");
     if !msi {
+        // Legacy EXE installers did not always write this marker.
+        key.set_value(super::REG_NAME_WINDOWS_INSTALLER, &0u32)?;
         key.set_value(
             "DisplayIcon",
             &get_custom_icon("", exe).unwrap_or_else(|| exe.to_owned()),
@@ -248,12 +280,46 @@ fn record_version(
 }
 
 pub fn update_me(debug: bool) -> ResultType<()> {
+    replace(debug, None)
+}
+
+pub(super) struct Reinstall<'a> {
+    pub(super) exe: &'a str,
+    pub(super) printer: Option<bool>,
+    pub(super) firewall: Option<bool>,
+}
+
+impl Reinstall<'_> {
+    pub(super) fn run(self, debug: bool) -> ResultType<()> {
+        replace(debug, Some(self))
+    }
+
+    pub(super) fn parameters(&self) -> String {
+        let mut args = format!("--silent-install {UPDATE_CHILD_ARG}");
+        if let Some(enable) = self.printer {
+            args.push_str(if enable { " printer=1" } else { " printer=0" });
+        }
+        if let Some(enable) = self.firewall {
+            args.push_str(if enable {
+                " FIREWALLRULES=1"
+            } else {
+                " FIREWALLRULES=0"
+            });
+        }
+        format!("{args} \"{}\"", self.exe)
+    }
+}
+
+fn replace(debug: bool, reinstall: Option<Reinstall<'_>>) -> ResultType<()> {
     let app = crate::get_app_name();
     validate_install_app_name(&app)?;
     let source = std::env::current_exe()?;
     let (subkey, path, _, exe) = get_install_info();
     if !Path::new(&exe).is_file() {
         bail!("{app} is not installed");
+    }
+    if reinstall.as_ref().is_some_and(|request| request.exe != exe) {
+        bail!("The installation changed during the update");
     }
     let child = std::env::args_os().any(|arg| arg == UPDATE_CHILD_ARG);
     let name = format!("{app}.exe");
@@ -264,12 +330,11 @@ pub fn update_me(debug: bool) -> ResultType<()> {
         }
         let main = sessions(&name, &exe, &[]);
         let tray = sessions(&name, &exe, &["--tray"]);
-        let code = installer_shell::launch_elevated(
-            &source,
-            &format!("--update {UPDATE_CHILD_ARG}"),
-            debug,
-        )?
-        .wait()?;
+        let params = match &reinstall {
+            Some(request) => request.parameters(),
+            None => format!("--update {UPDATE_CHILD_ARG}"),
+        };
+        let code = installer_shell::launch_elevated(&source, &params, debug)?.wait()?;
         if !Path::new(&path).join(".geodomdesk-update").try_exists()? {
             restore_windows(&name, &exe, tray, vec!["--tray"]);
             restore_windows(&name, &exe, main, vec![]);
@@ -280,9 +345,16 @@ pub fn update_me(debug: bool) -> ResultType<()> {
         return Ok(());
     }
 
-    let is_msi = is_msi_installed().ok();
-    let reg_msi_key = get_reg_msi_key(&subkey, is_msi)?;
-    let printer = remote_printer::is_rd_printer_installed(&app).unwrap_or(false);
+    let is_msi = is_msi_installed()?;
+    if is_msi && (reinstall.is_some() || !crate::is_custom_client()) {
+        bail!("Cannot install the EXE package over an existing MSI installation");
+    }
+    let reg_msi_key = is_msi.then(|| get_reg_msi_key(&subkey)).transpose()?;
+    // GeodomDesk uses a shared signed driver. An update leaves the queue,
+    // its settings and pending jobs intact unless a reinstall requests a change.
+    let refresh_printer = reinstall.is_none()
+        && app != "GeodomDesk"
+        && remote_printer::is_rd_printer_installed(&app).unwrap_or(false);
     if !directory::supports_acls(Path::new(&path))? {
         bail!("The installation volume cannot protect update backups");
     }
@@ -293,7 +365,7 @@ pub fn update_me(debug: bool) -> ResultType<()> {
             Path::new(win_topmost_window::ORIGIN_PROCESS_EXE),
             win_topmost_window::INJECTED_PROCESS_EXE,
         )),
-        is_msi.unwrap_or(true) && crate::is_custom_client(),
+        is_msi,
         directory::create,
     )?;
 
@@ -303,7 +375,7 @@ pub fn update_me(debug: bool) -> ResultType<()> {
             sessions(&name, &exe, &["--tray"]),
         )
     });
-    let service = running_service(&app)?;
+    let service = running_service(&app, reinstall.as_ref().map(|request| request.exe))?;
     let stop = || set_running(service.as_ref(), false);
     let start = || set_running(service.as_ref(), true);
     if let Err(e) = stop() {
@@ -323,18 +395,15 @@ pub fn update_me(debug: bool) -> ResultType<()> {
         if let Err(e) = record_version(
             &subkey,
             reg_msi_key.as_deref(),
-            is_msi.unwrap_or(false),
+            is_msi,
             &exe,
             get_directory_size_kb(&path),
         ) {
             log::warn!("Cannot update installed version in Windows: {e}");
         }
-        if printer {
-            for arg in ["--uninstall-remote-printer", "--install-remote-printer"] {
-                match Command::new(&source).arg(arg).status() {
-                    Ok(status) if status.success() => {}
-                    result => log::warn!("Printer refresh {arg} failed: {result:?}"),
-                }
+        if refresh_printer {
+            if let Err(e) = super::set_remote_printer(&app, true) {
+                log::warn!("Printer refresh failed: {e}");
             }
         }
     }
@@ -343,6 +412,9 @@ pub fn update_me(debug: bool) -> ResultType<()> {
         restore_windows(&name, &exe, main, vec![]);
     }
     result?;
+    if let Some(request) = reinstall {
+        super::apply_install_choices(&app, &exe, request.printer, request.firewall)?;
+    }
     log::info!("Update completed");
     Ok(())
 }
@@ -350,6 +422,38 @@ pub fn update_me(debug: bool) -> ResultType<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reinstall_keeps_the_registered_service_and_explicit_choices() {
+        let exe = r"C:\Program Files\R&D\GeodomDesk.exe";
+        assert!(service_uses_exe(
+            Path::new(r#""C:\Program Files\R&D\GEODOMDESK.exe" --service"#),
+            exe
+        ));
+        assert!(!service_uses_exe(
+            Path::new(r#""D:\GeodomDesk.exe" --service"#),
+            exe
+        ));
+        assert!(!service_uses_exe(
+            Path::new(&format!("{exe}.old --service")),
+            exe
+        ));
+        let mut request = Reinstall {
+            exe,
+            printer: None,
+            firewall: None,
+        };
+        assert_eq!(
+            request.parameters(),
+            format!("--silent-install --update-child \"{exe}\"")
+        );
+        request.printer = Some(false);
+        request.firewall = Some(true);
+        assert_eq!(
+            request.parameters(),
+            format!("--silent-install --update-child printer=0 FIREWALLRULES=1 \"{exe}\"")
+        );
+    }
 
     #[test]
     fn legacy_stop_can_stay_running_until_cleanup_finishes() {

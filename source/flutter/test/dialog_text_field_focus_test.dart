@@ -37,8 +37,6 @@ void main() {
     expect(changes, ['1', '3']);
   });
 
-  // Passes trivially on Flutter 3.24; the macOS arm64 CI job runs it against
-  // the 3.44-patched sources, where desktop fields select all on focus (#17143).
   testWidgets('dialog text field keeps the caret when it regains focus',
       (tester) async {
     final controller = TextEditingController();

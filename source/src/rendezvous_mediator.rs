@@ -415,7 +415,7 @@ impl RendezvousMediator {
 
     pub fn restart() {
         Self::restart_registration(Config::get_bool_option("stop-service"));
-        crate::test_nat_type();
+        crate::common::nat::refresh_nat_type();
         #[cfg(not(target_os = "ios"))]
         crate::geodomdesk_relay_probe::notify_network_change();
         log::info!("server restart");
@@ -475,14 +475,19 @@ impl RendezvousMediator {
                                 *timeout.write().unwrap() = FAST_RETRY_TIMEOUT;
                             }
                             let err = format!("rendezvous mediator error: {err}");
-                            // When user reboot, there might be below error, waiting too long
-                            // (CONNECT_TIMEOUT 18s) will make user think there is bug
+                            // Retry Windows connection resets and DNS failures promptly after resume.
                             if err.contains("10054") || err.contains("11001") {
-                                // No such host is known. (os error 11001)
-                                // An existing connection was forcibly closed by the remote host. (os error 10054): also happens for UDP
                                 *timeout.write().unwrap() = FAST_RETRY_TIMEOUT;
                             }
-                            log::error!("{err}");
+                            if err.contains("11001") || err.contains("failed to lookup address") {
+                                hbb_common::throttled_log!(
+                                    Duration::from_secs(120),
+                                    error,
+                                    "{err}"
+                                );
+                            } else {
+                                log::error!("{err}");
+                            }
                         }
                         // SHOULD_EXIT here is to ensure once one exits, the others also exit.
                         SHOULD_EXIT.store(true, Ordering::SeqCst);
@@ -547,6 +552,9 @@ impl RendezvousMediator {
         let mut ema_latency = 0;
         loop {
             let mut update_latency = || {
+                if last_register_resp.is_none() || fails > 0 {
+                    crate::common::nat::registration_restored();
+                }
                 last_register_resp = Some(Instant::now());
                 fails = 0;
                 reg_timeout = MIN_REG_TIMEOUT;
@@ -835,10 +843,14 @@ impl RendezvousMediator {
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
         let mut last_recv_msg = Instant::now();
-        // we won't support connecting to multiple rendzvous servers any more, so we can use a global variable here.
+        let mut awaiting_registration = true;
         Config::set_host_key_confirmed(&rz.host_prefix, false);
         loop {
             let mut update_latency = || {
+                if awaiting_registration {
+                    awaiting_registration = false;
+                    crate::common::nat::registration_restored();
+                }
                 let latency = last_register_sent
                     .map(|x| x.elapsed().as_micros() as i64)
                     .unwrap_or(0);

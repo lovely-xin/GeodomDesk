@@ -205,7 +205,14 @@ fn setup(
         install_package(&reader, &dir, ts)?;
     }
     #[cfg(windows)]
-    win::copy_runtime_broker(&dir);
+    if !clear
+        && !matches!(
+            args.first().map(String::as_str),
+            Some("--update" | "--install")
+        )
+    {
+        win::copy_runtime_broker(&dir);
+    }
     Ok(exe)
 }
 
@@ -249,6 +256,10 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) -> io::Result<()> {
     let exe = std::env::current_exe().unwrap_or_default();
     let exe_name = exe.file_name().unwrap_or_default();
     // run executable
+    let wait_for_install = matches!(
+        args.first().map(String::as_str),
+        Some("--silent-install" | "--update")
+    );
     let mut cmd = Command::new(path);
     cmd.args(args);
     #[cfg(windows)]
@@ -269,6 +280,13 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) -> io::Result<()> {
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+    }
+    if wait_for_install {
+        let status = cmd.status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!("Installation failed ({status})")));
+        }
+        return Ok(());
     }
     let _child = cmd.spawn()?;
 
@@ -353,7 +371,7 @@ fn launch() -> Result<(), String> {
 
 #[cfg(windows)]
 mod win {
-    use std::{fs, os::windows::process::CommandExt, path::Path, process::Command};
+    use std::{fs, path::Path};
 
     pub(super) fn lock_package(
         root: &Path,
@@ -431,11 +449,13 @@ mod win {
                 }
             }
         }
-        let _allow_err = Command::new("taskkill")
-            .args(&["/F", "/IM", "RuntimeBroker_geodomdesk.exe"])
-            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-            .output();
-        let _allow_err = std::fs::copy(src, &format!("{}\\{}", dir.to_string_lossy(), tgt));
+        // A running privacy window may still be using its broker. Leave it
+        // alone and let the next portable launch refresh the copy.
+        if let Err(err) = fs::copy(src, &target_file) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("Cannot refresh the privacy helper: {err}");
+            }
+        }
     }
 
     /// Check if the executable is a Quick Support version.

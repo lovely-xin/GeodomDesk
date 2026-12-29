@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:bot_toast/bot_toast.dart';
@@ -506,9 +505,30 @@ class DialogTextField extends StatelessWidget {
       required this.controller})
       : super(key: key);
 
+  // Flutter 3.24 restarts Android's IME on clearClient. In landscape Gboard
+  // closes on the empty editor. Attach the new editor before the old one
+  // detaches, using only the keyboard request from this focus change.
+  void _handoffKeyboard(bool focused) {
+    if (!focused) return;
+    final node = FocusManager.instance.primaryFocus;
+    final context = node?.context;
+    if (node == null || context == null || !context.mounted) return;
+    final view = View.of(context);
+    if (view.viewInsets.bottom == 0 ||
+        view.physicalSize.width <= view.physicalSize.height) {
+      return;
+    }
+    final editor = context.findAncestorStateOfType<EditableTextState>();
+    if (editor != null &&
+        editor.widget.controller == controller &&
+        node.consumeKeyboardToken()) {
+      editor.requestKeyboard();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Row(
+    final field = Row(
       children: [
         Expanded(
           child: Column(
@@ -550,6 +570,14 @@ class DialogTextField extends StatelessWidget {
         ),
       ],
     ).paddingSymmetric(vertical: 4.0);
+    if (!MyTheme.usesAndroidControls(context)) return field;
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      includeSemantics: false,
+      onFocusChange: _handoffKeyboard,
+      child: field,
+    );
   }
 }
 
@@ -565,7 +593,6 @@ class Dialog2FaField extends ValidationField {
     Key? key,
     required this.controller,
     this.autoFocus = true,
-    this.reRequestFocus = false,
     this.title,
     this.hintText,
     this.errorText,
@@ -575,7 +602,6 @@ class Dialog2FaField extends ValidationField {
 
   final TextEditingController controller;
   final bool autoFocus;
-  final bool reRequestFocus;
   final String? title;
   final String? hintText;
   final String? errorText;
@@ -590,7 +616,6 @@ class Dialog2FaField extends ValidationField {
       controller: controller,
       errorText: errorText,
       autoFocus: autoFocus,
-      reRequestFocus: reRequestFocus,
       hintText: hintText,
       readyCallback: readyCallback,
       onChanged: _onChanged,
@@ -639,7 +664,6 @@ class DialogEmailCodeField extends ValidationField {
     Key? key,
     required this.controller,
     this.autoFocus = true,
-    this.reRequestFocus = false,
     this.hintText,
     this.errorText,
     this.readyCallback,
@@ -648,7 +672,6 @@ class DialogEmailCodeField extends ValidationField {
 
   final TextEditingController controller;
   final bool autoFocus;
-  final bool reRequestFocus;
   final String? hintText;
   final String? errorText;
   final VoidCallback? readyCallback;
@@ -662,7 +685,6 @@ class DialogEmailCodeField extends ValidationField {
       controller: controller,
       errorText: errorText,
       autoFocus: autoFocus,
-      reRequestFocus: reRequestFocus,
       hintText: hintText,
       readyCallback: readyCallback,
       helperText: translate('verification_tip'),
@@ -704,7 +726,6 @@ class DialogVerificationCodeField extends StatefulWidget {
     required this.controller,
     required this.title,
     this.autoFocus = true,
-    this.reRequestFocus = false,
     this.helperText,
     this.hintText,
     this.errorText,
@@ -717,7 +738,6 @@ class DialogVerificationCodeField extends StatefulWidget {
 
   final TextEditingController controller;
   final bool autoFocus;
-  final bool reRequestFocus;
   final String title;
   final String? helperText;
   final String? hintText;
@@ -736,32 +756,14 @@ class DialogVerificationCodeField extends StatefulWidget {
 
 class _DialogVerificationCodeField extends State<DialogVerificationCodeField> {
   final _focusNode = FocusNode();
-  Timer? _timer;
-  Timer? _timerReRequestFocus;
   SimpleWrapper<String?> errorText = SimpleWrapper(null);
   String _preText = '';
 
   @override
   void initState() {
     super.initState();
-    if (widget.autoFocus) {
-      _timer =
-          Timer(Duration(milliseconds: 50), () => _focusNode.requestFocus());
-    }
     _preText = widget.controller.text;
     widget.controller.addListener(_onCodeChanged);
-
-    // software secure keyboard will take the focus since flutter 3.13
-    // request focus again when android account password obtain focus
-    if (isAndroid && widget.reRequestFocus) {
-      _focusNode.addListener(() {
-        if (_focusNode.hasFocus) {
-          _timerReRequestFocus?.cancel();
-          _timerReRequestFocus = Timer(
-              Duration(milliseconds: 100), () => _focusNode.requestFocus());
-        }
-      });
-    }
   }
 
   void _onCodeChanged() {
@@ -785,8 +787,6 @@ class _DialogVerificationCodeField extends State<DialogVerificationCodeField> {
   @override
   void dispose() {
     widget.controller.removeListener(_onCodeChanged);
-    _timer?.cancel();
-    _timerReRequestFocus?.cancel();
     _focusNode.unfocus();
     _focusNode.dispose();
     super.dispose();
@@ -814,7 +814,6 @@ class PasswordWidget extends StatefulWidget {
     Key? key,
     required this.controller,
     this.autoFocus = true,
-    this.reRequestFocus = false,
     this.hintText,
     this.errorText,
     this.title,
@@ -823,7 +822,6 @@ class PasswordWidget extends StatefulWidget {
 
   final TextEditingController controller;
   final bool autoFocus;
-  final bool reRequestFocus;
   final String? hintText;
   final String? errorText;
   final String? title;
@@ -836,33 +834,9 @@ class PasswordWidget extends StatefulWidget {
 class _PasswordWidgetState extends State<PasswordWidget> {
   bool _passwordVisible = false;
   final _focusNode = FocusNode();
-  Timer? _timer;
-  Timer? _timerReRequestFocus;
-
-  @override
-  void initState() {
-    super.initState();
-    if (widget.autoFocus) {
-      _timer =
-          Timer(Duration(milliseconds: 50), () => _focusNode.requestFocus());
-    }
-    // software secure keyboard will take the focus since flutter 3.13
-    // request focus again when android account password obtain focus
-    if (isAndroid && widget.reRequestFocus) {
-      _focusNode.addListener(() {
-        if (_focusNode.hasFocus) {
-          _timerReRequestFocus?.cancel();
-          _timerReRequestFocus = Timer(
-              Duration(milliseconds: 100), () => _focusNode.requestFocus());
-        }
-      });
-    }
-  }
 
   @override
   void dispose() {
-    _timer?.cancel();
-    _timerReRequestFocus?.cancel();
     _focusNode.unfocus();
     _focusNode.dispose();
     super.dispose();

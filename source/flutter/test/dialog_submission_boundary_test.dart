@@ -121,7 +121,9 @@ void main() {
       enter2FaDialog(gFFI.sessionId, gFFI.dialogManager);
       await tester.pumpAndSettle();
       final field = find.byType(TextField);
-      await tester.enterText(field, '12345');
+      expect(tester.widget<TextField>(field).focusNode!.hasPrimaryFocus, isTrue);
+      tester.testTextInput.enterText('12345');
+      await tester.pump();
       await tester.sendKeyEvent(key);
       await tester.pump();
       expect(binding.submitted, isEmpty);

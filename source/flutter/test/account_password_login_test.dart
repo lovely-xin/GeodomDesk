@@ -294,11 +294,29 @@ void main() {
 
     expect(tester.widget<TextField>(account).textInputAction,
         TextInputAction.next);
-    await tester.testTextInput.receiveAction(TextInputAction.next);
-    await tester.pumpAndSettle();
+    Future<void> switchField(Future<void> Function() move) async {
+      final ime = tester.testTextInput;
+      ime.log.clear();
+      await move();
+      await tester.pumpAndSettle();
+      final commands = ime.log.map((call) => call.method);
+      expect(commands, isNot(contains('TextInput.clearClient')));
+      expect(commands, isNot(contains('TextInput.hide')));
+      expect(commands.where((m) => m == 'TextInput.setClient'), hasLength(1));
+      expect(commands, contains('TextInput.show'));
+      expect(ime.isVisible, isTrue);
+    }
+
+    await switchField(
+        () => tester.testTextInput.receiveAction(TextInputAction.next));
     expect(password.hitTestable(), findsOneWidget);
     expect(tester.widget<TextField>(password).focusNode!.hasFocus, isTrue);
     expect(binding.requests, isEmpty);
+    await switchField(() async =>
+        tester.widget<TextField>(account).focusNode!.requestFocus());
+    expect(tester.widget<TextField>(account).focusNode!.hasFocus, isTrue);
+    await switchField(
+        () => tester.testTextInput.receiveAction(TextInputAction.next));
     tester.testTextInput.enterText('fixture');
     await tester.pumpAndSettle();
     expect(password.hitTestable(), findsOneWidget);
@@ -321,6 +339,7 @@ void main() {
     await tester.tap(cancel);
     await tester.pumpAndSettle();
     expect(find.byType(CustomAlertDialog), findsNothing);
+    expect(tester.testTextInput.isVisible, isFalse);
     expect(binding.requests, isEmpty);
   });
 
@@ -336,27 +355,44 @@ void main() {
       tester.view.reset();
       gFFI.dialogManager.dismissAll();
     });
-    await tester.pumpWidget(MaterialApp(
-      navigatorKey: globalKey,
-      home: const Scaffold(),
-    ));
-    final user =
-        UserPayload.fromJson({'name': 'account', 'email': 'a@example.org'});
-    final result = verificationCodeDialog(user, 'challenge', true);
+    await openLogin(tester);
+    await tester.enterText(find.byType(TextField).first, 'account');
+    await tester.enterText(find.byType(TextField).last, 'fixture');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 249);
+    await tester.pumpAndSettle();
+    final submit = find.widgetWithText(TextButton, 'Login');
+    await tester.ensureVisible(submit);
+    await tester.pumpAndSettle();
+    await tester.tap(submit);
+    await tester.pump();
+    binding.requests.single.complete(response({
+      'type': HttpType.kAuthResTypeEmailCheck,
+      'user': {'name': 'account', 'email': 'a@example.org'},
+      'secret': 'challenge',
+    }));
     await tester.pumpAndSettle();
     final code = find.byType(TextField).last;
-    await tester.enterText(code, '123');
-    tester.view.viewInsets = const FakeViewPadding(bottom: 249);
+    expect(tester.widget<TextField>(code).focusNode!.hasPrimaryFocus, isTrue);
+    expect(tester.testTextInput.isVisible, isTrue);
+    tester.testTextInput.enterText('123');
     await tester.pumpAndSettle();
     expect(code.hitTestable(), findsOneWidget);
     tester.testTextInput.hide();
+    tester.testTextInput.log.clear();
     tester.view.resetViewInsets();
     await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(tester.testTextInput.log.map((call) => call.method),
+        isNot(contains('TextInput.show')));
     expect(tester.widget<TextField>(code).controller!.text, '123');
+    await tester.tap(find.text('Cancel').last);
+    await tester.pumpAndSettle();
+    expect(find.byType(CustomAlertDialog), findsOneWidget);
+    expect(binding.requestPaths, ['/api/login']);
+    expect(binding.writes, isEmpty);
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
-    expect(await result, isNull);
-    expect(binding.requests, isEmpty);
+    expect(find.byType(CustomAlertDialog), findsNothing);
   });
 
   testWidgets('login options report one error and retry without clearing input',

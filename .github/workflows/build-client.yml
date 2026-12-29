@@ -60,6 +60,7 @@ jobs:
       windows: ${{ steps.scope.outputs.windows }}
       ubuntu: ${{ steps.scope.outputs.ubuntu }}
       android: ${{ steps.scope.outputs.android }}
+      upgrade: ${{ steps.scope.outputs.upgrade }}
     steps:
       - name: Verify the requested build commit
         env:
@@ -75,7 +76,16 @@ jobs:
           fetch-depth: 0
       - name: Select validation platforms
         id: scope
-        run: PYTHONPATH=distribution python3 -m release.build_scope desk
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          PYTHONPATH=distribution python3 -m release.build_scope desk
+          if [[ -n "$BASE_SHA" ]] && ! git diff --quiet "$BASE_SHA" HEAD -- \
+            source/libs/portable source/src/platform/windows.rs source/src/platform/windows \
+            source/src/updater.rs source/flutter/lib/desktop/pages/install_page.dart \
+            distribution/tests/windows/test-windows-native.ps1; then
+            echo 'upgrade=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Read the GeodomDesk release version
         id: plan
         run: PYTHONPATH=distribution python3 -m release.build_inputs plan --source source
@@ -398,6 +408,27 @@ jobs:
           New-Item -ItemType Directory -Force ../windows-artifact | Out-Null
           Copy-Item ./target/release/rustdesk-portable-packer.exe ../windows-artifact/GeodomDesk.exe
           Copy-Item ./geodomdesk-build-config.json ../windows-artifact/
+      - name: Fetch previous Windows installer for upgrade checks
+        if: needs.plan.outputs.upgrade == 'true'
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $api="$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/latest"
+          $release=Invoke-RestMethod -Uri $api -Headers @{Authorization="Bearer $env:GH_TOKEN"} -StatusCodeVariable status -SkipHttpErrorCheck -MaximumRetryCount 2
+          if($status -eq 404){Write-Output 'No prior release. Testing a fresh installation.'; return}
+          if($status -ne 200){throw "Cannot read previous release ($status)"}
+          $asset=$release.assets | Where-Object name -Match '^geodomdesk-\d+\.\d+\.\d+-r\d+-windows-x64\.exe$' |
+            Sort-Object { [long]($_.name -split '-r|-windows')[1] } -Descending | Select-Object -First 1
+          if(-not $asset){Write-Output 'No prior Windows package. Testing a fresh installation.'; return}
+          if($asset.digest -notmatch '^sha256:[a-f0-9]{64}$'){throw 'Missing Windows release digest'}
+          $target=Join-Path $env:RUNNER_TEMP 'previous-windows.exe'
+          gh release download $release.tag_name --repo $env:GITHUB_REPOSITORY --pattern $asset.name --output $target
+          if($LASTEXITCODE -or (Get-Item -LiteralPath $target).Length -ne $asset.size -or
+              "sha256:$((Get-FileHash -LiteralPath $target).Hash)" -ne $asset.digest){throw 'Previous installer verification failed'}
+          Write-Output "Upgrade baseline: $($asset.name) $($asset.digest)"
+          "PREVIOUS_INSTALLER=$target" >> $env:GITHUB_ENV
       - name: Verify native Windows installation and fixed connection settings
         env:
           ENGINE_SHA256: ${{ needs.windows_engine.outputs.sha256 }}
@@ -505,7 +536,8 @@ jobs:
           python3 ../distribution/packaging/repack_deb.py --input "rustdesk-$VERSION.deb" --output ../ubuntu-artifact/geodomdesk.deb --version "$VERSION" --build-number "$BUILD_NUMBER" --cli target/release/geodomdesk-cli
           dpkg-deb -x ../ubuntu-artifact/geodomdesk.deb "$RUNNER_TEMP/geodomdesk-package"
           drm_lib="$RUNNER_TEMP/geodomdesk-package/usr/lib/geodomdesk/libdrmtap.so.0"
-          test -L "$drm_lib" && test -f "$drm_lib"
+          test -L "$drm_lib"
+          test -f "$drm_lib"
           renderer="$RUNNER_TEMP/geodomdesk-package/usr/share/geodomdesk/lib/libtexture_rgba_renderer_plugin.so"
           nm -D --defined-only --format=posix "$renderer" | awk '{print $1}' > "$RUNNER_TEMP/rgba-symbols"
           grep -Fx 'texture_rgba_renderer_plugin_register_with_registrar' "$RUNNER_TEMP/rgba-symbols"
