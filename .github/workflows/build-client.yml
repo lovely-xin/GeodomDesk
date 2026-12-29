@@ -505,7 +505,8 @@ jobs:
           python3 ../distribution/packaging/repack_deb.py --input "rustdesk-$VERSION.deb" --output ../ubuntu-artifact/geodomdesk.deb --version "$VERSION" --build-number "$BUILD_NUMBER" --cli target/release/geodomdesk-cli
           dpkg-deb -x ../ubuntu-artifact/geodomdesk.deb "$RUNNER_TEMP/geodomdesk-package"
           drm_lib="$RUNNER_TEMP/geodomdesk-package/usr/lib/geodomdesk/libdrmtap.so.0"
-          test -L "$drm_lib" && test -f "$drm_lib"
+          test -L "$drm_lib"
+          test -f "$drm_lib"
           renderer="$RUNNER_TEMP/geodomdesk-package/usr/share/geodomdesk/lib/libtexture_rgba_renderer_plugin.so"
           nm -D --defined-only --format=posix "$renderer" | awk '{print $1}' > "$RUNNER_TEMP/rgba-symbols"
           grep -Fx 'texture_rgba_renderer_plugin_register_with_registrar' "$RUNNER_TEMP/rgba-symbols"

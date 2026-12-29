@@ -1297,19 +1297,22 @@ fn get_valid_subkey() -> String {
     if !get_reg_of(&subkey, "InstallLocation").is_empty() {
         return subkey;
     }
-    let subkey = get_subkey(IS1, false);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
+    let native = get_subkey(&app_name, false);
+    if !get_reg_of(&native, "InstallLocation").is_empty() {
+        return native;
     }
-    let subkey = get_subkey(IS1, true);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
+    let wow = get_subkey(&app_name, true);
+    if !get_reg_of(&wow, "InstallLocation").is_empty() {
+        return wow;
     }
-    let subkey = get_subkey(&app_name, true);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
+    // Legacy Inno Setup keys can also belong to another product.
+    for key in [get_subkey(IS1, false), get_subkey(IS1, true)] {
+        let path = get_reg_of(&key, "InstallLocation");
+        if !path.is_empty() && Path::new(&path).join(format!("{app_name}.exe")).is_file() {
+            return key;
+        }
     }
-    return get_subkey(&app_name, false);
+    native
 }
 
 // Return install options other than InstallLocation.
@@ -1333,7 +1336,47 @@ pub fn get_install_options() -> String {
     serde_json::to_string(&opts).unwrap_or("{}".to_owned())
 }
 
-pub fn get_silent_install_options(printer_override: Option<bool>) -> &'static str {
+// An absent uninstall key means first install. Treat a broken registration as
+// a repair case rather than removing the default installation directory.
+fn registered_exe() -> ResultType<Option<String>> {
+    let (key, path, _, exe) = get_install_info();
+    let msi = get_windows_installer_state(&key)?;
+    if msi == Some(true) || get_msi_product_code(&key, msi)?.is_some() {
+        bail!("Cannot install the EXE package over an existing MSI installation");
+    }
+    match get_reg_string_of(&key, "InstallLocation")? {
+        None if msi.is_none() && !Path::new(&exe).try_exists()? => Ok(None),
+        Some(actual) if actual.trim_end_matches('\\') == path && Path::new(&exe).is_file() => {
+            validate_install_value(&exe)?;
+            Ok(Some(exe))
+        }
+        _ => bail!("The existing GeodomDesk installation needs repair"),
+    }
+}
+
+pub fn silent_install(printer: Option<bool>, debug: bool) -> ResultType<()> {
+    let child = std::env::args_os().any(|arg| arg == UPDATE_CHILD_ARG);
+    if let Some(exe) = registered_exe()? {
+        let firewall = requested_firewall()?;
+        if child && std::env::args_os().last().as_deref() != Some(Path::new(&exe).as_os_str()) {
+            bail!("The installation path changed during elevation");
+        }
+        return update::Reinstall {
+            exe: &exe,
+            printer,
+            firewall,
+        }
+        .run(debug);
+    }
+    // An elevated update must never become a new installation after a concurrent removal.
+    if child {
+        bail!("The installed application was removed before the update");
+    }
+    let options = get_silent_install_options(printer);
+    install_me(options, String::new(), true, debug)
+}
+
+fn get_silent_install_options(printer_override: Option<bool>) -> &'static str {
     if !is_win_10_or_greater() {
         return "desktopicon startmenu";
     }
@@ -1512,40 +1555,126 @@ pub fn remove_meta_toml_cmd(is_msi: bool, path: &str) -> String {
     }
 }
 
+fn firewall_argument(args: impl Iterator<Item = OsString>) -> Option<String> {
+    args.filter_map(|arg| {
+        let arg = arg.to_string_lossy();
+        let (key, value) = arg.split_once('=')?;
+        key.eq_ignore_ascii_case("FIREWALLRULES")
+            .then(|| value.to_owned())
+    })
+    .last()
+}
+
+fn parse_firewall_choice(value: &str) -> ResultType<bool> {
+    match value {
+        "0" | "N" | "n" => Ok(false),
+        "1" | "Y" | "y" => Ok(true),
+        _ => bail!("FIREWALLRULES must be 0, 1, Y, or N"),
+    }
+}
+
+fn requested_firewall() -> ResultType<Option<bool>> {
+    firewall_argument(std::env::args_os().skip(1))
+        .map(|value| parse_firewall_choice(&value))
+        .transpose()
+}
+
 fn resolve_firewall_rules(
     args: impl Iterator<Item = OsString>,
     read_saved: impl FnOnce() -> io::Result<String>,
 ) -> &'static str {
-    let value = args
-        .filter_map(|arg| {
-            let arg = arg.to_string_lossy();
-            let (key, value) = arg.split_once('=')?;
-            key.eq_ignore_ascii_case("FIREWALLRULES")
-                .then(|| value.to_owned())
-        })
-        .last()
-        .map(Ok)
-        .unwrap_or_else(read_saved);
-    let error = match value.as_deref() {
-        Ok("0" | "N" | "n") => return "0",
-        Ok("1" | "Y" | "y") => return "1",
+    let value = firewall_argument(args).map(Ok).unwrap_or_else(read_saved);
+    let error = match value {
+        Ok(value) => match parse_firewall_choice(&value) {
+            Ok(enabled) => return if enabled { "1" } else { "0" },
+            Err(err) => err.to_string(),
+        },
         Err(error) if error.kind() == io::ErrorKind::NotFound => return "1",
         Err(error) => error.to_string(),
-        _ => "FIREWALLRULES must be 0, 1, Y, or N".to_owned(),
     };
     log::warn!("Failed to resolve FIREWALLRULES: {error}; using the default value 1 and continuing installation");
     "1"
+}
+
+pub(crate) fn set_remote_printer(app: &str, enable: bool) -> ResultType<()> {
+    if enable {
+        remote_printer::install_update_printer(app)?;
+    } else {
+        remote_printer::uninstall_printer(app);
+    }
+    if remote_printer::is_rd_printer_installed(app)? != enable {
+        bail!("Printer installation did not reach the requested state");
+    }
+    Ok(())
+}
+
+fn apply_install_choices(
+    app: &str,
+    exe: &str,
+    printer: Option<bool>,
+    firewall: Option<bool>,
+) -> ResultType<()> {
+    if printer.is_none() && firewall.is_none() {
+        return Ok(());
+    }
+    let (key, _) =
+        RegKey::predef(HKEY_CLASSES_ROOT).create_subkey(format!(".{}", app.to_lowercase()))?;
+    if let Some(enable) = printer.filter(|_| is_win_10_or_greater()) {
+        set_remote_printer(app, enable)?;
+        key.set_value(REG_NAME_INSTALL_PRINTER, &if enable { "1" } else { "0" })?;
+    }
+    if let Some(enable) = firewall {
+        let netsh = installer_shell::get_system_executable("netsh.exe")?;
+        let rule = |action: &str, options: &[&str]| {
+            std::process::Command::new(&netsh)
+                .args(["advfirewall", "firewall", action, "rule"])
+                .arg(format!("name={app} Service"))
+                .arg(format!("program={exe}"))
+                .args(options)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+        };
+        // netsh also returns failure for an empty match. Check the persistent
+        // store before recording the preference or adding duplicate rules.
+        if !rule("delete", &[])?.success() {
+            let shell =
+                installer_shell::get_system_executable(r"WindowsPowerShell\v1.0\powershell.exe")?;
+            let absent = std::process::Command::new(shell)
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(
+                    r#"$ErrorActionPreference='Stop'
+                    $rules = Get-NetFirewallRule -PolicyStore PersistentStore |
+                        Where-Object DisplayName -eq $env:GEODOM_RULE |
+                        Get-NetFirewallApplicationFilter
+                    if ($rules.Program -contains $env:GEODOM_PROGRAM) { exit 1 }"#,
+                )
+                .env("GEODOM_RULE", format!("{app} Service"))
+                .env("GEODOM_PROGRAM", exe)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()?;
+            if !absent.success() {
+                bail!("Could not verify removal of the service firewall rules");
+            }
+        }
+        if enable {
+            for dir in ["dir=out", "dir=in"] {
+                if !rule("add", &[dir, "action=allow", "enable=yes"])?.success() {
+                    bail!("Failed to restore the requested service firewall rules");
+                }
+            }
+        }
+        key.set_value("FIREWALLRULES", &if enable { "1" } else { "0" })?;
+    }
+    Ok(())
 }
 
 fn get_after_install(
     exe: &str,
     reg_value_start_menu_shortcuts: Option<String>,
     reg_value_desktop_shortcuts: Option<String>,
-    reg_value_printer: Option<String>,
 ) -> String {
     let app_name = crate::get_app_name();
     let ext = app_name.to_lowercase();
-    // Resolve the saved choice before the reinstall script deletes its registry key.
     let firewall_rules = resolve_firewall_rules(std::env::args_os().skip(1), || {
         RegKey::predef(HKEY_CLASSES_ROOT)
             .open_subkey(format!(".{ext}"))?
@@ -1572,20 +1701,12 @@ fn get_after_install(
             )
         })
         .unwrap_or_default();
-    let reg_printer = reg_value_printer
-        .map(|v| {
-            format!(
-                "reg add HKEY_CLASSES_ROOT\\.{ext} /f /v {REG_NAME_INSTALL_PRINTER} /t REG_SZ /d \"{v}\""
-            )
-        })
-        .unwrap_or_default();
 
     format!("
     chcp 65001
     reg add HKEY_CLASSES_ROOT\\.{ext} /f
     {desktop_shortcuts}
     {start_menu_shortcuts}
-    {reg_printer}
     reg add HKEY_CLASSES_ROOT\\.{ext}\\DefaultIcon /f
     reg add HKEY_CLASSES_ROOT\\.{ext}\\DefaultIcon /f /ve /t REG_SZ  /d \"\\\"{nested_exe}\\\",0\"
     reg add HKEY_CLASSES_ROOT\\.{ext}\\shell /f
@@ -1609,19 +1730,29 @@ fn get_after_install(
 }
 
 pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> ResultType<()> {
-    // MSI and EXE installations use different registry layouts, so MSI-to-EXE upgrades are not supported.
-    let (installed_subkey, _, _, _) = get_install_info();
-    if get_windows_installer_state(&installed_subkey)? == Some(true) {
-        bail!("Cannot install the EXE package over an existing MSI installation");
+    let existing = registered_exe()?;
+    if silent && existing.is_some() {
+        bail!("Another installation completed. Run the installer again");
     }
-    let uninstall_str = get_uninstall(false, false)?;
     let mut path = path.trim_end_matches('\\').to_owned();
-    let (subkey, _path, start_menu, exe) = get_default_install_info();
+    let (subkey, _path, start_menu, exe) = if existing.is_some() {
+        get_install_info()
+    } else {
+        get_default_install_info()
+    };
     let mut exe = exe;
     if path.is_empty() {
         path = _path;
     } else {
         exe = exe.replace(&_path, &path);
+    }
+    if let Some(old) = existing.as_deref() {
+        if !Path::new(old)
+            .as_os_str()
+            .eq_ignore_ascii_case(Path::new(&exe).as_os_str())
+        {
+            bail!("An existing installation can only be updated in its current directory");
+        }
     }
     let mut version_major = "0";
     let mut version_minor = "0";
@@ -1671,7 +1802,6 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
         staged_tray_shortcut_commands(&app_name, &exe, shortcut_icon_location.as_deref())?;
     let mut reg_value_desktop_shortcuts = "0".to_owned();
     let mut reg_value_start_menu_shortcuts = "0".to_owned();
-    let mut reg_value_printer = "0".to_owned();
     let mut shortcuts = Default::default();
     if options.contains("desktopicon") {
         shortcuts = format!(
@@ -1691,9 +1821,53 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{start_menu}\\\"
         );
         reg_value_start_menu_shortcuts = "1".to_owned();
     }
-    let install_printer = options.contains("printer") && is_win_10_or_greater();
-    if install_printer {
-        reg_value_printer = "1".to_owned();
+    let install_printer =
+        options.split_whitespace().any(|v| v == "printer") && is_win_10_or_greater();
+
+    // An in-place update retains the existing startup shortcut and service state.
+    let tray_shortcuts = if existing.is_some() || config::is_outgoing_only() {
+        String::new()
+    } else {
+        format!(
+            "{tray_shortcut_commands}\ncopy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\""
+        )
+    };
+    let shortcut_commands = format!(
+        "{mk_shortcut_commands}
+{uninstall_shortcut_commands}
+{tray_shortcuts}
+{shortcuts}
+copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\""
+    );
+    let files = vec![
+        mk_shortcut_file,
+        uninstall_shortcut_file,
+        tray_shortcut_file,
+    ];
+
+    if let Some(old) = existing.as_deref() {
+        // Reuse the updater's staging and rollback. Apply shortcut choices only
+        // after the service has the new files, within the same elevation.
+        let params = update::Reinstall {
+            exe: old,
+            printer: (!options.split_whitespace().any(|v| v == "keep-printer"))
+                .then_some(install_printer),
+            firewall: requested_firewall()?,
+        }
+        .parameters();
+        let ext = app_name.to_lowercase();
+        let script = format!(
+            r#"start "" /b /wait "{cur_exe}" {params}
+if not "%errorlevel%"=="0" exit /b %errorlevel%
+if "{reg_value_desktop_shortcuts}"=="0" del /q "%PUBLIC%\Desktop\{app_name}.lnk" 2>nul
+if "{reg_value_start_menu_shortcuts}"=="0" del /q "{start_menu}\{app_name}.lnk" "{start_menu}\Uninstall {app_name}.lnk" 2>nul
+{shortcut_commands}
+reg add HKEY_CLASSES_ROOT\.{ext} /f /v {REG_NAME_INSTALL_DESKTOPSHORTCUTS} /t REG_SZ /d "{reg_value_desktop_shortcuts}" || exit /b 1
+reg add HKEY_CLASSES_ROOT\.{ext} /f /v {REG_NAME_INSTALL_STARTMENUSHORTCUTS} /t REG_SZ /d "{reg_value_start_menu_shortcuts}" || exit /b 1"#
+        );
+        run_cmds(InstallCommands { script, files }, debug, "reinstall")?;
+        run_after_run_cmds(false);
+        return Ok(());
     }
 
     let meta = std::fs::symlink_metadata(&current_exe)?;
@@ -1722,42 +1896,26 @@ if exist \"{tmp_path}\\{app_name} Tray.lnk\" del /f /q \"{tmp_path}\\{app_name} 
         Config::set_option("api-server".into(), lic.api);
     }
 
-    let tray_shortcuts = if config::is_outgoing_only() {
-        "".to_owned()
-    } else {
-        format!("
-{tray_shortcut_commands}
-copy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\"
-")
-    };
-
-    let install_remote_printer = if install_printer {
-        // No need to use `|| true` here.
-        // The script will not exit even if `--install-remote-printer` panics.
-        format!("\"{}\" --install-remote-printer", &src_exe)
-    } else if is_win_10_or_greater() {
-        format!("\"{}\" --uninstall-remote-printer", &src_exe)
-    } else {
-        "".to_owned()
-    };
-
     let after_install = get_after_install(
         &exe,
         Some(reg_value_start_menu_shortcuts),
         Some(reg_value_desktop_shortcuts),
-        Some(reg_value_printer),
     );
-    let after_install = native_after_install_commands(
-        format!("{after_install}\r\n{install_remote_printer}"),
-        &exe,
-        true,
-    )?;
-    // Remember to check if `update_me` need to be changed if changing the `cmds`.
-    // No need to merge the existing dup code, because the code in these two functions are too critical.
-    // New code should be written in a common function.
+    let after_install = native_after_install_commands(after_install, &exe, true)?;
+    let ext = app_name.to_lowercase();
+    // Leave the core installation usable if the optional print spooler is unavailable.
+    let setup_printer = if install_printer {
+        format!(
+            "start \"\" /b /wait \"{exe}\" --install-remote-printer\r\nif not \"%errorlevel%\"==\"0\" exit /b %errorlevel%"
+        )
+    } else if is_win_10_or_greater() {
+        format!("start \"\" /b /wait \"{exe}\" --uninstall-remote-printer")
+    } else {
+        String::new()
+    };
+    let printer_flag = u8::from(install_printer);
     let cmds = format!(
         "
-{uninstall_str}
 chcp 65001
 md \"{path}\"
 {copy_exe}
@@ -1775,14 +1933,12 @@ reg add {subkey} /f /v VersionBuild /t REG_DWORD /d {version_build}
 reg add {subkey} /f /v UninstallString /t REG_SZ /d \"\\\"{nested_exe}\\\" --uninstall\"
 reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
 reg add {subkey} /f /v WindowsInstaller /t REG_DWORD /d 0
-{mk_shortcut_commands}
-{uninstall_shortcut_commands}
-{tray_shortcuts}
-{shortcuts}
-copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
+{shortcut_commands}
 {dels}
 {import_config}
 {after_install}
+{setup_printer}
+reg add HKEY_CLASSES_ROOT\\.{ext} /f /v {REG_NAME_INSTALL_PRINTER} /t REG_SZ /d \"{printer_flag}\" || exit /b 1
 {sleep}
     ",
         display_icon = shortcut_icon_location.as_deref().unwrap_or(exe.as_str()),
@@ -1797,7 +1953,7 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
     run_cmds(
         InstallCommands {
             script: cmds,
-            files: vec![mk_shortcut_file, uninstall_shortcut_file, tray_shortcut_file],
+            files,
         },
         debug,
         "install",
@@ -1809,7 +1965,7 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
 pub fn run_after_install() -> ResultType<()> {
     let (_, _, _, exe) = get_install_info();
     run_cmds(
-        native_after_install_commands(get_after_install(&exe, None, None, None), &exe, false)?,
+        native_after_install_commands(get_after_install(&exe, None, None), &exe, false)?,
         true,
         "after_install",
     )
@@ -1843,19 +1999,7 @@ fn get_before_uninstall(kill_self: bool) -> ResultType<String> {
     ))
 }
 
-/// Constructs the uninstall command string for the application.
-///
-/// # Parameters
-/// - `kill_self`: The command will kill the process of current app name. If `true`, it will kill
-///   the current process as well. If `false`, it will exclude the current process from the kill
-///   command.
-/// - `uninstall_printer`: If `true`, includes commands to uninstall the remote printer.
-///
-/// # Details
-/// The `uninstall_printer` parameter determines whether the command to uninstall the remote printer
-/// is included in the generated uninstall script. If `uninstall_printer` is `false`, the printer
-/// related command is omitted from the script.
-fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String> {
+fn get_uninstall(kill_self: bool) -> ResultType<String> {
     let (subkey, path, start_menu, _) = get_install_info();
     let installer_state = get_windows_installer_state(&subkey)?;
     if let Some(product_code) = get_msi_product_code(&subkey, installer_state)? {
@@ -1870,9 +2014,7 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_path) = exe.to_str() {
             uninstall_cert_cmd = format!("\"{}\" --uninstall-cert", exe_path);
-            if uninstall_printer {
-                uninstall_printer_cmd = format!("\"{}\" --uninstall-remote-printer", &exe_path);
-            }
+            uninstall_printer_cmd = format!("\"{}\" --uninstall-remote-printer", &exe_path);
         }
     }
     Ok(format!(
@@ -1912,7 +2054,7 @@ pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
             }
         }
     }
-    run_cmds(get_uninstall(kill_self, true)?, true, "uninstall")
+    run_cmds(get_uninstall(kill_self)?, true, "uninstall")
 }
 
 fn write_vbs(cmds: String, tip: &str) -> ResultType<PathBuf> {

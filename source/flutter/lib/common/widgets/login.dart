@@ -665,7 +665,6 @@ class LoginWidgetUserPass extends StatelessWidget {
             PasswordWidget(
               controller: pass,
               autoFocus: false,
-              reRequestFocus: true,
               errorText: passMsg,
             ),
             SizedBox(
@@ -727,15 +726,7 @@ Future<bool?> _openLoginDialog() async {
   var active = true;
   final initialToken = _currentLoginToken;
   bool sessionChanged() => _currentLoginToken != initialToken;
-  Timer? focusTimer;
-  if (!hideAccountPasswordLogin) {
-    userFocusNode.requestFocus();
-    focusTimer = Timer(const Duration(milliseconds: 100), () {
-      if (active && username.text.isEmpty && password.text.isEmpty) {
-        userFocusNode.requestFocus();
-      }
-    });
-  }
+  if (!hideAccountPasswordLogin) userFocusNode.requestFocus();
 
   String? usernameMsg;
   String? passwordMsg;
@@ -810,7 +801,6 @@ Future<bool?> _openLoginDialog() async {
           }
           if (isEmailVerification != null) {
             setState(() => isInProgress = false);
-            focusTimer?.cancel();
             FocusManager.instance.primaryFocus?.unfocus();
             if (isWeb) {
               // The first overlay steals selection from web verification
@@ -1069,7 +1059,6 @@ Future<bool?> _openLoginDialog() async {
     );
   }).whenComplete(() {
     active = false;
-    focusTimer?.cancel();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       userFocusNode.dispose();
       username.dispose();

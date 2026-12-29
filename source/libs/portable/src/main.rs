@@ -249,6 +249,7 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) -> io::Result<()> {
     let exe = std::env::current_exe().unwrap_or_default();
     let exe_name = exe.file_name().unwrap_or_default();
     // run executable
+    let wait_for_install = args.first().is_some_and(|arg| arg == "--silent-install");
     let mut cmd = Command::new(path);
     cmd.args(args);
     #[cfg(windows)]
@@ -269,6 +270,13 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) -> io::Result<()> {
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+    }
+    if wait_for_install {
+        let status = cmd.status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!("Installation failed ({status})")));
+        }
+        return Ok(());
     }
     let _child = cmd.spawn()?;
 

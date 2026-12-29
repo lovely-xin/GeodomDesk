@@ -362,7 +362,11 @@ pub fn core_main() -> Option<CoreMainAction> {
 
                 let result = platform::update_me(false);
                 if !args.iter().any(|arg| arg == platform::UPDATE_CHILD_ARG) {
-                    let text = if result.is_ok() { "Updated successfully!" } else { "Update failed!" };
+                    let text = if result.is_ok() {
+                        "Updated successfully!"
+                    } else {
+                        "Update failed!"
+                    };
                     Toast::new(Toast::POWERSHELL_APP_ID)
                         .title(&config::APP_NAME.read().unwrap())
                         .text1(&translate(text.to_owned()))
@@ -384,22 +388,25 @@ pub fn core_main() -> Option<CoreMainAction> {
                 return None;
             } else if args[0] == "--silent-install" {
                 if config::is_disable_installation() {
-                    return None;
+                    return Some(CoreMainAction::ExitFailure(hbb_common::anyhow::anyhow!(
+                        "Installation is disabled"
+                    )));
                 }
                 let (printer_override, debug) = parse_silent_install_args(&args);
-                let options = platform::get_silent_install_options(printer_override);
-                let res = platform::install_me(options, "".to_owned(), true, debug);
-                let text = match &res {
-                    Ok(_) => translate("Installation Successful!".to_string()),
-                    Err(_) => translate("Installation failed!".to_string()),
-                };
-                Toast::new(Toast::POWERSHELL_APP_ID)
-                    .title(&config::APP_NAME.read().unwrap())
-                    .text1(&text)
-                    .sound(Some(Sound::Default))
-                    .duration(Duration::Short)
-                    .show()
-                    .ok();
+                let res = platform::silent_install(printer_override, debug);
+                if !args.iter().any(|arg| arg == platform::UPDATE_CHILD_ARG) {
+                    let text = match &res {
+                        Ok(_) => translate("Installation Successful!".to_string()),
+                        Err(_) => translate("Installation failed!".to_string()),
+                    };
+                    Toast::new(Toast::POWERSHELL_APP_ID)
+                        .title(&config::APP_NAME.read().unwrap())
+                        .text1(&text)
+                        .sound(Some(Sound::Default))
+                        .duration(Duration::Short)
+                        .show()
+                        .ok();
+                }
                 return res.err().map(CoreMainAction::ExitFailure);
             } else if args[0] == "--uninstall-cert" {
                 #[cfg(windows)]
@@ -426,28 +433,21 @@ pub fn core_main() -> Option<CoreMainAction> {
                     crate::virtual_display_manager::amyuni_idd::uninstall_driver()
                 );
                 return None;
-            } else if args[0] == "--install-remote-printer" {
-                #[cfg(windows)]
-                if crate::platform::is_win_10_or_greater() {
-                    match remote_printer::install_update_printer(&crate::get_app_name()) {
-                        Ok(_) => {
-                            log::info!("Remote printer installed/updated successfully");
-                        }
-                        Err(e) => {
-                            log::error!("Failed to install/update the remote printer: {}", e);
-                        }
-                    }
-                } else {
-                    log::error!("Win10 or greater required!");
+            } else if matches!(
+                args[0].as_str(),
+                "--install-remote-printer" | "--uninstall-remote-printer"
+            ) {
+                if !platform::is_win_10_or_greater() {
+                    return Some(CoreMainAction::ExitFailure(hbb_common::anyhow::anyhow!(
+                        "Remote printing requires Windows 10 or later"
+                    )));
                 }
-                return None;
-            } else if args[0] == "--uninstall-remote-printer" {
-                #[cfg(windows)]
-                if crate::platform::is_win_10_or_greater() {
-                    remote_printer::uninstall_printer(&crate::get_app_name());
-                    log::info!("Remote printer uninstalled");
-                }
-                return None;
+                return platform::set_remote_printer(
+                    &crate::get_app_name(),
+                    args[0] == "--install-remote-printer",
+                )
+                .err()
+                .map(CoreMainAction::ExitFailure);
             }
         }
         #[cfg(target_os = "macos")]
