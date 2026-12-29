@@ -142,7 +142,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   void initState() {
     super.initState();
 
-    if (!_isScreenRectSet) {
+    if (!isLinux && !_isScreenRectSet) {
       Future.delayed(Duration.zero, () {
         if (!mounted) return;
         restoreWindowPosition(

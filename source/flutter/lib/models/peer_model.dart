@@ -256,6 +256,7 @@ class Peers extends ChangeNotifier {
       _localDeviceId.isEmpty ? _snapshotDeviceId : _localDeviceId;
 
   final _recentPages = RecentPageOrder();
+  String? _loadedAccount;
   final GetInitPeers? getInitPeers;
   UpdateEvent event = UpdateEvent.load;
   static const _cbQueryOnlines = 'callback_query_onlines';
@@ -314,7 +315,17 @@ class Peers extends ChangeNotifier {
     return previous.isNotEmpty;
   }
 
+  // Native list events and the window's account notification travel
+  // independently. Keep a page that already belongs to the new account.
+  bool prepareAccount(String account, {required bool startup}) {
+    if (_loadedAccount == account) return false;
+    if (startup && peers.isEmpty && restPeerIds.isEmpty) return false;
+    clearAccountData();
+    return true;
+  }
+
   void clearAccountData() {
+    _loadedAccount = null;
     if (peers.isEmpty && restPeerIds.isEmpty) return;
     peers = [];
     restPeerIds = [];
@@ -336,9 +347,13 @@ class Peers extends ChangeNotifier {
   void _updatePeers(Map<String, dynamic> evt) {
     final account = evt['recentAccount'];
     if (account is String && !_currentAccount(account)) return;
-    // Do not collapse a populated or scrolled list to the startup page.
-    if (!_recentPages.accepts(evt, populated: peers.isNotEmpty)) return;
-    final onlineStates = _getOnlineStates();
+    // A preview may replace a different account, never its own full list.
+    final switched = account is String && account != _loadedAccount;
+    if (!_recentPages.accepts(evt, populated: !switched && peers.isNotEmpty)) {
+      return;
+    }
+    _loadedAccount = account is String ? account : null;
+    final onlineStates = switched ? const <String, bool>{} : _getOnlineStates();
     if (getInitPeers != null) {
       peers = getInitPeers?.call() ?? [];
     } else {

@@ -27,9 +27,13 @@ class GroupModel {
   String? _activeToken;
   final _cacheWrites = RecentLocalWrites();
 
+  void discardStaleSession(String token) {
+    if (_activeToken != null && _activeToken != token) _clearMemory();
+  }
+
   String _useToken() {
     final token = bind.mainGetLocalOption(key: 'access_token');
-    if (_activeToken != null && _activeToken != token) _clearMemory();
+    discardStaleSession(token);
     _activeToken = token;
     return token;
   }
@@ -373,6 +377,7 @@ class GroupModel {
     peers.clear();
     selectedAccessibleItemName.value = '';
     searchAccessibleItemNameText.value = '';
+    _callbackPeerUpdate();
   }
 
   void _callbackPeerUpdate() {

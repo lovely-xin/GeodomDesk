@@ -52,10 +52,17 @@ class UserModel {
     });
   }
 
+  String _syncSession() {
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    final ffi = parent.target;
+    ffi?.abModel.discardStaleSession(token);
+    ffi?.groupModel.discardStaleSession(token);
+    return token;
+  }
+
   void refreshCurrentUser() async {
     if (bind.isDisableAccount()) return;
-    final token = bind.mainGetLocalOption(key: 'access_token');
-    parent.target?.abModel.discardStaleSession();
+    final token = _syncSession();
     if (token == _refreshingToken) return;
     networkError.value = '';
     networkErrorFromServer.value = false;
@@ -125,39 +132,52 @@ class UserModel {
     }
   }
 
-  static Map<String, dynamic>? getLocalUserInfo() {
+  static UserPayload? getLocalUserInfo() {
     final userInfo = bind.mainGetLocalOption(key: 'user_info');
     if (userInfo == '') {
       return null;
     }
     try {
-      return json.decode(userInfo);
+      final user = UserPayload.fromJson(json.decode(userInfo));
+      return user.name.trim().isEmpty ? null : user;
     } catch (e) {
       debugPrint('Invalid local user info (${e.runtimeType})');
     }
     return null;
   }
 
-  bool _setIdentity(String name, String? id, {bool refresh = false}) {
+  void _setIdentity(String name, String? id,
+      {bool refresh = false, bool fromCache = false}) {
     final previous = accountKey;
     // A refresh may add the stable ID to a legacy name-only session.
     final upgraded = refresh && _accountId == null && name == userName.value;
     _accountId = id;
     userName.value = name;
-    final changed = previous != accountKey;
-    if (!isWeb && changed && !upgraded) clearPeerSearch();
-    return changed;
+    if (previous == accountKey) return;
+    isAdmin.value = false;
+    if (isWeb) return;
+    if (!upgraded) clearPeerSearch();
+
+    // At startup the first mounted tab requests its own list.
+    final startup = fromCache && previous.isEmpty;
+    if (gFFI.recentPeersModel.prepareAccount(accountKey, startup: startup)) {
+      unawaited(bind.mainLoadRecentPeers());
+    }
+    if (gFFI.favoritePeersModel.prepareAccount(accountKey, startup: startup)) {
+      unawaited(bind.mainLoadFavPeers());
+    }
   }
 
   void _updateLocalUserInfo() {
     final userInfo = getLocalUserInfo();
-    if (userInfo != null) {
-      _setIdentity((userInfo['name'] ?? '').toString(),
-          UserPayload.parseAccountId(userInfo['account_id']),
-          refresh: true);
-      displayName.value = (userInfo['display_name'] ?? '').toString();
-      avatar.value = (userInfo['avatar'] ?? '').toString();
+    if (userInfo == null) {
+      if (!isWeb && isLogin) _clearCurrentUser();
+      return;
     }
+    _setIdentity(userInfo.name, userInfo.accountId,
+        refresh: true, fromCache: true);
+    displayName.value = userInfo.displayName;
+    avatar.value = userInfo.avatar;
   }
 
   Future<void> _storeSession(String expected, String token, UserPayload? user,
@@ -198,7 +218,7 @@ class UserModel {
   }
 
   void _clearCurrentUser() {
-    parent.target?.abModel.discardStaleSession();
+    _syncSession();
     isAdmin.value = false;
     _accountId = null;
     if (!isWeb) clearPeerSearch();
@@ -210,17 +230,11 @@ class UserModel {
   }
 
   void _parseAndUpdateUser(UserPayload user, {bool refresh = false}) {
-    parent.target?.abModel.discardStaleSession();
-    final changed = _setIdentity(user.name, user.accountId, refresh: refresh);
+    _syncSession();
+    _setIdentity(user.name, user.accountId, refresh: refresh);
     displayName.value = user.displayName;
     avatar.value = user.avatar;
     isAdmin.value = user.isAdmin;
-    if (changed && !isWeb) {
-      gFFI.recentPeersModel.clearAccountData();
-      gFFI.favoritePeersModel.clearAccountData();
-      unawaited(bind.mainLoadRecentPeers());
-      unawaited(bind.mainLoadFavPeers());
-    }
     if (isWeb) {
       bind.mainSetLocalOption(key: 'verifier', value: user.verifier ?? '');
     }

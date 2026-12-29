@@ -160,21 +160,18 @@ class RustDeskMultiWindowManager {
       windowController.setInitBackgroundColor(Colors.black);
     }
     final windowId = windowController.windowId;
-    if (!withScreenRect) {
+    // The GTK plugin already creates a centered window. Only the child
+    // should move it, once the native window is visible.
+    if (!withScreenRect && !isLinux) {
       windowController
         ..setFrame(const Offset(0, 0) &
             Size(1280 + windowId * 20, 720 + windowId * 20))
-        ..center()
-        ..setTitle(getWindowNameWithId(
-          remoteId,
-          overrideType: type,
-        ));
-    } else {
-      windowController.setTitle(getWindowNameWithId(
-        remoteId,
-        overrideType: type,
-      ));
+        ..center();
     }
+    windowController.setTitle(getWindowNameWithId(
+      remoteId,
+      overrideType: type,
+    ));
     if (isMacOS) {
       Future.microtask(() => windowController.show());
     }

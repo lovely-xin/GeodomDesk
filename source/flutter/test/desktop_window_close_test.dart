@@ -13,7 +13,8 @@ import 'package:flutter_hbb/desktop/pages/terminal_connection_manager.dart';
 import 'package:flutter_hbb/desktop/pages/terminal_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/generated_bridge.dart' show EventToUI;
-import 'package:flutter_hbb/main.dart' show kWindowId, kWindowType;
+import 'package:flutter_hbb/main.dart'
+    show kWindowId, kWindowType, showSessionWindow;
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -36,10 +37,12 @@ class _DesktopBinding extends ClientBinding {
   final sessions = <(String, bool, String)>[];
   final savedPrefs = <String>[];
   final positions = <String, LastWindowPosition>{};
+  String startupFrame = '';
+
   @override
   String mainGetPeerFlutterOptionSync(
           {required String id, required String k, dynamic hint}) =>
-      '';
+      startupFrame;
   @override
   void mainSetPeerFlutterOptionSync(
       {required String id,
@@ -78,7 +81,9 @@ class _DesktopBinding extends ClientBinding {
   String mainGetAppNameSync({dynamic hint}) => 'Test';
   @override
   String mainGetEnv({required String key, dynamic hint}) =>
-      key == 'DISABLE_RUSTDESK_RESTORE_WINDOW_POSITION' ? '1' : '';
+      key == 'DISABLE_RUSTDESK_RESTORE_WINDOW_POSITION' && startupFrame.isEmpty
+          ? '1'
+          : '';
   @override
   Future<int?> sessionGetTrackpadSpeed(
           {required SessionID sessionId, dynamic hint}) async =>
@@ -269,6 +274,30 @@ void main() {
     Get.delete<DesktopTabController>();
     gFFI.serverModel.dispose();
     Get.reset();
+  });
+
+  test('new desktop restores one peer frame in native display order', () async {
+    const screens = MethodChannel('flutter/windowsize');
+    messenger.setMockMethodCallHandler(screens, (_) async => []);
+    addTearDown(() => messenger.setMockMethodCallHandler(screens, null));
+    binding.startupFrame =
+        '{"width":1180,"height":790,"offsetWidth":260,"offsetHeight":160}';
+
+    await showSessionWindow(WindowType.RemoteDesktop, 42, {'id': 'peer'});
+    expect(native.map((c) => c.method),
+        isLinux ? ['show', 'setFrame'] : ['setFrame', 'show']);
+    expect(native.singleWhere((c) => c.method == 'setFrame').arguments, {
+      'windowId': 42,
+      'left': 260.0,
+      'top': 160.0,
+      'width': 1180.0,
+      'height': 790.0,
+    });
+
+    native.clear();
+    await showSessionWindow(WindowType.RemoteDesktop, 43,
+        {'id': 'peer', 'screen_rect': {'l': 0, 't': 0, 'r': 1920, 'b': 1080}});
+    expect(native.map((c) => c.method), ['show']);
   });
 
   test('saved frames accept whole pixels and reject invalid JSON', () {

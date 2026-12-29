@@ -720,7 +720,7 @@ Future<bool?> _openLoginDialog() async {
   final hideAccountPasswordLogin =
       bind.mainGetBuildinOption(key: kOptionHideAccountPasswordLogin) == 'Y';
   var username =
-      TextEditingController(text: UserModel.getLocalUserInfo()?['name'] ?? '');
+      TextEditingController(text: UserModel.getLocalUserInfo()?.name ?? '');
   var password = TextEditingController();
   final userFocusNode = FocusNode();
   var active = true;
