@@ -3,7 +3,7 @@ use super::login_failure_check::try_acquire_os_credential_login_gate;
 use super::login_failure_check::{
     evaluate_os_credential_policy, record_os_credential_failure, FailureScope,
 };
-use super::{input_service::*, *};
+use super::{input_service::*, video_qos::FeedbackStall, *};
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::clipboard::try_empty_clipboard_files;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1495,7 +1495,12 @@ impl Connection<'_> {
                     if conn.is_authed_remote_conn() || conn.view_camera {
                         let probe = conn.last_test_delay.map(|t| t.elapsed());
                         if let Some(age) = media_writes.feedback_age(probe) {
-                            video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, age.as_millis());
+                            let source = if probe.is_some() && media_writes.idle() && !conn.lr.video_ack_required {
+                                FeedbackStall::NativeProbe
+                            } else {
+                                FeedbackStall::Delivery
+                            };
+                            video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, age.as_millis(), source);
                         }
                     }
                 }

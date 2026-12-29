@@ -623,6 +623,11 @@ impl VideoFrameController {
         p.allow_tail = false;
     }
 
+    fn can_pace_shared(&self) -> bool {
+        let p = self.pending.lock().unwrap();
+        p.isolate_slow && p.progressed && p.remaining.is_empty() && p.blocked_writes == 0
+    }
+
     fn can_sample_tail(&self) -> bool {
         let p = self.pending.lock().unwrap();
         p.allow_tail
@@ -2089,7 +2094,7 @@ fn check_qos(
     name: &str,
 ) -> Option<(Duration, bool, bool)> {
     // Release the source lock before calling the encoder driver.
-    let (spf, target, allow_wake, defer_detail) = {
+    let (spf, shared, target, allow_wake, defer_detail) = {
         let mut qos = frame_controller.qos.lock().unwrap();
         if client_record != qos.record() {
             log::info!("switch due to record changed");
@@ -2101,6 +2106,7 @@ fn check_qos(
         }
         (
             qos.spf(),
+            qos.shared_capture_period(),
             qos.ratio(),
             qos.allow_input_wake(),
             qos.defer_detail(),
@@ -2131,7 +2137,10 @@ fn check_qos(
             }
         }
     }
-    Some((spf, allow_wake, defer_detail))
+    let period = shared
+        .filter(|_| frame_controller.can_pace_shared())
+        .unwrap_or(spf);
+    Some((period, allow_wake, defer_detail))
 }
 
 fn get_rgba_from_pixelbuf(pixbuf: &impl TraitPixelBuffer) -> ResultType<Vec<u8>> {
@@ -2569,6 +2578,26 @@ mod tests {
             assert!(c.wait(Duration::ZERO));
             assert!(!c.reserve_repair(check));
         }
+    }
+
+    #[test]
+    fn shared_pacing_requires_completed_writes() {
+        let source = Arc::new(VideoFrameController::default());
+        source.set_isolation(true);
+        let now = Instant::now();
+        let batch = source.begin([1, 2].into_iter());
+        drop(source.receipt(batch, 1));
+        assert!(!source.can_pace_shared());
+        let slow = source.receipt(batch, 2);
+        let mut write = slow.track_write(1024);
+        write.blocked(Some(&slow));
+        assert!(source.pause_late(now, now + WRITE_CHECK_INTERVAL));
+        assert!(!source.can_pace_shared());
+        write.complete();
+        drop(slow);
+        assert!(source.can_pace_shared());
+        source.set_isolation(false);
+        assert!(!source.can_pace_shared());
     }
 
     #[test]

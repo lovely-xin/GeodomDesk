@@ -2,43 +2,37 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:debounce_throttle/debounce_throttle.dart';
+import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart';
-import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/utils/scale.dart';
-import 'package:flutter_hbb/common.dart';
 
-/// Base class providing shared custom scale control logic for both mobile and desktop widgets.
-/// Implementations must provide [ffi] and [onScaleChanged] getters.
 abstract class CustomScaleControls<T extends StatefulWidget> extends State<T> {
-  /// FFI instance for session interaction
   FFI get ffi;
+  ValueChanged<int>? get onScaleChanged => null;
 
-  /// Callback invoked when scale value changes
-  ValueChanged<int>? get onScaleChanged;
+  late FFI _owner;
+  int _scaleValue = pivotPercent;
+  double _scalePos = pivotPos;
+  late bool Function() _active;
+  Timer? _sliderPause;
+  bool _ready = false;
 
-  late int _scaleValue;
-  late final Debouncer<int> _debouncerScale;
-  // Normalized slider position in [0, 1]. We map it nonlinearly to percent.
-  double _scalePos = 0.0;
+  bool get canEdit => _ready && _active();
 
   int get scaleValue => _scaleValue;
   double get scalePos => _scalePos;
 
-  int mapPosToPercent(double p) => _mapPosToPercent(p);
-
   static const int minPercent = kScaleCustomMinPercent;
-  static const int pivotPercent = kScaleCustomPivotPercent; // 100% should be at 1/3 of track
+  static const int pivotPercent = kScaleCustomPivotPercent;
   static const int maxPercent = kScaleCustomMaxPercent;
-  static const double pivotPos = kScaleCustomPivotPos; // first 1/3 → up to 100%
-  static const double detentEpsilon = kScaleCustomDetentEpsilon; // snap range around pivot (~0.6%)
+  static const double pivotPos = kScaleCustomPivotPos;
+  static const double detentEpsilon = kScaleCustomDetentEpsilon;
 
-  // Clamp helper for local use
   int _clampScale(int v) => clampCustomScalePercent(v);
 
   // Map normalized position [0,1] → percent [5,1000] with 100 at 1/3 width.
-  int _mapPosToPercent(double p) {
+  int mapPosToPercent(double p) {
     if (p <= 0.0) return minPercent;
     if (p >= 1.0) return maxPercent;
     if (p <= pivotPos) {
@@ -75,91 +69,83 @@ abstract class CustomScaleControls<T extends StatefulWidget> extends State<T> {
   @override
   void initState() {
     super.initState();
-    _scaleValue = 100;
-    _debouncerScale = Debouncer<int>(
-      kDebounceCustomScaleDuration,
-      onChanged: (v) async {
-        await _applyScale(v);
-      },
-      initialValue: _scaleValue,
-    );
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      try {
-        final v = await getSessionCustomScalePercent(ffi.sessionId);
-        if (mounted) {
-          setState(() {
-            _scaleValue = v;
-            _scalePos = _mapPercentToPos(v);
-          });
-        }
-      } catch (e, st) {
-        debugPrint('[CustomScale] Failed to get initial value: $e');
-        debugPrintStack(stackTrace: st);
-      }
+    _loadScale();
+  }
+
+  @override
+  void didUpdateWidget(T oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_active() || _owner != ffi) {
+      _sliderPause?.cancel();
+      _sliderPause = null;
+      _loadScale();
+    }
+  }
+
+  Future<void> _loadScale() async {
+    _owner = ffi;
+    final active = _owner.dialogManager.sessionGuard(sameAttempt: true);
+    _active = active;
+    _ready = false;
+    var percent = pivotPercent;
+    try {
+      percent = await _owner.canvasModel.readCustomScalePercent();
+    } catch (error) {
+      debugPrint('Could not load custom scale: $error');
+    }
+    if (!mounted || _active != active || !active()) return;
+    setState(() {
+      _scaleValue = percent;
+      _scalePos = _mapPercentToPos(percent);
+      _ready = true;
     });
   }
 
-  Future<void> _applyScale(int v) async {
-    if (!mounted) return;
-    final session = ffi;
-    final epoch = session.sessionEpoch;
-    bool active() => !session.closed && session.sessionEpoch == epoch;
-    if (!active()) return;
-    v = clampCustomScalePercent(v);
-    setState(() {
-      _scaleValue = v;
-    });
-    try {
-      await bind.sessionSetFlutterOption(
-          sessionId: session.sessionId,
-          k: kCustomScalePercentKey,
-          v: v.toString());
-      if (!active()) return;
-      final curStyle = await bind.sessionGetViewStyle(sessionId: session.sessionId);
-      if (!active()) return;
-      if (curStyle != kRemoteViewStyleCustom) {
-        await bind.sessionSetViewStyle(
-            sessionId: session.sessionId, value: kRemoteViewStyleCustom);
-        if (!active()) return;
-      }
-      await session.canvasModel.updateViewStyle(userInitiated: true);
-      if (!mounted || !active()) return;
-      if (isMobile) {
-        HapticFeedback.selectionClick();
-      }
-      onScaleChanged?.call(v);
-    } catch (e, st) {
-      debugPrint('[CustomScale] Apply failed: $e');
-      debugPrintStack(stackTrace: st);
-    }
+  void _save() {
+    _sliderPause?.cancel();
+    _sliderPause = null;
+    if (!canEdit) return;
+    unawaited(_owner.canvasModel.saveCustomScalePercent(_scaleValue));
   }
 
   void nudgeScale(int delta) {
     final next = _clampScale(_scaleValue + delta);
+    if (!canEdit || next == _scaleValue) return;
     setState(() {
       _scaleValue = next;
       _scalePos = _mapPercentToPos(next);
     });
+    _save();
+    if (isMobile) HapticFeedback.selectionClick();
     onScaleChanged?.call(next);
-    _debouncerScale.value = next;
+  }
+
+  void onSliderChanged(double value) {
+    if (!canEdit) return;
+    final snapped = _snapNormalizedPos(value);
+    final next = mapPosToPercent(snapped);
+    if (next == _scaleValue && snapped == _scalePos) return;
+    final changed = next != _scaleValue;
+    setState(() {
+      _scalePos = snapped;
+      _scaleValue = next;
+    });
+    if (!changed) return;
+    _sliderPause?.cancel();
+    _sliderPause = Timer(kDebounceCustomScaleDuration, _save);
+    onScaleChanged?.call(next);
+  }
+
+  void onSliderEnd(double _) {
+    if (_sliderPause == null) return;
+    _save();
+    if (isMobile) HapticFeedback.selectionClick();
   }
 
   @override
   void dispose() {
-    _debouncerScale.cancel();
+    // Dismissing a menu can interrupt a drag before onChangeEnd.
+    if (_sliderPause != null) _save();
     super.dispose();
-  }
-
-  void onSliderChanged(double v) {
-    final snapped = _snapNormalizedPos(v);
-    final next = _mapPosToPercent(snapped);
-    if (next != _scaleValue || snapped != _scalePos) {
-      setState(() {
-        _scalePos = snapped;
-        _scaleValue = next;
-      });
-      onScaleChanged?.call(next);
-      _debouncerScale.value = next;
-    }
   }
 }

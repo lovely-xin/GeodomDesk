@@ -30,7 +30,8 @@ class _MobileCustomScaleControlsState extends CustomScaleControls<MobileCustomSc
       max: 1.0,
       divisions: (CustomScaleControls.maxPercent - CustomScaleControls.minPercent).round(),
       label: '$scaleValue%',
-      onChanged: onSliderChanged,
+      onChanged: canEdit ? onSliderChanged : null,
+      onChangeEnd: canEdit ? onSliderEnd : null,
     );
 
     return Padding(
@@ -51,7 +52,7 @@ class _MobileCustomScaleControlsState extends CustomScaleControls<MobileCustomSc
                 constraints: smallBtnConstraints,
                 icon: const Icon(Icons.remove),
                 tooltip: translate('Decrease'),
-                onPressed: () => nudgeScale(-1),
+                onPressed: canEdit ? () => nudgeScale(-1) : null,
               ),
               Expanded(child: sliderControl),
               IconButton(
@@ -60,7 +61,7 @@ class _MobileCustomScaleControlsState extends CustomScaleControls<MobileCustomSc
                 constraints: smallBtnConstraints,
                 icon: const Icon(Icons.add),
                 tooltip: translate('Increase'),
-                onPressed: () => nudgeScale(1),
+                onPressed: canEdit ? () => nudgeScale(1) : null,
               ),
             ],
           ),

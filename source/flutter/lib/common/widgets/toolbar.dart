@@ -812,7 +812,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
 }
 
 Future<List<TRadioMenu<String>>> toolbarViewStyle(
-    BuildContext context, String id, FFI ffi) async {
+    BuildContext context, String id, FFI ffi,
+    {VoidCallback? onCustomSelected}) async {
   // These builders register shortcuts before returning to the caller. A
   // reconnect may reuse both the FFI and the native ID while a read is pending.
   final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
@@ -822,9 +823,11 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
   void onChanged(String? value) async {
     if (value == null || !active()) return;
     await bind.sessionSetViewStyle(sessionId: ffi.sessionId, value: value);
-    if (active()) {
-      await ffi.canvasModel.updateViewStyle(userInitiated: true);
+    if (!active()) return;
+    if (value == kRemoteViewStyleCustom && value != groupValue) {
+      onCustomSelected?.call();
     }
+    await ffi.canvasModel.updateViewStyle(userInitiated: true);
   }
 
   return _registerRadioMenuShortcuts(ffi, [

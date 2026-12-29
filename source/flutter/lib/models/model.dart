@@ -2594,34 +2594,84 @@ class CanvasModel with ChangeNotifier {
 
   updateSize() => _size = getSize();
 
+  // The menu can close and reopen while a write is in flight.
+  Future<void>? _customScaleWrite;
+  int _scaleRevision = 0;
+  int _viewRevision = 0;
+
+  Future<int> readCustomScalePercent() async {
+    await _customScaleWrite;
+    return getSessionCustomScalePercent(sessionId);
+  }
+
+  Future<void> saveCustomScalePercent(int percent) async {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) return;
+    final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
+    final scale = ++_scaleRevision;
+    final view = _viewRevision;
+    bool current() => scale == _scaleRevision && active();
+
+    // Serialize native writes. Skip steps replaced while waiting for the writer.
+    final previous = _customScaleWrite;
+    Future<void> save() async {
+      await previous;
+      if (!current()) return;
+      try {
+        await bind.sessionSetFlutterOption(
+            sessionId: sessionId,
+            k: kCustomScalePercentKey,
+            v: percent.toString());
+        if (current() && view == _viewRevision) {
+          await updateViewStyle(userInitiated: true, savedPercent: percent);
+        }
+      } catch (error) {
+        debugPrint('Could not save custom scale: $error');
+      }
+    }
+
+    final write = _customScaleWrite = save();
+    await write;
+    if (_customScaleWrite == write) _customScaleWrite = null;
+  }
+
   Future<void> updateViewStyle({
     bool refreshMousePos = true,
     bool notify = true,
     bool userInitiated = false,
+    int? savedPercent,
   }) async {
     final ffi = parent.target;
     if (ffi == null || ffi.closed) return;
-    final session = ffi.sessionEpoch;
+    final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
+    // Closing a slider and choosing Fit can overlap. Save the last percentage
+    // independently so a late slider event cannot cancel the new view.
+    if (userInitiated && savedPercent == null) _viewRevision++;
+    final view = _viewRevision;
+    final scale = _scaleRevision;
     final style = await bind.sessionGetViewStyle(sessionId: sessionId);
-    if (style == null) {
-      return;
-    }
+    if (style == null) return;
+    final custom = style == kRemoteViewStyleCustom;
+    bool current() =>
+        view == _viewRevision && (!custom || scale == _scaleRevision) && active();
+    if (!current() || (savedPercent != null && !custom)) return;
 
     double? customScale;
-    if (style == kRemoteViewStyleCustom) {
+    if (custom) {
       try {
-        customScale = await getSessionCustomScale(sessionId);
+        customScale =
+            percentToScale(savedPercent ?? await readCustomScalePercent());
       } catch (e, stack) {
-        debugPrint('Error in getSessionCustomScale: $e');
+        debugPrint('Could not read custom scale: $e');
         debugPrintStack(stackTrace: stack);
         customScale = 1.0;
       }
     }
 
-    if (ffi.closed || ffi.sessionEpoch != session) return;
+    if (!current()) return;
     if (userInitiated) {
       await markRecentChoice(sessionId, 'view_style', style);
-      if (ffi.closed || ffi.sessionEpoch != session) return;
+      if (!current()) return;
     }
     applyViewStyle(style,
         customScale: customScale,

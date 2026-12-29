@@ -24,7 +24,6 @@ import '../../common/shared_state.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
 import './tabbar_widget.dart' show DesktopTabController;
-import 'package:flutter_hbb/utils/scale.dart';
 import 'package:flutter_hbb/common/widgets/custom_scale_base.dart';
 
 enum _ToolbarEdge { top, right, bottom, left }
@@ -1797,8 +1796,6 @@ class _DisplayMenu extends StatefulWidget {
 }
 
 class _DisplayMenuState extends State<_DisplayMenu> {
-  final RxInt _customPercent = 100.obs;
-
   int get windowId => stateGlobal.windowId;
   Map<String, bool> get perms => widget.ffi.ffiModel.permissions;
   PeerInfo get pi => widget.ffi.ffiModel.pi;
@@ -1807,27 +1804,12 @@ class _DisplayMenuState extends State<_DisplayMenu> {
   String get id => widget.id;
 
   @override
-  void initState() {
-    super.initState();
-    // Initialize custom percent from stored option once
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted) return;
-      try {
-        final v = await getSessionCustomScalePercent(widget.ffi.sessionId);
-        if (mounted && _customPercent.value != v) {
-          _customPercent.value = v;
-        }
-      } catch (_) {}
-    });
-  }
-
-  @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     menuChildrenGetter(_IconSubmenuButtonState state) {
       final menuChildren = <Widget>[
         widget.screenAdjustor.adjustWindow(context),
-        viewStyle(customPercent: _customPercent),
+        viewStyle(),
         scrollStyle(state, colorScheme),
         imageQuality(),
         codec(),
@@ -1885,9 +1867,12 @@ class _DisplayMenuState extends State<_DisplayMenu> {
     );
   }
 
-  viewStyle({required RxInt customPercent}) {
+  Widget viewStyle() {
     return futureBuilder(
-        future: toolbarViewStyle(context, widget.id, widget.ffi),
+        future: toolbarViewStyle(context, widget.id, widget.ffi,
+            onCustomSelected: () {
+          if (mounted) setState(() {});
+        }),
         hasData: (data) {
           final v = data as List<TRadioMenu<String>>;
           final bool isCustomSelected = v.isNotEmpty
@@ -1898,51 +1883,22 @@ class _DisplayMenuState extends State<_DisplayMenu> {
               final isCustom = e.value == kRemoteViewStyleCustom;
               final child =
                   isCustom ? Text(translate('Scale custom')) : e.child;
-              // Whether the current selection is already custom
-              final bool isGroupCustomSelected =
-                  e.groupValue == kRemoteViewStyleCustom;
-              // Keep menu open when switching INTO custom so the slider is visible immediately
-              final bool keepOpenForThisItem =
-                  isCustom && !isGroupCustomSelected;
+              final keepOpenForThisItem = isCustom && !isCustomSelected;
               return RdoMenuButton<String>(
                   value: e.value,
                   groupValue: e.groupValue,
-                  onChanged: (value) {
-                    // Perform the original change
-                    e.onChanged?.call(value);
-                    // Only force a rebuild when we keep the menu open to reveal the slider
-                    if (keepOpenForThisItem) {
-                      setState(() {});
-                    }
-                  },
+                  onChanged: e.onChanged,
                   child: child,
                   ffi: ffi,
                   // When entering custom, keep submenu open to show the slider controls
                   closeOnActivate: !keepOpenForThisItem);
             }).toList(),
-            // Only show a divider when custom is NOT selected
-            if (!isCustomSelected) Divider(),
-            _customControlsIfCustomSelected(
-                onChanged: (v) => customPercent.value = v),
+            if (isCustomSelected)
+              _CustomScaleMenuControls(ffi: ffi)
+            else
+              const Divider(),
           ]);
         });
-  }
-
-  Widget _customControlsIfCustomSelected({ValueChanged<int>? onChanged}) {
-    return futureBuilder(future: () async {
-      final current = await bind.sessionGetViewStyle(sessionId: ffi.sessionId);
-      return current == kRemoteViewStyleCustom;
-    }(), hasData: (data) {
-      final isCustom = data as bool;
-      return AnimatedSwitcher(
-        duration: Duration(milliseconds: 220),
-        switchInCurve: Curves.easeOut,
-        switchOutCurve: Curves.easeIn,
-        child: isCustom
-            ? _CustomScaleMenuControls(ffi: ffi, onChanged: onChanged)
-            : SizedBox.shrink(),
-      );
-    });
   }
 
   scrollStyle(_IconSubmenuButtonState state, ColorScheme colorScheme) {
@@ -2118,9 +2074,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
 
 class _CustomScaleMenuControls extends StatefulWidget {
   final FFI ffi;
-  final ValueChanged<int>? onChanged;
-  const _CustomScaleMenuControls({Key? key, required this.ffi, this.onChanged})
-      : super(key: key);
+  const _CustomScaleMenuControls({required this.ffi});
 
   @override
   State<_CustomScaleMenuControls> createState() =>
@@ -2131,9 +2085,6 @@ class _CustomScaleMenuControlsState
     extends CustomScaleControls<_CustomScaleMenuControls> {
   @override
   FFI get ffi => widget.ffi;
-
-  @override
-  ValueChanged<int>? get onScaleChanged => widget.onChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -2167,7 +2118,8 @@ class _CustomScaleMenuControlsState
           divisions:
               (CustomScaleControls.maxPercent - CustomScaleControls.minPercent)
                   .round(),
-          onChanged: onSliderChanged,
+          onChanged: canEdit ? onSliderChanged : null,
+          onChangeEnd: canEdit ? onSliderEnd : null,
         ),
       ),
     );
@@ -2183,7 +2135,7 @@ class _CustomScaleMenuControlsState
               padding: EdgeInsets.all(1),
               constraints: smallBtnConstraints,
               icon: const Icon(Icons.remove),
-              onPressed: () => nudgeScale(-1),
+              onPressed: canEdit ? () => nudgeScale(-1) : null,
             ),
           ),
           Expanded(child: sliderControl),
@@ -2194,7 +2146,7 @@ class _CustomScaleMenuControlsState
               padding: EdgeInsets.all(1),
               constraints: smallBtnConstraints,
               icon: const Icon(Icons.add),
-              onPressed: () => nudgeScale(1),
+              onPressed: canEdit ? () => nudgeScale(1) : null,
             ),
           ),
         ]),

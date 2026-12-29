@@ -50,7 +50,7 @@ fn severe_delay_and_timeout_bypass_bitrate_cooldown() {
     qos.last_bitrate_cut = Some(qos.now());
     qos.user_network_delay(1, 1200);
     assert_eq!(qos.fps(), 15);
-    qos.user_delay_response_elapsed(1, 2500);
+    qos.user_delay_response_elapsed(1, 2500, FeedbackStall::NativeProbe);
     assert_eq!(qos.fps(), 7);
 }
 
@@ -59,7 +59,7 @@ fn a_single_stall_does_not_cut_bitrate() {
     // One probe out for 2.5 s, then its late reply: jitter, not congestion.
     let mut qos = abr_session();
     let ratio = qos.ratio();
-    qos.user_delay_response_elapsed(1, 2500);
+    qos.user_delay_response_elapsed(1, 2500, FeedbackStall::NativeProbe);
     qos.advance_ms(1000);
     qos.update_display_data("test", 30);
     assert_eq!(qos.ratio(), ratio, "the timeout tick alone");
@@ -98,15 +98,15 @@ fn sustained_stall_brakes_once_without_waiting_for_capture() {
     for first_tick in [2000, 2001] {
         let mut qos = abr_session();
         let ratio = qos.ratio();
-        qos.user_delay_response_elapsed(1, first_tick);
+        qos.user_delay_response_elapsed(1, first_tick, FeedbackStall::NativeProbe);
         qos.update_display_data("test", 30);
         assert_eq!(qos.ratio(), ratio);
         qos.advance_ms(1000);
-        qos.user_delay_response_elapsed(1, first_tick + 1000);
+        qos.user_delay_response_elapsed(1, first_tick + 1000, FeedbackStall::NativeProbe);
         assert_eq!(qos.ratio(), ratio / 2.0);
         for elapsed in [4001, 5001, 6001] {
             qos.advance_ms(1000);
-            qos.user_delay_response_elapsed(1, elapsed);
+            qos.user_delay_response_elapsed(1, elapsed, FeedbackStall::NativeProbe);
             qos.update_display_data("test", 30);
         }
         qos.user_network_delay(1, 6100);
@@ -125,7 +125,7 @@ fn stall_during_another_viewers_cooldown_needs_no_capture_tick() {
         qos.user_network_delay(1, 400);
         let first = qos.ratio();
         qos.advance_ms(2000);
-        qos.user_delay_response_elapsed(2, 3000);
+        qos.user_delay_response_elapsed(2, 3000, FeedbackStall::NativeProbe);
         assert_eq!(qos.ratio(), first);
         if recovered {
             qos.user_network_delay(2, 10);
@@ -135,7 +135,7 @@ fn stall_during_another_viewers_cooldown_needs_no_capture_tick() {
             qos.update_display_data("test", 30);
             assert_eq!(qos.ratio(), first);
         } else {
-            qos.user_delay_response_elapsed(2, 4000);
+            qos.user_delay_response_elapsed(2, 4000, FeedbackStall::NativeProbe);
             assert_eq!(qos.ratio(), first / 2.0);
         }
     }

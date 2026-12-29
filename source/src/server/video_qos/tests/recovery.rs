@@ -39,7 +39,7 @@ fn automatic_floor_preserves_lower_custom_limits() {
                 let floor = 5.min(limit);
                 if timeout {
                     for elapsed in [2001, 3001, 4001, 5001, 10_000, 30_000] {
-                        qos.user_delay_response_elapsed(1, elapsed);
+                        qos.user_delay_response_elapsed(1, elapsed, FeedbackStall::NativeProbe);
                         assert!(
                             (floor..=limit).contains(&qos.fps()),
                             "timeout={elapsed}, limit={limit}, ABR={abr}"
