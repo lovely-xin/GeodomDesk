@@ -295,6 +295,8 @@ fn loop_poll_x_event(display: Arc<Mutex<u64>>, mut poll: Poll) {
                     }
                 }
             }
+            // Resuming a stopped process can interrupt poll without closing X11.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 log::error!("Failed to poll event, {}", e);
                 break;
