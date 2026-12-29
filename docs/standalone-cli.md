@@ -29,7 +29,9 @@ geodomdesk-cli exec --id DEVICE_ID --expect-hostname HOSTNAME --transport ssh --
 geodomdesk-cli exec --id DEVICE_ID --expect-platform Windows --expect-hostname HOSTNAME --transport ssh --ssh-user OS_USER --ssh-strict-host-key --shell powershell --command hostname --json
 ```
 
-上例假设已有可信主机记录。Windows、Linux 和经入口访问下游的任务都优先选择已授权的 TCP。条件不明时先用 `doctor --remote-port` 检查转发，分别核对服务监听、应用握手和目标身份。凭据被拒、主机密钥变化、目标不符或主动断开时停止。
+上例使用严格校验。CLI 用设备 ID、可选的目标主机和端口生成主机密钥别名，默认在 `cli-ssh-known_hosts` 中查找。系统 OpenSSH 按主机名保存的记录无法直接匹配。首次[核验主机指纹](#中转到下游设备)时，保持原命令的 `--ssh-host` 写法。省略此选项和显式填入回环地址会生成不同的记录。
+
+Windows、Linux 和经入口访问下游的任务都优先选择已授权的 TCP。条件不明时先用 `doctor --remote-port` 检查转发，分别核对服务监听、应用握手和目标身份。凭据被拒、主机密钥变化、目标不符或主动断开时停止。
 
 `auto` 在 Bash 和带 SSH 参数的 PowerShell 请求中选择 SSH。省略 SSH 参数的 PowerShell 和未指定默认 Shell 的 `session` 默认选择原生终端。`--transport ssh` 明确要求 SSH。当前版本 SSH 失败后不会自动换路。先查明原因，确认 TCP 无法使用且有独立终端授权后才显式选择 `--transport terminal`。
 
