@@ -26,7 +26,7 @@ fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 struct Plan {
     old_identity: Option<Stamp>,
     old_settings: Option<Stamp>,
@@ -35,6 +35,9 @@ struct Plan {
 }
 
 const PLAN: &str = "pair.json";
+// A second, independently synced stamp record can finish a half-installed
+// pair if the journal is lost. It never authorizes an identity replacement.
+const RECEIPT: &str = "pair.receipt";
 const PREVIOUS: &str = "previous";
 
 struct Pending<'a> {
@@ -119,10 +122,12 @@ pub(super) fn commit(
         settings: stamp(&staged(root, settings)?)?
             .ok_or_else(|| anyhow!("Missing staged settings"))?,
     };
-    let mut file = fs::File::create_new(root.join(PLAN))?;
-    file.write_all(&serde_json::to_vec(&plan)?)?;
-    file.sync_all()?;
-    drop(file);
+    let stamps = serde_json::to_vec(&plan)?;
+    for name in [PLAN, RECEIPT] {
+        let mut file = fs::File::create_new(root.join(name))?;
+        file.write_all(&stamps)?;
+        file.sync_all()?;
+    }
     sync_dir(root)?;
     fs::rename(root, &pending)?;
     sync_dir(
@@ -145,7 +150,11 @@ pub(super) fn commit(
 
 impl<'a> Pending<'a> {
     fn install_identity(identity: &'a Path, settings: &'a Path, root: PathBuf) -> Result<Self> {
-        let journal = root.join(PLAN);
+        let mut journal = root.join(PLAN);
+        let primary = journal.try_exists()?;
+        if !primary {
+            journal = root.join(RECEIPT);
+        }
         ensure!(
             fs::symlink_metadata(&root)?.is_dir() && fs::symlink_metadata(&journal)?.is_file(),
             "Unexpected import journal type"
@@ -195,8 +204,31 @@ impl<'a> Pending<'a> {
             }
             break file;
         };
-        let plan: Plan = serde_json::from_reader((&guard).take(4096))
-            .map_err(|_| anyhow!("Invalid configuration import journal"))?;
+        let next = staged(&root, identity)?;
+        let plan = match serde_json::from_reader::<_, Plan>((&guard).take(4096)) {
+            Ok(plan) if primary => plan,
+            saved => {
+                let plan = if primary {
+                    read_receipt(&root)?
+                } else {
+                    saved?
+                };
+                let installed = stamp(settings)?;
+                let incoming = stamp(&staged(&root, settings)?)?;
+                // A second interruption can leave both files installed before cleanup.
+                let matches_settings = match incoming {
+                    Some(value) => value == plan.settings && installed == plan.old_settings,
+                    None => installed == Some(plan.settings),
+                };
+                ensure!(
+                    stamp(&next)?.is_none()
+                        && stamp(identity)? == Some(plan.identity)
+                        && matches_settings,
+                    "Cannot verify interrupted configuration import"
+                );
+                plan
+            }
+        };
         let tx = Self {
             root,
             identity,
@@ -204,7 +236,6 @@ impl<'a> Pending<'a> {
             plan,
             guard,
         };
-        let next = staged(&tx.root, identity)?;
         if let Some(incoming) = stamp(&next)? {
             ensure!(
                 incoming == tx.plan.identity
@@ -308,7 +339,22 @@ impl<'a> Pending<'a> {
                 fs::remove_file(path)?;
             }
         }
-        fs::remove_file(self.root.join(PLAN))?;
+        let receipt = self.root.join(RECEIPT);
+        if receipt.try_exists()? {
+            ensure!(
+                read_receipt(&self.root)? == self.plan,
+                "Changed import receipt"
+            );
+            fs::remove_file(receipt)?;
+        }
+        let journal = self.root.join(PLAN);
+        if journal.try_exists()? {
+            ensure!(
+                fs::symlink_metadata(&journal)?.is_file(),
+                "Unexpected journal type"
+            );
+            fs::remove_file(journal)?;
+        }
         drop(self.guard);
         fs::remove_dir(&self.root)?;
         sync_dir(
@@ -319,6 +365,15 @@ impl<'a> Pending<'a> {
     }
 }
 
+fn read_receipt(root: &Path) -> Result<Plan> {
+    let path = root.join(RECEIPT);
+    ensure!(
+        fs::symlink_metadata(&path)?.is_file(),
+        "Unexpected import receipt type"
+    );
+    Ok(serde_json::from_reader(fs::File::open(path)?.take(4096))?)
+}
+
 // If a live writer stalls between renames, pair the installed identity only
 // with its checked settings. No locks or writes are needed for this snapshot.
 pub(super) fn pending_settings<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
@@ -326,7 +381,12 @@ pub(super) fn pending_settings<T: serde::Serialize + serde::de::DeserializeOwned
     settings: &Path,
 ) -> Result<T> {
     let root = identity.with_extension("toml.import-v1");
-    let plan: Plan = serde_json::from_reader(fs::File::open(root.join(PLAN))?.take(4096))?;
+    let read_plan = || -> Result<Plan> {
+        Ok(serde_json::from_reader(
+            fs::File::open(root.join(PLAN))?.take(4096),
+        )?)
+    };
+    let plan = read_plan().or_else(|_| read_receipt(&root))?;
     let next = staged(&root, settings)?;
     ensure!(
         stamp(identity)? == Some(plan.identity)
@@ -347,7 +407,10 @@ pub(super) fn recover(identity: &Path, settings: &Path) -> Result<()> {
     if !root.try_exists()? {
         return Ok(());
     }
-    if fs::symlink_metadata(&root)?.is_dir() && !root.join(PLAN).try_exists()? {
+    if fs::symlink_metadata(&root)?.is_dir()
+        && !root.join(PLAN).try_exists()?
+        && !root.join(RECEIPT).try_exists()?
+    {
         // A crash after deleting the journal may leave just its empty directory.
         ensure!(
             fs::read_dir(&root)?.next().is_none(),

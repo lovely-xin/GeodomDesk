@@ -3807,6 +3807,49 @@ mod tests {
     }
 
     #[test]
+    fn lost_journal_after_identity_install_requires_matching_settings() {
+        for (missing, modified, installed) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            interrupt_import(root, false);
+            let pending = root.join("Desk.toml.import-v1");
+            let journal = pending.join("pair.json");
+            if missing {
+                fs::remove_file(journal).unwrap();
+            } else {
+                fs::write(journal, "{").unwrap();
+            }
+            let target = root.join("Desk.toml");
+            let settings = root.join("Desk2.toml");
+            if modified {
+                fs::write(&settings, "[options]\nlanguage = 'fr'").unwrap();
+                assert!(import::recover(&target, &settings).is_err());
+                assert_eq!(
+                    try_load_path::<Config2>(&settings).unwrap().options["language"],
+                    "fr"
+                );
+                assert!(pending.join("pair.receipt").exists());
+            } else {
+                if installed {
+                    fs::rename(pending.join("Desk2.toml"), &settings).unwrap();
+                }
+                import::recover(&target, &settings).unwrap();
+                assert_eq!(try_load_path::<Config>(&target).unwrap().id, "incoming");
+                assert_eq!(
+                    try_load_path::<Config2>(&settings).unwrap().options["language"],
+                    "en"
+                );
+                assert!(!pending.exists());
+            }
+        }
+    }
+
+    #[test]
     fn import_lost_or_corrupted_staging_restores_the_original_pair() {
         for (before_replace, corrupt) in
             [(false, false), (false, true), (true, false), (true, true)]

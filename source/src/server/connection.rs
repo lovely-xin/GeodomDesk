@@ -4412,14 +4412,17 @@ impl Connection<'_> {
                 Some(message::Union::ScreenshotRequest(request)) => {
                     if let Some(tx) = &self.inner.tx {
                         let display = request.display as usize;
-                        let name = video_service::get_service_name(self.video_source(), display);
+                        let source = self.video_source();
+                        let name = video_service::get_service_name(source, display);
                         let accepted = self.server.upgrade().is_some_and(|server| {
                             server.read().unwrap().services.get(&name).is_some_and(|s| {
                                 s.request_screenshot(self.inner.id(), &request.sid, tx)
                             })
                         });
                         if accepted {
-                            self.refresh_video_display(Some(display));
+                            if !source.can_capture_still() {
+                                self.refresh_video_display(Some(display));
+                            }
                         } else {
                             let mut msg = Message::new();
                             msg.set_screenshot_response(ScreenshotResponse {

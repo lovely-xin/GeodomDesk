@@ -836,6 +836,7 @@ class OverlayDialogManager {
   }
 
   bool get hasAny => _dialogs.isNotEmpty;
+  bool get hasOverlay => _overlayKeyState.state?.mounted == true;
 
   void dismissAll() {
     for (final dialog in _dialogs.values) {

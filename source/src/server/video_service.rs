@@ -218,6 +218,7 @@ struct PendingFrame {
     remaining: HashSet<i32>,
     input: InputWake,
     last_write: Option<(usize, Duration)>,
+    delivery: Option<Duration>,
     // A receipt window may admit the next frame before the current write
     // stalls. Track blocked transports across capture generations.
     blocked_writes: usize,
@@ -385,6 +386,7 @@ impl VideoFrameController {
         let mut pending = self.pending.lock().unwrap();
         pending.generation = pending.generation.wrapping_add(1);
         pending.last_write = None;
+        pending.delivery = None;
         pending.progressed = false;
         pending.remaining.clear();
         pending.remaining.extend(subscribers);
@@ -526,7 +528,7 @@ impl VideoFrameController {
         }
     }
 
-    fn idle_for(&self, period: Duration, bytes: usize, budget: Duration) -> bool {
+    fn idle_for(&self, period: Duration, estimate: Option<usize>, budget: Duration) -> bool {
         let pending = self.pending.lock().unwrap();
         let Some((sent, elapsed)) = pending.last_write else {
             return false;
@@ -539,7 +541,13 @@ impl VideoFrameController {
                 .is_some_and(|t| t.elapsed() < period)
             || sent == 0
             || elapsed > budget
-            || elapsed.as_nanos() * bytes as u128 > budget.as_nanos() * sent as u128
+            || match estimate {
+                Some(bytes) => {
+                    elapsed.as_nanos() * bytes as u128 > budget.as_nanos() * sent as u128
+                }
+                // A local flush can complete while the previous refinement is still in transit.
+                None => !pending.delivery.is_some_and(|rtt| rtt <= budget),
+            }
         {
             return false;
         }
@@ -588,6 +596,17 @@ impl VideoSource {
 
     pub fn is_camera(&self) -> bool {
         matches!(self, VideoSource::Camera)
+    }
+
+    pub(super) fn can_capture_still(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.is_monitor() && is_x11()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 }
 
@@ -1048,6 +1067,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut changes = x11_wake::Watch::default();
     let mut budget = encode_budget::EncodeBudget::default();
     let mut last_av1_work = Duration::MAX;
+    let mut detail_deferred = false;
+    let mut refresh_retry_at = Instant::now();
     let isolate_slow = vs.source.is_monitor()
         && !client_record
         && !record_incoming
@@ -1066,7 +1087,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
         let previous_quality = quality;
-        let Some((requested_period, allow_wake)) = check_qos(
+        let Some((requested_period, allow_wake, defer_detail)) = check_qos(
             &mut encoder,
             &mut quality,
             &mut quality_retry_at,
@@ -1078,9 +1099,23 @@ fn run(vs: VideoService) -> ResultType<()> {
         ) else {
             return Ok(());
         };
+        if isolate_slow
+            && codec_format == CodecFormat::AV1
+            && detail_deferred != defer_detail
+            && iteration >= refresh_retry_at
+        {
+            match encoder.set_cyclic_refresh(!defer_detail) {
+                Ok(()) => detail_deferred = defer_detail,
+                Err(err) => {
+                    refresh_retry_at = iteration + Duration::from_secs(30);
+                    log::warn!("Could not change AV1 cyclic refresh: {err}");
+                }
+            }
+        }
         let adaptive = allow_wake && vs.source.is_monitor() && !record_incoming;
         let spf = budget.period(requested_period, adaptive);
         let allow_detail = adaptive
+            && !detail_deferred
             && spf == requested_period
             && spf <= Duration::from_millis(40)
             && quality >= scrap::codec::BR_BALANCED;
@@ -1163,6 +1198,11 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        // Restarting the encoder for a screenshot resets PTS and splits active recordings.
+        #[cfg(target_os = "linux")]
+        if vs.source.can_capture_still() && frame_controller.screenshot.lock().unwrap().is_some() {
+            c.reset_frame_comparison();
+        }
         let before_capture = timing.as_ref().map(|_| Instant::now());
         let res = match c.frame(spf) {
             Ok(frame) => {
@@ -1318,11 +1358,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
                 }
                 if !sent {
-                    // One refinement after a quiet interval has more headroom
-                    // than a full burst after motion. Limit its input cost too.
-                    if allow_detail && last_av1_work < (spf * 2).min(Duration::from_millis(50)) {
+                    if allow_detail {
                         static_refresh.recover_idle_quality(quality, |quiet, bytes, interval| {
-                            frame_controller.idle_for(quiet, bytes, interval)
+                            last_av1_work < (spf * 2).min(Duration::from_millis(50))
+                                && frame_controller.idle_for(quiet, bytes, interval)
                         });
                     }
                     sent = static_refresh.try_encode(&yuv, spf, quality, now, ms, &mut encoder);
@@ -1952,9 +1991,9 @@ fn check_qos(
     second_instant: &mut Instant,
     frame_controller: &VideoFrameController,
     name: &str,
-) -> Option<(Duration, bool)> {
+) -> Option<(Duration, bool, bool)> {
     // Release the source lock before calling the encoder driver.
-    let (spf, target, allow_wake) = {
+    let (spf, target, allow_wake, defer_detail) = {
         let mut qos = frame_controller.qos.lock().unwrap();
         if client_record != qos.record() {
             log::info!("switch due to record changed");
@@ -1964,7 +2003,12 @@ fn check_qos(
             *second_instant = Instant::now();
             qos.update_display_data(name, std::mem::take(send_counter));
         }
-        (qos.spf(), qos.ratio(), qos.allow_input_wake())
+        (
+            qos.spf(),
+            qos.ratio(),
+            qos.allow_input_wake(),
+            qos.defer_detail(),
+        )
     };
     if *ratio != target && Instant::now() >= *retry_at {
         if !encoder.support_changing_quality() {
@@ -1991,7 +2035,7 @@ fn check_qos(
             }
         }
     }
-    Some((spf, allow_wake))
+    Some((spf, allow_wake, defer_detail))
 }
 
 fn get_rgba_from_pixelbuf(pixbuf: &impl TraitPixelBuffer) -> ResultType<Vec<u8>> {

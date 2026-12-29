@@ -396,7 +396,7 @@ impl VideoQoS {
         self.ratio
     }
 
-    pub(super) fn receipt_timing(&self, id: i32) -> (Duration, Duration) {
+    pub(super) fn receipt_timing(&self, id: i32) -> (Duration, Duration, u32) {
         let period = self.spf();
         let base = self
             .users
@@ -407,7 +407,23 @@ impl VideoQoS {
         (
             period,
             budget.max(Duration::from_millis(DELAY_THRESHOLD_150MS as u64)),
+            if self.users.len() == 1 && !self.record() {
+                self.bitrate()
+            } else {
+                0
+            },
         )
+    }
+
+    pub(super) fn defer_detail(&self) -> bool {
+        self.ratio < BR_SPEED
+            && self.in_vbr_state()
+            && self.users.len() == 1
+            && self
+                .users
+                .values()
+                .all(|user| user.adaptive && !user.record)
+            && matches!(self.latest_quality(), Quality::Balanced)
     }
 
     pub(super) fn allow_input_wake(&self) -> bool {

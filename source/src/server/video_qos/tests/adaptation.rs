@@ -51,6 +51,24 @@ fn idle_refinement_requires_fresh_clean_replies_from_every_viewer() {
 }
 
 #[test]
+fn only_a_congested_single_adaptive_balanced_viewer_defers_background_detail() {
+    let mut qos = session(true);
+    qos.users.get_mut(&1).unwrap().adaptive = true;
+    qos.ratio = BR_SPEED;
+    assert!(!qos.defer_detail());
+    qos.ratio = 0.3;
+    assert!(qos.defer_detail());
+    qos.users.insert(2, UserData::default());
+    assert!(!qos.defer_detail());
+    qos.users.remove(&2);
+    qos.users.get_mut(&1).unwrap().record = true;
+    assert!(!qos.defer_detail());
+    qos.users.get_mut(&1).unwrap().record = false;
+    qos.users.get_mut(&1).unwrap().quality = Some((2, Quality::Custom(0.3)));
+    assert!(!qos.defer_detail());
+}
+
+#[test]
 fn healthy_idle_high_resolution_recovers_detail_without_a_motion_burst() {
     for (adaptive, recording) in [(true, false), (false, false), (true, true)] {
         let mut qos = session(true);
