@@ -1,7 +1,7 @@
 use super::Interface;
 use hbb_common::{config::Config, tokio::time::Instant, Stream};
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -61,32 +61,27 @@ pub struct ConnectionDiagnostics {
 impl ConnectionDiagnostics {
     pub(super) async fn from_stream(
         stream: &Stream,
+        #[cfg(target_os = "linux")] kcp_peer: Option<SocketAddr>,
         stream_type: &'static str,
         direct: bool,
         relay_reason: Option<RelayReason>,
     ) -> Self {
-        // A proxy hides its egress. On Linux a UDP socket bound to a host
-        // candidate can send via a *different* interface (VPN, policy routes).
         let egress_interface = if Config::is_proxy() {
             None
         } else {
-            let by_address = |addr: SocketAddr| {
-                if addr.ip().is_unspecified() {
-                    return None;
-                }
-                socket_interface(addr, if_addrs::get_if_addrs().ok()?)
-            };
-            match stream {
-                #[cfg(target_os = "linux")]
-                Stream::WebRTC(stream) => stream
-                    .selected_host_endpoints()
-                    .await
-                    .and_then(|(src, dst)| linux_route::udp_interface(src, dst?)),
-                #[cfg(not(target_os = "linux"))]
-                Stream::WebRTC(stream) => {
-                    stream.selected_local_host_addr().await.and_then(by_address)
-                }
-                _ => by_address(stream.local_addr()),
+            #[cfg(target_os = "linux")]
+            {
+                linux_route::egress_interface(stream, kcp_peer).await
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let local = match stream {
+                    Stream::WebRTC(stream) => stream.selected_local_host_addr().await,
+                    _ => Some(stream.local_addr()),
+                };
+                local
+                    .filter(|addr| !addr.ip().is_unspecified())
+                    .and_then(|addr| socket_interface(addr, if_addrs::get_if_addrs().ok()?))
             }
         };
 
@@ -106,6 +101,7 @@ impl ConnectionDiagnostics {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn socket_interface(
     addr: SocketAddr,
     interfaces: impl IntoIterator<Item = if_addrs::Interface>,
@@ -114,10 +110,7 @@ pub(crate) fn socket_interface(
         SocketAddr::V6(addr) => addr.scope_id(),
         SocketAddr::V4(_) => 0,
     };
-    let ip = match addr.ip() {
-        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
-        ip => ip,
-    };
+    let ip = addr.ip().to_canonical();
     let mut matching = interfaces
         .into_iter()
         .filter(|interface| (scope == 0 || interface.index == Some(scope)) && interface.ip() == ip);

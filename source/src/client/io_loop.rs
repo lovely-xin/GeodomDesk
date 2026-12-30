@@ -348,6 +348,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 let Some(diagnostics) = cancel
                     .run_until_cancelled(ConnectionDiagnostics::from_stream(
                         &peer,
+                        #[cfg(target_os = "linux")]
+                        kcp.as_ref().and_then(|stream| stream.peer_addr),
                         stream_type,
                         direct,
                         relay_reason,

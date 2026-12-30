@@ -26,6 +26,8 @@ pub struct KcpStream {
     conn_id: ConnId,
     stop_sender: Option<oneshot::Sender<()>>,
     refusal: Arc<UdpRefusal>,
+    #[cfg(target_os = "linux")]
+    pub(crate) peer_addr: Option<SocketAddr>,
 }
 
 // A connected UDP socket can report a closed port on either send or receive.
@@ -175,6 +177,8 @@ impl KcpStream {
                     conn_id,
                     stop_sender: Some(stop_sender),
                     refusal,
+                    #[cfg(target_os = "linux")]
+                    peer_addr: udp_socket.peer_addr().ok(),
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
             ))
@@ -215,6 +219,8 @@ impl KcpStream {
                     conn_id,
                     stop_sender: Some(stop_sender),
                     refusal,
+                    #[cfg(target_os = "linux")]
+                    peer_addr: udp_socket.peer_addr().ok(),
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
             ))
@@ -436,6 +442,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_kcp_stream_loopback_roundtrip_and_close() {
         let ((_guard_a, mut stream_a), (_guard_b, mut stream_b)) = establish().await;
+        #[cfg(target_os = "linux")]
+        assert_eq!(_guard_a.peer_addr, Some(stream_b.local_addr()));
 
         stream_a
             .send_bytes(Bytes::from_static(b"ping"))

@@ -432,6 +432,15 @@ impl WsFramedStream {
         self.addr
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn tcp_endpoints(&self) -> Option<(SocketAddr, SocketAddr)> {
+        let Either::Left(stream) = &self.stream else {
+            return None;
+        };
+        let tcp = stream.get_ref().get_ref();
+        Some((tcp.local_addr().ok()?, tcp.peer_addr().ok()?))
+    }
+
     #[inline]
     pub fn set_send_timeout(&mut self, ms: u64) {
         self.send_timeout = ms;
@@ -927,7 +936,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(addr).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
+        #[cfg(target_os = "linux")]
+        let local = client.local_addr().unwrap();
         let ws = ws_from_tcp(client, addr).await;
+        #[cfg(target_os = "linux")]
+        assert_eq!(ws.tcp_endpoints(), Some((local, addr)));
         (ws, server)
     }
 
