@@ -304,7 +304,7 @@ pub(super) async fn exchange(
     let result = result?;
     // A cleanup failure must not erase an already received execution outcome.
     if let Err(error) = closed {
-        eprintln!("Command completed; could not close legacy terminal: {error:#}");
+        super::output::notice(format_args!("Command completed; could not close legacy terminal: {error:#}"));
     }
     Ok(result)
 }

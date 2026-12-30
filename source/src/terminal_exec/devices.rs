@@ -242,7 +242,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
     match args.next().as_deref() {
         Some("list" | "ls") => {}
         Some("--help" | "-h") => {
-            cli::print_usage();
+            cli::print_usage()?;
             return Ok(0);
         }
         _ => bail!(
@@ -250,7 +250,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> ResultType<i3
         ),
     }
     let Some(options) = ListOptions::parse(args)? else {
-        cli::print_usage();
+        cli::print_usage()?;
         return Ok(0);
     };
     let limit = options.limit.unwrap_or(usize::MAX);

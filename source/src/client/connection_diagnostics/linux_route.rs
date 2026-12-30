@@ -1,7 +1,6 @@
-//! A bound ICE host address identifies the source, not necessarily the egress.
-//! Ask the kernel once for the selected UDP tuple. No packets, DNS or route
-//! changes. Unknown is preferable to reporting the receive device as the sender.
-use hbb_common::libc;
+//! A VPN or policy route can send through a device that does not own
+//! the source address. Look up the selected flow once at connection time.
+use hbb_common::{libc, Stream};
 use std::{
     fs::File,
     io::{Read, Write},
@@ -16,27 +15,58 @@ const RTA_IP_PROTO: u16 = 27;
 const RTA_SPORT: u16 = 28;
 const RTA_DPORT: u16 = 29;
 
-fn query(src: SocketAddr, dst: SocketAddr) -> Option<Vec<u8>> {
+pub(super) async fn egress_interface(
+    stream: &Stream,
+    kcp_peer: Option<SocketAddr>,
+) -> Option<String> {
+    let (src, dst) = match stream {
+        Stream::WebRTC(ice) => {
+            let (src, dst) = ice.selected_host_endpoints().await?;
+            return interface(src, dst?, libc::IPPROTO_UDP);
+        }
+        Stream::Tcp(tcp) => {
+            if let Some(dst) = kcp_peer {
+                return interface(tcp.local_addr(), dst, libc::IPPROTO_UDP);
+            }
+            tcp.tcp_endpoints()?
+        }
+        Stream::WebSocket(ws) => ws.tcp_endpoints()?,
+        Stream::Detached(..) => return None,
+    };
+    interface(src, dst, libc::IPPROTO_TCP)
+}
+
+fn query(src: SocketAddr, dst: SocketAddr, protocol: i32) -> Option<Vec<u8>> {
     fn attr(buf: &mut Vec<u8>, kind: u16, data: &[u8]) {
         buf.extend_from_slice(&((data.len() + 4) as u16).to_ne_bytes());
         buf.extend_from_slice(&kind.to_ne_bytes());
         buf.extend_from_slice(data);
         buf.resize((buf.len() + 3) & !3, 0);
     }
+    let a = src.ip().to_canonical();
+    let b = dst.ip().to_canonical();
+    if a.is_unspecified() || b.is_unspecified() || src.port() == 0 || dst.port() == 0 {
+        return None;
+    }
     let mut buf = vec![0; HEADER];
     buf[4..6].copy_from_slice(&libc::RTM_GETROUTE.to_ne_bytes());
     buf[6..8].copy_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
     buf[8..12].copy_from_slice(&SEQ.to_ne_bytes());
-    match (src.ip(), dst.ip()) {
+    match (a, b) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
             buf[16..19].copy_from_slice(&[libc::AF_INET as u8, 32, 32]);
             attr(&mut buf, libc::RTA_SRC, &a.octets());
             attr(&mut buf, libc::RTA_DST, &b.octets());
         }
         (IpAddr::V6(a), IpAddr::V6(b)) => {
-            // ICE's Display has no scope ID. Do not guess a link-local scope.
             if a.segments()[0] & 0xffc0 == 0xfe80 || b.segments()[0] & 0xffc0 == 0xfe80 {
-                return None;
+                let SocketAddr::V6(peer) = dst else {
+                    return None;
+                };
+                if peer.scope_id() == 0 {
+                    return None;
+                }
+                attr(&mut buf, libc::RTA_OIF, &peer.scope_id().to_ne_bytes());
             }
             buf[16..19].copy_from_slice(&[libc::AF_INET6 as u8, 128, 128]);
             attr(&mut buf, libc::RTA_SRC, &a.octets());
@@ -44,7 +74,7 @@ fn query(src: SocketAddr, dst: SocketAddr) -> Option<Vec<u8>> {
         }
         _ => return None,
     }
-    attr(&mut buf, RTA_IP_PROTO, &[libc::IPPROTO_UDP as u8]);
+    attr(&mut buf, RTA_IP_PROTO, &[protocol as u8]);
     attr(&mut buf, RTA_SPORT, &src.port().to_be_bytes());
     attr(&mut buf, RTA_DPORT, &dst.port().to_be_bytes());
     let length = buf.len() as u32;
@@ -70,8 +100,8 @@ fn output_index(reply: &[u8]) -> Option<u32> {
     None
 }
 
-pub(super) fn udp_interface(src: SocketAddr, dst: SocketAddr) -> Option<String> {
-    let msg = query(src, dst)?;
+fn interface(src: SocketAddr, dst: SocketAddr, protocol: i32) -> Option<String> {
+    let msg = query(src, dst, protocol)?;
     // SAFETY: no pointer arguments. A successful descriptor is uniquely
     // transferred to File and closed even on short writes or a missing reply.
     let fd = unsafe {
@@ -130,9 +160,18 @@ mod tests {
     fn matches_linux_loopback_and_rejects_ambiguous_scope() {
         let local = "127.0.0.1:64210".parse().unwrap();
         let peer = "127.0.0.1:63456".parse().unwrap();
-        assert_eq!(udp_interface(local, peer).as_deref(), Some("lo"));
+        for protocol in [libc::IPPROTO_UDP, libc::IPPROTO_TCP] {
+            assert_eq!(interface(local, peer, protocol).as_deref(), Some("lo"));
+            let mapped = "[::ffff:127.0.0.1]:64210".parse().unwrap();
+            assert_eq!(query(local, peer, protocol), query(mapped, peer, protocol));
+        }
         let scoped = "[fe80::1]:63456".parse().unwrap();
-        assert!(query(local, scoped).is_none());
-        assert!(query(scoped, scoped).is_none());
+        assert!(query(local, scoped, libc::IPPROTO_TCP).is_none());
+        assert!(query(scoped, scoped, libc::IPPROTO_UDP).is_none());
+        let peer = "[fe80::2%3]:63456".parse().unwrap();
+        let mut route = query(scoped, peer, libc::IPPROTO_TCP).unwrap();
+        // Requests and replies use the same route attributes.
+        route[4..6].copy_from_slice(&libc::RTM_NEWROUTE.to_ne_bytes());
+        assert_eq!(output_index(&route), Some(3));
     }
 }

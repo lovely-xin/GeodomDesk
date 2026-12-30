@@ -25,6 +25,7 @@ class _Canvas extends Fake implements CanvasModel {
     bool refreshMousePos = true,
     bool notify = true,
     bool userInitiated = false,
+    int? savedPercent,
   }) async {}
   @override
   Future<void> updateScrollStyle() async {}

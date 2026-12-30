@@ -647,8 +647,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
         return Offstage();
       }
 
-      final activeJob = jobTable
-              .firstWhereOrNull((job) => job.state == JobState.inProgress) ??
+      final activeJob = jobTable.firstWhereOrNull((job) =>
+              job.state == JobState.inProgress && !job.waitingForReceiver) ??
+          jobTable.firstWhereOrNull((job) => job.state == JobState.inProgress) ??
           jobTable.firstWhereOrNull((job) => job.state == JobState.paused) ??
           jobTable.firstWhereOrNull((job) => job.state == JobState.error) ??
           jobTable.last;
@@ -656,6 +657,17 @@ class _FileManagerPageState extends State<FileManagerPage> {
 
       switch (activeJob.state) {
         case JobState.inProgress:
+          if (activeJob.waitingForReceiver) {
+            return BottomSheetBody(
+              leading: const Icon(Icons.upload_outlined),
+              title: activeJob.fileCount == 0
+                  ? activeJob.fileName
+                  : "${activeJob.sentSize} · ${activeJob.fileName}",
+              text: activeJob.display(),
+              maxTextLines: 2,
+              onCanceled: dismiss,
+            );
+          }
           return BottomSheetBody(
             leading: CircularProgressIndicator(),
             title: activeJob.fileName.isEmpty
@@ -1010,12 +1022,14 @@ class BottomSheetBody extends StatelessWidget {
       {required this.leading,
       required this.title,
       required this.text,
+      this.maxTextLines = 1,
       this.onCanceled,
       this.actions});
 
   final Widget leading;
   final String title;
   final String text;
+  final int maxTextLines;
   final VoidCallback? onCanceled;
   final List<IconButton>? actions;
 
@@ -1061,7 +1075,7 @@ class BottomSheetBody extends StatelessWidget {
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(fontSize: 18)),
                                 Text(text,
-                                    maxLines: 1,
+                                    maxLines: maxTextLines,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(fontSize: 14))
                               ],

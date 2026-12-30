@@ -150,7 +150,7 @@ impl ConnectionDeadline {
                             }
                             login_required = Some(err);
                         } else {
-                            failure = Some(err);
+                            failure = Some(super::record_route_error(failure, err));
                         }
                     }
                 },

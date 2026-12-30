@@ -107,6 +107,16 @@ impl HeldInput {
         None
     }
 
+    pub(super) fn mouse_wakes_video(&self, mask: i32) -> bool {
+        match mask & MOUSE_TYPE_MASK {
+            MOUSE_TYPE_DOWN | MOUSE_TYPE_UP | MOUSE_TYPE_TRACKPAD | MOUSE_TYPE_WHEEL => true,
+            MOUSE_TYPE_MOVE | MOUSE_TYPE_MOVE_RELATIVE => {
+                self.0.iter().any(|key| matches!(key, Control::Button(_)))
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn mouse(&mut self, input: InputMouse) {
         let edge = input.simulate.then(|| button(input.msg.mask)).flatten();
         let send = |simulate| {
@@ -129,8 +139,10 @@ impl HeldInput {
         }
     }
 
-    pub(super) fn key(&mut self, msg: &KeyEvent) {
+    // Only the last owner can make a modifier release visible to the OS.
+    pub(super) fn key(&mut self, msg: &KeyEvent) -> bool {
         if let Some((key @ Control::Modifier(k), code)) = modifier(msg) {
+            let released = !msg.down && self.0.contains(&key);
             let mut owners = HOLDERS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(original) = self.edge(&mut owners, key, code, msg.down) {
                 if original == code {
@@ -138,10 +150,12 @@ impl HeldInput {
                 } else {
                     handle_key(&modifier_up(k, original));
                 }
+                return released;
             }
         } else {
             handle_key(msg);
         }
+        false
     }
 
     fn release_owned(&mut self, owners: &mut Owners, mut dispatch: impl FnMut(Control, Code)) {
@@ -185,6 +199,21 @@ mod tests {
         let mut log = Vec::new();
         peer.release_owned(owners, |key, code| log.push((key, code)));
         log
+    }
+
+    #[test]
+    fn motion_only_needs_new_pixels_while_dragging() {
+        let (mut peer, mut owners) = (HeldInput::default(), Owners::new());
+        assert!(!peer.mouse_wakes_video(MOUSE_TYPE_MOVE));
+        peer.edge(&mut owners, SHIFT, Code::Plain, true);
+        assert!(!peer.mouse_wakes_video(MOUSE_TYPE_MOVE_RELATIVE));
+        peer.edge(&mut owners, LEFT, Code::Plain, true);
+        assert!(peer.mouse_wakes_video(MOUSE_TYPE_MOVE));
+        assert!(peer.mouse_wakes_video(MOUSE_TYPE_MOVE_RELATIVE));
+        peer.edge(&mut owners, LEFT, Code::Plain, false);
+        assert!(!peer.mouse_wakes_video(MOUSE_TYPE_MOVE));
+        assert!(peer.mouse_wakes_video(MOUSE_TYPE_UP));
+        assert!(peer.mouse_wakes_video(MOUSE_TYPE_WHEEL));
     }
 
     #[test]

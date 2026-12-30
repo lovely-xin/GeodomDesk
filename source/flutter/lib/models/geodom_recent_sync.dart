@@ -35,6 +35,19 @@ class RecentPeerSnapshot {
 
   RecentPeerSnapshot._(this.peers, this.historyFloor, this.version);
 
+  // A rename, preference change or credential clear advances the row, not
+  // the visit. Legacy writers may leave a marker from a previous revision.
+  static int lastVisit(Map<String, dynamic> profile) {
+    final revision = profile['timestamp'];
+    if (revision is! int || profile['removed'] == true) return 0;
+    final marker = profile['visit'];
+    if (marker is! Map || marker['revision'] != revision) return revision;
+    final at = marker['at'];
+    final reset = profile['reset_at'];
+    final floor = reset is int && reset > 0 ? reset : 0;
+    return at is int && at > floor && at < revision ? at : revision;
+  }
+
   // Another client may have reconnected after this deletion. A newer row
   // alone could just be a rename, so only trust its recorded deletion time.
   bool _coversRemoval(String id, int at) {
@@ -507,6 +520,16 @@ class GeodomRecentSync with WidgetsBindingObserver {
     }).toList();
   }
 
+  void _writeVisit(Map<String, dynamic> profile, int previous, int local) {
+    profile.remove('visit');
+    if (!_supportsRevisions) return;
+    final at = local > previous ? local : previous;
+    final revision = profile['timestamp'] as int;
+    if (at > 0 && at < revision) {
+      profile['visit'] = {'at': at, 'revision': revision};
+    }
+  }
+
   int _credentialRevision(Peer? peer, int floor) {
     if (peer == null) return floor;
     try {
@@ -642,7 +665,13 @@ class GeodomRecentSync with WidgetsBindingObserver {
       }));
       if (!current() || raw.isEmpty) return;
       final records = jsonDecode(raw) as List;
-      final local = <String, ({Peer peer, int timestamp, int visited, Map<String, int> edits})>{};
+      final local = <String, ({
+        Peer peer,
+        int timestamp,
+        int visited,
+        int legacyOrder,
+        Map<String, int> edits,
+      })>{};
       for (final row in records) {
         if (row is! Map<String, dynamic>) continue;
         final peer = Peer.fromJson(row);
@@ -657,7 +686,13 @@ class GeodomRecentSync with WidgetsBindingObserver {
         final edits = times is String
             ? Map<String, int>.from(jsonDecode(times) as Map)
             : const <String, int>{};
-        local[peer.id] = (peer: peer, timestamp: timestamp, visited: visited, edits: edits);
+        local[peer.id] = (
+          peer: peer,
+          timestamp: timestamp,
+          visited: visited,
+          legacyOrder: int.tryParse(row['geodom_legacy_order'] as String? ?? '') ?? 0,
+          edits: edits,
+        );
       }
 
       for (final entry in deletes) {
@@ -743,6 +778,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
           // A second PUT with the original mtime would be stale as soon as
           // the server accepts this clear. Include local edits in the same PUT.
           final fields = <String>[];
+          final previousVisit = RecentPeerSnapshot.lastVisit(profile);
           final visited = record != null && record.visited > remoteRevision;
           if (record != null) {
             final source = jsonDecode(record.peer.geodomRecent) as Map<String, dynamic>;
@@ -774,6 +810,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
             };
           }
           profile['timestamp'] = revision;
+          _writeVisit(profile, previousVisit, record?.visited ?? 0);
           if (await send('forget', entry.value, {
             'id': entry.key,
             'hash': '',
@@ -821,8 +858,8 @@ class GeodomRecentSync with WidgetsBindingObserver {
           // a preference change. Legacy saved access can bootstrap an unknown
           // device only when there is no compacted deletion history.
           final savedAt = edits['hash'] ?? 0;
-          final bootstrap = previous == null && replacing == null && initialList.historyFloor == 0 &&
-              !forgotten.containsKey(peer.id);
+          final firstSync = previous == null && replacing == null && initialList.historyFloor == 0;
+          final bootstrap = firstSync && !forgotten.containsKey(peer.id);
           final credentialAt = _credentialRevision(previous, initialList.historyFloor);
           final reset = remote['reset_at'];
           final restored = _supportsRevisions && reset is int && reset > 0 &&
@@ -834,9 +871,14 @@ class GeodomRecentSync with WidgetsBindingObserver {
           // update would reorder other clients' lists and hide a later connection.
           final rebase = timestamp <= previousTime;
           final editOnly = rebase || (previous != null && record.visited <= previousTime);
+          final previousVisit = RecentPeerSnapshot.lastVisit(remote);
+          // A later edit from another host can overtake an offline visit.
+          // Report that visit without resending the old host or settings.
+          final advancesVisit = _supportsRevisions && previousVisit > 0 &&
+              record.visited > previousVisit && record.visited <= previousTime;
           if (editOnly && replacing == null &&
               ((rebase && (!_supportsRevisions || previous == null)) ||
-                  (fields.isEmpty && !sendHash))) {
+                  (fields.isEmpty && !sendHash && !advancesVisit))) {
             if (timestamp > previousTime) {
               _staleVisits[peer.id] = (file: timestamp, cloud: previousTime);
             } else if (_supportsRevisions) {
@@ -859,6 +901,10 @@ class GeodomRecentSync with WidgetsBindingObserver {
               : source;
           if (_supportsEdits && fields.isNotEmpty) profile['edit_fields'] = fields;
           if (_supportsRevisions) {
+            // A pre-upgrade file time can seed the first display position.
+            // It cannot advance an existing row or authorize a return after deletion.
+            final order = firstSync && record.visited == 0 ? record.legacyOrder : previousVisit;
+            _writeVisit(profile, order, record.visited);
             profile['base_revision'] = previous == null ? 0 : previousTime;
             if (replacing != null) profile['removed_at'] = replacing;
             if (fields.isNotEmpty || (sendHash && savedAt > 0)) {

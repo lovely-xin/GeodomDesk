@@ -2,7 +2,7 @@
 //! and recording requests apply only to sources the viewer actually watches.
 //! Lock order: service -> subscriptions -> one source. The capture loop only
 //! locks its own source, and never holds that lock while calling a driver.
-use super::{VideoQoS, MAX_FPS, MIN_FPS};
+use super::{FeedbackStall, VideoQoS, MAX_FPS, MIN_FPS};
 use crate::server::video_service::VideoFrameController;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -102,8 +102,15 @@ impl Subscriptions {
         self.for_each(id, |qos| qos.user_network_delay(id, delay));
     }
 
-    pub(in crate::server) fn user_delay_response_elapsed(&self, id: i32, elapsed: u128) {
-        self.for_each(id, |qos| qos.user_delay_response_elapsed(id, elapsed));
+    pub(in crate::server) fn user_delay_response_elapsed(
+        &self,
+        id: i32,
+        elapsed: u128,
+        source: FeedbackStall,
+    ) {
+        self.for_each(id, |qos| {
+            qos.user_delay_response_elapsed(id, elapsed, source)
+        });
     }
 
     pub(in crate::server) fn user_record(&mut self, id: i32, record: bool) {
@@ -199,7 +206,7 @@ mod tests {
         viewers.subscribe(2, &b);
         viewers.subscribe(2, &b);
         viewers.user_network_delay(2, 30);
-        viewers.user_delay_response_elapsed(2, 4000);
+        viewers.user_delay_response_elapsed(2, 4000, FeedbackStall::NativeProbe);
         assert_eq!(viewers.routes[&2].len(), 1);
         {
             let mut qos = a.qos.lock().unwrap();

@@ -38,7 +38,7 @@ pub use file_trait::FileManager;
 use hbb_common::tokio::sync::mpsc::UnboundedSender;
 use hbb_common::{
     allow_err,
-    anyhow::{anyhow, Context},
+    anyhow::{anyhow, Context, Error},
     bail,
     config::{
         self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
@@ -301,6 +301,18 @@ impl Client {
         Self::start_with_diagnostics(peer, key, token, conn_type, interface)
             .await
             .map(|(transport, feedback, _)| (transport, feedback))
+            .map_err(Self::start_error)
+    }
+
+    // CLI and forwarding inspect the error chain. Keep their existing public
+    // error while letting the UI inspect the original dial failure first.
+    fn start_error(err: Error) -> Error {
+        let text = err.to_string();
+        if text.starts_with("Failed") && !crate::geodomdesk_auth::requires_login(&text) {
+            anyhow!(text + ": Please try later")
+        } else {
+            err
+        }
     }
 
     async fn start_with_diagnostics(
@@ -314,7 +326,7 @@ impl Client {
         interface.update_direct(None);
         interface.update_received(false);
         let relay_deadline = transport_race::ConnectionDeadline::new(Self::relay_fallback_delay_ms());
-        match relay_deadline
+        let attempt = relay_deadline
             // Keep the concurrent transport probes off the caller's session stack.
             .run(Box::pin(Self::_start(
                 peer,
@@ -324,29 +336,17 @@ impl Client {
                 interface.clone(),
                 &relay_deadline,
             )))
-            .await
-        {
-            Err(err) => {
-                let err_str = err.to_string();
-                if err_str.starts_with("Failed") && !crate::geodomdesk_auth::requires_login(&err_str) {
-                    bail!(err_str + ": Please try later");
-                } else {
-                    return Err(err);
-                }
-            }
-            Ok(attempt) => {
-                if attempt.update_direct_failures {
-                    let direct_failures = interface.get_lch().read().unwrap().direct_failures;
-                    let direct = attempt.transport.1;
-                    if !interface.is_force_relay() && (direct_failures == 0) != direct {
-                        let n = if direct { 0 } else { 1 };
-                        log::info!("direct_failures updated to {}", n);
-                        interface.get_lch().write().unwrap().set_direct_failure(n);
-                    }
-                }
-                Ok((attempt.transport, attempt.feedback, attempt.relay_reason))
+            .await?;
+        if attempt.update_direct_failures {
+            let direct_failures = interface.get_lch().read().unwrap().direct_failures;
+            let direct = attempt.transport.1;
+            if !interface.is_force_relay() && (direct_failures == 0) != direct {
+                let n = if direct { 0 } else { 1 };
+                log::info!("direct_failures updated to {}", n);
+                interface.get_lch().write().unwrap().set_direct_failure(n);
             }
         }
+        Ok((attempt.transport, attempt.feedback, attempt.relay_reason))
     }
 
     /// Start a new connection.
@@ -5280,6 +5280,55 @@ lazy_static::lazy_static! {
     ].iter().cloned().collect();
 }
 
+// Keep a previous rejection as the cause if a slower route only failed to
+// dial. The last error stays the display text for existing CLI callers.
+fn record_route_error(previous: Option<Error>, err: Error) -> Error {
+    match previous {
+        Some(previous)
+            if manual_retry_for_start_error(&err) && !manual_retry_for_start_error(&previous) =>
+        {
+            previous.context(err)
+        }
+        _ => err,
+    }
+}
+
+// Only a local socket failure after the connection attempts have finished
+// qualifies. A peer's error text alone must never offer another connection.
+fn manual_retry_for_start_error(err: &Error) -> bool {
+    #[cfg(unix)]
+    use hbb_common::libc::{EHOSTUNREACH, ENETDOWN, ENETUNREACH};
+
+    // Only the dial context's immediate cause belongs to this route. A
+    // previous handshake failure can also contain a nested socket error.
+    let Some(cause) = err
+        .chain()
+        .nth(1)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+    else {
+        return false;
+    };
+    if !err.to_string().starts_with("Failed to connect to ") {
+        return false;
+    }
+    match cause.raw_os_error() {
+        #[cfg(unix)]
+        Some(ENETDOWN | ENETUNREACH | EHOSTUNREACH) => true,
+        // Winsock network/host unreachable and name lookup failures.
+        #[cfg(windows)]
+        Some(10050 | 10051 | 10065 | 11001 | 11002 | 11004) => true,
+        // lookup_host uses this fixed prefix followed by the OS resolver's text.
+        None => {
+            cause.kind() == std::io::ErrorKind::AddrNotAvailable
+                || (cause.kind() != std::io::ErrorKind::PermissionDenied
+                    && cause
+                        .to_string()
+                        .starts_with("failed to lookup address information: "))
+        }
+        _ => false,
+    }
+}
+
 /// Check if the given message is an error and can be retried.
 ///
 /// # Arguments
@@ -5289,29 +5338,106 @@ lazy_static::lazy_static! {
 /// * `text` - The text of the message.
 #[inline]
 pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: bool) -> bool {
-    !crate::geodomdesk_auth::requires_login(text)
-        && msgtype == "error"
-        && title == "Connection Error"
-        && ((text.contains("10054") || text.contains("104")) && retry_for_relay
-            || (!text.to_lowercase().contains("offline")
-                && !text.to_lowercase().contains("not exist")
-                && (!text.to_lowercase().contains("handshake")
-                    // https://github.com/snapview/tungstenite-rs/blob/e7e060a89a72cb08e31c25a6c7284dc1bd982e23/src/error.rs#L248
-                    || text
-                        .to_lowercase()
-                        .contains("connection reset without closing handshake") && use_ws())
-                && !text.to_lowercase().contains("failed")
-                && !text.to_lowercase().contains("resolve")
-                && !text.to_lowercase().contains("mismatch")
-                && !text.to_lowercase().contains("manually")
-                && !text.to_lowercase().contains("restricted")
-                && !text.to_lowercase().contains("incoming only")
-                && !text.to_lowercase().contains("not allowed")))
+    if msgtype != "error"
+        || title != "Connection Error"
+        || crate::geodomdesk_auth::requires_login(text)
+    {
+        return false;
+    }
+    if retry_for_relay && (text.contains("10054") || text.contains("104")) {
+        return true;
+    }
+    let text = text.to_lowercase();
+    !text.contains("offline")
+        && !text.contains("not exist")
+        && (!text.contains("handshake")
+            // https://github.com/snapview/tungstenite-rs/blob/e7e060a89a72cb08e31c25a6c7284dc1bd982e23/src/error.rs#L248
+            || text.contains("connection reset without closing handshake") && use_ws())
+        && !text.contains("failed")
+        && !text.contains("resolve")
+        && !text.contains("mismatch")
+        && !text.contains("manually")
+        && !text.contains("restricted")
+        && !text.contains("incoming only")
+        && !text.contains("not allowed")
 }
 
 #[cfg(test)]
 mod retry_tests {
-    use super::check_if_retry;
+    use super::{check_if_retry, manual_retry_for_start_error, record_route_error, Client, Error};
+    use std::io;
+
+    fn dial_error(cause: io::Error) -> Error {
+        let message = format!("Failed to connect to example.invalid:21116: {cause}");
+        Error::new(cause).context(message)
+    }
+
+    #[test]
+    fn exhausted_dns_and_route_failures_offer_only_manual_retry() {
+        for cause in [
+            io::Error::other("failed to lookup address information: Name or service not known"),
+            io::Error::other(
+                "failed to lookup address information: Temporary failure in name resolution",
+            ),
+            io::ErrorKind::AddrNotAvailable.into(),
+            #[cfg(unix)]
+            io::Error::from_raw_os_error(hbb_common::libc::ENETUNREACH),
+            #[cfg(windows)]
+            io::Error::from_raw_os_error(10051),
+            #[cfg(windows)]
+            io::Error::from_raw_os_error(11001),
+        ] {
+            let err = dial_error(cause);
+            let text = err.to_string();
+            assert!(manual_retry_for_start_error(&err));
+            assert!(!manual_retry_for_start_error(&Error::msg(text.clone())));
+            let public = Client::start_error(err);
+            assert_eq!(public.to_string(), format!("{text}: Please try later"));
+            assert!(!public.is::<io::Error>());
+            assert!(!check_if_retry(
+                "error-manual-reconnect",
+                "Connection Error",
+                &text,
+                true
+            ));
+        }
+    }
+
+    #[test]
+    fn a_late_lookup_failure_does_not_make_a_refusal_retryable() {
+        let dns = || dial_error(io::ErrorKind::AddrNotAvailable.into());
+        let expected = Client::start_error(dns()).to_string();
+        let mixed = record_route_error(Some(Error::msg("Key mismatch")), dns());
+        assert_eq!(mixed.root_cause().to_string(), "Key mismatch");
+        assert!(!manual_retry_for_start_error(&mixed));
+        assert_eq!(Client::start_error(mixed).to_string(), expected);
+        let denied = dial_error(io::ErrorKind::PermissionDenied.into());
+        let mixed = record_route_error(Some(denied), dns());
+        assert!(!manual_retry_for_start_error(&mixed));
+        let secure = dns().context("Failed to secure tcp");
+        let mixed = record_route_error(Some(secure), dns());
+        assert!(!manual_retry_for_start_error(&mixed));
+        assert_eq!(Client::start_error(mixed).to_string(), expected);
+        let offline = record_route_error(Some(dns()), dns());
+        assert!(manual_retry_for_start_error(&offline));
+    }
+
+    #[test]
+    fn refusals_and_protocol_errors_do_not_offer_manual_retry() {
+        for err in [
+            dial_error(io::ErrorKind::PermissionDenied.into()),
+            dial_error(io::ErrorKind::ConnectionRefused.into()),
+            dial_error(io::ErrorKind::TimedOut.into()),
+            dial_error(io::ErrorKind::AddrNotAvailable.into()).context("Failed to secure tcp"),
+            Error::msg("Rejected manually by the peer"),
+            Error::msg("Invalid account or password"),
+            Error::msg("Please upgrade your client"),
+        ] {
+            assert!(!manual_retry_for_start_error(&err), "{err}");
+        }
+        let login = "Failed to connect via relay server: Invalid account or password";
+        assert_eq!(Client::start_error(Error::msg(login)).to_string(), login);
+    }
 
     #[test]
     fn incoming_only_error_is_not_retryable() {

@@ -353,10 +353,15 @@ impl InvokeUiSession for SciterHandler {
     }
 
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool) {
-        self.call2(
-            "msgbox_retry",
-            &make_args!(msgtype, title, text, link, retry),
-        );
+        if msgtype == "error-manual-reconnect" && title == "Connection Error" {
+            // The legacy button needs type "error". Only msgbox_retry starts a timer.
+            self.call2("msgbox", &make_args!("error", title, text, link, true));
+        } else {
+            self.call2(
+                "msgbox_retry",
+                &make_args!(msgtype, title, text, link, retry),
+            );
+        }
     }
 
     fn cancel_msgbox(&self, tag: &str) {

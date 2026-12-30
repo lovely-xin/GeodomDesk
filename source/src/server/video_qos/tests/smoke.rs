@@ -57,7 +57,11 @@ fn smoke_capacity_with_short_stalls() {
                     if probe.is_none() {
                         probe = Some((now, queue, None));
                     }
-                    qos.user_delay_response_elapsed(1, (now - probe.unwrap().0) as u128);
+                    qos.user_delay_response_elapsed(
+                        1,
+                        (now - probe.unwrap().0) as u128,
+                        FeedbackStall::NativeProbe,
+                    );
                 }
                 assert_eq!(qos.fps(), limit, "limit={limit}, phase={phase}, time={now}");
             }

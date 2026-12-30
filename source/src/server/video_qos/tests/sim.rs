@@ -438,7 +438,11 @@ pub fn run(sc: &Scenario) -> Report {
                     probe_sent_ms: Some(now),
                 });
             }
-            qos.user_delay_response_elapsed(1, (now - probe_sent.unwrap()) as u128);
+            qos.user_delay_response_elapsed(
+                1,
+                (now - probe_sent.unwrap()) as u128,
+                FeedbackStall::NativeProbe,
+            );
             if sc.abr {
                 qos.update_display_data("sim", encoded_this_second);
             }
@@ -880,9 +884,9 @@ pub fn replay(text: &str) -> Vec<(u64, i32, u64, u32)> {
         now += step;
         qos.advance_ms(step);
         if let Some(elapsed) = field(line, "timeout") {
-            qos.user_delay_response_elapsed(id, elapsed as u128);
+            qos.user_delay_response_elapsed(id, elapsed as u128, FeedbackStall::NativeProbe);
         } else if let Some(delay) = field(line, "delay") {
-            qos.user_delay_response_elapsed(id, 0);
+            qos.user_delay_response_elapsed(id, 0, FeedbackStall::NativeProbe);
             qos.user_network_delay(id, delay as u32);
         }
         let recorded = field(line, "fps").unwrap_or(0);

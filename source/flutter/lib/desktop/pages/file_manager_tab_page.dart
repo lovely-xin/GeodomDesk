@@ -82,10 +82,12 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
         reloadCurrentWindow();
       }
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      restoreWindowPosition(WindowType.FileTransfer, windowId: windowId());
-    });
+    if (!isLinux) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        restoreWindowPosition(WindowType.FileTransfer, windowId: windowId());
+      });
+    }
   }
 
   @override

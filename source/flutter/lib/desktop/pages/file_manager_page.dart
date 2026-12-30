@@ -210,6 +210,9 @@ class FileManagerPageState extends State<FileManagerPage>
   Widget statusList() {
     Widget getIcon(JobProgress job) {
       final color = Theme.of(context).tabBarTheme.labelColor;
+      if (job.waitingForReceiver) {
+        return Icon(Icons.upload_outlined, color: color);
+      }
       switch (job.type) {
         case JobType.deleteDir:
         case JobType.deleteFile:
@@ -275,10 +278,17 @@ class FileManagerPageState extends State<FileManagerPage>
                                       color: MyTheme.darkGray,
                                     )).marginOnly(top: 6),
                               ),
-                              Offstage(
-                                offstage: item.type != JobType.transfer ||
-                                    item.state != JobState.inProgress,
-                                child: LinearPercentIndicator(
+                              if (item.waitingForReceiver)
+                                Container(
+                                  alignment: AlignmentDirectional.centerStart,
+                                  constraints: const BoxConstraints(
+                                    minHeight: kDesktopFileTransferRowHeight,
+                                  ),
+                                  child: Text(item.display()),
+                                ).paddingSymmetric(vertical: 8)
+                              else if (item.type == JobType.transfer &&
+                                  item.state == JobState.inProgress)
+                                LinearPercentIndicator(
                                   animateFromLastPercent: true,
                                   center: SizedBox.expand(
                                     child: ShaderMask(
@@ -319,7 +329,6 @@ class FileManagerPageState extends State<FileManagerPage>
                                   backgroundColor: Theme.of(context).hoverColor,
                                   lineHeight: kDesktopFileTransferRowHeight,
                                 ).paddingSymmetric(vertical: 8),
-                              ),
                             ],
                           ),
                         ),

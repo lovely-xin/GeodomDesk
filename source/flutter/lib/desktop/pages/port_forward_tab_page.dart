@@ -100,10 +100,12 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
         reloadCurrentWindow();
       }
     });
-    Future.delayed(Duration.zero, () {
-      if (!mounted || tabController.length == 0) return;
-      restoreWindowPosition(WindowType.PortForward, windowId: windowId());
-    });
+    if (!isLinux) {
+      Future.delayed(Duration.zero, () {
+        if (!mounted || tabController.length == 0) return;
+        restoreWindowPosition(WindowType.PortForward, windowId: windowId());
+      });
+    }
   }
 
   @override

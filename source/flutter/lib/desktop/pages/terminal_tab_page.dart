@@ -485,10 +485,12 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
         return false;
       }
     });
-    Future.delayed(Duration.zero, () {
-      if (!mounted || _windowClosing) return;
-      restoreWindowPosition(WindowType.Terminal, windowId: windowId());
-    });
+    if (!isLinux) {
+      Future.delayed(Duration.zero, () {
+        if (!mounted || _windowClosing) return;
+        restoreWindowPosition(WindowType.Terminal, windowId: windowId());
+      });
+    }
   }
 
   @override

@@ -4,7 +4,10 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/common/widgets/autocomplete.dart' show AllPeersLoader;
 import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/common/widgets/peers_view.dart'
+    show clearPeerSearch, peerSearchText, peerSearchTextController;
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
@@ -116,6 +119,9 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<void> mainLoadRecentPeers({dynamic hint}) async {
     recentLoads++;
   }
+
+  @override
+  Future<void> mainLoadLanPeers({dynamic hint}) async {}
 
   @override
   Future<void> mainLoadFavPeers({dynamic hint}) async {
@@ -654,6 +660,56 @@ void main() {
     expect(gFFI.userModel.networkError.value, isEmpty);
   });
 
+  testWidgets('peer search follows the account, not its display name',
+      (tester) async {
+    const id = '12345678-1234-1234-1234-123456789abc';
+    const other = '12345678-1234-1234-1234-123456789abd';
+    final model = gFFI.userModel;
+    addTearDown(clearPeerSearch);
+    addTearDown(() => model.reset());
+    void search() {
+      peerSearchTextController.text = 'device';
+      peerSearchText.value = 'device';
+    }
+
+    void expectSearch(String text) {
+      expect(peerSearchTextController.text, text);
+      expect(peerSearchText.value, text);
+    }
+
+    binding.token = 'established';
+    binding.disablePanels = true;
+    binding.options['user_info'] = jsonEncode({'name': 'account'});
+    model.refreshCurrentUser();
+    await tester.pump();
+    search();
+    binding.requests.single
+        .complete(response({'name': 'account', 'account_id': id}));
+    await tester.pump();
+    expectSearch('device');
+
+    model.refreshCurrentUser();
+    await tester.pump();
+    binding.requests.last
+        .complete(response({'name': 'renamed', 'account_id': id}));
+    await tester.pump();
+    expectSearch('device');
+
+    binding.options['user_info'] =
+        jsonEncode({'name': 'renamed', 'account_id': other});
+    model.refreshCurrentUser();
+    await tester.pump();
+    expectSearch('');
+    search();
+    binding.requests.last
+        .complete(response({'name': 'renamed', 'account_id': id}));
+    await tester.pump();
+    expectSearch('');
+    search();
+    await model.reset();
+    expectSearch('');
+  });
+
   testWidgets('a legacy refresh cannot downgrade a verified UUID to a name',
       (tester) async {
     const id = '12345678-1234-1234-1234-123456789abc';
@@ -697,36 +753,170 @@ void main() {
 
   testWidgets('recent and favorite events exclude the host and stale accounts',
       (tester) async {
-    const uuid = '12345678-1234-1234-1234-123456789abc';
-    const account = '\taccount-id:$uuid';
+    const first = '12345678-1234-1234-1234-123456789abc';
+    const next = '12345678-1234-1234-1234-123456789abd';
+    final user = gFFI.userModel;
+    final recent = gFFI.recentPeersModel;
+    final favorites = gFFI.favoritePeersModel;
+    binding.disablePanels = true;
+    await user.reset();
+    addTearDown(() => user.reset());
+
+    Future<void> deliver(String owner, int order, String id,
+        {bool preview = false, bool favorite = false}) async {
+      await platformFFI.tryHandle({
+        'name': (favorite ? favorites : recent).loadEvent,
+        'recentRequest': order.toString(),
+        'recentAccount': owner,
+        'recentLocalId': '123456789',
+        if (preview) 'preview': '1',
+        if (preview) 'ids': '555555555',
+        'peers': jsonEncode([
+          {'id': '123456789', 'platform': 'Linux'},
+          {'id': id, 'platform': 'Linux'},
+        ]),
+      });
+    }
+
+    binding.token = 'first';
+    final a = {'name': 'same', 'account_id': first, 'is_admin': true};
+    binding.options['user_info'] = jsonEncode(a);
+    user.refreshCurrentUser();
+    await tester.pump();
+    binding.requests.single.complete(response(a));
+    await tester.pump();
+    expect(user.isAdmin.value, isTrue);
+    expect([binding.recentLoads, binding.favoriteLoads], [0, 0]);
+
+    for (final model in [recent, favorites]) {
+      final favorite = model == favorites;
+      await deliver(user.accountKey, 20, '987654321', favorite: favorite);
+      expect(model.peers.single.id, '987654321');
+      await deliver('same', 22, '111111111', favorite: favorite);
+      await deliver(user.accountKey, 19, '222222222', favorite: favorite);
+      expect(model.peers.single.id, '987654321');
+      await deliver(user.accountKey, 21, '333333333', favorite: favorite);
+      expect(model.peers.single.id, '333333333');
+    }
+
+    // The new favorites arrive first. The recent page is still in flight.
+    final previous = user.accountKey;
+    final owner = UserPayload.accountKey('same', next);
+    final b = {'name': 'same', 'account_id': next};
+    binding.token = 'next';
+    binding.options['user_info'] = jsonEncode(b);
+    recent.restPeerIds.add('666666666');
+    await deliver(owner, 22, '444444444', favorite: true);
+    user.refreshCurrentUser();
+    expect(user.accountKey, owner);
+    expect(user.isAdmin.value, isFalse);
+    expect(recent.peers, isEmpty);
+    expect(recent.restPeerIds, isEmpty);
+    expect(favorites.peers.single.id, '444444444');
+    await tester.pump();
+    expect([binding.recentLoads, binding.favoriteLoads], [1, 0]);
+
+    await deliver(previous, 99, '111111111');
+    await deliver(previous, 99, '111111111', favorite: true);
+    await deliver(owner, 22, '888888888', preview: true);
+    expect(recent.peers.single.id, '888888888');
+    expect(recent.restPeerIds, ['555555555']);
+    await deliver(owner, 22, '999999999');
+    binding.requests.last.complete(response(b));
+    await tester.pump();
+    expect(recent.peers.single.id, '999999999');
+    expect(recent.restPeerIds, isEmpty);
+    expect(favorites.peers.single.id, '444444444');
+    expect([binding.recentLoads, binding.favoriteLoads], [1, 0]);
+
+    // Switch back with the first page already queued ahead of the window.
+    binding.token = 'return';
+    binding.options['user_info'] = jsonEncode(a);
+    await deliver(previous, 23, '888888888', preview: true);
+    user.refreshCurrentUser();
+    expect(recent.peers.single.id, '888888888');
+    expect(recent.restPeerIds, ['555555555']);
+    expect(favorites.peers, isEmpty);
+    await tester.pump();
+    expect([binding.recentLoads, binding.favoriteLoads], [1, 1]);
+    await deliver(previous, 23, '333333333');
+    binding.requests.last.complete(response(a));
+    await tester.pump();
+    expect(recent.peers.single.id, '333333333');
+    expect(recent.restPeerIds, isEmpty);
+
+    binding.token = '';
+    user.refreshCurrentUser();
+    await tester.pump();
+    expect(recent.peers, isEmpty);
+    expect(favorites.peers, isEmpty);
+  });
+
+  testWidgets('a damaged cached identity can recover from currentUser',
+      (tester) async {
+    final user = gFFI.userModel;
+    await user.reset();
+    addTearDown(() => user.reset());
+    binding.disablePanels = true;
+    user.userName.value = 'previous';
+    user.isAdmin.value = true;
     binding.token = 'current';
     binding.options['user_info'] =
-        jsonEncode({'name': 'same', 'account_id': uuid});
-    for (final model in [gFFI.recentPeersModel, gFFI.favoritePeersModel]) {
-      addTearDown(model.clearAccountData);
-      Future<void> deliver(String owner, int order, String id) async {
-        await platformFFI.tryHandle({
-          'name': model.loadEvent,
-          'recentRequest': order.toString(),
-          'recentAccount': owner,
-          'recentLocalId': '123456789',
-          'peers': jsonEncode([
-            {'id': '123456789', 'platform': 'Linux'},
-            {'id': id, 'platform': 'Linux'},
-          ]),
-        });
-      }
+        jsonEncode({'name': 'current', 'account_id': 'bad'});
+    user.refreshCurrentUser();
+    await tester.pump();
+    expect(user.isLogin, isFalse);
+    expect(user.isAdmin.value, isFalse);
+    expect(binding.token, 'current');
+    expect(binding.requestPaths, ['/api/currentUser']);
+    binding.requests.single.complete(response({'name': 'current'}));
+    await tester.pump();
+    expect(user.accountKey, 'current');
+    expect(user.networkError.value, isEmpty);
+  });
 
-      await deliver(account, 20, '987654321');
-      expect(model.peers.single.id, '987654321');
-      await deliver('same', 22, '111111111');
-      await deliver(account, 19, '222222222');
-      expect(model.peers.single.id, '987654321');
-      await deliver(account, 21, '333333333');
-      expect(model.peers.single.id, '333333333');
-      model.clearAccountData();
-      expect(model.peers, isEmpty);
-    }
+  testWidgets('a pending account switch removes focused group suggestions',
+      (tester) async {
+    final group = gFFI.groupModel;
+    final user = gFFI.userModel;
+    await group.reset();
+    await user.reset();
+    addTearDown(group.reset);
+    addTearDown(() => user.reset());
+    binding.disablePanels = true;
+    binding.token = 'previous';
+    binding.options['user_info'] = jsonEncode({'name': 'previous'});
+    binding.cachedGroup = Completer<String>()
+      ..complete(jsonEncode({
+        'access_token': binding.token,
+        'peers': [
+          {'id': '777777777', 'platform': 'Linux'},
+        ],
+      }));
+    await group.loadCache();
+    user.refreshCurrentUser();
+    await tester.pump();
+
+    final loader = AllPeersLoader(queryOnlines: (_) async {})..init();
+    addTearDown(loader.dispose);
+    const filter = TextEditingValue(text: '777777777');
+    loader.setFocused(true, filter.text);
+    expect(loader.optionsFor(filter).single.id, filter.text);
+
+    binding.token = 'next';
+    binding.options['user_info'] = jsonEncode({'name': 'next'});
+    user.refreshCurrentUser();
+    expect(group.peers, isEmpty);
+    expect(loader.optionsFor(filter).any((p) => p.id.isNotEmpty), isFalse);
+    await tester.pump();
+    binding.requests.first.complete(response({}, status: 401));
+    binding.requests.last.complete(response({}, status: 503));
+    await tester.pump();
+    expect(binding.token, 'next');
+    expect(user.userName.value, 'next');
+    expect(user.networkError.value, isNotEmpty);
+    expect(group.peers, isEmpty);
+    expect(loader.optionsFor(filter).any((p) => p.id.isNotEmpty), isFalse);
   });
 
   testWidgets('a changed host ID reloads both lists without editing favorites',
@@ -1094,7 +1284,7 @@ void main() {
       expect(binding.requestBodies.last, isNull);
       if (change == 'account') {
         binding.token = 'next';
-        books.discardStaleSession();
+        books.discardStaleSession(binding.token);
       } else {
         books.addressbooks[previous.name()] = LegacyAb();
       }
@@ -1679,6 +1869,7 @@ void main() {
     expect(sent['hash'], saved);
     expect(jsonDecode(sent['geodom_recent']), {
       'timestamp': 401,
+      'visit': {'at': 400, 'revision': 401},
       'view_style': 'adaptive',
       'edit_fields': ['view_style'],
       'edit_times': {'view_style': 270, 'hash': 190},
@@ -1735,6 +1926,100 @@ void main() {
     expect(jsonDecode(visit['geodom_recent'])['base_revision'], 300);
   });
 
+  testWidgets('clearing a password before first sync preserves the imported order',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = 'device-a';
+    const queue = 'geodom-recent-sync-forgotten';
+    binding.options[queue] = jsonEncode({id: 250});
+    binding.recentRows = jsonEncode([
+      {
+        ...localRow(id, 250, hash: base64Encode(List.filled(32, 7))),
+        'geodom_legacy_order': '120',
+      }
+    ]);
+    recent.schedule(force: true);
+    await snapshot(tester, []);
+    final sent = await acknowledge(tester);
+    expect(jsonDecode(sent['geodom_recent'])['visit'], {'at': 120, 'revision': 250});
+    expect(sent.containsKey('hash'), isFalse);
+    await snapshot(tester, [sent]);
+    expect(binding.options[queue], '{}');
+    expect(recent.syncing.value, isFalse);
+  });
+
+  testWidgets('legacy order only seeds a device without cloud history',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = 'device-a';
+    binding.recentRows = jsonEncode([
+      {...localRow(id, 250, edits: {'alias': 250}), 'geodom_legacy_order': '120'}
+    ]);
+    recent.schedule(force: true);
+    await snapshot(tester, []);
+    final first = await acknowledge(tester);
+    expect(jsonDecode(first['geodom_recent'])['visit'], {'at': 120, 'revision': 250});
+    expect(first.containsKey('geodom_legacy_order'), isFalse);
+    await snapshot(tester, [first]);
+
+    binding.recentRows = jsonEncode([
+      {...localRow(id, 400, edits: {'alias': 400}), 'geodom_legacy_order': '350'}
+    ]);
+    recent.schedule(force: true);
+    await snapshot(tester, [first]);
+    final edit = await acknowledge(tester);
+    expect(jsonDecode(edit['geodom_recent'])['visit'], {'at': 120, 'revision': 400});
+    await snapshot(tester, [edit]);
+
+    binding.recentRows = jsonEncode([
+      {...localRow(id, 550, edits: {'alias': 550}), 'geodom_legacy_order': '500'}
+    ]);
+    recent.schedule(force: true);
+    await snapshot(tester, [
+      {'id': id, 'geodom_recent': jsonEncode({'timestamp': 450, 'removed': true})}
+    ]);
+    expect(recent.syncing.value, isFalse);
+    expect(binding.requestPaths.where((p) => p == '/api/recent/peer'), hasLength(2));
+  });
+
+  testWidgets('an offline visit before a cloud rename updates only the order',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = 'device-a';
+    binding.recentRows = jsonEncode([
+      {...localRow(id, 250), 'geodom_visited_at': '220'}
+    ]);
+    final cloud = {
+      'id': id,
+      'alias': 'Current',
+      'geodom_recent': jsonEncode({
+        'timestamp': 300,
+        'visit': {'at': 100, 'revision': 300},
+      }),
+    };
+    recent.schedule(force: true);
+    await snapshot(tester, [cloud]);
+    final sent = await acknowledge(tester);
+    expect({...sent, 'geodom_recent': jsonDecode(sent['geodom_recent'])}, {
+      'id': id,
+      'geodom_recent': {
+        'timestamp': 301,
+        'base_revision': 300,
+        'visit': {'at': 220, 'revision': 301},
+      },
+    });
+    final saved = {...cloud, ...sent};
+    await snapshot(tester, [saved]);
+    recent.schedule(force: true);
+    await snapshot(tester, [saved]);
+    expect(binding.requestPaths.where((p) => p == '/api/recent/peer'),
+        hasLength(1));
+    expect(recent.syncing.value, isFalse);
+  });
+
   testWidgets('offline edits retain the cloud host and untouched fields',
       (tester) async {
     final recent = await startRecent();
@@ -1774,6 +2059,7 @@ void main() {
           if (field == 'view_style') 'view_style': 'adaptive',
           if (edits) 'edit_fields': [field],
           if (edits && revisions) 'base_revision': 200,
+          if (edits && revisions) 'visit': {'at': 200, 'revision': 300},
           if (edits && revisions) 'edit_times': {field: 290},
         },
       });
@@ -1794,6 +2080,7 @@ void main() {
     expect(sent['alias'], '本机别名');
     expect(jsonDecode(sent['geodom_recent']), {
       'timestamp': 401,
+      'visit': {'at': 400, 'revision': 401},
       'base_revision': 400,
       'edit_fields': ['alias'],
       'edit_times': {'alias': 148},
@@ -1904,6 +2191,44 @@ void main() {
     expect(sent.containsKey('geodom_visited_at'), isFalse);
     expect(sent['id'], removed);
     await snapshot(tester, [sent, localRow(active, 60)]);
+    expect(recent.syncing.value, isFalse);
+  });
+
+  testWidgets('clearing a credential cannot reuse a visit before deletion',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = 'device-a';
+    binding.options['geodom-recent-sync-forgotten'] = jsonEncode({id: 350});
+    binding.recentRows = jsonEncode([localRow(id, 350)]);
+    recent.schedule(force: true);
+    await snapshot(tester, [
+      {
+        'id': id,
+        'hash': base64Encode(List.filled(32, 4)),
+        'geodom_recent': jsonEncode({
+          'timestamp': 300,
+          'reset_at': 200,
+          'visit': {'at': 100, 'revision': 300},
+        }),
+      },
+    ]);
+    final sent = await acknowledge(tester);
+    final profile = jsonDecode(sent['geodom_recent']);
+    final revision = profile['timestamp'];
+    expect(revision, greaterThanOrEqualTo(350));
+    expect({...sent, 'geodom_recent': profile}, {
+      'id': id,
+      'hash': '',
+      'geodom_recent': {
+        'timestamp': revision,
+        'visit': {'at': 300, 'revision': revision},
+        'edit_times': {'hash': 350},
+        'base_revision': 300,
+      },
+    });
+    await snapshot(tester, [sent]);
+    expect(binding.options['geodom-recent-sync-forgotten'], '{}');
     expect(recent.syncing.value, isFalse);
   });
 
@@ -2060,6 +2385,7 @@ void main() {
     expect(update.containsKey('hash'), isFalse);
     expect(jsonDecode(update['geodom_recent']), {
       'timestamp': 350,
+      'visit': {'at': 300, 'revision': 350},
       'base_revision': 300,
       'edit_fields': ['alias'],
       'edit_times': {'alias': 340},

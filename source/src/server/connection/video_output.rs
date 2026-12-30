@@ -76,13 +76,12 @@ impl VideoOutput {
         if let Stream::Tcp(tcp) = stream {
             if !tcp.start_frame(msg).await? {
                 if let Some(write) = &mut self.write {
-                    write.blocked();
+                    write.blocked(self.local.as_ref());
                 }
                 self.pending = Some((now, sample));
                 return Ok(());
             }
         } else {
-            self.local = None;
             stream.send(msg).await?;
         }
         self.sample(now, sample);
@@ -253,6 +252,41 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_native_stream_waits_for_the_write_but_not_a_stalled_viewer() {
+        let (mut server, mut peer) = pair();
+        let capture = Arc::new(VideoFrameController::default());
+        let mut out = VideoOutput::default();
+        let mut acks = VideoReceipts::negotiate(false, 2);
+        capture.set_isolation(true);
+        let frame = Arc::new(large());
+        let (generation, _) = capture.begin_frame([1, 2].into_iter(), &frame);
+        let receipt = capture.receipt(generation, 1);
+        let other = capture.receipt(generation, 2);
+        let now = Instant::now();
+        let frame = out.prepare(&mut acks, frame, Some(receipt), now);
+        assert!(frame.video_frame().receipt.is_none());
+        out.start(&mut server, &frame, now, None).await.unwrap();
+        assert!(!capture.wait(Duration::ZERO));
+        let (done, bytes) = time::timeout(Duration::from_secs(3), async {
+            tokio::join!(out.next(&mut server, std::future::ready(())), peer.next())
+        })
+        .await
+        .unwrap();
+        assert!(matches!(done, Read::Flushed));
+        assert_eq!(
+            Message::parse_from_bytes(&bytes.unwrap().unwrap()).unwrap(),
+            *frame
+        );
+        assert!(!capture.wait(Duration::ZERO));
+        drop(other);
+        assert!(capture.wait(Duration::ZERO));
+        let (generation, _) = capture.begin_frame([1].into_iter(), &frame);
+        let single = out.prepare(&mut acks, frame, Some(capture.receipt(generation, 1)), now);
+        assert!(single.video_frame().receipt.is_some());
+        assert!(!capture.wait(Duration::ZERO));
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use super::login_failure_check::try_acquire_os_credential_login_gate;
 use super::login_failure_check::{
     evaluate_os_credential_policy, record_os_credential_failure, FailureScope,
 };
-use super::{input_service::*, *};
+use super::{input_service::*, video_qos::FeedbackStall, *};
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::clipboard::try_empty_clipboard_files;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1495,7 +1495,12 @@ impl Connection<'_> {
                     if conn.is_authed_remote_conn() || conn.view_camera {
                         let probe = conn.last_test_delay.map(|t| t.elapsed());
                         if let Some(age) = media_writes.feedback_age(probe) {
-                            video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, age.as_millis());
+                            let source = if probe.is_some() && media_writes.idle() && !conn.lr.video_ack_required {
+                                FeedbackStall::NativeProbe
+                            } else {
+                                FeedbackStall::Delivery
+                            };
+                            video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, age.as_millis(), source);
                         }
                     }
                 }
@@ -1574,9 +1579,6 @@ impl Connection<'_> {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn handle_input(receiver: Arc<input_queue::Worker>, tx: Sender, conn_id: i32) {
-        use crate::common::input::{
-            MOUSE_TYPE_DOWN, MOUSE_TYPE_MASK, MOUSE_TYPE_TRACKPAD, MOUSE_TYPE_UP, MOUSE_TYPE_WHEEL,
-        };
         // Notify after authorized input dispatch. Cursor motion alone is sent independently.
         let wake = || video_service::VIDEO_QOS.lock().unwrap().on_input(conn_id);
         let mut held = held_input::HeldInput::default();
@@ -1594,14 +1596,8 @@ impl Connection<'_> {
             match receiver.next(block_input_mode.is_some()) {
                 Ok(v) => match v {
                     MessageInput::Mouse(mouse_input) => {
-                        let wake_video = mouse_input.simulate
-                            && matches!(
-                                mouse_input.msg.mask & MOUSE_TYPE_MASK,
-                                MOUSE_TYPE_DOWN
-                                    | MOUSE_TYPE_UP
-                                    | MOUSE_TYPE_WHEEL
-                                    | MOUSE_TYPE_TRACKPAD
-                            );
+                        let wake_video =
+                            mouse_input.simulate && held.mouse_wakes_video(mouse_input.msg.mask);
                         held.mouse(mouse_input);
                         if wake_video {
                             wake();
@@ -1614,12 +1610,12 @@ impl Connection<'_> {
                             msg.down = true;
                         }
                         CLICK_TIME.store(get_time(), Ordering::SeqCst);
-                        held.key(&msg);
+                        let modifier_released = held.key(&msg);
                         if press {
                             msg.down = false;
                             held.key(&msg);
                         }
-                        if input_queue::key_wakes_video(&msg, press) {
+                        if modifier_released || input_queue::key_wakes_video(&msg, press) {
                             wake();
                         }
                     }

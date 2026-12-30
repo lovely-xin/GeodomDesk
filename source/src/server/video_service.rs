@@ -48,7 +48,6 @@ use std::io::ErrorKind::ConnectionReset;
 #[cfg(windows)]
 use std::sync::Once;
 use std::{
-    collections::HashSet,
     io::ErrorKind::WouldBlock,
     ops::{Deref, DerefMut},
     time::{self, Duration, Instant},
@@ -205,6 +204,7 @@ impl CapturePacer {
 }
 
 const FRAME_WAIT_LIMIT: Duration = Duration::from_secs(3);
+const WRITE_CHECK_INTERVAL: Duration = Duration::from_millis(300);
 
 struct PausedViewer {
     ticket: Option<u64>,
@@ -212,16 +212,26 @@ struct PausedViewer {
     released: bool,
 }
 
+#[derive(PartialEq, Eq)]
+enum Delivery {
+    Waiting,
+    PartialWrite,
+}
+
 #[derive(Default)]
 struct PendingFrame {
     generation: u64,
-    remaining: HashSet<i32>,
+    // Only an actual partial native write permits early isolation. A pending
+    // Web receipt or an unscheduled sender still gets the full ACK timeout.
+    remaining: HashMap<i32, Delivery>,
+    isolate_slow: bool,
     input: InputWake,
     last_write: Option<(usize, Duration)>,
     delivery: Option<Duration>,
     // A receipt window may admit the next frame before the current write
     // stalls. Track blocked transports across capture generations.
     blocked_writes: usize,
+    allow_tail: bool,
     progressed: bool,
     paused: HashMap<i32, PausedViewer>,
     next_repair: Option<Instant>,
@@ -243,11 +253,24 @@ impl InputWake {
         // would suppress an entire burst of typing or scrolling.
         if self
             .last_wake
-            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120))
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(100))
         {
             return false;
         }
         self.pending.replace(now).is_none()
+    }
+
+    // A regular poll during a drag can fall just before the next paint.
+    // Re-arm on the first empty tick after a sent frame, never on the early
+    // input probe itself. Keep queued input and any edge received mid-capture.
+    fn rearm_after_empty(&mut self, started: Instant, period: Duration) {
+        if self
+            .last_wake
+            .is_some_and(|at| started.saturating_duration_since(at) >= period)
+        {
+            self.last_wake = None;
+            self.pending = self.last_input.filter(|at| *at >= started).or(self.pending);
+        }
     }
 
     fn take(&mut self, now: Instant, period: Duration) -> bool {
@@ -271,11 +294,18 @@ pub(super) struct VideoFrameController {
     ready: std::sync::Condvar,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FrameBatch {
+    generation: u64,
+    shared: bool,
+    tail: bool,
+}
+
 // Local only. A failed send, closed channel or dropped connection releases its
 // share of the frame without looking up the monitor in a global registry.
 pub(crate) struct FrameReceipt {
     owner: Arc<VideoFrameController>,
-    generation: u64,
+    batch: FrameBatch,
     conn_id: i32,
     stream: u32,
     pub(super) enqueued: Instant,
@@ -283,7 +313,8 @@ pub(crate) struct FrameReceipt {
 
 impl Drop for FrameReceipt {
     fn drop(&mut self) {
-        self.owner.acknowledge(self.conn_id, Some(self.generation));
+        self.owner
+            .acknowledge(self.conn_id, Some(self.batch.generation));
     }
 }
 
@@ -300,7 +331,7 @@ impl FrameReceipt {
     fn retry_paused(&self, now: Instant) -> bool {
         let mut pending = self.owner.pending.lock().unwrap();
         if let Some(viewer) = pending.paused.get_mut(&self.conn_id) {
-            if viewer.ticket == Some(self.generation) {
+            if viewer.ticket == Some(self.batch.generation) {
                 // The write drained, but this ACK window is about to go away.
                 // Allow a rate-limited keyframe probe without faking a reply.
                 viewer.ticket = None;
@@ -315,7 +346,7 @@ impl FrameReceipt {
         FrameWrite {
             blocked: false,
             owner: self.owner.clone(),
-            generation: self.generation,
+            generation: self.batch.generation,
             enqueued: self.enqueued,
             bytes,
         }
@@ -323,9 +354,17 @@ impl FrameReceipt {
 }
 
 impl FrameWrite {
-    pub(super) fn blocked(&mut self) {
+    pub(super) fn blocked(&mut self, local: Option<&FrameReceipt>) {
         if !self.blocked {
-            self.owner.pending.lock().unwrap().blocked_writes += 1;
+            let mut pending = self.owner.pending.lock().unwrap();
+            pending.blocked_writes += 1;
+            if let Some(ticket) =
+                local.filter(|r| r.batch.shared && pending.generation == self.generation)
+            {
+                if let Some(state) = pending.remaining.get_mut(&ticket.conn_id) {
+                    *state = Delivery::PartialWrite;
+                }
+            }
             self.blocked = true;
         }
     }
@@ -374,7 +413,7 @@ impl VideoFrameController {
     }
 
     #[cfg(test)]
-    fn begin(&self, subscribers: impl Iterator<Item = i32>) -> u64 {
+    fn begin(&self, subscribers: impl Iterator<Item = i32>) -> FrameBatch {
         self.begin_frame(subscribers, &Message::new()).0
     }
 
@@ -382,14 +421,17 @@ impl VideoFrameController {
         &self,
         subscribers: impl Iterator<Item = i32>,
         msg: &Message,
-    ) -> (u64, Vec<i32>) {
+    ) -> (FrameBatch, Vec<i32>) {
         let mut pending = self.pending.lock().unwrap();
+        let tail = std::mem::take(&mut pending.allow_tail) && !pending.remaining.is_empty();
         pending.generation = pending.generation.wrapping_add(1);
         pending.last_write = None;
         pending.delivery = None;
         pending.progressed = false;
         pending.remaining.clear();
-        pending.remaining.extend(subscribers);
+        pending
+            .remaining
+            .extend(subscribers.map(|id| (id, Delivery::Waiting)));
         let mut paused = Vec::new();
         if !pending.paused.is_empty() {
             use base::message_proto::video_frame::Union::*;
@@ -420,23 +462,35 @@ impl VideoFrameController {
                 true
             });
         }
-        (pending.generation, paused)
+        let batch = FrameBatch {
+            generation: pending.generation,
+            shared: pending.isolate_slow && pending.remaining.len() > 1,
+            tail,
+        };
+        (batch, paused)
     }
 
     // Never isolate the only viewer or a whole group with no progress.
     // If a viewer does not release its ticket at all, probe at the normal
     // socket timeout. Bound keyframe requests across the entire display.
     fn pause_late(&self, started: Instant, now: Instant) -> bool {
-        if now.saturating_duration_since(started) < receipts::ACK_TIMEOUT {
-            return false;
-        }
+        let elapsed = now.saturating_duration_since(started);
         let mut pending = self.pending.lock().unwrap();
         if !pending.progressed || pending.remaining.is_empty() {
             return false;
         }
+        if elapsed < receipts::ACK_TIMEOUT
+            && (elapsed < WRITE_CHECK_INTERVAL
+                || pending
+                    .remaining
+                    .values()
+                    .any(|state| *state != Delivery::PartialWrite))
+        {
+            return false;
+        }
         let generation = pending.generation;
         let retry_at = started + Duration::from_millis(connection::SEND_TIMEOUT_VIDEO);
-        for id in std::mem::take(&mut pending.remaining) {
+        for id in std::mem::take(&mut pending.remaining).into_keys() {
             pending.paused.insert(
                 id,
                 PausedViewer {
@@ -463,10 +517,10 @@ impl VideoFrameController {
         true
     }
 
-    pub(super) fn receipt(self: &Arc<Self>, generation: u64, conn_id: i32) -> FrameReceipt {
+    pub(super) fn receipt(self: &Arc<Self>, batch: FrameBatch, conn_id: i32) -> FrameReceipt {
         FrameReceipt {
             owner: self.clone(),
-            generation,
+            batch,
             conn_id,
             stream: self.stream.load(std::sync::atomic::Ordering::Relaxed),
             enqueued: Instant::now(),
@@ -494,7 +548,7 @@ impl VideoFrameController {
         if generation.is_some_and(|n| n != pending.generation) {
             return;
         }
-        if pending.remaining.remove(&id) {
+        if pending.remaining.remove(&id).is_some() {
             pending.progressed |= generation.is_some();
             if pending.remaining.is_empty() {
                 self.ready.notify_one();
@@ -512,8 +566,16 @@ impl VideoFrameController {
         }
     }
 
-    fn wait_for_input(&self, timeout: Duration, period: Duration) -> bool {
+    fn wait_for_input(
+        &self,
+        timeout: Duration,
+        period: Duration,
+        empty_after_frame: Option<Instant>,
+    ) -> bool {
         let mut pending = self.pending.lock().unwrap();
+        if let Some(started) = empty_after_frame {
+            pending.input.rearm_after_empty(started, period);
+        }
         let deadline = Instant::now() + timeout;
         loop {
             let now = Instant::now();
@@ -553,6 +615,26 @@ impl VideoFrameController {
         }
         drop(pending);
         self.qos.lock().unwrap().allow_idle_quality()
+    }
+
+    pub(super) fn set_isolation(&self, enabled: bool) {
+        let mut p = self.pending.lock().unwrap();
+        p.isolate_slow = enabled;
+        p.allow_tail = false;
+    }
+
+    fn can_pace_shared(&self) -> bool {
+        let p = self.pending.lock().unwrap();
+        p.isolate_slow && p.progressed && p.remaining.is_empty() && p.blocked_writes == 0
+    }
+
+    fn can_sample_tail(&self) -> bool {
+        let p = self.pending.lock().unwrap();
+        p.allow_tail
+            && p.remaining.len() == 1
+            && p.last_write.is_some()
+            && p.blocked_writes == 0
+            && p.paused.is_empty()
     }
 
     pub(super) fn wait_remaining(&self, elapsed: Duration) -> Duration {
@@ -1076,7 +1158,10 @@ fn run(vs: VideoService) -> ResultType<()> {
             codec_format,
             CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1
         );
+    frame_controller.set_isolation(isolate_slow);
     let mut had_slow_viewer = false;
+    let mut sampling_tail = false;
+    let mut previous_sent = false;
     let mut timing = trace_enabled().then(CaptureTiming::default);
     let mut last_report = Instant::now();
 
@@ -1357,12 +1442,19 @@ fn run(vs: VideoService) -> ResultType<()> {
                         send_counter += 1;
                     }
                 }
-                if !sent {
+                // A large delta still in flight may be followed by one real
+                // change. Do not spend that opportunity on static refinements.
+                if !sent && (!sampling_tail || frame_controller.wait(Duration::ZERO)) {
+                    sampling_tail = false;
                     if allow_detail {
-                        static_refresh.recover_idle_quality(quality, |quiet, bytes, interval| {
-                            last_av1_work < (spf * 2).min(Duration::from_millis(50))
-                                && frame_controller.idle_for(quiet, bytes, interval)
-                        });
+                        let spare = last_av1_work < (spf * 2).min(Duration::from_millis(50));
+                        static_refresh.recover_idle_quality(
+                            quality,
+                            spare,
+                            |quiet, bytes, interval| {
+                                frame_controller.idle_for(quiet, bytes, interval)
+                            },
+                        );
                     }
                     sent = static_refresh.try_encode(&yuv, spf, quality, now, ms, &mut encoder);
                 }
@@ -1441,6 +1533,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
 
         if sent {
+            sampling_tail = false;
             let wait_started = Instant::now();
             loop {
                 if vs.source.is_monitor() && check_privacy_mode_changed(&sp, display_idx, &c) {
@@ -1449,7 +1542,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 let now = Instant::now();
                 let remaining =
                     frame_controller.wait_remaining(now.saturating_duration_since(wait_started));
-                let mut interval = remaining.min(Duration::from_millis(300));
+                let mut interval = remaining.min(WRITE_CHECK_INTERVAL);
                 if isolate_slow {
                     let grace =
                         (wait_started + receipts::ACK_TIMEOUT).saturating_duration_since(now);
@@ -1461,6 +1554,15 @@ fn run(vs: VideoService) -> ResultType<()> {
                     || frame_controller.wait(interval)
                     || !sp.can_capture_video(false)
                 {
+                    break;
+                }
+                // Reuse the capture wait's first 300 ms tick. Leave the original
+                // receipt pending and stop again as soon as the desktop changes.
+                if isolate_slow && frame_controller.can_sample_tail() {
+                    sampling_tail = true;
+                    if let Some(sample) = timing.as_mut() {
+                        sample.tail_probes += 1;
+                    }
                     break;
                 }
                 if isolate_slow && frame_controller.pause_late(wait_started, Instant::now()) {
@@ -1482,13 +1584,15 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
         let can_advance = adaptive && spf == requested_period && encoder_warmed_up;
         let empty = can_advance && !changed && !sent;
+        let empty_after_frame = (empty && previous_sent).then_some(iteration);
+        previous_sent = sent;
         let wait = pacer.after_capture(iteration, spf, end, empty);
         #[cfg(all(target_os = "linux", feature = "x11-damage"))]
         let wait = changes.remaining(empty, end, wait);
         log::trace!("capture loop {:?}, wait {:?}", end - iteration, wait);
         if !wait.is_zero() {
             if can_advance {
-                if frame_controller.wait_for_input(wait, spf) {
+                if frame_controller.wait_for_input(wait, spf, empty_after_frame) {
                     if let Some(sample) = timing.as_mut() {
                         sample.input_wakes += 1;
                     }
@@ -1515,6 +1619,7 @@ struct CaptureTiming {
     encode: Durations,
     receipt: Durations,
     input_wakes: u32,
+    tail_probes: u32,
 }
 
 impl CaptureTiming {
@@ -1525,7 +1630,8 @@ impl CaptureTiming {
         let wait = self.receipt.take_p95_us();
         if capture.is_some() || encode.is_some() || wait.is_some() {
             let wakes = std::mem::take(&mut self.input_wakes);
-            log::info!("video capture display={display} period_us={} p95_us capture={capture:?} conversion={conversion:?} encode={encode:?} wait={wait:?} input_wakes={wakes}", period.as_micros());
+            let tails = std::mem::take(&mut self.tail_probes);
+            log::info!("video capture display={display} period_us={} p95_us capture={capture:?} conversion={conversion:?} encode={encode:?} wait={wait:?} input_wakes={wakes} tail_probes={tails}", period.as_micros());
         }
     }
 }
@@ -1993,7 +2099,7 @@ fn check_qos(
     name: &str,
 ) -> Option<(Duration, bool, bool)> {
     // Release the source lock before calling the encoder driver.
-    let (spf, target, allow_wake, defer_detail) = {
+    let (spf, shared, target, allow_wake, defer_detail) = {
         let mut qos = frame_controller.qos.lock().unwrap();
         if client_record != qos.record() {
             log::info!("switch due to record changed");
@@ -2005,6 +2111,7 @@ fn check_qos(
         }
         (
             qos.spf(),
+            qos.shared_capture_period(),
             qos.ratio(),
             qos.allow_input_wake(),
             qos.defer_detail(),
@@ -2035,7 +2142,10 @@ fn check_qos(
             }
         }
     }
-    Some((spf, allow_wake, defer_detail))
+    let period = shared
+        .filter(|_| frame_controller.can_pace_shared())
+        .unwrap_or(spf);
+    Some((period, allow_wake, defer_detail))
 }
 
 fn get_rgba_from_pixelbuf(pixbuf: &impl TraitPixelBuffer) -> ResultType<Vec<u8>> {
@@ -2317,10 +2427,47 @@ mod tests {
         let start = Instant::now();
         for offset in (0..=500).step_by(10) {
             let now = start + Duration::from_millis(offset);
-            assert_eq!(wake.signal(now), offset % 120 == 0);
-            assert_eq!(wake.take(now, Duration::from_millis(16)), offset % 120 == 0);
+            assert_eq!(wake.signal(now), offset % 100 == 0);
+            assert_eq!(wake.take(now, Duration::from_millis(16)), offset % 100 == 0);
         }
         assert_eq!(wake.last_input, Some(start + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn an_empty_tick_between_drag_frames_can_use_the_next_input() {
+        let start = Instant::now();
+        let period = Duration::from_millis(33);
+        let mut wake = InputWake::default();
+        assert!(wake.signal(start));
+        assert!(wake.take(start, period));
+        wake.rearm_after_empty(start + period / 2, period);
+        assert!(!wake.signal(start + period / 2));
+        wake.rearm_after_empty(start + period, period);
+        assert!(!wake.take(start + period, period));
+        let drag = start + period + Duration::from_millis(3);
+        assert!(wake.signal(drag));
+        assert!(wake.take(drag, period));
+        let during_capture = drag + period + Duration::from_millis(1);
+        assert!(!wake.signal(during_capture));
+        wake.rearm_after_empty(drag + period, period);
+        assert!(wake.take(during_capture, period));
+        assert!(!wake.take(during_capture, period));
+    }
+
+    #[test]
+    fn empty_capture_preserves_an_input_queued_while_waiting_for_a_frame_receipt() {
+        let start = Instant::now();
+        let period = Duration::from_millis(33);
+        let mut wake = InputWake::default();
+        assert!(wake.signal(start));
+        assert!(wake.take(start, period));
+
+        let release = start + Duration::from_millis(125);
+        let capture = release + Duration::from_millis(5);
+        assert!(wake.signal(release));
+        wake.rearm_after_empty(capture, period);
+        assert!(wake.take(capture, period));
+        assert!(!wake.take(capture, period));
     }
 
     #[test]
@@ -2348,7 +2495,7 @@ mod tests {
             controller.signal_input();
             assert!(!controller.wait(Duration::ZERO));
             controller.acknowledge(7, None);
-            assert!(controller.wait_for_input(period, Duration::from_secs(1)));
+            assert!(controller.wait_for_input(period, Duration::from_secs(1), None));
             assert!(controller.pending.lock().unwrap().input.pending.is_none());
         }
     }
@@ -2417,6 +2564,48 @@ mod tests {
     }
 
     #[test]
+    fn only_a_confirmed_partial_write_can_pause_early() {
+        let c = Arc::new(VideoFrameController::default());
+        let start = Instant::now();
+        let check = start + WRITE_CHECK_INTERVAL;
+        for (interactive, local) in [(false, true), (true, false), (true, true)] {
+            c.set_isolation(interactive);
+            let batch = c.begin([1, 2].into_iter());
+            let slow = c.receipt(batch, 2);
+            let mut write = slow.track_write(1024);
+            write.blocked(local.then_some(&slow));
+            assert!(!c.pause_late(start, check));
+            drop(c.receipt(batch, 1));
+            assert!(!c.pause_late(start, check - Duration::from_millis(1)));
+            assert_eq!(c.pause_late(start, check), interactive && local);
+            write.complete();
+            drop(slow);
+            assert!(c.wait(Duration::ZERO));
+            assert!(!c.reserve_repair(check));
+        }
+    }
+
+    #[test]
+    fn shared_pacing_requires_completed_writes() {
+        let source = Arc::new(VideoFrameController::default());
+        source.set_isolation(true);
+        let now = Instant::now();
+        let batch = source.begin([1, 2].into_iter());
+        drop(source.receipt(batch, 1));
+        assert!(!source.can_pace_shared());
+        let slow = source.receipt(batch, 2);
+        let mut write = slow.track_write(1024);
+        write.blocked(Some(&slow));
+        assert!(source.pause_late(now, now + WRITE_CHECK_INTERVAL));
+        assert!(!source.can_pace_shared());
+        write.complete();
+        drop(slow);
+        assert!(source.can_pace_shared());
+        source.set_isolation(false);
+        assert!(!source.can_pace_shared());
+    }
+
+    #[test]
     fn late_receipt_without_a_skipped_delta_needs_no_repair() {
         let source = Arc::new(VideoFrameController::default());
         let now = Instant::now();
@@ -2424,7 +2613,7 @@ mod tests {
             let n = source.begin([1, 2].into_iter());
             drop(source.receipt(n, 1));
             assert!(source.pause_late(now, now + receipts::ACK_TIMEOUT));
-            source.acknowledge(2, (!cancelled).then_some(n));
+            source.acknowledge(2, (!cancelled).then_some(n.generation));
             assert!(!source.reserve_repair(now + Duration::from_secs(30)));
             assert!(source.pending.lock().unwrap().paused.is_empty());
         }

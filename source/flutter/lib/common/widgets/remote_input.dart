@@ -361,8 +361,10 @@ class _RawTouchGestureDetectorRegionState
     } else {
       final visible = ffi.cursorModel.getVisibleRect().inflate(1);
       if (!visible.contains(ffi.cursorModel.offset)) {
-        final size = MediaQueryData.fromView(View.of(context)).size;
-        ffi.cursorModel.queueMove(size.width / 2, size.height / 2);
+        final canvas = ffi.canvasModel;
+        final size = canvas.getSize();
+        ffi.cursorModel.queueMove(
+            size.width / 2, canvas.getAdjustY() + size.height / 2);
       }
     }
   }

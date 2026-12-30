@@ -22,6 +22,8 @@ const MAX_PROFILE_BYTES: usize = 2048;
 #[serde(default)]
 struct Profile {
     timestamp: u64,
+    #[serde(skip_serializing)]
+    visit: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     hash_updated_at: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -41,6 +43,18 @@ struct Profile {
 }
 
 impl Profile {
+    // Older writers may advance the row and leave an earlier visit marker in it.
+    fn display_time(&self) -> u64 {
+        if self.visit.get("revision").and_then(|v| v.as_u64()) == Some(self.timestamp) {
+            if let Some(at) = self.visit.get("at").and_then(|v| v.as_u64()) {
+                if at > self.reset_at.unwrap_or_default() && at < self.timestamp {
+                    return at;
+                }
+            }
+        }
+        self.timestamp
+    }
+
     // Older writers can advance the row without updating its field map.
     fn edited_at(&self, key: &str) -> Option<u64> {
         if !self.edited_fields.iter().any(|field| field == key) {
@@ -341,10 +355,13 @@ pub(crate) fn sync_records(raw: &str) -> Option<String> {
             let Some(profile) = record(&id, modified, &peer) else { continue; };
             let times = edit_times(&peer, record_time(modified, &peer));
             let visited = peer.recent_visit();
+            let legacy_order = peer.legacy_order();
             let mut row = crate::ui_interface::peer_to_map(id, peer);
             row.insert(FIELD, profile);
             if visited > 0 {
                 row.insert("geodom_visited_at", visited.to_string());
+            } else if let Some(at) = legacy_order {
+                row.insert("geodom_legacy_order", at.to_string());
             }
             if !times.is_empty() {
                 row.insert("geodom_edit_times", serde_json::to_string(&times).ok()?);
@@ -506,6 +523,7 @@ type RecentPath = (String, SystemTime, PathBuf);
 struct LocalActivity {
     modified: u64,
     visited: u64,
+    legacy_order: Option<u64>,
     alias_at: u64,
 }
 
@@ -514,6 +532,7 @@ impl LocalActivity {
         Self {
             modified,
             visited: peer.recent_visit(),
+            legacy_order: peer.legacy_order(),
             alias_at: edit_time(peer, "alias").unwrap_or_default().min(modified),
         }
     }
@@ -521,16 +540,23 @@ impl LocalActivity {
 
 // Keep deletion times until all local pages have been considered. A device
 // can be visited again, but an old file must never undo a newer deletion.
-// Each entry holds the row revision, visible data and the most recent
-// explicit alias edit or reset. A settings write alone is not a new visit.
+// Revisions arbitrate edits and deletions. Only the display order uses visits.
+#[derive(Default)]
+struct RecentEntry {
+    revision: u64,
+    visited: u64,
+    row: Option<RecentRow>,
+    alias_at: u64,
+}
+
 struct RecentIndex {
-    entries: HashMap<String, (u64, Option<RecentRow>, u64)>,
+    entries: HashMap<String, RecentEntry>,
     floor: u64,
 }
 
 impl RecentIndex {
     fn new(cloud: Vec<AbPeer>, pending: &HashMap<String, u64>, floor: u64) -> Self {
-        let mut entries = HashMap::with_capacity(cloud.len());
+        let mut entries = HashMap::<_, RecentEntry>::with_capacity(cloud.len());
         for peer in cloud {
             if !device_id(&peer.id) {
                 continue;
@@ -542,8 +568,8 @@ impl RecentIndex {
             if pending.get(&peer.id).is_some_and(|&at| !profile.follows_removal(at)) {
                 continue;
             }
-            let slot = entries.entry(peer.id.clone()).or_insert((0, None, 0));
-            if ts > slot.0 || (ts == slot.0 && profile.removed) {
+            let slot = entries.entry(peer.id.clone()).or_default();
+            if ts > slot.revision || (ts == slot.revision && profile.removed) {
                 let row = (!profile.removed).then(|| {
                     HashMap::from([
                         ("id", peer.id),
@@ -555,11 +581,19 @@ impl RecentIndex {
                 });
                 let alias_at = profile.edited_at("alias").unwrap_or_default()
                     .max(profile.reset_at.unwrap_or_default());
-                *slot = (ts, row, alias_at);
+                *slot = RecentEntry {
+                    revision: ts,
+                    visited: profile.display_time(),
+                    row,
+                    alias_at,
+                };
             }
         }
         for (id, &removed) in pending {
-            entries.entry(id.clone()).or_insert((removed, None, 0));
+            entries.entry(id.clone()).or_insert_with(|| RecentEntry {
+                revision: removed,
+                ..Default::default()
+            });
         }
         Self { entries, floor }
     }
@@ -575,7 +609,10 @@ impl RecentIndex {
 
     fn needs_local(&self, id: &str, ts: u64) -> bool {
         match self.entries.get(id) {
-            Some((cloud_ts, row, _)) => ts > *cloud_ts || (ts == *cloud_ts && row.is_some()),
+            Some(entry) => {
+                ts > entry.revision
+                    || (entry.row.is_some() && (ts == entry.revision || ts > entry.visited))
+            }
             None => {
                 let floor = self.history_floor(id);
                 floor == 0 || ts > floor
@@ -589,22 +626,38 @@ impl RecentIndex {
         }
         let floor = self.history_floor(&id);
         match self.entries.get_mut(&id) {
-            Some((revision, Some(remote), edited)) if local.visited <= *revision => {
-                // Keep cloud order and device details, but show a pending rename
-                // (including clearing the alias) until the server confirms it.
-                let same_visit = local.visited == *revision && local.modified == *revision;
-                if local.alias_at > *edited || (same_visit && *edited == 0) {
-                    if let Some(alias) = row.remove("alias") {
+            Some(entry) if local.visited <= entry.revision || local.modified < entry.revision => {
+                // An offline visit can follow the cloud visit but precede a
+                // rename. Keep the newer details and advance only its position.
+                entry.visited = entry.visited.max(local.visited.min(local.modified));
+                if local.modified < entry.revision || entry.row.is_none() {
+                    return;
+                }
+                let same_visit = local.visited == entry.revision && local.modified == entry.revision;
+                if local.alias_at > entry.alias_at || (same_visit && entry.alias_at == 0) {
+                    if let (Some(remote), Some(alias)) = (&mut entry.row, row.remove("alias")) {
                         remote.insert("alias", alias);
                     }
                 }
                 return;
             }
-            Some((removed, None, _)) if local.visited <= *removed => return,
             None if floor > 0 && local.visited <= floor => return,
             _ => {}
         }
-        self.entries.insert(id, (local.modified, Some(row), local.alias_at));
+        // Files are scanned newest mtime first. A later page must not outrank
+        // a published preview, even if a clock correction predates the visit.
+        let order = if local.visited == 0 {
+            local.legacy_order.unwrap_or(local.modified)
+        } else {
+            local.visited
+        };
+        let visited = order.min(local.modified);
+        self.entries.insert(id, RecentEntry {
+            revision: local.modified,
+            visited,
+            row: Some(row),
+            alias_at: local.alias_at,
+        });
     }
 
     #[cfg(any(feature = "flutter", test))]
@@ -615,9 +668,8 @@ impl RecentIndex {
         let mut stable: Vec<_> = self
             .entries
             .iter()
-            .filter_map(|(id, (ts, row, _))| {
-                (*ts > boundary).then_some((std::cmp::Reverse(*ts), id, row.as_ref()?))
-            })
+            .filter(|(_, entry)| entry.visited > boundary)
+            .filter_map(|(id, entry)| Some((std::cmp::Reverse(entry.visited), id, entry.row.as_ref()?)))
             .collect();
         type Ranked<'a> = (std::cmp::Reverse<u64>, &'a String, &'a RecentRow);
         let order = |a: &Ranked, b: &Ranked| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1));
@@ -633,7 +685,7 @@ impl RecentIndex {
         let mut peers: Vec<_> = self
             .entries
             .into_iter()
-            .filter_map(|(id, (ts, row, _))| Some((std::cmp::Reverse(ts), id, row?)))
+            .filter_map(|(id, entry)| Some((std::cmp::Reverse(entry.visited), id, entry.row?)))
             .collect();
         peers.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         peers.into_iter().map(|(_, _, row)| row).collect()
@@ -667,7 +719,10 @@ fn favorite_rows(
             && !row.get("platform").is_some_and(String::is_empty)
         {
             // A LAN-only favorite is independent of compacted recent history.
-            rows.entries.insert(id.clone(), (0, Some(row), 0));
+            rows.entries.insert(id.clone(), RecentEntry {
+                row: Some(row),
+                ..Default::default()
+            });
         }
     }
     rows.finish()
@@ -720,15 +775,12 @@ pub(crate) fn read_pages(
     if !current() {
         return;
     }
-    let mut index = if cloud.is_empty() && pending.is_empty() && floor == 0 {
-        None
-    } else {
-        let entries = RecentIndex::new(cloud, pending, floor);
+    let local_only = cloud.is_empty() && pending.is_empty() && floor == 0;
+    let mut index = RecentIndex::new(cloud, pending, floor);
+    if !local_only {
         // A newer cloud visit or a deletion already decides these rows.
-        paths.retain(|(id, time, _)| entries.needs_local(id, millis(*time)));
-        Some(entries)
-    };
-    let mut local = Vec::new();
+        paths.retain(|(id, time, _)| index.needs_local(id, millis(*time)));
+    }
     let mut from = 0;
     while from < paths.len() {
         if !current() {
@@ -736,32 +788,32 @@ pub(crate) fn read_pages(
         }
         let (batch, next) = PeerConfig::batch_peers(&paths, from, None);
         for (id, time, peer) in batch {
-            if let Some(entries) = &mut index {
-                let activity = LocalActivity::read(millis(time), &peer);
-                entries.add_local(id.clone(), activity, display_row(id, peer));
-            } else {
-                local.push(display_row(id, peer));
-            }
+            let activity = LocalActivity::read(millis(time), &peer);
+            index.add_local(id.clone(), activity, display_row(id, peer));
         }
         if from == 0 && next < paths.len() && current() {
-            if let Some(entries) = &index {
-                let first = entries.prefix(paths[next].1, PAGE);
-                if !first.is_empty() {
-                    send(&first, Some(String::new()));
-                }
-            } else if !local.is_empty() {
-                let rest = paths[next..]
-                    .iter()
-                    .map(|p| p.0.as_str())
-                    .collect::<Vec<_>>();
-                send(&local, Some(rest.join(",")));
+            let first = index.prefix(paths[next].1, PAGE);
+            if !first.is_empty() {
+                let ids = if local_only {
+                    // A recently edited file can belong below the first page.
+                    // Keep its ID searchable until the complete event arrives.
+                    let boundary = millis(paths[next].1);
+                    paths[..next].iter()
+                        .filter(|(id, _, _)| index.entries.get(id).is_some_and(|e| e.visited <= boundary))
+                        .chain(&paths[next..])
+                        .map(|p| p.0.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                } else {
+                    String::new()
+                };
+                send(&first, Some(ids));
             }
         }
         from = next;
     }
     if current() {
-        let rows = index.map_or(local, RecentIndex::finish);
-        send(&rows, None);
+        send(&index.finish(), None);
     }
 }
 
@@ -790,16 +842,12 @@ pub(crate) fn cli_peers(
     let legacy_owner = untagged_owner(owner);
     let removals = pending_removals();
     let (cloud, floor) = account_peers();
-    let mut index = (!cloud.is_empty() || !removals.is_empty() || floor > 0)
-        .then(|| RecentIndex::new(cloud, &removals, floor));
-    let mut recent = Vec::new();
+    let mut index = RecentIndex::new(cloud, &removals, floor);
     for (id, modified, path) in PeerConfig::get_vec_id_modified_time_path(&None) {
         let ts = millis(modified);
         if !device_id(&id)
             || removals.get(&id).is_some_and(|&removed| removed >= ts)
-            || index
-                .as_ref()
-                .is_some_and(|rows| !rows.needs_local(&id, ts))
+            || !index.needs_local(&id, ts)
         {
             continue;
         }
@@ -823,13 +871,9 @@ pub(crate) fn cli_peers(
                 peer.options.get("alias").cloned().unwrap_or_default(),
             ),
         ]);
-        if let Some(entries) = &mut index {
-            entries.add_local(id, activity, row);
-        } else {
-            recent.push(row);
-        }
+        index.add_local(id, activity, row);
     }
-    (recent_session() == session).then(|| index.map_or(recent, RecentIndex::finish))
+    (recent_session() == session).then(|| index.finish())
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -1010,7 +1054,7 @@ mod tests {
     use std::time::Duration;
 
     fn activity(modified: u64, visited: u64) -> LocalActivity {
-        LocalActivity { modified, visited, alias_at: 0 }
+        LocalActivity { modified, visited, legacy_order: None, alias_at: 0 }
     }
 
     fn merge_recent(
@@ -1019,9 +1063,6 @@ mod tests {
         cloud: Vec<AbPeer>,
         pending: &HashMap<String, u64>,
     ) -> Vec<RecentRow> {
-        if cloud.is_empty() && pending.is_empty() {
-            return local;
-        }
         let times: HashMap<_, _> = paths
             .iter()
             .map(|(id, time, _)| (id.as_str(), millis(*time)))
@@ -1110,6 +1151,57 @@ mod tests {
             assert_eq!(rows[1]["username"], "User");
             assert_eq!(rows[1]["alias"], "Cloud");
         }
+    }
+
+    #[test]
+    fn editing_an_old_local_device_keeps_its_visit_below_the_preview() {
+        let mut entries = RecentIndex::new(Vec::new(), &HashMap::new(), 0);
+        let row = |id: &str| HashMap::from([("id", id.to_owned())]);
+        entries.add_local("edited".into(), activity(300, 100), row("edited"));
+        let imported = LocalActivity { legacy_order: Some(120), ..activity(310, 0) };
+        entries.add_local("imported".into(), imported, row("imported"));
+        entries.add_local("legacy".into(), activity(250, 0), row("legacy"));
+        let first = entries.prefix(UNIX_EPOCH + Duration::from_millis(200), 100);
+        assert_eq!(first, [row("legacy")]);
+        assert_eq!(entries.entries["edited"].revision, 300);
+        assert!(!entries.needs_local("edited", 100));
+        assert!(entries.needs_local("edited", 250));
+        entries.add_local("other".into(), activity(200, 200), row("other"));
+        entries.add_local("skew".into(), activity(150, 400), row("skew"));
+        assert_eq!(entries.finish(), [
+            row("legacy"), row("other"), row("skew"), row("imported"), row("edited")
+        ]);
+    }
+
+    #[test]
+    fn cloud_visit_orders_the_list_but_never_replaces_the_row_revision() {
+        let id = "device-a";
+        let cloud = |revision: u64, reset: u64| {
+            let mut peer = remote(id, revision, false);
+            peer.geodom_recent = serde_json::json!({
+                "timestamp": revision, "reset_at": reset,
+                "visit": {"at": 100, "revision": 300}
+            }).to_string();
+            RecentIndex::new(
+                vec![peer, remote("device-b", 200, false)],
+                &HashMap::new(),
+                0,
+            )
+        };
+        let mut entries = cloud(300, 0);
+        assert!(entries.needs_local(id, 250));
+        entries.add_local(id.into(), activity(320, 100), HashMap::new());
+        let rows = entries.finish();
+        assert_eq!(rows[0]["id"], "device-b");
+        assert_eq!(rows[1]["alias"], "Cloud");
+        let mut offline = cloud(300, 0);
+        offline.add_local(id.into(), activity(250, 220), HashMap::new());
+        let rows = offline.finish();
+        assert_eq!(rows[0]["id"], id);
+        assert_eq!(rows[0]["alias"], "Cloud");
+        // A legacy write advances the revision, a deletion invalidates older visits.
+        assert_eq!(cloud(400, 0).finish()[0]["id"], id);
+        assert_eq!(cloud(300, 100).finish()[0]["id"], id);
     }
 
     #[test]
@@ -1613,8 +1705,11 @@ mod tests {
             (vec![], HashMap::new()),
         ] {
             let mut index = RecentIndex::new(cloud, &pending, 60);
+            let imported = LocalActivity { legacy_order: Some(90), ..activity(100, 0) };
+            index.add_local(id.into(), imported, row());
+            assert!(index.entries.get(id).is_none_or(|entry| entry.row.is_none()));
             index.add_local(id.into(), activity(100, 60), row());
-            assert!(index.entries.get(id).is_none_or(|(_, row, _)| row.is_none()));
+            assert!(index.entries.get(id).is_none_or(|entry| entry.row.is_none()));
             index.add_local(id.into(), activity(101, 61), row());
             assert_eq!(index.finish(), vec![row()]);
         }

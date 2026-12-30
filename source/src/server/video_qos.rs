@@ -67,9 +67,15 @@ const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if en
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FeedbackStall {
+    NativeProbe,
+    Delivery,
+}
+
 #[derive(Default, Debug, Clone)]
 struct UserDelay {
-    stall_cut_requested: bool,
+    stall: Option<FeedbackStall>,
     pending_bitrate_cut: Option<f32>, // latest confirmed sample, consumed once per source
     delay_history: VecDeque<u32>,
     fps: Option<u32>,
@@ -358,6 +364,37 @@ impl VideoQoS {
             fps = fps.min(self.source_hz.unwrap_or(60));
         }
         Duration::from_secs_f32(1. / fps.max(1) as f32)
+    }
+
+    // Keep the normal bitrate cut and receipt deadlines for every viewer.
+    // A missing native probe alone need not slow responsive peers to 5 fps.
+    pub(super) fn shared_capture_period(&self) -> Option<Duration> {
+        if self.users.len() < 2 || self.fps() >= INIT_FPS || !self.in_vbr_state() {
+            return None;
+        }
+        let mut fps = INIT_FPS.min(self.source_hz.unwrap_or(INIT_FPS));
+        let mut responsive = false;
+        let mut stalled = false;
+        for user in self.users.values() {
+            if !user.adaptive || user.record {
+                return None;
+            }
+            let delay = &user.delay;
+            let target = match delay.stall {
+                Some(FeedbackStall::NativeProbe) => {
+                    stalled = true;
+                    delay.stall_reference_fps?
+                }
+                None if delay.clean_replies >= 2 => {
+                    responsive = true;
+                    delay.fps?
+                }
+                _ => return None,
+            };
+            fps = fps.min(target).min(user.fps_cap());
+        }
+        (stalled && responsive && fps > self.fps())
+            .then(|| Duration::from_secs_f32(1. / fps as f32))
     }
 
     #[cfg(any(windows, test))]
@@ -684,9 +721,7 @@ impl VideoQoS {
                 .accelerate_startup(current_fps, fps, user_cap, delay, braked);
             // A late reply cannot request another cut for the same stall. A
             // recovered path cancels any request still waiting for the cooldown.
-            if !std::mem::take(&mut user.delay.stall_cut_requested)
-                || user.delay.consecutive_bad_samples == 0
-            {
+            if user.delay.stall.take().is_none() || user.delay.consecutive_bad_samples == 0 {
                 user.delay.pending_bitrate_cut = user.delay.ratio_reduction();
             }
             reduce_bitrate = bitrate_first && user.delay.pending_bitrate_cut.is_some();
@@ -712,7 +747,7 @@ impl VideoQoS {
         }
     }
 
-    pub fn user_delay_response_elapsed(&mut self, id: i32, elapsed: u128) {
+    fn user_delay_response_elapsed(&mut self, id: i32, elapsed: u128, source: FeedbackStall) {
         let Some(user) = self.users.get_mut(&id) else {
             return;
         };
@@ -721,9 +756,11 @@ impl VideoQoS {
         }
         // Use elapsed time: an exact 2000 ms tick does not start the FPS brake.
         // A stalled writer can prevent the capture loop from reporting a window.
-        if elapsed >= 3000 && !user.delay.stall_cut_requested {
-            user.delay.stall_cut_requested = true;
-            user.delay.pending_bitrate_cut = Some(0.5);
+        if elapsed >= 3000 {
+            if user.delay.stall.is_none() {
+                user.delay.pending_bitrate_cut = Some(0.5);
+            }
+            user.delay.stall = Some(source);
         }
         user.delay.clean_replies = 0;
         user.delay.clean_in_window = 0;
@@ -752,7 +789,7 @@ impl VideoQoS {
             hbb_common::get_time()
         );
         // Another viewer may have cut the shared rate just before this stall.
-        let pending = user.delay.stall_cut_requested && user.delay.pending_bitrate_cut.is_some();
+        let pending = user.delay.stall.is_some() && user.delay.pending_bitrate_cut.is_some();
         self.adjust_fps();
         if pending && self.can_reduce_bitrate() {
             self.adjust_ratio(false);
@@ -1066,7 +1103,7 @@ mod tests {
             qos.user_network_delay(1, 10);
         }
         assert!(qos.allow_input_wake());
-        qos.user_delay_response_elapsed(1, 2500);
+        qos.user_delay_response_elapsed(1, 2500, FeedbackStall::NativeProbe);
         assert!(!qos.allow_input_wake());
         qos.user_network_delay(1, 10);
         assert!(!qos.allow_input_wake());
@@ -1093,7 +1130,7 @@ mod tests {
     #[test]
     fn response_timeout_recovers_in_two_good_replies() {
         let mut qos = stable_qos();
-        qos.user_delay_response_elapsed(1, 3000);
+        qos.user_delay_response_elapsed(1, 3000, FeedbackStall::NativeProbe);
         assert_eq!(qos.fps(), 7);
         qos.user_network_delay(1, 3200);
         assert_eq!(
@@ -1101,7 +1138,7 @@ mod tests {
             7,
             "the late reply belongs to the stall that was braked"
         );
-        qos.user_delay_response_elapsed(1, 0);
+        qos.user_delay_response_elapsed(1, 0, FeedbackStall::NativeProbe);
         qos.user_network_delay(1, 10);
         assert_eq!(
             qos.fps(),
@@ -1116,6 +1153,85 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "the third keeps the restored frame rate");
+    }
+
+    fn shared_display() -> VideoQoS {
+        let mut qos = stable_qos();
+        qos.abr_config = true;
+        qos.users.get_mut(&1).unwrap().adaptive = true;
+        qos.users.insert(2, qos.users[&1].clone());
+        qos.new_display("monitor".into());
+        qos.set_support_changing_quality("monitor", true);
+        qos.store_bitrate("monitor", 4000);
+        qos.advance_ms(4000);
+        qos
+    }
+
+    #[test]
+    fn a_missing_probe_only_relaxes_shared_capture() {
+        let mut qos = shared_display();
+        let ratio = qos.ratio();
+        let timed_out = FeedbackStall::NativeProbe;
+        qos.user_delay_response_elapsed(2, 2999, timed_out);
+        assert!(qos.shared_capture_period().is_none());
+        qos.user_delay_response_elapsed(2, 3000, timed_out);
+        let startup = Duration::from_secs_f32(1. / INIT_FPS as f32);
+        assert_eq!(qos.shared_capture_period(), Some(startup));
+        assert_eq!(qos.ratio(), ratio / 2.0);
+        qos.advance_ms(9000);
+        qos.user_delay_response_elapsed(2, 12000, timed_out);
+        assert_eq!(qos.ratio(), ratio / 2.0);
+        assert_eq!(qos.fps(), MIN_AUTO_FPS);
+        assert_eq!(qos.spf(), Duration::from_secs_f32(0.2));
+        assert_eq!(qos.shared_capture_period(), Some(startup));
+        assert!(!qos.allow_input_wake());
+        qos.set_source_hz(Some(10));
+        assert_eq!(
+            qos.shared_capture_period(),
+            Some(Duration::from_secs_f32(0.1))
+        );
+        qos.set_source_hz(None);
+        qos.user_auto_adjust_fps(1, 8);
+        assert_eq!(
+            qos.shared_capture_period(),
+            Some(Duration::from_millis(125))
+        );
+        qos.user_custom_fps(2, 3);
+        assert!(qos.shared_capture_period().is_none());
+        assert_eq!(qos.fps(), 3);
+    }
+
+    #[test]
+    fn shared_capture_respects_transport_and_session_boundaries() {
+        let mut qos = shared_display();
+        qos.user_delay_response_elapsed(2, 6000, FeedbackStall::Delivery);
+        assert!(qos.shared_capture_period().is_none());
+        qos.user_delay_response_elapsed(2, 7000, FeedbackStall::NativeProbe);
+        assert!(qos.shared_capture_period().is_some());
+        qos.set_support_changing_quality("monitor", false);
+        assert!(qos.shared_capture_period().is_none());
+        qos.set_support_changing_quality("monitor", true);
+        qos.user_record(1, true);
+        assert!(qos.shared_capture_period().is_none());
+        qos.user_record(1, false);
+        qos.users.get_mut(&1).unwrap().adaptive = false;
+        assert!(qos.shared_capture_period().is_none());
+        qos.users.get_mut(&1).unwrap().adaptive = true;
+        qos.abr_config = false;
+        assert!(qos.shared_capture_period().is_none());
+        qos.abr_config = true;
+        assert!(qos.shared_capture_period().is_some());
+        qos.user_delay_response_elapsed(1, 4000, FeedbackStall::NativeProbe);
+        assert!(qos.shared_capture_period().is_none());
+        qos.on_connection_close(1);
+        assert!(qos.shared_capture_period().is_none());
+        assert_eq!(qos.fps(), MIN_AUTO_FPS);
+        qos.user_network_delay(2, 7200);
+        assert_eq!(qos.fps(), MIN_AUTO_FPS);
+        for _ in 0..2 {
+            qos.user_network_delay(2, 10);
+        }
+        assert_eq!(qos.fps(), FPS);
     }
 
     #[test]

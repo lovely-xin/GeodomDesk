@@ -180,7 +180,7 @@ impl Connection {
             }
             Backend::Ssh(session) => {
                 if let Err(error) = session.tunnel.shutdown().await {
-                    eprintln!("SSH tunnel shutdown unconfirmed: {error:#}");
+                    super::output::notice(format_args!("SSH tunnel shutdown unconfirmed: {error:#}"));
                 }
             }
             _ => {}
@@ -495,7 +495,7 @@ impl Interface for TerminalClient {
         if kind == "input-password" {
             self.progress.request_approval();
         } else if kind == "error" {
-            eprintln!("{title}: {text}");
+            super::output::notice(format_args!("{title}: {text}"));
         }
     }
     fn handle_login_error(&self, _: &str) -> bool {
@@ -569,6 +569,14 @@ fn forward_unavailable(error: &str, host: &str, port: u16) -> bool {
         || error == format!("Failed to access remote {address}. Please make sure it is reachable/open.")
 }
 
+fn connection_error(error: hbb_common::anyhow::Error) -> hbb_common::anyhow::Error {
+    if crate::geodomdesk_auth::requires_login(&error.to_string()) {
+        auth::account_error(error)
+    } else {
+        super::stage::wrap(error, "connect", "not_started")
+    }
+}
+
 async fn connect_for(
     progress: Arc<super::stage::LoginProgress>,
     id: String,
@@ -599,7 +607,7 @@ async fn connect_for(
     let ((stream, direct, pk, kcp, transport), (feedback, rendezvous)) =
         Client::start(&id, &key, &token, conn_type, interface.clone())
             .await
-            .map_err(|err| super::stage::wrap(err, "connect", "not_started"))?;
+            .map_err(connection_error)?;
     if !stream.is_secured() {
         return Err(super::stage::wrap(anyhow!("Remote command execution requires an encrypted peer connection"), "security", "not_started"));
     }
@@ -796,12 +804,12 @@ pub(super) async fn receive_terminal_response(stream: &mut Stream) -> ResultType
     }
 }
 
-pub(super) fn print_usage() {
-    println!("{USAGE}");
+pub(super) fn print_usage() -> ResultType<()> {
     #[cfg(not(feature = "embedded-ssh"))]
-    println!("\nBundled CLI:\n  Use the desktop sign-in or --account-user for one invocation.\n  Bash SSH uses local OpenSSH through a loopback listener.\n  For Windows SSH or WinRM, use tunnel run/open with an authorized local tool.");
+    let details = "\nBundled CLI:\n  Use the desktop sign-in or --account-user for one invocation.\n  Bash SSH uses local OpenSSH through a loopback listener.\n  For Windows SSH or WinRM, use tunnel run/open with an authorized local tool.";
     #[cfg(feature = "embedded-ssh")]
-    println!("\nStandalone CLI:\n  account login [--user USER] [--non-interactive]\n  account status [--json] [--pretty]\n  account logout\n  --ssh-host-fingerprint SHA256:HASH  Pin the destination host key for this invocation\n  --ssh-host requires --ssh-user, --shell and a trusted host key\n  PowerShell uses embedded SSH over TCP with explicit SSH settings\n  GEODOMDESK_SSH_KEY_PASSPHRASE unlocks an encrypted SSH identity.");
+    let details = "\nStandalone CLI:\n  account login [--user USER] [--non-interactive]\n  account status [--json] [--pretty]\n  account logout\n  --ssh-host-fingerprint SHA256:HASH  Pin the destination host key for this invocation\n  --ssh-host requires --ssh-user, --shell and a trusted host key\n  PowerShell uses embedded SSH over TCP with explicit SSH settings\n  GEODOMDESK_SSH_KEY_PASSPHRASE unlocks an encrypted SSH identity.";
+    output::line(format_args!("{USAGE}\n{details}"))
 }
 
 pub(super) async fn run_cli(args: impl Iterator<Item = String>) -> ResultType<i32> {
@@ -853,25 +861,33 @@ async fn run_invocation(
 ) -> ResultType<i32> {
     let first = args.next();
     if matches!(first.as_deref(), Some("--help" | "-h")) {
-        print_usage();
+        print_usage()?;
         return Ok(0);
     }
     if matches!(first.as_deref(), Some("--version" | "-V")) {
-        println!("GeodomDesk {}-r{}", crate::VERSION,crate::geodomdesk_update::BUILD_NUMBER);
+        output::line(format_args!(
+            "GeodomDesk {}-r{}",
+            crate::VERSION,
+            crate::geodomdesk_update::BUILD_NUMBER
+        ))?;
         return Ok(0);
     }
     if first.as_deref() == Some("device") {
         return Box::pin(super::devices::run(args)).await;
     }
-    #[cfg(feature = "embedded-ssh")]
-    if first.as_deref() == Some("account") { return auth::manage_account(args).await; }
+    if first.as_deref() == Some("account") {
+        #[cfg(feature = "embedded-ssh")]
+        return auth::manage_account(args).await;
+        #[cfg(not(feature = "embedded-ssh"))]
+        bail!("account requires the standalone CLI. Use desktop sign-in or --account-user with the bundled CLI.");
+    }
     let doctor = first.as_deref() == Some("doctor");
     let tunnel=first.as_deref()==Some("tunnel");
     let mut tunnel_run = false;
     if tunnel {
         let op = args.next().context("Use tunnel open, run, list or close")?;
         if matches!(op.as_str(), "--help" | "-h") {
-            print_usage();
+            print_usage()?;
             return Ok(0);
         }
         tunnel_run = op == "run";
@@ -929,7 +945,7 @@ async fn run_invocation(
         };
         match flag {
             "--help" | "-h" => {
-                print_usage();
+                print_usage()?;
                 return Ok(0);
             }
             "--relay" => {
@@ -1608,6 +1624,26 @@ mod tests {
         assert!(!forward_unavailable(
             "Failed to access remote [::1]:443, please make sure if it is open", "::1", 22,
         ));
+    }
+
+    #[test]
+    fn doctor_distinguishes_account_rejection_from_a_transport_failure() {
+        for message in [
+            "Please log in before starting a remote connection",
+            "Failed to connect via relay server: Invalid account or password",
+        ] {
+            let error = connection_error(anyhow!("{message}"));
+            let mut info = output::failure(None, &error, true, Duration::ZERO);
+            add_diagnostic(&mut info, false);
+            assert_eq!(info["phase"], "account_auth");
+            assert_eq!(info["execution_state"], "not_started");
+            assert_eq!(info["next_step"], "check_geodomdesk_login");
+            assert!(!super::super::stage::transient_setup_error(&error));
+        }
+        let reset =
+            connection_error(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+        assert_eq!(super::super::stage::describe(&reset).1, "connect");
+        assert!(super::super::stage::transient_setup_error(&reset));
     }
 
     #[test]

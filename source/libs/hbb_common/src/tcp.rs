@@ -22,7 +22,12 @@ use tokio::{
 use tokio_socks::IntoTargetAddr;
 use tokio_util::codec::{Decoder, Framed, FramedRead, FramedWrite};
 
-pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {}
+pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {
+    #[cfg(target_os = "linux")]
+    fn native_tcp_endpoints(&self) -> Option<(SocketAddr, SocketAddr)>
+    where
+        Self: 'static;
+}
 pub struct DynTcpStream(pub Box<dyn TcpStreamTrait + Send + Sync>);
 
 /// The newest key exchange version this build speaks. Version 0 is the original scheme, and
@@ -503,6 +508,11 @@ impl FramedStream {
         self.1
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn tcp_endpoints(&self) -> Option<(SocketAddr, SocketAddr)> {
+        self.0.get_ref().0.as_ref().native_tcp_endpoints()
+    }
+
     pub fn set_send_timeout(&mut self, ms: u64) {
         self.3 = ms;
     }
@@ -725,7 +735,17 @@ impl AsyncWrite for DynTcpStream {
     }
 }
 
-impl<R: AsyncRead + AsyncWrite + Unpin> TcpStreamTrait for R {}
+impl<R: AsyncRead + AsyncWrite + Unpin> TcpStreamTrait for R {
+    #[cfg(target_os = "linux")]
+    fn native_tcp_endpoints(&self) -> Option<(SocketAddr, SocketAddr)>
+    where
+        Self: 'static,
+    {
+        // Proxy wrappers and KCP share this framing but have different routes.
+        let tcp = (self as &dyn std::any::Any).downcast_ref::<tokio::net::TcpStream>()?;
+        Some((tcp.local_addr().ok()?, tcp.peer_addr().ok()?))
+    }
+}
 
 impl Encrypt {
     pub fn new(key: Key) -> Self {
@@ -860,6 +880,16 @@ mod tests {
         .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), ready.local_addr().unwrap());
         assert_eq!(addr, stream.local_addr().unwrap());
+        #[cfg(target_os = "linux")]
+        {
+            let tcp = FramedStream::from(stream, addr);
+            assert_eq!(
+                tcp.tcp_endpoints(),
+                Some((addr, ready.local_addr().unwrap()))
+            );
+            let (other, _) = tokio::io::duplex(8);
+            assert_eq!(FramedStream::from(other, addr).tcp_endpoints(), None);
+        }
         let error =
             FramedStream::dial_resolved(addresses, Some("[::1]:0".parse().unwrap()), deadline)
                 .await

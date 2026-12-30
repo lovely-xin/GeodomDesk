@@ -938,5 +938,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Please change codec and try again.", ""),
         ("Failed to take screenshot, please try again later.", ""),
         ("No cached screenshot", ""),
+        ("Waiting for receiver confirmation", ""),
     ].iter().cloned().collect();
 }

@@ -176,7 +176,7 @@ impl LoginProgress {
     pub(super) fn request_approval(&self) {
         self.begin();
         if !self.awaiting_approval.swap(true, Ordering::AcqRel) {
-            eprintln!("Waiting for device authentication...");
+            super::output::notice("Waiting for device authentication...");
         }
     }
 
@@ -231,7 +231,7 @@ where
                     let retry = allow_retry && attempt < max_attempts && transient_setup_error(&error);
                     history.push(SetupError::new(&error, connecting.elapsed()));
                     if !retry { return Err(error); }
-                    eprintln!("Temporary connection setup failure; retrying before command execution ({attempt}/{max_attempts}): {error:#}");
+                    super::output::notice(format_args!("Temporary connection setup failure; retrying before command execution ({attempt}/{max_attempts}): {error:#}"));
                     tokio::time::sleep(Duration::from_millis(if attempt == 1 { 200 } else { 500 })).await;
                 }
             }

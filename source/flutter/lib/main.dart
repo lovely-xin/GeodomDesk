@@ -241,48 +241,28 @@ void runMultiWindow(
   if (kUseCompatibleUiMode) {
     WindowController.fromWindowId(kWindowId!).showTitleBar(true);
   }
-  switch (appType) {
-    case kAppTypeDesktopRemote:
-      // If screen rect is set, the window will be moved to the target screen and then set fullscreen.
-      if (argument['screen_rect'] == null) {
-        // display can be used to control the offset of the window.
-        await restoreWindowPosition(
-          WindowType.RemoteDesktop,
-          windowId: kWindowId!,
-          peerId: argument['id'] as String?,
-          display: argument['display'] as int?,
-        );
-      }
-      break;
-    case kAppTypeDesktopFileTransfer:
-      await restoreWindowPosition(WindowType.FileTransfer,
-          windowId: kWindowId!);
-      break;
-    case kAppTypeDesktopViewCamera:
-      // If screen rect is set, the window will be moved to the target screen and then set fullscreen.
-      if (argument['screen_rect'] == null) {
-        // display can be used to control the offset of the window.
-        await restoreWindowPosition(
-          WindowType.ViewCamera,
-          windowId: kWindowId!,
-          peerId: argument['id'] as String?,
-          // FIXME: fix display index.
-          display: argument['display'] as int?,
-        );
-      }
-      break;
-    case kAppTypeDesktopPortForward:
-      await restoreWindowPosition(WindowType.PortForward, windowId: kWindowId!);
-      break;
-    case kAppTypeDesktopTerminal:
-      await restoreWindowPosition(WindowType.Terminal, windowId: kWindowId!);
-      break;
-    default:
-      // no such appType
-      exit(0);
+  await showSessionWindow(kWindowType!, kWindowId!, argument);
+}
+
+Future<void> showSessionWindow(
+    WindowType type, int windowId, Map<String, dynamic> argument) async {
+  final window = WindowController.fromWindowId(windowId);
+  final hasDisplay =
+      type == WindowType.RemoteDesktop || type == WindowType.ViewCamera;
+  if (hasDisplay && argument['screen_rect'] != null) {
+    // Fullscreen placement is handled by the target screen.
+    return window.show();
   }
-  // show window from hidden status
-  WindowController.fromWindowId(kWindowId!).show();
+
+  // GTK can discard a move requested before mapping a centered window.
+  if (isLinux) await window.show();
+  await restoreWindowPosition(
+    type,
+    windowId: windowId,
+    peerId: hasDisplay ? argument['id'] as String? : null,
+    display: hasDisplay ? argument['display'] as int? : null,
+  );
+  if (!isLinux) await window.show();
 }
 
 void runConnectionManagerScreen() async {

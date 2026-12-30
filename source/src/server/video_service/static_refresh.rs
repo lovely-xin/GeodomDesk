@@ -260,17 +260,25 @@ impl<'a> StaticRefresh<'a> {
     pub(super) fn recover_idle_quality(
         &mut self,
         quality: f32,
+        spare: bool,
         quiet: impl FnOnce(Duration, Option<usize>, Duration) -> bool,
     ) {
         if self.recovering {
             if self.repeat_output_counter < self.repeat_output_limit
                 && self.elapsed() >= INITIAL_REPEAT_INTERVAL
-                && !quiet(SWITCH_SETTLE, None, INITIAL_REPEAT_INTERVAL)
+                && (!spare || !quiet(SWITCH_SETTLE, None, INITIAL_REPEAT_INTERVAL))
             {
                 self.repeat_output_limit = 0;
             }
             return;
         }
+        // A static desktop cannot produce a newer CPU sample. After a slow
+        // encode, wait for a full second of quiet and allow just one attempt.
+        let (settle, attempts) = if spare {
+            (SWITCH_SETTLE, 1 + EXTRA_REFINEMENTS)
+        } else {
+            (Duration::from_secs(1), 1)
+        };
         // Reserve up to one repeat interval for a dense text update
         // (~325 kB for a 1080p I444 screen). Never discard an encoded delta.
         let bytes = self.width.saturating_mul(self.height).div_ceil(6);
@@ -280,11 +288,11 @@ impl<'a> StaticRefresh<'a> {
             && self.refined_quality < BR_SPEED
             && quality >= BR_BALANCED
             && self.repeat_output_limit <= self.repeat_output_counter
-            && self.elapsed() >= SWITCH_SETTLE
-            && quiet(SWITCH_SETTLE, Some(bytes), INITIAL_REPEAT_INTERVAL)
+            && self.elapsed() >= settle
+            && quiet(settle, Some(bytes), INITIAL_REPEAT_INTERVAL)
         {
             self.recovering = true;
-            self.repeat_output_limit = self.repeat_output_counter + 1 + EXTRA_REFINEMENTS;
+            self.repeat_output_limit = self.repeat_output_counter + attempts;
             self.refined_quality = quality;
         }
     }
@@ -747,16 +755,16 @@ mod tests {
         for quality in [0.167, BR_BALANCED, BR_SPEED] {
             refresh.on_frame(&EncodeInput::YUV(&[1]));
             refresh.on_frame_encoded(&frame, false, quality);
-            refresh.recover_idle_quality(BR_BALANCED, |_, _, _| true);
+            refresh.recover_idle_quality(BR_BALANCED, true, |_, _, _| true);
             assert_eq!(refresh.repeat_output_limit, 0);
             refresh.elapsed_since_encode = SWITCH_SETTLE;
-            refresh.recover_idle_quality(BR_SPEED, |_, _, _| true);
-            refresh.recover_idle_quality(BR_BALANCED, |_, _, _| false);
+            refresh.recover_idle_quality(BR_SPEED, true, |_, _, _| true);
+            refresh.recover_idle_quality(BR_BALANCED, true, |_, _, _| false);
             assert_eq!(refresh.repeat_output_limit, 0);
             for q in [BR_BALANCED, BR_BEST, BR_BALANCED] {
                 refresh.elapsed_since_encode = SWITCH_SETTLE;
                 // A slow or missing receipt cancels the rest, even if QoS improves again.
-                refresh.recover_idle_quality(q, |_, estimate, _| estimate.is_some());
+                refresh.recover_idle_quality(q, true, |_, estimate, _| estimate.is_some());
                 attempt(&mut refresh, &calls, &[1], spf);
             }
             assert_eq!(calls.get(), 1);
@@ -766,10 +774,62 @@ mod tests {
         refresh.on_frame_encoded(&frame, false, BR_BALANCED * 0.7);
         for _ in 0..10 {
             refresh.elapsed_since_encode = SWITCH_SETTLE;
-            refresh.recover_idle_quality(BR_BALANCED, |_, _, _| true);
+            refresh.recover_idle_quality(BR_BALANCED, true, |_, _, _| true);
             attempt(&mut refresh, &calls, &[1], spf);
         }
         assert_eq!(calls.get(), 2 + EXTRA_REFINEMENTS);
+
+        // A higher requested frame rate can consume the remaining headroom.
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame_encoded(&frame, false, BR_BALANCED * 0.7);
+        for spare in [true, false, true] {
+            refresh.elapsed_since_encode = SWITCH_SETTLE;
+            refresh.recover_idle_quality(BR_BALANCED, spare, |_, _, _| true);
+            attempt(&mut refresh, &calls, &[1], spf);
+        }
+        assert_eq!(calls.get(), 3 + EXTRA_REFINEMENTS);
+    }
+
+    #[test]
+    fn slow_av1_frame_gets_one_idle_attempt_when_the_link_recovers() {
+        let sp = GenericService::new("idle-after-slow-encode".into(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::AV1,
+            &sp,
+            &recorder,
+            0,
+            3840,
+            2160,
+        );
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame_encoded(
+            &FrameEncodeResult {
+                sent: true,
+                vpx_no_output: false,
+            },
+            false,
+            0.4,
+        );
+        let spf = Duration::from_millis(33);
+        let calls = Rc::new(Cell::new(0));
+        for (elapsed, ready, expected) in [
+            (SWITCH_SETTLE, true, 0),
+            (Duration::from_secs(1), false, 0),
+            (Duration::from_secs(2), true, 1),
+            (Duration::from_secs(20), true, 1),
+        ] {
+            refresh.elapsed_since_encode = elapsed;
+            refresh.recover_idle_quality(BR_BALANCED, false, |quiet, bytes, budget| {
+                assert!(quiet >= Duration::from_secs(1));
+                assert_eq!(bytes, Some(3840 * 2160 / 6));
+                assert_eq!(budget, INITIAL_REPEAT_INTERVAL);
+                ready
+            });
+            attempt(&mut refresh, &calls, &[1], spf);
+            assert_eq!(calls.get(), expected);
+        }
     }
 
     #[test]

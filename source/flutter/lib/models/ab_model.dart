@@ -236,12 +236,13 @@ class AbModel {
     listInitialized = false;
     legacyMode.value = false;
     recentDevices.resetSupport();
+    _callbackPeerUpdate();
   }
 
   // Another window can replace the account before currentUser responds.
   // Invalidate the old in-memory views without deleting any on-disk cache.
-  void discardStaleSession() {
-    if (_session != null && _session!.token != _abToken) _clearMemory();
+  void discardStaleSession(String token) {
+    if (_session != null && _session!.token != token) _clearMemory();
   }
 
   _AbSession _useSession() {

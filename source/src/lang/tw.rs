@@ -939,5 +939,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Please change codec and try again.", "請在「顯示設定」中切換編解碼器後再擷取畫面。"),
         ("Failed to take screenshot, please try again later.", "擷取畫面失敗，請稍後再試。"),
         ("No cached screenshot", "沒有可用的截圖，請重新擷取畫面。"),
+        ("Waiting for receiver confirmation", "等待接收端確認"),
     ].iter().cloned().collect();
 }
