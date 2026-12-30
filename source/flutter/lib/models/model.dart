@@ -4217,6 +4217,7 @@ class QualityMonitorModel with ChangeNotifier {
   var _data = QualityMonitorData();
   final _frameSizes = <int, String>{};
   final _frameTimes = <int, ({int queue, int decode, int submit})>{};
+  final _decoderPaths = <int, String>{};
   int? autoFps;
   String? autoLimit;
   bool hasFrameTimes = false;
@@ -4240,6 +4241,7 @@ class QualityMonitorModel with ChangeNotifier {
     _data = QualityMonitorData();
     _frameSizes.clear();
     _frameTimes.clear();
+    _decoderPaths.clear();
     hasFrameTimes = false;
     autoFps = null;
     autoLimit = null;
@@ -4268,6 +4270,14 @@ class QualityMonitorModel with ChangeNotifier {
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+
+  String get codecLabel {
+    final codec = _data.codecFormat;
+    if (codec == null) return '-';
+    if (codec != 'H264' && codec != 'H265') return codec;
+    final path = _decoderPaths[parent.target?.ffiModel.pi.currentDisplay];
+    return path == null ? codec : '$codec · $path';
+  }
 
   String? get videoResolution {
     final pi = parent.target?.ffiModel.pi;
@@ -4336,6 +4346,7 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('codec_format') &&
           (evt['codec_format'] as String).isNotEmpty) {
+        if (_data.codecFormat != evt['codec_format']) _decoderPaths.clear();
         _data.codecFormat = evt['codec_format'];
       }
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
@@ -4359,6 +4370,12 @@ class QualityMonitorModel with ChangeNotifier {
             'submit_us': int submit,
           } when queue >= 0 && decode >= 0 && submit >= 0) {
             _frameTimes[display] = (queue: queue, decode: decode, submit: submit);
+            if (entry.value case {'decoder_path': final String path}
+                when path.isNotEmpty) {
+              _decoderPaths[display] = path;
+            } else {
+              _decoderPaths.remove(display);
+            }
           }
         }
       }
@@ -4373,6 +4390,7 @@ class QualityMonitorModel with ChangeNotifier {
             _frameSizes[display] = '$width×$height';
           }
         }
+        _decoderPaths.removeWhere((id, _) => !_frameSizes.containsKey(id));
       }
       notifyListeners();
     } catch (e) {

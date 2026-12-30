@@ -17,11 +17,11 @@ use hwcodec::{
         Quality::{self, *},
         RateControl::{self, *},
     },
-    ffmpeg::AVPixelFormat,
+    ffmpeg::{AVHWDeviceType, AVPixelFormat},
     ffmpeg_ram::{
         decode::{DecodeContext, DecodeFrame, Decoder},
         encode::{EncodeContext, EncodeFrame, Encoder},
-        CodecInfo,
+        CodecInfo, CodecInfos,
     },
 };
 
@@ -314,63 +314,97 @@ impl HwRamEncoder {
 pub struct HwRamDecoder {
     decoder: Decoder,
     pub info: CodecInfo,
+    trace_rgb: bool,
+    last_rgb_time: Option<std::time::Duration>,
 }
 
 impl HwRamDecoder {
-    pub fn try_get(format: CodecFormat) -> Option<CodecInfo> {
-        let mut info = None;
-        let soft = CodecInfo::soft();
+    fn candidate(format: CodecFormat, codecs: CodecInfos) -> Option<CodecInfo> {
         match format {
-            CodecFormat::H264 => {
-                if let Some(v) = soft.h264 {
-                    info = Some(v);
-                }
-            }
-            CodecFormat::H265 => {
-                if let Some(v) = soft.h265 {
-                    info = Some(v);
-                }
-            }
-            _ => {}
+            CodecFormat::H264 => codecs.h264,
+            CodecFormat::H265 => codecs.h265,
+            _ => None,
         }
+    }
+
+    pub fn try_get(format: CodecFormat) -> Option<CodecInfo> {
         if enable_hwcodec_option() {
             let best = CodecInfo::prioritized(HwCodecConfig::get().ram_decode);
-            match format {
-                CodecFormat::H264 => {
-                    if let Some(v) = best.h264 {
-                        info = Some(v);
-                    }
-                }
-                CodecFormat::H265 => {
-                    if let Some(v) = best.h265 {
-                        info = Some(v);
-                    }
-                }
-                _ => {}
+            if let Some(info) = Self::candidate(format, best) {
+                return Some(info);
             }
         }
-        info
+        Self::candidate(format, CodecInfo::soft())
     }
 
     pub fn new(format: CodecFormat) -> ResultType<Self> {
-        let info = HwRamDecoder::try_get(format);
-        log::info!("try create {info:?} ram decoder");
-        let Some(info) = info else {
-            bail!("unsupported format: {:?}", format);
+        let Some(info) = Self::try_get(format) else {
+            bail!("unsupported format: {format:?}");
+        };
+        let hardware = info.hwdevice != AVHWDeviceType::AV_HWDEVICE_TYPE_NONE;
+        match Self::open(format, info) {
+            Err(error) if hardware => {
+                // A busy device must not invalidate other displays or formats
+                // in the process-wide capability list.
+                let Some(cpu) = Self::candidate(format, CodecInfo::soft()) else {
+                    return Err(error);
+                };
+                log::warn!("{format:?} hardware decoder unavailable, using software: {error}");
+                Self::open(format, cpu)
+            }
+            result => result,
+        }
+    }
+
+    fn open(format: CodecFormat, info: CodecInfo) -> ResultType<Self> {
+        // hwcodec's FFmpeg RAM decoder forces one thread for every hardware
+        // device. Only software decoding uses the CPU-based thread budget.
+        let (mode, thread_count) = if info.hwdevice == AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
+            ("software", codec_thread_num(16) as i32)
+        } else {
+            ("hardware", 1)
         };
         let ctx = DecodeContext {
             name: info.name.clone(),
-            device_type: info.hwdevice.clone(),
-            thread_count: codec_thread_num(16) as _,
+            device_type: info.hwdevice,
+            thread_count,
         };
         match Decoder::new(ctx) {
-            Ok(decoder) => Ok(HwRamDecoder { decoder, info }),
+            Ok(decoder) => {
+                log::info!(
+                    "RAM decoder ready: format={format:?} name={} hwdevice={:?} mode={mode} threads={thread_count}",
+                    decoder.ctx.name,
+                    decoder.ctx.device_type
+                );
+                Ok(Self {
+                    decoder,
+                    info,
+                    trace_rgb: std::env::var("GEODOMDESK_MEDIA_TRACE").as_deref() == Ok("1"),
+                    last_rgb_time: None,
+                })
+            }
             Err(_) => {
-                HwCodecConfig::clear(false, false);
-                Err(anyhow!(format!("Failed to create decoder")))
+                bail!(
+                    "FFmpeg init failed: name={} hwdevice={:?}",
+                    info.name,
+                    info.hwdevice
+                );
             }
         }
     }
+
+    pub(super) fn output_path(&self) -> &'static str {
+        match self.info.hwdevice {
+            AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA => "D3D11VA → RAM",
+            AVHWDeviceType::AV_HWDEVICE_TYPE_NONE => "CPU",
+            _ => "HW → RAM",
+        }
+    }
+
+    pub(super) fn last_rgb_time(&self) -> Option<std::time::Duration> {
+        self.last_rgb_time
+    }
+
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
         let frames = self.decoder.decode(data).map_err(|e| anyhow!(e))?;
         Ok(frames
@@ -384,6 +418,7 @@ impl HwRamDecoder {
         packets: &EncodedVideoFrames,
         rgb: &mut ImageRgb,
     ) -> ResultType<bool> {
+        self.last_rgb_time = None;
         // The backend clears its output vector on every call. Take ownership
         // without copying. A delayed packet must not erase an earlier picture.
         let mut latest = None;
@@ -396,7 +431,11 @@ impl HwRamDecoder {
         let Some(frame) = latest else {
             return Ok(false);
         };
+        // Hardware readback and plane copies are inside decoder.decode().
+        // Only the final RGB conversion can be timed independently.
+        let start = self.trace_rgb.then(std::time::Instant::now);
         HwRamDecoderImage { frame: &frame }.to_rgb(rgb)?;
+        self.last_rgb_time = start.map(|t| t.elapsed());
         Ok(true)
     }
 }

@@ -70,6 +70,15 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# Build the checked entry point in the plugin that owns D3D11Output. The
+# upstream C API discards the result of SetTexture.
+if(TARGET flutter_gpu_texture_renderer_plugin)
+  get_target_property(GPU_PLUGIN_DIR flutter_gpu_texture_renderer_plugin SOURCE_DIR)
+  target_sources(flutter_gpu_texture_renderer_plugin PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/gpu_texture.cpp")
+  target_include_directories(flutter_gpu_texture_renderer_plugin PRIVATE "${GPU_PLUGIN_DIR}")
+endif()
+
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can
 # run in place. This is done instead of making a separate bundle (as on Linux)

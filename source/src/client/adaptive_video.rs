@@ -73,11 +73,16 @@ impl AdaptiveVideo {
     }
 
     pub fn limit_reason(&self, wire_cap: Option<usize>) -> Option<&'static str> {
-        if wire_cap.is_some_and(|fps| fps < self.target) {
-            Some("Decode queue")
+        if self.limit == Some("Display") && wire_cap.is_some_and(|fps| fps < self.target) {
+            None
         } else {
             self.limit
         }
+    }
+
+    pub(super) fn on_backlog(&mut self) {
+        self.limit = Some("Decode queue");
+        self.healthy = 0;
     }
 
     pub fn target(&mut self, sample: Observation, high_refresh: bool) -> usize {
@@ -104,9 +109,10 @@ impl AdaptiveVideo {
         let congested = peak_wait >= period * 3 || combined > (self.target / 6).max(2);
         let slow = !delay.is_some_and(|ms| ms <= 80) || throughput < self.target || congested;
 
-        // Cursor blinks and static refinements can produce a handful of frames
-        // per second. Don't charge a reading pause to the congestion backoff.
-        if submitted <= 0 || (submitted < 10 && !slow) {
+        // Throughput is measured in batches of frames and may predate a
+        // reading pause. Age the backoff, but don't count a blink as load.
+        self.cooldown = self.cooldown.saturating_sub(1);
+        if submitted <= 0 || (submitted < 10 && !congested && !delay.is_some_and(|ms| ms > 80)) {
             self.limit = None;
             self.healthy = 0;
             self.slow = 0;
@@ -117,7 +123,6 @@ impl AdaptiveVideo {
             return self.target;
         }
         self.quiet = 0;
-        self.cooldown = self.cooldown.saturating_sub(1);
         let next = if self.target < 60 {
             ceiling.min(60)
         } else {
@@ -198,11 +203,16 @@ mod tests {
         assert_eq!(v.target(sample(60, 30), false), 30);
         assert_eq!(v.target(sample(60, 29), false), 60);
         assert_eq!(v.limit_reason(Some(60)), Some("Display"));
+        assert_eq!(v.limit_reason(Some(20)), None);
+        let mut busy = sample(60, 60);
+        busy.peak_wait = Duration::from_millis(55);
+        assert_eq!(v.target(busy, false), 60);
         assert_eq!(v.limit_reason(Some(20)), Some("Decode queue"));
         for _ in 0..3 {
             v.target(sample(60, 0), false);
         }
         assert_eq!(v.limit_reason(Some(30)), None);
+        assert_eq!(v.limit_reason(Some(27)), None);
         assert_eq!(v.target(sample(60, 1), false), 30);
         assert_eq!(v.target(sample(24, 24), false), 24);
         assert_eq!(v.target(sample(0, 24), false), 30);
@@ -232,6 +242,28 @@ mod tests {
         }
         assert_eq!(v.target(sample(60, 30), false), 30);
         assert_eq!(v.target(sample(60, 30), false), 30);
+    }
+
+    #[test]
+    fn a_pause_ages_backoff_without_reusing_stale_throughput() {
+        let mut v = AdaptiveVideo::default();
+        v.probe(5);
+        for fps in [30, 30, 60, 60] {
+            let mut s = sample(60, fps);
+            if fps == 60 {
+                s.peak_wait = Duration::from_millis(60);
+            }
+            v.target(s, false);
+        }
+        assert_eq!(v.target, 30);
+        for _ in 0..6 {
+            let mut blink = sample(60, 1);
+            blink.throughput = 12;
+            assert_eq!(v.target(blink, false), 30);
+            assert_eq!(v.limit_reason(Some(10)), None);
+        }
+        assert_eq!(v.target(sample(60, 30), false), 30);
+        assert_eq!(v.target(sample(60, 30), false), 60);
     }
 
     #[test]

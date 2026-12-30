@@ -594,7 +594,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 let mut stats = thread.frame_stats.write().unwrap();
                                 let count = std::mem::take(&mut stats.count) as u128;
                                 fps.insert(display, ((count * 1000 + elapsed / 2) / elapsed) as i32);
-                                if let Some(sample) = stats.times.take() {
+                                // A new format can reach the network thread before its first decoded frame.
+                                if let Some(sample) = stats.times.take().filter(|_| stats.codec == Some(self.video_format)) {
                                     frame_times.insert(display, sample);
                                 }
                                 let (width, height) = stats.size;
@@ -1663,18 +1664,21 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
             }
-            Data::ResetDecoder(display) => match display {
-                Some(display) => {
-                    if let Some(v) = self.video_threads.get_mut(&display) {
-                        v.video_queue.control(VideoData::Reset);
+            #[cfg(feature = "vram")]
+            Data::D3dRenderChanged => {
+                if matches!(self.video_format, CodecFormat::H264 | CodecFormat::H265) {
+                    self.handler.use_texture_render_changed();
+                } else {
+                    self.handler.update_supported_decodings();
+                }
+            }
+            Data::ResetDecoder(display) => {
+                for (&index, thread) in &self.video_threads {
+                    if display.is_none() || display == Some(index) {
+                        thread.video_queue.reset_decoder_on_key();
                     }
                 }
-                None => {
-                    for (_, v) in self.video_threads.iter_mut() {
-                        v.video_queue.control(VideoData::Reset);
-                    }
-                }
-            },
+            }
             Data::TakeScreenshot((display, sid)) => {
                 let mut msg = Message::new();
                 msg.set_screenshot_request(ScreenshotRequest {
@@ -1954,6 +1958,9 @@ impl<T: InvokeUiSession> Remote<T> {
             let rendered = real_fps_map.get(&display).copied().unwrap_or_default();
             let Some(decode_fps) = *thread.decode_fps.read().unwrap() else {
                 ctl.reset_history();
+                if adaptive {
+                    self.adaptive.reset();
+                }
                 continue;
             };
             if adaptive {
@@ -1971,6 +1978,9 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             feedback.current_cap = self.last_auto_fps;
             feedback.observe(ctl, direct, rendered, &sample, decode_fps);
+            if adaptive && (feedback.queued || feedback.overloaded) {
+                self.adaptive.on_backlog();
+            }
             // A paired single screen already needed two clean, active ticks to
             // lift the base cap. Don't wait a third tick after a reading pause.
             // Recovering a reduced decoder limit still needs all three.
@@ -3272,30 +3282,40 @@ impl<T: InvokeUiSession> Remote<T> {
             decode_fps,
             self.chroma.clone(),
             move |display: usize,
-                  data: &mut scrap::ImageRgb,
-                  texture: &scrap::ImageTexture,
+                  video: &mut client::VideoHandler,
                   pixelbuffer: bool,
                   arrived: std::time::Instant,
                   started: std::time::Instant| {
                 let decoded = std::time::Instant::now();
+                let rgb = video.decoder.last_rgb_time();
                 let size = if pixelbuffer {
-                    (data.w, data.h)
-                } else {
-                    (texture.w, texture.h)
-                };
-                if pixelbuffer {
-                    handler.on_rgba(display, data);
+                    let size = (video.rgb.w, video.rgb.h);
+                    handler.on_rgba(display, &mut video.rgb);
+                    size
                 } else {
                     #[cfg(all(feature = "vram", feature = "flutter"))]
-                    handler.on_texture(display, texture.texture);
-                }
+                    handler.on_texture(display, video.texture.texture)?;
+                    (video.texture.w, video.texture.h)
+                };
                 let submitted = std::time::Instant::now();
                 {
                     let mut stats = frame_stats.write().unwrap();
                     stats.count += 1;
                     stats.last_arrival = Some(arrived);
                     stats.size = size;
-                    stats.times.frame(arrived, started, decoded, submitted);
+                    let codec = video.decoder.format();
+                    if stats.codec.is_some_and(|previous| previous != codec) {
+                        stats.times = Default::default();
+                    }
+                    stats.codec = Some(codec);
+                    stats.times.frame(
+                        arrived,
+                        started,
+                        decoded,
+                        submitted,
+                        rgb,
+                        video.decoder.output_path(),
+                    );
                 }
                 if let Some(elapsed_ms) = timer.complete() {
                     if connection_round
@@ -3306,6 +3326,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         handler.first_frame_time(round, elapsed_ms);
                     }
                 }
+                Ok(())
             },
         );
         self.video_threads.insert(display, video_thread);
@@ -3573,20 +3594,29 @@ impl DecodeFeedback {
         decode_fps: usize,
     ) {
         let queued = sample.depth;
-        if rendered == 0 && queued == 0 {
-            ctl.reset_history();
-            return;
-        }
-        self.sampled = true;
-        let budget = decode_fps.saturating_mul(if direct { 9 } else { 8 }) / 10;
-        self.limit = self.limit.min(budget.max(1));
-        self.queued |= queued > 1;
-        // Leave decoding headroom once a quarter second is waiting. A single
-        // incoming frame (including low-FPS sessions) is not congestion.
         let pace = self
             .current_cap
             .unwrap_or(self.requested)
             .min(self.requested);
+        let budget = decode_fps.saturating_mul(if direct { 9 } else { 8 }) / 10;
+        // Idle intervals neither advance nor erase recovery. A cursor blink
+        // must not impose an old throughput estimate on a busy display.
+        let blink = rendered == 1 && pace > 1 && budget < self.requested;
+        if queued <= 1 && (rendered == 0 || blink) {
+            ctl.late = None;
+            return;
+        }
+        self.sampled = true;
+        let period = Duration::from_secs(1) / pace.clamp(1, 120) as u32;
+        self.queued |= queued > 1 && sample.oldest >= period;
+        let budget = if queued <= 1 && rendered >= pace as i32 {
+            budget.max(pace)
+        } else {
+            budget.max(1)
+        };
+        self.limit = self.limit.min(budget);
+        // Leave decoding headroom once a quarter second is waiting. A single
+        // incoming frame (including low-FPS sessions) is not congestion.
         self.overloaded |= ctl.falling_behind(sample, pace) || queued > (decode_fps / 4).max(2);
         ctl.idle_counter = if queued <= 1 {
             ctl.idle_counter.saturating_add(1)
@@ -3635,6 +3665,7 @@ fn is_video_input(msg: &Message) -> bool {
 #[derive(Default)]
 struct VideoFrameStats {
     count: usize,
+    codec: Option<CodecFormat>,
     last_arrival: Option<std::time::Instant>,
     times: crate::common::media_timing::Receiver,
     size: (usize, usize),
@@ -4537,6 +4568,31 @@ mod decode_feedback_tests {
         low.observe(&mut active, true, 4, &queued(0, 0), 80);
         assert_eq!(low.target(Some(4)), Some(6));
         assert_eq!(DecodeFeedback::new(30).target(Some(4)), None);
+    }
+
+    #[test]
+    fn clean_work_can_recover_across_idle_ticks_and_a_blinking_second_display() {
+        let (mut active, mut still) = (FpsControl::default(), FpsControl::default());
+        for (rendered, expected) in [(10, None), (0, None), (10, None), (0, None), (10, Some(30))] {
+            let mut f = DecodeFeedback::new(30);
+            f.current_cap = Some(10);
+            f.observe(&mut active, true, rendered, &queued(0, 0), 150);
+            f.observe(&mut still, true, 1, &queued(0, 0), 12);
+            assert_eq!(f.target(Some(10)), expected);
+        }
+    }
+
+    #[test]
+    fn meeting_the_target_or_a_brief_burst_does_not_cut_the_rate() {
+        let mut ctl = FpsControl::default();
+        let mut f = DecodeFeedback::new(30);
+        f.observe(&mut ctl, true, 30, &queued(0, 0), 30);
+        assert_eq!(f.target(None), Some(30));
+        for (ms, expected) in [(3, None), (60, Some(27))] {
+            let mut f = DecodeFeedback::new(30);
+            f.observe(&mut ctl, true, 28, &queued(2, ms), 30);
+            assert_eq!(f.target(Some(30)), expected);
+        }
     }
 
     #[test]

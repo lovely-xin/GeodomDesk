@@ -2662,16 +2662,21 @@ impl VideoHandler {
         }
     }
 
-    /// Reset the decoder, change format if it is Some
     pub fn reset(&mut self, format: Option<CodecFormat>) {
+        self.replace_decoder(
+            format.unwrap_or(self.decoder.format()),
+            Self::get_adapter_luid(),
+        );
+    }
+
+    fn replace_decoder(&mut self, format: CodecFormat, luid: Option<i64>) {
         log::info!(
             "reset video handler for display #{}, format: {format:?}",
             self._display
         );
         #[cfg(target_os = "macos")]
         self.rgb.set_align(crate::get_dst_align_rgba());
-        let luid = Self::get_adapter_luid();
-        let format = format.unwrap_or(self.decoder.format());
+        self.texture = Default::default();
         self.decoder = Decoder::new(format, luid);
         self.fail_counter = 0;
         self.first_frame = true;
@@ -4003,12 +4008,11 @@ fn start_video_thread<F, T>(
     F: 'static
         + FnMut(
             usize,
-            &mut scrap::ImageRgb,
-            &scrap::ImageTexture,
+            &mut VideoHandler,
             bool,
             std::time::Instant,
             std::time::Instant,
-        )
+        ) -> Result<(), &'static str>
         + Send,
     T: InvokeUiSession,
 {
@@ -4021,6 +4025,7 @@ fn start_video_thread<F, T>(
         sync_cpu_usage();
         get_hwcodec_config();
         let mut video_handler: Option<VideoHandler> = None;
+        let mut ram_on_key = false;
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
@@ -4037,7 +4042,7 @@ fn start_video_thread<F, T>(
             // The UI and the peer expose one recording state for this session.
             session.send(Data::RecordScreen(false));
         };
-        while let Some((data, drained)) =
+        'video: while let Some((data, drained)) =
             video_queue.recv(video_handler.as_ref().and_then(|handler| {
                 if handler.recorder.is_some() || handler.first_frame || handler.fail_counter != 0 {
                     None
@@ -4070,19 +4075,69 @@ fn start_video_thread<F, T>(
                         video_handler = Some(handler);
                     }
                     if let Some(handler) = video_handler.as_mut() {
-                        let mut pixelbuffer = true;
-                        let mut tmp_chroma = None;
                         if handler.decoder.format() != format {
-                            *fps.write().unwrap() = None;
-                            skip_beginning = 0;
-                            count = 0;
-                            duration = Duration::ZERO;
+                            ram_on_key = false;
                         }
-                        let result = handler.handle_frame(&vf, &mut pixelbuffer, &mut tmp_chroma);
-                        if !active() {
-                            break;
-                        }
-                        let current = video_queue.is_current(&stamp);
+                        let mut use_ram = ram_on_key && stamp.key;
+                        let (result, pixelbuffer, tmp_chroma, current) = loop {
+                            if use_ram || handler.decoder.format() != format {
+                                *fps.write().unwrap() = None;
+                                skip_beginning = 0;
+                                count = 0;
+                                duration = Duration::ZERO;
+                            }
+                            if use_ram {
+                                handler.replace_decoder(format, None);
+                                ram_on_key = false;
+                            }
+                            let mut pixelbuffer = true;
+                            let mut chroma = None;
+                            let mut result =
+                                handler.handle_frame(&vf, &mut pixelbuffer, &mut chroma);
+                            if !active() {
+                                break 'video;
+                            }
+                            let current = video_queue.is_current(&stamp);
+                            if !current || ram_on_key {
+                                break (Ok(false), pixelbuffer, chroma, current);
+                            }
+                            if matches!(result, Ok(true)) {
+                                if let Err(reason) = video_callback(
+                                    display,
+                                    handler,
+                                    pixelbuffer,
+                                    stamp.arrived,
+                                    start,
+                                ) {
+                                    result = Err(anyhow!(reason));
+                                }
+                            }
+                            if pixelbuffer
+                                || use_ram
+                                || (result.is_ok()
+                                    && handler.fail_counter < MAX_DECODE_FAIL_COUNTER)
+                            {
+                                break (result, pixelbuffer, chroma, current);
+                            }
+
+                            // A failed texture does not invalidate the codec. Reuse a key
+                            // immediately or keep recording deltas until the requested key.
+                            log::warn!(
+                                "Display {display} {format:?} GPU output failed ({result:?}), switching to RAM"
+                            );
+                            if stamp.key {
+                                use_ram = true;
+                                continue;
+                            }
+                            if video_queue.request_render_key(&stamp) {
+                                session.send(Data::RecoverVideo(display));
+                            }
+                            // Privacy can invalidate the picture during submission.
+                            // Never wait on a request rejected for a previous generation.
+                            let current = video_queue.is_current(&stamp);
+                            ram_on_key = current;
+                            break (Ok(false), pixelbuffer, chroma, current);
+                        };
                         let size = if pixelbuffer {
                             (handler.rgb.w, handler.rgb.h)
                         } else {
@@ -4090,15 +4145,6 @@ fn start_video_thread<F, T>(
                         };
                         match result {
                             Ok(true) if current => {
-                                video_callback(
-                                    display,
-                                    &mut handler.rgb,
-                                    &handler.texture,
-                                    pixelbuffer,
-                                    stamp.arrived,
-                                    start,
-                                );
-
                                 // chroma
                                 if tmp_chroma.is_some() && last_chroma != tmp_chroma {
                                     last_chroma = tmp_chroma;
@@ -4151,6 +4197,9 @@ fn start_video_thread<F, T>(
                             }
                             continue;
                         }
+                        if ram_on_key {
+                            continue;
+                        }
                     }
 
                     // check invalid decoders
@@ -4178,6 +4227,7 @@ fn start_video_thread<F, T>(
                     }
                 }
                 VideoData::Reset => {
+                    ram_on_key = false;
                     if let Some(handler) = video_handler.as_mut() {
                         handler.reset(None);
                         *fps.write().unwrap() = None;
@@ -5114,6 +5164,8 @@ pub enum Data {
     CloseVoiceCall,
     ContinueInsecureConnection,
     ResetDecoder(Option<usize>),
+    #[cfg(feature = "vram")]
+    D3dRenderChanged,
     RecoverVideo(usize),
     RenameFile((i32, String, String, bool)),
     TakeScreenshot((i32, String)),

@@ -684,7 +684,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("new-version-of-{}-tip", "{} 版本更新"),
         ("Accessible devices", "可访问的设备"),
         ("upgrade_remote_rustdesk_client_to_{}_tip", "请在远程端将 RustDesk 客户端升级至版本 {} 或更新版本！"),
-        ("d3d_render_tip", "当启用 D3D 渲染时，某些机器可能无法显示远程画面。"),
+        ("d3d_render_tip", "需启用硬件编解码和纹理渲染，并使用支持共享纹理的显卡。若远程画面黑屏，请关闭 D3D 渲染。"),
         ("Use D3D rendering", "使用 D3D 渲染"),
         ("Printer", "打印机"),
         ("printer-os-requirement-tip", "打印机的传出功能需要 Windows 10 或更高版本。"),

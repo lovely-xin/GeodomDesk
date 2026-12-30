@@ -1369,19 +1369,21 @@ pub fn main_set_env(key: String, value: Option<String>) -> SyncReturn<()> {
 
 pub fn main_set_local_option(key: String, value: String) {
     let is_texture_render_key = key.eq(keys::OPTION_TEXTURE_RENDER);
-    let is_d3d_render_key = key.eq(keys::OPTION_ALLOW_D3D_RENDER);
+    #[cfg(feature = "vram")]
+    let d3d = || use_texture_render() && scrap::codec::enable_vram_option(false);
+    #[cfg(feature = "vram")]
+    let previous = (key == keys::OPTION_ALLOW_D3D_RENDER).then(d3d);
     set_local_option(key, value);
-    let is_render_target =
-        |session: &crate::flutter::FlutterSession| session.is_default() || session.is_view_camera();
     if is_texture_render_key {
         flutter::refresh_texture_render();
     }
-    if is_d3d_render_key {
+    #[cfg(feature = "vram")]
+    if previous.is_some_and(|was_enabled| was_enabled != d3d()) {
+        use crate::client::{Data, Interface};
         for session in sessions::get_sessions() {
-            if !is_render_target(&session) {
-                continue;
+            if session.is_default() || session.is_view_camera() {
+                session.send(Data::D3dRenderChanged);
             }
-            session.update_supported_decodings();
         }
     }
 }

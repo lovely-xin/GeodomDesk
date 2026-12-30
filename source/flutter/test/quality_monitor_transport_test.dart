@@ -257,6 +257,41 @@ void main() {
     model.dispose();
   });
 
+  test('decoder path follows the active display through idle and fallback', () {
+    final ffi = _FakeFFI();
+    final model = QualityMonitorModel(WeakReference(ffi));
+    model.setConnectionDiagnostics({'round': '1', 'transport': 'UDP'});
+    const sample = '"queue_us":4,"decode_us":7,"submit_us":1';
+    model.updateQualityStatus({
+      'codec_format': 'H265',
+      'frame_times': '{"0":{$sample,"decoder_path":"D3D11VA → GPU"},'
+          '"1":{$sample,"decoder_path":"D3D11VA → RAM"}}',
+    });
+    expect(model.data.codecFormat, 'H265');
+    expect(model.codecLabel, 'H265 · D3D11VA → GPU');
+    model.updateQualityStatus({'frame_times': '{}'});
+    expect(model.codecLabel, 'H265 · D3D11VA → GPU');
+    ffi.ffiModel.pi.currentDisplay = 1;
+    expect(model.codecLabel, 'H265 · D3D11VA → RAM');
+    model.updateQualityStatus({
+      'frame_times': '{"1":{$sample,"decoder_path":"CPU"}}',
+    });
+    expect(model.codecLabel, 'H265 · CPU');
+    model.updateQualityStatus({'frame_times': '{"1":{$sample}}'});
+    expect(model.codecLabel, 'H265');
+    ffi.ffiModel.pi.currentDisplay = 0;
+    model.updateQualityStatus({
+      'codec_format': 'AV1',
+      'frame_times': '{"0":{$sample,"decoder_path":"D3D11VA → GPU"}}',
+    });
+    expect(model.codecLabel, 'AV1');
+    model.updateQualityStatus({'codec_format': 'H264'});
+    expect(model.codecLabel, 'H264');
+    model.setConnectionDiagnostics({'round': '2', 'transport': 'TCP'});
+    expect(model.codecLabel, '-');
+    model.dispose();
+  });
+
   test('timings follow their display and reset at idle and reconnect', () {
     final ffi = _FakeFFI();
     final model = QualityMonitorModel(WeakReference(ffi));

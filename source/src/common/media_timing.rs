@@ -42,12 +42,15 @@ pub(crate) fn trace_enabled() -> bool {
 pub(crate) struct Receiver {
     queue: Durations,
     decode: Durations,
+    pre_rgb: Durations,
+    rgb: Durations,
     submit: Durations,
     interval: Durations,
     input: Durations,
     input_queue: Durations,
     input_write: Durations,
     input_gaps: u32,
+    decoder_path: Option<&'static str>,
     last_submit: Option<Instant>,
     pending: Option<Instant>,
 }
@@ -64,6 +67,12 @@ pub struct FrameTimes {
     #[serde(skip_serializing_if = "Option::is_none")]
     input_write_us: Option<u32>,
     input_gaps: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pre_rgb_us: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rgb_us: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decoder_path: Option<&'static str>,
 }
 
 impl Receiver {
@@ -89,9 +98,27 @@ impl Receiver {
         start: Instant,
         decoded: Instant,
         submitted: Instant,
+        rgb: Option<Duration>,
+        decoder_path: Option<&'static str>,
     ) {
+        if self.decoder_path != decoder_path {
+            // Do not attribute the previous backend's decode costs to this one.
+            self.decoder_path = decoder_path;
+            self.pre_rgb = Durations::default();
+            self.rgb = Durations::default();
+            self.decode = Durations::default();
+            self.submit = Durations::default();
+            self.queue = Durations::default();
+        }
         self.queue.push(start.saturating_duration_since(arrived));
-        self.decode.push(decoded.saturating_duration_since(start));
+        let decode = decoded.saturating_duration_since(start);
+        self.decode.push(decode);
+        if let Some(rgb) = rgb {
+            // The backend includes hardware readback and plane copies. Split
+            // each sample before taking percentiles, never subtract two P95s.
+            self.pre_rgb.push(decode.saturating_sub(rgb));
+            self.rgb.push(rgb);
+        }
         self.submit
             .push(submitted.saturating_duration_since(decoded));
         if let Some(last) = self.last_submit.replace(submitted) {
@@ -125,6 +152,9 @@ impl Receiver {
             input_queue_us: self.input_queue.take_p95_us(),
             input_write_us: self.input_write.take_p95_us(),
             input_gaps: std::mem::take(&mut self.input_gaps),
+            pre_rgb_us: self.pre_rgb.take_p95_us(),
+            rgb_us: self.rgb.take_p95_us(),
+            decoder_path: self.decoder_path,
         })
     }
 }
@@ -147,6 +177,34 @@ mod tests {
     }
 
     #[test]
+    fn ram_conversion_is_split_per_sample_and_clears_when_the_backend_changes() {
+        let mut samples = Receiver::default();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        for (decode, rgb) in [(10, 9), (9, 2)] {
+            samples.frame(
+                now,
+                now,
+                now + ms(decode),
+                now + ms(decode),
+                Some(ms(rgb)),
+                Some("RAM"),
+            );
+        }
+        let window = samples.take().unwrap();
+        assert_eq!(window.decode_us, 10_000);
+        assert_eq!(window.pre_rgb_us, Some(7_000));
+        assert_eq!(window.rgb_us, Some(9_000));
+        assert_eq!(window.decoder_path, Some("RAM"));
+        samples.frame(now, now, now + ms(3), now + ms(3), Some(ms(2)), Some("RAM"));
+        samples.frame(now, now, now, now, None, Some("GPU"));
+        let window = samples.take().unwrap();
+        assert_eq!((window.pre_rgb_us, window.rgb_us), (None, None));
+        assert_eq!(window.decoder_path, Some("GPU"));
+        assert_eq!(window.decode_us, 0);
+    }
+
+    #[test]
     fn input_does_not_match_an_already_queued_picture_or_a_long_idle_gap() {
         let mut samples = Receiver::default();
         let start = Instant::now();
@@ -154,7 +212,7 @@ mod tests {
         samples.input_write(t(0), t(3), t(5));
         samples.mark_input(t(5));
         samples.mark_input(t(6));
-        samples.frame(t(2), t(9), t(12), t(14));
+        samples.frame(t(2), t(9), t(12), t(14), None, None);
         let sample = samples.take().unwrap();
         assert_eq!(sample.input_us, None);
         assert_eq!(
@@ -164,11 +222,11 @@ mod tests {
         assert_eq!(sample.input_queue_us, Some(3000));
         assert_eq!(sample.input_write_us, Some(2000));
         assert_eq!(sample.input_gaps, 0);
-        samples.frame(t(12), t(13), t(18), t(20));
+        samples.frame(t(12), t(13), t(18), t(20), None, None);
         assert_eq!(samples.take().unwrap().input_us, Some(15000));
         samples.mark_input(t(21));
         assert!(samples.take().is_none());
-        samples.frame(t(2000), t(2001), t(2002), t(2004));
+        samples.frame(t(2000), t(2001), t(2002), t(2004), None, None);
         let sample = samples.take().unwrap();
         assert_eq!(sample.input_us, None);
         assert_eq!(sample.interval_us, None);
