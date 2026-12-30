@@ -1560,6 +1560,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                 // receipt pending and stop again as soon as the desktop changes.
                 if isolate_slow && frame_controller.can_sample_tail() {
                     sampling_tail = true;
+                    if let Some(sample) = timing.as_mut() {
+                        sample.tail_probes += 1;
+                    }
                     break;
                 }
                 if isolate_slow && frame_controller.pause_late(wait_started, Instant::now()) {
@@ -1616,6 +1619,7 @@ struct CaptureTiming {
     encode: Durations,
     receipt: Durations,
     input_wakes: u32,
+    tail_probes: u32,
 }
 
 impl CaptureTiming {
@@ -1626,7 +1630,8 @@ impl CaptureTiming {
         let wait = self.receipt.take_p95_us();
         if capture.is_some() || encode.is_some() || wait.is_some() {
             let wakes = std::mem::take(&mut self.input_wakes);
-            log::info!("video capture display={display} period_us={} p95_us capture={capture:?} conversion={conversion:?} encode={encode:?} wait={wait:?} input_wakes={wakes}", period.as_micros());
+            let tails = std::mem::take(&mut self.tail_probes);
+            log::info!("video capture display={display} period_us={} p95_us capture={capture:?} conversion={conversion:?} encode={encode:?} wait={wait:?} input_wakes={wakes} tail_probes={tails}", period.as_micros());
         }
     }
 }

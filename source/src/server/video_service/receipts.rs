@@ -28,6 +28,7 @@ struct Packet {
     bytes: u64,
     sent: Instant,
     acked: bool,
+    tail_eligible: bool,
 }
 
 struct Window {
@@ -68,6 +69,25 @@ impl Window {
         self.packets.len() >= self.limit as usize || self.bytes >= self.byte_budget
     }
 
+    // A large scroll can become the sole outstanding frame either when it is
+    // queued or when the preceding deltas drain. Both paths share one permit.
+    fn allow_tail_if_alone(&self, now: Instant) {
+        let Some(receipt) = &self.held else {
+            return;
+        };
+        if self.packets.len() != 1 {
+            return;
+        }
+        let packet = &self.packets[0];
+        if !packet.tail_eligible || now.saturating_duration_since(packet.sent) >= ACK_TIMEOUT {
+            return;
+        }
+        let mut pending = receipt.owner.pending.lock().unwrap();
+        if pending.isolate_slow && pending.generation == receipt.batch.generation {
+            pending.allow_tail = true;
+        }
+    }
+
     fn ack(&mut self, ack: VideoReceipt, now: Instant, capacity: u32, native: bool) {
         if ack.epoch != self.epoch {
             return;
@@ -83,6 +103,13 @@ impl Window {
         // A long propagation time can justify more packets in flight.
         // Serialization or decoder backlog should shrink the window instead.
         let congested = ack.slow || elapsed >= self.delay_budget;
+        if ack.slow {
+            // A decoder backlog applies to the entire pending batch even
+            // if an older receipt arrives later.
+            if let Some(last) = self.packets.back_mut() {
+                last.tail_eligible = false;
+            }
+        }
         if congested {
             self.limit = 1;
             self.clean = 0;
@@ -124,7 +151,9 @@ impl Window {
                 }
             }
         }
-        if !self.full() {
+        if self.full() {
+            self.allow_tail_if_alone(now);
+        } else {
             self.held = None;
         }
     }
@@ -239,27 +268,19 @@ impl VideoReceipts {
                 sent: now,
                 bytes,
                 acked: false,
-            });
-            window.bytes += bytes;
-            if window.full() {
-                // A large scroll can occupy most of the ACK timeout. Allow
-                // one newer delta behind it after the socket has drained.
-                if !self.legacy_ack_required
+                tail_eligible: !self.legacy_ack_required
                     && self.capacity >= 2
                     && kbps > 0
                     && window.sequence > 1
-                    && window.packets.len() == 1
                     && !receipt.batch.tail
                     && (window.byte_budget..BYTE_WATERMARK).contains(&bytes)
                     && frame.has_av1s()
-                    && frame.av1s().frames.first().is_some_and(|f| !f.key)
-                {
-                    let mut pending = receipt.owner.pending.lock().unwrap();
-                    if pending.isolate_slow && pending.generation == receipt.batch.generation {
-                        pending.allow_tail = true;
-                    }
-                }
+                    && frame.av1s().frames.first().is_some_and(|f| !f.key),
+            });
+            window.bytes += bytes;
+            if window.full() {
                 window.held = Some(receipt);
+                window.allow_tail_if_alone(now);
             }
         }
         msg
@@ -498,6 +519,7 @@ mod tests {
 
         let (mut v, c, now) = open_three_packet_window();
         v.legacy_ack_required = false;
+        c.set_isolation(true);
         {
             let mut qos = c.qos.lock().unwrap();
             qos.new_display("monitor0".into());
@@ -514,19 +536,45 @@ mod tests {
                 ..Default::default()
             });
             let r = c.receipt(c.begin([5].into_iter()), 5);
+            let write = r.track_write(size);
             let msg = v.prepare(Arc::new(msg), &mut Some(r), now);
+            write.complete();
             msg.video_frame().receipt.as_ref().unwrap().clone()
         };
         let first = enqueue(&mut v, 900);
         assert!(c.wait(Duration::ZERO));
         let large = enqueue(&mut v, 256 * 1024);
         let rtt = Duration::from_millis(65);
+        assert!(!c.can_sample_tail());
         v.ack(first, now + rtt);
+        assert!(c.can_sample_tail());
         assert!(!c.wait(Duration::ZERO));
         assert!(c.pending.lock().unwrap().delivery.is_none());
         v.ack(large, now + rtt);
+        assert!(!c.can_sample_tail());
         assert!(c.wait(Duration::ZERO));
         assert_eq!(c.pending.lock().unwrap().delivery, Some(rtt));
+        // A slow decoder must drain the entire window, even when its
+        // congestion report arrives ahead of the oldest receipt.
+        for reversed in [false, true] {
+            v.windows.get_mut(&0).unwrap().limit = 3;
+            let first = enqueue(&mut v, 512);
+            let busy = enqueue(&mut v, 512);
+            let large = enqueue(&mut v, 256 * 1024);
+            let busy = VideoReceipt { slow: true, ..busy };
+            let pair = if reversed {
+                [busy, first]
+            } else {
+                [first, busy]
+            };
+            for ack in pair {
+                v.ack(ack, now + rtt);
+                assert!(!c.can_sample_tail());
+            }
+            assert!(!c.wait(Duration::ZERO));
+            v.ack(large, now + rtt);
+            assert!(c.wait(Duration::ZERO));
+        }
         let slow = enqueue(&mut v, 512);
         v.ack(VideoReceipt { slow: true, ..slow }, now + rtt);
         assert!(c.pending.lock().unwrap().delivery.is_none());
