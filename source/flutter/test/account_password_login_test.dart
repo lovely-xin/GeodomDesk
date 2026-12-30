@@ -1926,6 +1926,64 @@ void main() {
     expect(jsonDecode(visit['geodom_recent'])['base_revision'], 300);
   });
 
+  testWidgets('clearing a password before first sync preserves the imported order',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = 'device-a';
+    const queue = 'geodom-recent-sync-forgotten';
+    binding.options[queue] = jsonEncode({id: 250});
+    binding.recentRows = jsonEncode([
+      {
+        ...localRow(id, 250, hash: base64Encode(List.filled(32, 7))),
+        'geodom_legacy_order': '120',
+      }
+    ]);
+    recent.schedule(force: true);
+    await snapshot(tester, []);
+    final sent = await acknowledge(tester);
+    expect(jsonDecode(sent['geodom_recent'])['visit'], {'at': 120, 'revision': 250});
+    expect(sent.containsKey('hash'), isFalse);
+    await snapshot(tester, [sent]);
+    expect(binding.options[queue], '{}');
+    expect(recent.syncing.value, isFalse);
+  });
+
+  testWidgets('legacy order only seeds a device without cloud history',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true);
+    const id = 'device-a';
+    binding.recentRows = jsonEncode([
+      {...localRow(id, 250, edits: {'alias': 250}), 'geodom_legacy_order': '120'}
+    ]);
+    recent.schedule(force: true);
+    await snapshot(tester, []);
+    final first = await acknowledge(tester);
+    expect(jsonDecode(first['geodom_recent'])['visit'], {'at': 120, 'revision': 250});
+    expect(first.containsKey('geodom_legacy_order'), isFalse);
+    await snapshot(tester, [first]);
+
+    binding.recentRows = jsonEncode([
+      {...localRow(id, 400, edits: {'alias': 400}), 'geodom_legacy_order': '350'}
+    ]);
+    recent.schedule(force: true);
+    await snapshot(tester, [first]);
+    final edit = await acknowledge(tester);
+    expect(jsonDecode(edit['geodom_recent'])['visit'], {'at': 120, 'revision': 400});
+    await snapshot(tester, [edit]);
+
+    binding.recentRows = jsonEncode([
+      {...localRow(id, 550, edits: {'alias': 550}), 'geodom_legacy_order': '500'}
+    ]);
+    recent.schedule(force: true);
+    await snapshot(tester, [
+      {'id': id, 'geodom_recent': jsonEncode({'timestamp': 450, 'removed': true})}
+    ]);
+    expect(recent.syncing.value, isFalse);
+    expect(binding.requestPaths.where((p) => p == '/api/recent/peer'), hasLength(2));
+  });
+
   testWidgets('an offline visit before a cloud rename updates only the order',
       (tester) async {
     final recent = await startRecent();

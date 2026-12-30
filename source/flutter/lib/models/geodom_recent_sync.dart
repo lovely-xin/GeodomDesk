@@ -665,7 +665,13 @@ class GeodomRecentSync with WidgetsBindingObserver {
       }));
       if (!current() || raw.isEmpty) return;
       final records = jsonDecode(raw) as List;
-      final local = <String, ({Peer peer, int timestamp, int visited, Map<String, int> edits})>{};
+      final local = <String, ({
+        Peer peer,
+        int timestamp,
+        int visited,
+        int legacyOrder,
+        Map<String, int> edits,
+      })>{};
       for (final row in records) {
         if (row is! Map<String, dynamic>) continue;
         final peer = Peer.fromJson(row);
@@ -680,7 +686,13 @@ class GeodomRecentSync with WidgetsBindingObserver {
         final edits = times is String
             ? Map<String, int>.from(jsonDecode(times) as Map)
             : const <String, int>{};
-        local[peer.id] = (peer: peer, timestamp: timestamp, visited: visited, edits: edits);
+        local[peer.id] = (
+          peer: peer,
+          timestamp: timestamp,
+          visited: visited,
+          legacyOrder: int.tryParse(row['geodom_legacy_order'] as String? ?? '') ?? 0,
+          edits: edits,
+        );
       }
 
       for (final entry in deletes) {
@@ -846,8 +858,8 @@ class GeodomRecentSync with WidgetsBindingObserver {
           // a preference change. Legacy saved access can bootstrap an unknown
           // device only when there is no compacted deletion history.
           final savedAt = edits['hash'] ?? 0;
-          final bootstrap = previous == null && replacing == null && initialList.historyFloor == 0 &&
-              !forgotten.containsKey(peer.id);
+          final firstSync = previous == null && replacing == null && initialList.historyFloor == 0;
+          final bootstrap = firstSync && !forgotten.containsKey(peer.id);
           final credentialAt = _credentialRevision(previous, initialList.historyFloor);
           final reset = remote['reset_at'];
           final restored = _supportsRevisions && reset is int && reset > 0 &&
@@ -889,7 +901,10 @@ class GeodomRecentSync with WidgetsBindingObserver {
               : source;
           if (_supportsEdits && fields.isNotEmpty) profile['edit_fields'] = fields;
           if (_supportsRevisions) {
-            _writeVisit(profile, previousVisit, record.visited);
+            // A pre-upgrade file time can seed the first display position.
+            // It cannot advance an existing row or authorize a return after deletion.
+            final order = firstSync && record.visited == 0 ? record.legacyOrder : previousVisit;
+            _writeVisit(profile, order, record.visited);
             profile['base_revision'] = previous == null ? 0 : previousTime;
             if (replacing != null) profile['removed_at'] = replacing;
             if (fields.isNotEmpty || (sendHash && savedAt > 0)) {

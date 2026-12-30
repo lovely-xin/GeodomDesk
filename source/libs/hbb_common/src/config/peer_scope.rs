@@ -313,6 +313,7 @@ impl LocalConfig {
     ) -> Result<u64> {
         // This file is still encrypted. Do not alter trust or OS credentials.
         let mut peer: PeerConfig = try_load_path(source)?;
+        peer.pin_legacy_order(source);
         let revision = revision.max(peer.credential_revision().unwrap_or_default());
         peer.password.clear();
         peer.options.remove(super::RECENT_HASH_EDIT);
@@ -568,6 +569,7 @@ impl PeerTrustStore {
         }
         let path = PeerConfig::scoped_path(&self.id, self.scope.as_deref());
         let mut config: PeerConfig = try_load_path(path.clone())?;
+        config.pin_legacy_order(&path);
         config.trusted_device_v2 = value;
         config.info = info;
         store_path(path, config)
@@ -577,6 +579,25 @@ impl PeerTrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_from_a_staged_legacy_profile_keeps_its_order() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("saved.toml");
+        let dest = root.path().join("peer.toml");
+        let mut old = PeerConfig::default();
+        old.info.platform = "Linux".into();
+        old.password = vec![1; 32];
+        store_path(staged.clone(), old).unwrap();
+        let order = PeerConfig::modified_ms(&staged).unwrap();
+
+        LocalConfig::forget_password(&staged, &dest, order + 10).unwrap();
+        let saved: PeerConfig = try_load_path(&dest).unwrap();
+        assert_eq!(saved.legacy_order(), Some(order));
+        assert_eq!(saved.recent_visit(), 0);
+        assert_eq!(saved.credential_revision(), Some(order + 10));
+        assert!(saved.password.is_empty());
+    }
 
     #[test]
     fn original_profile_is_bound_even_before_recent_sync_runs() {

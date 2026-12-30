@@ -355,10 +355,13 @@ pub(crate) fn sync_records(raw: &str) -> Option<String> {
             let Some(profile) = record(&id, modified, &peer) else { continue; };
             let times = edit_times(&peer, record_time(modified, &peer));
             let visited = peer.recent_visit();
+            let legacy_order = peer.legacy_order();
             let mut row = crate::ui_interface::peer_to_map(id, peer);
             row.insert(FIELD, profile);
             if visited > 0 {
                 row.insert("geodom_visited_at", visited.to_string());
+            } else if let Some(at) = legacy_order {
+                row.insert("geodom_legacy_order", at.to_string());
             }
             if !times.is_empty() {
                 row.insert("geodom_edit_times", serde_json::to_string(&times).ok()?);
@@ -520,6 +523,7 @@ type RecentPath = (String, SystemTime, PathBuf);
 struct LocalActivity {
     modified: u64,
     visited: u64,
+    legacy_order: Option<u64>,
     alias_at: u64,
 }
 
@@ -528,6 +532,7 @@ impl LocalActivity {
         Self {
             modified,
             visited: peer.recent_visit(),
+            legacy_order: peer.legacy_order(),
             alias_at: edit_time(peer, "alias").unwrap_or_default().min(modified),
         }
     }
@@ -641,11 +646,12 @@ impl RecentIndex {
         }
         // Files are scanned newest mtime first. A later page must not outrank
         // a published preview, even if a clock correction predates the visit.
-        let visited = if local.visited == 0 {
-            local.modified
+        let order = if local.visited == 0 {
+            local.legacy_order.unwrap_or(local.modified)
         } else {
-            local.visited.min(local.modified)
+            local.visited
         };
+        let visited = order.min(local.modified);
         self.entries.insert(id, RecentEntry {
             revision: local.modified,
             visited,
@@ -1048,7 +1054,7 @@ mod tests {
     use std::time::Duration;
 
     fn activity(modified: u64, visited: u64) -> LocalActivity {
-        LocalActivity { modified, visited, alias_at: 0 }
+        LocalActivity { modified, visited, legacy_order: None, alias_at: 0 }
     }
 
     fn merge_recent(
@@ -1152,6 +1158,8 @@ mod tests {
         let mut entries = RecentIndex::new(Vec::new(), &HashMap::new(), 0);
         let row = |id: &str| HashMap::from([("id", id.to_owned())]);
         entries.add_local("edited".into(), activity(300, 100), row("edited"));
+        let imported = LocalActivity { legacy_order: Some(120), ..activity(310, 0) };
+        entries.add_local("imported".into(), imported, row("imported"));
         entries.add_local("legacy".into(), activity(250, 0), row("legacy"));
         let first = entries.prefix(UNIX_EPOCH + Duration::from_millis(200), 100);
         assert_eq!(first, [row("legacy")]);
@@ -1161,7 +1169,7 @@ mod tests {
         entries.add_local("other".into(), activity(200, 200), row("other"));
         entries.add_local("skew".into(), activity(150, 400), row("skew"));
         assert_eq!(entries.finish(), [
-            row("legacy"), row("other"), row("skew"), row("edited")
+            row("legacy"), row("other"), row("skew"), row("imported"), row("edited")
         ]);
     }
 
@@ -1697,6 +1705,9 @@ mod tests {
             (vec![], HashMap::new()),
         ] {
             let mut index = RecentIndex::new(cloud, &pending, 60);
+            let imported = LocalActivity { legacy_order: Some(90), ..activity(100, 0) };
+            index.add_local(id.into(), imported, row());
+            assert!(index.entries.get(id).is_none_or(|entry| entry.row.is_none()));
             index.add_local(id.into(), activity(100, 60), row());
             assert!(index.entries.get(id).is_none_or(|entry| entry.row.is_none()));
             index.add_local(id.into(), activity(101, 61), row());

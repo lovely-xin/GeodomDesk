@@ -44,6 +44,8 @@ use crate::{
 pub const RECENT_CREDENTIAL_AT: &str = "geodom-recent-credential-at";
 pub const RECENT_VISITED_AT: &str = "geodom-recent-visited-at";
 const RECENT_HASH_EDIT: &str = "geodom-recent-edit-hash";
+const LEGACY_ORDER_AT: &str = "geodom-recent-legacy-order-at";
+const RECENT_ALIAS_EDIT: &str = "geodom-recent-edit-alias";
 pub const RENDEZVOUS_TIMEOUT: u64 = 12_000;
 pub const CONNECT_TIMEOUT: u64 = 18_000;
 pub const READ_TIMEOUT: u64 = 18_000;
@@ -2096,8 +2098,47 @@ impl PeerConfig {
             .unwrap_or_default()
     }
 
+    // Preserve a legacy file's position before an edit changes its mtime.
+    // This is never evidence of a connection or a reason to undo a deletion.
+    pub fn legacy_order(&self) -> Option<u64> {
+        self.options
+            .get(LEGACY_ORDER_AT)?
+            .parse()
+            .ok()
+            .filter(|&at| at > 0)
+    }
+
+    fn modified_ms(path: &Path) -> Option<u64> {
+        let time = path.metadata().ok()?.modified().ok()?;
+        Some(time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis() as u64)
+    }
+
+    fn pin_legacy_order(&mut self, source: &Path) {
+        if self.info.platform.is_empty() || self.recent_visit() != 0 || self.legacy_order().is_some() {
+            return;
+        }
+        if let Some(at) = Self::modified_ms(source) {
+            self.options.insert(LEGACY_ORDER_AT.into(), at.to_string());
+        }
+    }
+
+    // A missing key in a newer snapshot can be an explicit clear.
+    fn take_options(&mut self, stored: &mut Self, keys: &[&str]) {
+        for &key in keys {
+            if let Some(value) = stored.options.remove(key) {
+                self.options.insert(key.into(), value);
+            } else {
+                self.options.remove(key);
+            }
+        }
+    }
+
     pub fn credential_revision(&self) -> Option<u64> {
-        let revision = self.options.get(RECENT_CREDENTIAL_AT)?.parse().ok()?;
+        self.recent_revision(RECENT_CREDENTIAL_AT)
+    }
+
+    fn recent_revision(&self, key: &str) -> Option<u64> {
+        let revision = self.options.get(key)?.parse().ok()?;
         // Corrupt metadata must not block subsequent edits with a revision
         // outside the server's five-minute clock-skew window.
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?;
@@ -2195,9 +2236,7 @@ impl PeerConfig {
         // A view setting, alias or ordinary visit updates the file timestamp.
         // Retain the pre-upgrade credential's age before the first such write.
         if !config.password.is_empty() && !config.options.contains_key(RECENT_CREDENTIAL_AT) {
-            let previous = path.metadata().and_then(|m| m.modified()).ok()
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis()).unwrap_or_default();
+            let previous = Self::modified_ms(&path).unwrap_or_default();
             config.options.insert(RECENT_CREDENTIAL_AT.into(), previous.to_string());
         }
         config.password =
@@ -2209,10 +2248,23 @@ impl PeerConfig {
         }
         // Ordinary settings snapshots can predate a transfer session or device enrollment.
         config.trusted_device_v2 = match try_load_path_for_store::<Self>(path.clone()) {
-            Ok(stored) => {
+            Ok(mut stored) => {
                 let visited = stored.recent_visit();
                 if visited > config.recent_visit() {
                     config.options.insert(RECENT_VISITED_AT.into(), visited.to_string());
+                }
+                if config.recent_visit() == 0 {
+                    stored.pin_legacy_order(&path);
+                    config.take_options(&mut stored, &[LEGACY_ORDER_AT]);
+                } else {
+                    config.options.remove(LEGACY_ORDER_AT);
+                }
+                // A window can save its position from a snapshot taken before
+                // a rename. Equal revisions still allow a cloud alias update.
+                if stored.recent_revision(RECENT_ALIAS_EDIT).unwrap_or_default()
+                    > config.recent_revision(RECENT_ALIAS_EDIT).unwrap_or_default()
+                {
+                    config.take_options(&mut stored, &["alias", RECENT_ALIAS_EDIT]);
                 }
                 // A delayed settings write must not restore a password that was
                 // explicitly forgotten (or replace a newer remembered one).
@@ -2221,14 +2273,8 @@ impl PeerConfig {
                 if disk.is_some() && (disk > next
                     || (disk == next && stored.password.is_empty() && !config.password.is_empty()))
                 {
+                    config.take_options(&mut stored, &[RECENT_CREDENTIAL_AT, RECENT_HASH_EDIT]);
                     config.password = stored.password;
-                    for key in [RECENT_CREDENTIAL_AT, RECENT_HASH_EDIT] {
-                        if let Some(value) = stored.options.get(key) {
-                            config.options.insert(key.into(), value.clone());
-                        } else {
-                            config.options.remove(key);
-                        }
-                    }
                 }
                 config.transfer = stored.transfer;
                 stored.trusted_device_v2
@@ -2264,6 +2310,7 @@ impl PeerConfig {
         }
         let mut stored: Self = try_load_path(&path)?;
         if stored.transfer != jobs {
+            stored.pin_legacy_order(&path);
             stored.transfer = jobs;
             store_path(path, stored)?;
         }
@@ -4859,6 +4906,69 @@ mod tests {
             let cfg = toml::from_str::<PeerConfig>(wrong_field_str);
             assert_eq!(cfg, Ok(cfg_to_compare), "Failed to test wrong_field_str");
         }
+    }
+
+    #[test]
+    fn window_saves_keep_a_later_rename_or_removal_but_allow_cloud_updates() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = "alias-window-fixture";
+        let _file = ConfigFileRestoreGuard::new(PeerConfig::path(id));
+        let mut window = PeerConfig::load(id);
+        let mut profile = window.clone();
+        for (at, alias) in [("100", Some("Office")), ("200", None), ("300", Some(""))] {
+            match alias {
+                Some(name) => {
+                    profile.options.insert("alias".into(), name.into());
+                }
+                None => {
+                    profile.options.remove("alias");
+                }
+            }
+            profile.options.insert(RECENT_ALIAS_EDIT.into(), at.into());
+            profile.store(id);
+
+            window.ui_flutter.insert("position".into(), at.into());
+            window.store(id);
+            window = PeerConfig::load(id);
+            assert_eq!(window.options.get("alias").map(String::as_str), alias);
+            assert_eq!(window.options[RECENT_ALIAS_EDIT], at);
+            assert_eq!(window.ui_flutter["position"], at);
+        }
+        window.options.insert("alias".into(), "From cloud".into());
+        window.store(id);
+        assert_eq!(PeerConfig::load(id).options["alias"], "From cloud");
+    }
+
+    #[test]
+    fn legacy_position_survives_stale_edits_until_a_real_visit() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = "legacy-order-fixture";
+        let path = PeerConfig::path(id);
+        let _file = ConfigFileRestoreGuard::new(path.clone());
+        let mut peer = PeerConfig::load(id);
+        peer.info.platform = "Linux".into();
+        peer.store(id);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let original = 1_701_000_000_000;
+        file.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(original))
+            .unwrap();
+        drop(file);
+
+        let stale = peer.clone();
+        peer.options.insert("alias".into(), "new name".into());
+        peer.store(id);
+        stale.store(id);
+        let saved = PeerConfig::load(id);
+        assert_eq!(saved.legacy_order(), Some(original));
+        assert_eq!(saved.recent_visit(), 0);
+        assert!(PeerConfig::modified_ms(&path).unwrap() > original);
+
+        peer.options.insert(RECENT_VISITED_AT.into(), (original + 2000).to_string());
+        peer.store(id);
+        saved.store(id);
+        let connected = PeerConfig::load(id);
+        assert_eq!(connected.recent_visit(), original + 2000);
+        assert_eq!(connected.legacy_order(), None);
     }
 
     #[test]
