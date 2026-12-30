@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -170,6 +171,27 @@ void main() {
     await tester.pumpAndSettle();
     expect(binding.writes, [kRemoteImageQualityBest]);
     expect(gFFI.dialogManager.hasAny, isFalse);
+  });
+
+  testWidgets('a delayed custom editor cannot take focus from another remote tab',
+      (tester) async {
+    final context = await showSettings(tester);
+    final tabs =
+        Get.put(DesktopTabController(tabType: DesktopTabType.remoteScreen));
+    for (final peer in [id, 'other']) {
+      tabs.state.value.tabs
+          .add(TabInfo(key: peer, label: peer, page: const SizedBox()));
+    }
+    final menu = await toolbarImageQuality(context, id, gFFI);
+    binding.customWrite = Completer<void>();
+    menu.last.onChanged!(kRemoteImageQualityCustom);
+    await tester.pump();
+    tabs.state.value.selected = 1;
+    binding.customWrite!.complete();
+    await tester.pumpAndSettle();
+    expect(binding.writes, ['quality=65', 'fps=30']);
+    expect(gFFI.dialogManager.hasAny, isFalse);
+    expect(find.byType(Slider), findsNothing);
   });
 
   testWidgets('a preset wins over an unfinished custom quality write',

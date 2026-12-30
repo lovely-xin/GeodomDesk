@@ -20,7 +20,8 @@ Widget customImageQualityWidget(
     required ValueChanged<double>? setQuality,
     required ValueChanged<double>? setFps,
     required bool showFps,
-    required bool showMoreQuality}) {
+    required bool showMoreQuality,
+    bool autofocus = false}) {
   final qualityValue = initQuality.obs;
   final fpsValue = initFps.obs;
 
@@ -41,6 +42,7 @@ Widget customImageQualityWidget(
               Expanded(
                 flex: 3,
                 child: Slider(
+                  autofocus: autofocus,
                   value: qualityValue.value,
                   min: kMinQuality,
                   max: moreQualityChecked.value ? kMaxMoreQuality : kMaxQuality,

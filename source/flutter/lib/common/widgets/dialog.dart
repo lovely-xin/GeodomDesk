@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:get/get.dart';
@@ -1600,7 +1601,16 @@ Future<void> customImageQualityDialog(
     if (showFps) await setFps(initialFps);
   }
   if (!current() || !ffi.dialogManager.hasOverlay) return;
+  // Let the requested change finish on its own peer, but only open the
+  // keyboard-focused editor if that tab is still in front.
+  if (isDesktop && Get.isRegistered<DesktopTabController>()) {
+    final tabs = Get.find<DesktopTabController>();
+    if (tabs.length == 0 || tabs.state.value.selectedTabInfo.key != ffi.id) {
+      return;
+    }
+  }
   final content = customImageQualityWidget(
+    autofocus: true,
     initQuality: initialQuality,
     initFps: initialFps,
     setQuality: setQuality,
