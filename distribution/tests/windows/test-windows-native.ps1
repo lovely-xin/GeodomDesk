@@ -96,6 +96,15 @@ try {
   if($info.ProductName -cne 'GeodomDesk' -or $info.ProductVersion -cne $expectedVersion){throw 'Installed application identity or version mismatch'}
   function Read-Option([string]$Name) {return Invoke-Client -ClientArgs @('--option',$Name)}
   $appRoot=Split-Path -Parent $installed
+  # Compare the installed payload with the catalog-verified files from this build.
+  $displaySource=Join-Path $PSScriptRoot '..\..\..\source\flutter\build\windows\x64\runner\Release\virtual_display'
+  $displayInstall=Join-Path $appRoot 'virtual_display'
+  foreach($name in 'MttVDD.inf','MttVDD.dll','MttVDD.cat','LICENSE.txt'){
+    $stagedHash=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $displaySource $name)).Hash
+    $installedHash=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $displayInstall $name)).Hash
+    if(-not $stagedHash -or $installedHash -cne $stagedHash){throw "Installed virtual display file differs from the verified bundle: $name"}
+  }
+  Write-Output 'Virtual display package and license verified without installing the driver.'
   $cli=Join-Path $appRoot 'geodomdesk-cli.exe'
   $helpText=(& $cli --help | Out-String)
   if($LASTEXITCODE -ne 0 -or $helpText -notmatch 'geodomdesk-cli exec' -or $helpText -notmatch '--admin-user' -or $helpText -notmatch '--prelogin-user'){throw 'Installed terminal CLI did not return the expected help'}

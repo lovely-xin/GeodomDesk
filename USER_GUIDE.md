@@ -67,6 +67,18 @@ Windows 和 Ubuntu 的新配置首次启动时，会从同一系统用户的 Rus
 
 监测面板中，帧率 `13/30` 表示当前约 13 帧/秒，自动上限为 30 帧/秒。静止画面可能降到 0。Windows 上，`D3D11VA → GPU` 表示硬件解码后提交共享纹理，`D3D11VA → RAM` 表示硬件解码后回读到内存，`CPU` 表示软件解码。
 
+### Windows 虚拟显示器
+
+在远控工具栏的“显示”菜单中打开“虚拟显示器”，勾选要添加的屏幕。被控端确认后，下次连接会恢复选择。取消勾选可移除该屏幕，最后一个远控窗口断开后释放临时屏幕。只读会话和隐私模式下不能添加屏幕。
+
+被控端需安装 Windows x64 版并运行服务，系统至少为 Windows 10 2004。已有可用的 Amyuni 驱动时沿用原来的加减按钮。其余设备使用随包的 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3)，许可见安装目录下的 `virtual_display\LICENSE.txt`。
+
+如果 Windows 要求确认发布者，请让被控端管理员在安装目录打开管理员终端，运行以下命令，核对发布者后再重试。
+
+```powershell
+pnputil /add-driver ".\virtual_display\MttVDD.inf"
+```
+
 ## 文件传输
 
 从设备菜单选择“传输文件”，核对两侧目录和传输方向。上传时对方接收文件，下载时本机接收文件。建议双方都更新，旧版接收端可能把同名的 `.download` 文件当作临时文件。

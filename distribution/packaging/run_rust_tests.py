@@ -57,6 +57,7 @@ LIB_FILTERS = [
     "platform::gtk_sudo::tests::",
     "platform::linux::terminal::tests::",
     "platform::linux::xrandr_tests::",
+    "virtual_display_manager::mttvdd::tests::",
     "platform::windows::update::",
     "platform::windows::tests::service_",
     "platform::windows::tests::logon_name_",

@@ -3135,7 +3135,7 @@ pub(super) fn change_resolution_directly(
     height: usize,
 ) -> ResultType<()> {
     let device_name = str_to_device_name(name);
-    let virtual_display = virtual_display_manager::amyuni_idd::is_my_display(name)
+    let virtual_display = virtual_display_manager::is_session_display(name)
         || virtual_display_manager::rustdesk_idd::is_virtual_display(name);
     let (mut dm, flags) = resolution_change(width, height, virtual_display);
     let res =

@@ -247,6 +247,13 @@ pub async fn turn_on_privacy(
     conn_id: i32,
     #[cfg(windows)] prepared_display: Option<u32>,
 ) -> Option<ResultType<bool>> {
+    #[cfg(windows)]
+    if impl_key == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+        && crate::virtual_display_manager::uses_session_driver()
+    {
+        return Some(Err(anyhow!("Virtual display privacy mode is unavailable.")));
+    }
+
     // Resolve once before dispatch. A monitor already created by preparation
     // belongs to the virtual display implementation even if the default changed.
     #[cfg(windows)]
@@ -442,7 +449,10 @@ pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
             }
         }
 
-        if is_installed() && crate::platform::windows::is_self_service_running() {
+        if is_installed()
+            && crate::platform::windows::is_self_service_running()
+            && !crate::virtual_display_manager::uses_session_driver()
+        {
             vec_impls.push((
                 PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY,
                 "privacy_mode_impl_virtual_display_tip",

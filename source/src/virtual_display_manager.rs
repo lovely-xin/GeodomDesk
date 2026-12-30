@@ -6,6 +6,8 @@ use hbb_common::{bail, ResultType};
 pub const RUSTDESK_IDD_DEVICE_STRING: &'static str = "RustDeskIddDriver Device\0";
 pub const AMYUNI_IDD_DEVICE_STRING: &'static str = "USB Mobile Monitor Virtual Display\0";
 
+mod mttvdd;
+
 const IDD_IMPL: &str = IDD_IMPL_AMYUNI;
 const IDD_IMPL_RUSTDESK: &str = "rustdesk_idd";
 const IDD_IMPL_AMYUNI: &str = "amyuni_idd";
@@ -34,7 +36,30 @@ pub fn is_virtual_display_supported() -> bool {
     }
 }
 
+// The numbered menu is compatible with existing viewers. Privacy mode still
+// uses its original driver and must never manage a session-owned adapter.
+pub fn uses_session_driver() -> bool {
+    IDD_IMPL == IDD_IMPL_AMYUNI && mttvdd::selected()
+}
+
+pub fn is_session_display(name: &str) -> bool {
+    mttvdd::owns(name) || amyuni_idd::is_my_display(name)
+}
+
+pub fn toggle_monitor(slot: i32, on: bool) -> ResultType<()> {
+    if uses_session_driver() {
+        mttvdd::toggle(slot, on)
+    } else if on {
+        plug_in_monitor(slot as _, Vec::new())
+    } else {
+        plug_out_monitor(slot, false, false)
+    }
+}
+
 pub fn plug_in_headless() -> ResultType<()> {
+    if uses_session_driver() {
+        return mttvdd::headless();
+    }
     match IDD_IMPL {
         IDD_IMPL_RUSTDESK => rustdesk_idd::plug_in_headless(),
         IDD_IMPL_AMYUNI => amyuni_idd::plug_in_headless(),
@@ -45,6 +70,15 @@ pub fn plug_in_headless() -> ResultType<()> {
 pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     if !crate::platform::windows::is_self_service_running() {
+        return map;
+    }
+    if uses_session_driver() {
+        map.insert("idd_impl".into(), serde_json::json!(IDD_IMPL_RUSTDESK));
+        map.insert("idd_driver".into(), serde_json::json!("mttvdd"));
+        map.insert(
+            "rustdesk_virtual_displays".into(),
+            serde_json::json!(mttvdd::indices()),
+        );
         return map;
     }
     map.insert("idd_impl".into(), serde_json::json!(IDD_IMPL));
@@ -121,7 +155,10 @@ pub fn plug_out_monitor_indices(
     }
 }
 
-pub fn reset_all() -> ResultType<()> {
+pub fn reset_all(when_idle: impl FnOnce() -> bool) -> ResultType<()> {
+    if !mttvdd::reset(when_idle) {
+        return Ok(());
+    }
     match IDD_IMPL {
         IDD_IMPL_RUSTDESK => rustdesk_idd::reset_all(),
         IDD_IMPL_AMYUNI => amyuni_idd::reset_all(),
@@ -270,15 +307,8 @@ pub mod rustdesk_idd {
                     sync: 60,
                 });
             }
-            match VirtualDisplayManager::plug_in_monitor(idx, modes.as_slice()) {
-                Ok(_) => {
-                    let device_name = get_new_device_name(&device_names);
-                    manager.peer_index_name.insert(idx, device_name);
-                }
-                Err(e) => {
-                    log::error!("Plug in monitor failed {}", e);
-                }
-            }
+            VirtualDisplayManager::plug_in_monitor(idx, modes.as_slice())?;
+            manager.peer_index_name.insert(idx, get_new_device_name(&device_names));
         }
         Ok(())
     }
@@ -1040,8 +1070,8 @@ mod windows {
             cfgmgr32::{CM_Get_DevNode_Status, CR_SUCCESS},
             cguid::GUID_NULL,
             setupapi::{
-                SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceRegistryPropertyW,
-                SP_DEVINFO_DATA,
+                SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+                SetupDiGetDeviceRegistryPropertyW, SP_DEVINFO_DATA,
             },
             wingdi::{
                 DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER,
@@ -1057,13 +1087,7 @@ mod windows {
 
     #[inline]
     pub(super) fn is_device_name(device_name: &str, name: &str) -> bool {
-        if name.len() == device_name.len() {
-            name == device_name
-        } else if name.len() > device_name.len() {
-            false
-        } else {
-            &device_name[..name.len()] == name && device_name.as_bytes()[name.len() as usize] == 0
-        }
+        device_name.trim_end_matches('\0') == name.trim_end_matches('\0')
     }
 
     pub(super) fn get_device_names(device_string: Option<&str>) -> Vec<String> {
@@ -1107,7 +1131,7 @@ mod windows {
                 String::from_utf16(&dd.DeviceString),
             ) {
                 if let Some(s) = device_string {
-                    if ds.len() >= s.len() && &ds[..s.len()] == s {
+                    if ds.starts_with(s) {
                         device_names.push(device_name);
                     }
                 } else {
@@ -1211,6 +1235,7 @@ mod windows {
             device_index += 1;
         }
 
+        unsafe { SetupDiDestroyDeviceInfoList(device_info_set) };
         display_drivers
     }
 }

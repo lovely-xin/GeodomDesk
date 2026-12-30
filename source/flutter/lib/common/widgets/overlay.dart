@@ -600,7 +600,7 @@ class QualityMonitor extends StatelessWidget {
             child: Text(
               info,
               style: _labelStyle,
-              maxLines: 1,
+              maxLines: 2,
               overflow: TextOverflow.ellipsis,
             ),
           ),

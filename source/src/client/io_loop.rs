@@ -31,6 +31,7 @@ const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
 const KCP_REFUSED_GRACE: Duration = Duration::from_secs(3);
 #[path = "io_watchdog.rs"]
 mod io_watchdog;
+mod virtual_display;
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::clipboard_file::unix_file_clip;
 use base::{
@@ -120,9 +121,7 @@ pub struct Remote<T: InvokeUiSession> {
 
 #[derive(Default)]
 struct ParsedPeerInfo {
-    platform: String,
-    is_installed: bool,
-    idd_impl: String,
+    virtual_displays: Option<virtual_display::Displays>,
     support_view_camera: bool,
     support_terminal: bool,
     adaptive_video: bool,
@@ -137,12 +136,6 @@ impl ParsedPeerInfo {
                 && ack.epoch != 0
                 && ack.sequence != 0
         })
-    }
-
-    fn is_support_virtual_display(&self) -> bool {
-        self.is_installed
-            && self.platform == "Windows"
-            && (self.idd_impl == "rustdesk_idd" || self.idd_impl == "amyuni_idd")
     }
 }
 
@@ -1085,6 +1078,20 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.adaptive.reset();
                             }
                         }
+                        Some(misc::Union::ToggleVirtualDisplay(ref toggle)) => {
+                            let event = virtual_display::Event::Toggle(toggle.display, toggle.on);
+                            if !matches!(
+                                self.virtual_display_event(event),
+                                virtual_display::Action::Send(_)
+                            ) {
+                                return true;
+                            }
+                        }
+                        Some(misc::Union::TogglePrivacyMode(ref toggle)) if toggle.on => {
+                            if let Some(displays) = &mut self.peer_info.virtual_displays {
+                                displays.cancel();
+                            }
+                        }
                         Some(misc::Union::RefreshVideo(_)) => {
                             for thread in self.video_threads.values_mut() {
                                 thread.expect_key_frame();
@@ -1835,32 +1842,84 @@ impl<T: InvokeUiSession> Remote<T> {
         Ok(())
     }
 
-    async fn send_toggle_virtual_display_msg(&self, peer: &mut Stream) {
-        if self.handler.is_view_camera() {
-            return;
+    fn virtual_display_event(&mut self, event: virtual_display::Event) -> virtual_display::Action {
+        use virtual_display::{Action, Event};
+        const KEY: &str = "virtual-display";
+        let Some(displays) = &mut self.peer_info.virtual_displays else {
+            return Action::None;
+        };
+        let can_control = *self.handler.server_keyboard_enabled.read().unwrap();
+        let mut login = self.handler.lc.write().unwrap();
+        let state = self.handler.connection_round_state.lock().unwrap();
+        if !self.is_connected
+            || !state.is_current_connected(self.round)
+            || login.conn_type != ConnType::DEFAULT_CONN
+            || !login.uses_current_profile()
+        {
+            return Action::None;
         }
-        if !self.peer_info.is_support_virtual_display() {
-            return;
-        }
-        let displays = self
-            .handler
-            .lc
-            .read()
-            .unwrap()
-            .get_option("virtual-display");
-        for d in displays.split(',') {
-            if let Ok(index) = d.parse::<i32>() {
-                let mut misc = Misc::new();
-                misc.set_toggle_virtual_display(ToggleVirtualDisplay {
-                    display: index,
-                    on: true,
-                    ..Default::default()
-                });
-                let mut msg_out = Message::new();
-                msg_out.set_misc(misc);
-                allow_err!(peer.send(&msg_out).await);
+        // A privacy-mode monitor must never confirm a user's pending addition.
+        if !can_control
+            || login.privacy_mode.v
+            || self.confirmed_video_privacy == Some(true)
+            || login.view_only.v
+        {
+            displays.cancel();
+            if !matches!(event, Event::Report(_)) {
+                return Action::None;
             }
         }
+
+        let previous = login.get_option(KEY);
+        if matches!(event, Event::Restore) && previous.is_empty() {
+            return Action::None;
+        }
+        if matches!(event, Event::Report(_)) && !displays.has_pending() {
+            return displays.apply(event, &previous).0;
+        }
+
+        let mut config = login.load_config();
+        let current = config
+            .options
+            .get(KEY)
+            .map(String::as_str)
+            .unwrap_or_default();
+        if current != previous {
+            // A different session changed the preference while the peer was responding.
+            displays.cancel();
+            if !matches!(event, Event::Toggle(..)) {
+                return Action::None;
+            }
+            login
+                .get_config()
+                .options
+                .insert(KEY.into(), current.into());
+        }
+        let (action, update) = displays.apply(event, current);
+        if let Some(value) = update {
+            config.options.insert(KEY.into(), value);
+            login.save_config(config);
+        }
+        action
+    }
+
+    async fn send_virtual_display_add(
+        &mut self,
+        event: virtual_display::Event,
+        peer: &mut Stream,
+    ) -> bool {
+        let virtual_display::Action::Send(index) = self.virtual_display_event(event) else {
+            return true;
+        };
+        let mut misc = Misc::new();
+        misc.set_toggle_virtual_display(ToggleVirtualDisplay {
+            display: index,
+            on: true,
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send_feedback(peer, msg).await
     }
 
     async fn send_toggle_privacy_mode_msg(&self, peer: &mut Stream) {
@@ -1877,7 +1936,7 @@ impl<T: InvokeUiSession> Remote<T> {
             lc.get_option("privacy-mode-impl-key")
         };
         if impl_key == crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
-            && !self.peer_info.is_support_virtual_display()
+            && self.peer_info.virtual_displays.is_none()
         {
             return;
         }
@@ -2089,7 +2148,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         log::info!("Received first video frame");
                         self.handler.close_success();
                         self.handler.adapt_size();
-                        self.send_toggle_virtual_display_msg(peer).await;
+                        if !self
+                            .send_virtual_display_add(virtual_display::Event::Restore, peer)
+                            .await
+                        {
+                            return false;
+                        }
                         self.send_toggle_privacy_mode_msg(peer).await;
                     }
                     self.video_format = CodecFormat::from(&vf);
@@ -2907,6 +2971,19 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::MessageBox(msgbox)) => {
+                    if let Some(event) = virtual_display::add_failure(
+                        &msgbox.msgtype,
+                        &msgbox.title,
+                        &msgbox.text,
+                        &msgbox.link,
+                    ) {
+                        if !self.is_active_round()
+                            || self.virtual_display_event(event)
+                                == virtual_display::Action::HideRestoreError
+                        {
+                            return true;
+                        }
+                    }
                     let mut link = msgbox.link;
                     if let Some(v) = config::HELPER_URL.get(&link as &str) {
                         link = v.to_string();
@@ -2933,8 +3010,21 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::PeerInfo(pi)) => {
+                    if !self.is_active_round() {
+                        return true;
+                    }
                     self.handler.set_displays(&pi.displays);
                     self.handler.set_platform_additions(&pi.platform_additions);
+                    if let Some(event) = self
+                        .peer_info
+                        .virtual_displays
+                        .as_ref()
+                        .and_then(|displays| displays.report(&pi.platform_additions))
+                    {
+                        if !self.send_virtual_display_add(event, peer).await {
+                            return false;
+                        }
+                    }
                 }
                 Some(message::Union::ScreenshotResponse(response)) => {
                     self.handler.handle_screenshot_resp(response);
@@ -2967,22 +3057,13 @@ impl<T: InvokeUiSession> Remote<T> {
         self.peer_info.numbered_receipts =
             features.is_some_and(|f| (1..=offered).contains(&f.video_receipt_window));
         self.peer_info.support_terminal = features.is_some_and(|f| f.terminal);
-        self.peer_info.platform = pi.platform.clone();
+        self.peer_info.virtual_displays = None;
 
         if let Ok(platform_additions) =
             serde_json::from_str::<HashMap<String, serde_json::Value>>(&pi.platform_additions)
         {
-            self.peer_info.is_installed = platform_additions
-                .get("is_installed")
-                .map(|v| v.as_bool())
-                .flatten()
-                .unwrap_or(false);
-            self.peer_info.idd_impl = platform_additions
-                .get("idd_impl")
-                .map(|v| v.as_str())
-                .flatten()
-                .unwrap_or_default()
-                .to_string();
+            self.peer_info.virtual_displays =
+                virtual_display::Displays::from_peer(&pi.platform, &platform_additions);
             self.peer_info.support_view_camera = platform_additions
                 .get("support_view_camera")
                 .map(|v| v.as_bool())

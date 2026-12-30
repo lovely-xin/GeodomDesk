@@ -901,6 +901,9 @@ def build_flutter_windows(version, features, skip_portable_pack):
     os.chdir('..')
     shutil.copy2('target/release/deps/dylib_virtual_display.dll',
                  flutter_build_dir_2)
+    if win_arch == 'x64':
+        subprocess.run([sys.executable, '-B', 'res/virtual_display/prepare.py',
+                        flutter_build_dir_2], check=True)
     if skip_portable_pack:
         return
     os.chdir('libs/portable')

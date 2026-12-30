@@ -5125,29 +5125,34 @@ impl Connection<'_> {
             msg_out
         };
 
-        if t.on {
-            if !virtual_display_manager::is_virtual_display_supported() {
-                self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
-                    .await;
-            } else {
-                if let Err(e) = virtual_display_manager::plug_in_monitor(t.display as _, Vec::new())
-                {
-                    log::error!("Failed to plug in virtual display: {}", e);
-                    self.send(make_msg(format!(
-                        "Failed to plug in virtual display: {}",
-                        e
-                    )))
-                    .await;
-                }
-            }
-        } else {
-            if let Err(e) = virtual_display_manager::plug_out_monitor(t.display, false, true) {
-                log::error!("Failed to plug out virtual display {}: {}", t.display, e);
-                self.send(make_msg(format!(
-                    "Failed to plug out virtual displays: {}",
-                    e
-                )))
+        if t.on && !virtual_display_manager::is_virtual_display_supported() {
+            self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
                 .await;
+            return;
+        }
+        let on = t.on;
+        let slot = t.display;
+        let result = if !self.is_authed_remote_conn() || !self.peer_keyboard_enabled() {
+            Err(hbb_common::anyhow::anyhow!("No permission"))
+        } else if self.privacy_preparation.is_some() || privacy_mode::is_in_privacy_mode() {
+            Err(hbb_common::anyhow::anyhow!("Privacy mode is active."))
+        } else {
+            hbb_common::tokio::task::spawn_blocking(move || {
+                virtual_display_manager::toggle_monitor(slot, on)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
+        };
+        match result {
+            Ok(()) => display_service::request_display_sync(),
+            Err(e) => {
+                let prefix = if on {
+                    "Failed to plug in virtual display"
+                } else {
+                    "Failed to plug out virtual displays"
+                };
+                log::error!("{prefix} {slot}: {e}");
+                self.send(make_msg(format!("{prefix}: {e}"))).await;
             }
         }
     }
@@ -7395,7 +7400,11 @@ mod raii {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();
                 #[cfg(windows)]
-                let _ = virtual_display_manager::reset_all();
+                if self.1 == AuthConnType::Remote {
+                    let _ = virtual_display_manager::reset_all(|| {
+                        !has_desktop_viewer(&AUTHED_CONNS.lock().unwrap())
+                    });
+                }
                 #[cfg(target_os = "linux")]
                 if self.1 == AuthConnType::Remote || self.1 == AuthConnType::ViewCamera {
                     wayland::try_close_portal_session();

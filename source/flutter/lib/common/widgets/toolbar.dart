@@ -1530,16 +1530,13 @@ void registerToolbarShortcuts(BuildContext context, String id, FFI ffi) {
 }
 
 bool showVirtualDisplayMenu(FFI ffi) {
-  if (ffi.ffiModel.pi.platform != kPeerPlatformWindows) {
-    return false;
-  }
-  if (!ffi.ffiModel.pi.isInstalled) {
-    return false;
-  }
-  if (ffi.ffiModel.pi.isRustDeskIdd || ffi.ffiModel.pi.isAmyuniIdd) {
-    return true;
-  }
-  return false;
+  final model = ffi.ffiModel;
+  final pi = model.pi;
+  return pi.platform == kPeerPlatformWindows &&
+      pi.isInstalled &&
+      model.keyboard &&
+      !model.viewOnly &&
+      (pi.isRustDeskIdd || pi.isAmyuniIdd);
 }
 
 List<Widget> getVirtualDisplayMenuChildren(
@@ -1570,7 +1567,7 @@ List<Widget> getVirtualDisplayMenuChildren(
     }
     children.add(Divider());
     children.add(Obx(() => MenuButton(
-          onPressed: privacyModeState.isNotEmpty
+          onPressed: privacyModeState.isNotEmpty || virtualDisplays.isEmpty
               ? null
               : () {
                   bind.sessionToggleVirtualDisplay(
