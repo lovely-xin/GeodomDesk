@@ -903,6 +903,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Connection manager", "連線管理"),
         ("No active connections", "暫無進行中的連線"),
         ("Text clarity", "文字清晰度"),
+        ("Resolution change not confirmed", "未收到解析度切換確認"),
         ("Direct signaling did not receive a response", "直連信令未收到回應"),
         ("username-login-disabled-oidc-unavailable", "使用者名稱和密碼登入已停用，且沒有可用的 OIDC 登入方式。"),
         ("Use DRM screen capture", "使用 DRM 擷取螢幕"),

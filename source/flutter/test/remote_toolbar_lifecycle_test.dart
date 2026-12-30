@@ -186,6 +186,65 @@ void main() {
       ..height = 600;
   }
 
+  Future<void> openNestedMenu(WidgetTester tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: MyTheme.lightTheme,
+      home: Scaffold(
+        body: MenuBar(children: [
+          SubmenuButton(
+            menuChildren: [adjustor.resolutionsMenu()],
+            child: const Text('Display'),
+          ),
+        ]),
+      ),
+    ));
+    for (final name in ['Display', 'Resolution']) {
+      await tester.tap(find.text(name));
+      await tester.pumpAndSettle();
+    }
+  }
+
+  testWidgets('a nested resolution choice survives the parent menu closing',
+      (tester) async {
+    await openNestedMenu(tester);
+    await tester.tap(find.text('800x600'));
+    await tester.pumpAndSettle();
+    expect(find.text('Resolution'), findsNothing);
+    expect(binding.resolutions, [(session.sessionId, 0, 800, 600)]);
+    applyResolution();
+    await tester.pump(const Duration(seconds: 3));
+    expect(writes.single.method, 'setFrame');
+  });
+
+  testWidgets('a resolution click cannot follow a reconnect to a new attempt',
+      (tester) async {
+    await openNestedMenu(tester);
+    await tester.tap(find.text('800x600'));
+    session.ffiModel.connectionAttempt++;
+    await tester.pumpAndSettle();
+    expect(binding.resolutions, isEmpty);
+  });
+
+  testWidgets('custom size outlives virtual display menu fields',
+      (tester) async {
+    session.ffiModel.pi.displays.first
+      ..originalWidth = kVirtualDisplayResolutionValue
+      ..originalHeight = kVirtualDisplayResolutionValue;
+    await openNestedMenu(tester);
+    await tester.enterText(find.byType(TextField).first, '720');
+    await tester.enterText(find.byType(TextField).last, '540');
+    await tester.tap(find.textContaining('resolution_custom_tip'));
+    await tester.pumpAndSettle();
+    expect(binding.resolutions, [(session.sessionId, 0, 720, 540)]);
+    await tester.pump(const Duration(seconds: 3));
+    expect(writes, isEmpty);
+    await openNestedMenu(tester);
+    final selected = tester
+        .widgetList<RdoMenuButton<String>>(find.byType(RdoMenuButton<String>))
+        .singleWhere((item) => item.value == item.groupValue);
+    expect(selected.value, '640x480');
+  });
+
   testWidgets('match local appears on first open and resizes after dismissal',
       (tester) async {
     binding.pendingResolution = Completer<void>();

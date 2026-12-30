@@ -628,6 +628,11 @@ impl VideoFrameController {
         p.isolate_slow && p.progressed && p.remaining.is_empty() && p.blocked_writes == 0
     }
 
+    fn ready_for_refinement(&self) -> bool {
+        let p = self.pending.lock().unwrap();
+        p.remaining.is_empty() && p.blocked_writes == 0 && p.paused.is_empty()
+    }
+
     fn can_sample_tail(&self) -> bool {
         let p = self.pending.lock().unwrap();
         p.allow_tail
@@ -1172,7 +1177,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
         let previous_quality = quality;
-        let Some((requested_period, allow_wake, defer_detail)) = check_qos(
+        let Some((requested_period, allow_wake, defer_detail, choice)) = check_qos(
             &mut encoder,
             &mut quality,
             &mut quality_retry_at,
@@ -1207,9 +1212,9 @@ fn run(vs: VideoService) -> ResultType<()> {
         if !allow_detail {
             static_refresh.cancel_motion();
         }
-        if quality > previous_quality {
-            static_refresh.on_quality_increase(quality);
-        }
+        static_refresh.observe_quality(choice, previous_quality, quality, || {
+            !record_incoming && frame_controller.ready_for_refinement()
+        });
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
         // one that never does is still switched away from by max_fail_times in handle_one_frame.
@@ -2097,9 +2102,9 @@ fn check_qos(
     second_instant: &mut Instant,
     frame_controller: &VideoFrameController,
     name: &str,
-) -> Option<(Duration, bool, bool)> {
+) -> Option<(Duration, bool, bool, Option<(i32, f32)>)> {
     // Release the source lock before calling the encoder driver.
-    let (spf, shared, target, allow_wake, defer_detail) = {
+    let (spf, shared, target, allow_wake, defer_detail, choice) = {
         let mut qos = frame_controller.qos.lock().unwrap();
         if client_record != qos.record() {
             log::info!("switch due to record changed");
@@ -2115,6 +2120,7 @@ fn check_qos(
             qos.ratio(),
             qos.allow_input_wake(),
             qos.defer_detail(),
+            qos.single_viewer_quality(),
         )
     };
     if *ratio != target && Instant::now() >= *retry_at {
@@ -2145,7 +2151,7 @@ fn check_qos(
     let period = shared
         .filter(|_| frame_controller.can_pace_shared())
         .unwrap_or(spf);
-    Some((period, allow_wake, defer_detail))
+    Some((period, allow_wake, defer_detail, choice))
 }
 
 fn get_rgba_from_pixelbuf(pixbuf: &impl TraitPixelBuffer) -> ResultType<Vec<u8>> {

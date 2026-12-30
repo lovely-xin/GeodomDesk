@@ -88,6 +88,8 @@ pub(super) struct StaticRefresh<'a> {
     repeat_output_counter: usize,
     repeat_output_limit: usize,
     refined_quality: f32,
+    viewer_quality: Option<(i32, f32)>,
+    manual_refresh: bool,
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
@@ -144,6 +146,8 @@ impl<'a> StaticRefresh<'a> {
             repeat_output_counter: 0,
             repeat_output_limit: 0,
             refined_quality: 0.0,
+            viewer_quality: None,
+            manual_refresh: false,
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
@@ -156,6 +160,7 @@ impl<'a> StaticRefresh<'a> {
         self.repeat_output_counter = 0;
         self.repeat_output_limit = 0;
         self.refined_quality = 0.0;
+        self.manual_refresh = false;
         self.recovering = false;
         self.repeat_no_outputs = 0;
         self.source_ready = false;
@@ -230,7 +235,39 @@ impl<'a> StaticRefresh<'a> {
         }
     }
 
-    pub(super) fn on_quality_increase(&mut self, quality: f32) {
+    pub(super) fn observe_quality(
+        &mut self,
+        choice: Option<(i32, f32)>,
+        previous: f32,
+        quality: f32,
+        ready: impl FnOnce() -> bool,
+    ) {
+        if quality > previous {
+            self.on_quality_increase(quality);
+        }
+        if choice != self.viewer_quality || quality != previous {
+            let upgrade = match (self.viewer_quality, choice) {
+                (Some((id, old)), Some((next, new)))
+                    if id == next && new > old && new > previous =>
+                {
+                    Some(new)
+                }
+                _ => None,
+            };
+            // Keep the old selection while set_quality is waiting for a retry.
+            // A withdrawn choice or a different viewer always resets the baseline.
+            if upgrade.is_none() || quality != previous {
+                self.viewer_quality = choice;
+            }
+            self.manual_refresh =
+                upgrade == Some(quality) && self.source_ready && self.source.is_monitor();
+        }
+        if self.manual_refresh && !ready() {
+            self.manual_refresh = false;
+        }
+    }
+
+    fn on_quality_increase(&mut self, quality: f32) {
         if !self.source_ready
             || self.repeat_output_counter == 0
             || self.codec_format == CodecFormat::AV1
@@ -347,11 +384,20 @@ impl<'a> StaticRefresh<'a> {
                     CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1
                 ))
             || self.repeat_no_outputs >= MAX_REPEAT_NO_OUTPUTS
-            || self.repeat_output_counter >= self.repeat_output_limit
-            || self.elapsed() < self.repeat_interval(spf)
+        {
+            self.manual_refresh = false;
+            return false;
+        }
+        let elapsed = self.elapsed();
+        if (self.repeat_output_counter >= self.repeat_output_limit
+            && !(self.manual_refresh && elapsed >= SWITCH_SETTLE))
+            || elapsed < self.repeat_interval(spf)
         {
             return false;
         }
+        // An explicit upgrade buys one attempt, even if the encoder emits
+        // no output. A normal repeat also satisfies the request.
+        self.manual_refresh = false;
         if self.codec_format == CodecFormat::AV1 {
             self.motion_frames = 0;
             if yuv.is_empty() {
@@ -685,6 +731,88 @@ mod tests {
             attempt(&mut refresh, &calls, &[], Duration::from_millis(16));
             assert_eq!(calls.get(), 1);
         }
+    }
+
+    #[test]
+    fn explicit_upgrade_refreshes_the_settled_monitor_once() {
+        let sp = GenericService::new("quality-selection".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        for (format, old, new, retries) in [
+            (CodecFormat::H265, BR_SPEED, BR_BALANCED, 0),
+            (CodecFormat::H265, BR_SPEED, BR_BALANCED, 2),
+            (CodecFormat::AV1, BR_BALANCED, BR_BEST, 0),
+            (CodecFormat::AV1, BR_BALANCED, BR_BEST, 2),
+        ] {
+            let mut refresh = new_refresh(VideoSource::Monitor, format, &sp, &recorder, 0, 1, 1);
+            refresh.hardware_backend = HardwareBackend::Nvenc;
+            refresh.on_encoded(true);
+            refresh.refined_quality = old;
+            refresh.repeat_output_limit = max_repeat_frames(format, old, refresh.hardware_backend);
+            refresh.repeat_output_counter = refresh.repeat_output_limit;
+            let calls = Rc::new(Cell::new(0));
+            let mut encoder = Encoder {
+                codec: Box::new(CountingEncoder(calls.clone())),
+            };
+            let spf = Duration::from_millis(33);
+            refresh.observe_quality(Some((1, old)), old, old, || true);
+            // The driver can reject the change and keep the old ratio through a retry.
+            for _ in 0..retries {
+                refresh.observe_quality(Some((1, new)), old, old, || true);
+                refresh.elapsed_since_encode = Duration::from_secs(1);
+                refresh.try_encode(&[1], spf, old, Instant::now(), 0, &mut encoder);
+                assert_eq!(calls.get(), 0, "{format:?} before application");
+            }
+            refresh.observe_quality(Some((1, new)), old, new, || true);
+            for (idle, expected) in [
+                (SWITCH_SETTLE / 2, 0),
+                (SWITCH_SETTLE, 1),
+                (SWITCH_SETTLE, 1),
+            ] {
+                refresh.observe_quality(Some((1, new)), new, new, || true);
+                refresh.elapsed_since_encode = idle;
+                refresh.try_encode(&[1], spf, new, Instant::now(), 0, &mut encoder);
+                assert_eq!(calls.get(), expected, "{format:?}, retries={retries}");
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_recovery_and_superseded_choices_cannot_replay_a_frame() {
+        let sp = GenericService::new("quality-cancel".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let calls = Rc::new(Cell::new(0));
+        let low = Some((1, BR_SPEED));
+        let balanced = Some((1, BR_BALANCED));
+        for (before, after, ready, changed) in [
+            (balanced, balanced, true, false),
+            (Some((2, BR_SPEED)), balanced, true, false),
+            (low, None, true, false),
+            (low, low, true, false),
+            (low, Some((2, BR_BALANCED)), true, false),
+            (low, balanced, false, false),
+            (low, balanced, true, true),
+        ] {
+            let mut refresh = new_refresh(
+                VideoSource::Monitor,
+                CodecFormat::AV1,
+                &sp,
+                &recorder,
+                0,
+                1,
+                1,
+            );
+            refresh.on_encoded(true);
+            refresh.observe_quality(before, BR_SPEED, BR_SPEED, || true);
+            refresh.observe_quality(balanced, BR_SPEED, BR_BALANCED, || true);
+            if changed {
+                refresh.on_frame(&EncodeInput::YUV(&[1]));
+                refresh.on_encoded(true);
+            }
+            refresh.observe_quality(after, BR_BALANCED, BR_BALANCED, || ready);
+            refresh.elapsed_since_encode = SWITCH_SETTLE;
+            attempt(&mut refresh, &calls, &[1], Duration::from_millis(33));
+        }
+        assert_eq!(calls.get(), 0);
     }
 
     #[test]

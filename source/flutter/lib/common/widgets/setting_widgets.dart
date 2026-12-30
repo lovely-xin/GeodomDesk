@@ -6,42 +6,32 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 
-customImageQualityWidget(
+double validImageQuality(double value, bool showMore) =>
+    value >= kMinQuality && value <= (showMore ? kMaxMoreQuality : kMaxQuality)
+        ? value
+        : kDefaultQuality;
+
+double validCustomFps(double value) =>
+    value >= kMinFps && value <= kMaxFps ? value : kDefaultFps;
+
+Widget customImageQualityWidget(
     {required double initQuality,
     required double initFps,
-    required Function(double)? setQuality,
-    required Function(double)? setFps,
+    required ValueChanged<double>? setQuality,
+    required ValueChanged<double>? setFps,
     required bool showFps,
     required bool showMoreQuality}) {
-  if (initQuality < kMinQuality ||
-      initQuality > (showMoreQuality ? kMaxMoreQuality : kMaxQuality)) {
-    initQuality = kDefaultQuality;
-  }
-  if (initFps < kMinFps || initFps > kMaxFps) {
-    initFps = kDefaultFps;
-  }
   final qualityValue = initQuality.obs;
   final fpsValue = initFps.obs;
 
   final RxBool moreQualityChecked = RxBool(qualityValue.value > kMaxQuality);
-  final debouncerQuality = Debouncer<double>(
-    Duration(milliseconds: 1000),
-    onChanged: setQuality,
-    initialValue: qualityValue.value,
-  );
-  final debouncerFps = Debouncer<double>(
-    Duration(milliseconds: 1000),
-    onChanged: setFps,
-    initialValue: fpsValue.value,
-  );
-
   onMoreChanged(bool? value) {
     if (value == null) return;
     moreQualityChecked.value = value;
-    if (!value && qualityValue.value > 100) {
-      qualityValue.value = 100;
+    if (!value && qualityValue.value > kMaxQuality) {
+      qualityValue.value = kMaxQuality;
+      setQuality?.call(kMaxQuality);
     }
-    debouncerQuality.value = qualityValue.value;
   }
 
   return Column(
@@ -59,10 +49,8 @@ customImageQualityWidget(
                       : ((kMaxQuality - kMinQuality) / 5).round(),
                   onChanged: setQuality == null
                       ? null
-                      : (double value) async {
-                          qualityValue.value = value;
-                          debouncerQuality.value = value;
-                        },
+                      : (value) => qualityValue.value = value,
+                  onChangeEnd: setQuality,
                 ),
               ),
               Expanded(
@@ -123,10 +111,8 @@ customImageQualityWidget(
                     divisions: ((kMaxFps - kMinFps) / 5).round(),
                     onChanged: setFps == null
                         ? null
-                        : (double value) async {
-                            fpsValue.value = value;
-                            debouncerFps.value = value;
-                          },
+                        : (value) => fpsValue.value = value,
+                    onChangeEnd: setFps,
                   ),
                 ),
                 Expanded(
@@ -161,8 +147,8 @@ customImageQualitySetting() {
   final isFpsFixed = isOptionFixed(fpsKey);
 
   return customImageQualityWidget(
-      initQuality: initQuality,
-      initFps: initFps,
+      initQuality: validImageQuality(initQuality, true),
+      initFps: validCustomFps(initFps),
       setQuality: isQuanlityFixed
           ? null
           : (v) {

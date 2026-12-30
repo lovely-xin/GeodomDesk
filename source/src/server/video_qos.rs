@@ -474,6 +474,22 @@ impl VideoQoS {
             })
     }
 
+    // Manual presets need not use adaptive FPS. Only the viewer's selection
+    // changes this value, not the encoder's automatic bitrate recovery.
+    pub(super) fn single_viewer_quality(&self) -> Option<(i32, f32)> {
+        if self.users.len() != 1 {
+            return None;
+        }
+        let (&id, user) = self.users.iter().next()?;
+        let delay = &user.delay;
+        (!user.record
+            && delay.clean_replies >= 2
+            && delay.stall_reference_fps.is_none()
+            && delay.pending_bitrate_cut.is_none()
+            && *delay.delay_history.back()? < DELAY_THRESHOLD_150MS)
+            .then(|| (id, user.quality.map_or(BR_BALANCED, |(_, q)| q.ratio())))
+    }
+
     pub(super) fn allow_idle_quality(&self) -> bool {
         self.allow_input_wake()
             && self.users.values().all(|user| {
@@ -1078,6 +1094,29 @@ mod tests {
         }
         assert_eq!(qos.fps(), FPS);
         qos
+    }
+
+    #[test]
+    fn manual_quality_requires_one_healthy_unrecorded_viewer() {
+        let mut qos = stable_qos();
+        assert_eq!(qos.single_viewer_quality(), Some((1, BR_BALANCED)));
+        qos.user_image_quality(1, ImageQuality::Best.value());
+        qos.ratio = BR_SPEED;
+        assert_eq!(qos.single_viewer_quality(), Some((1, BR_BEST)));
+        qos.user_record(1, true);
+        assert_eq!(qos.single_viewer_quality(), None);
+        qos.user_record(1, false);
+        qos.users.insert(2, UserData::default());
+        assert_eq!(qos.single_viewer_quality(), None);
+        qos.on_connection_close(2);
+        qos.user_network_delay(1, 400);
+        assert_eq!(qos.single_viewer_quality(), None);
+        for _ in 0..2 {
+            qos.user_network_delay(1, 10);
+        }
+        assert_eq!(qos.single_viewer_quality(), Some((1, BR_BEST)));
+        qos.user_delay_response_elapsed(1, 2500, FeedbackStall::Delivery);
+        assert_eq!(qos.single_viewer_quality(), None);
     }
 
     #[test]

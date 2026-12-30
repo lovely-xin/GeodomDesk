@@ -909,6 +909,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Invalid address book name", "无效的地址簿名称"),
         ("Closing this window hides it to the background; active tunnels keep running.", "关闭此窗口后仅隐藏到后台，活动隧道会继续运行。"),
         ("Text clarity", "文字清晰"),
+        ("Resolution change not confirmed", "未收到分辨率切换确认"),
         ("Direct signaling did not receive a response", "直连信令未收到应答"),
         ("username-login-disabled-oidc-unavailable", "用户名和密码登录已禁用，且没有可用的 OIDC 登录方式。"),
         ("Use DRM screen capture", "使用 DRM 捕获屏幕"),

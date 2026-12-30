@@ -4,6 +4,7 @@ use crate::{
     custom_server::*,
     ipc,
     privacy_mode::win_topmost_window::{self, WIN_TOPMOST_INJECTED_PROCESS_EXE},
+    virtual_display_manager,
 };
 use base::message_proto::{DisplayInfo, Resolution, WindowsSession};
 use hbb_common::{
@@ -3066,13 +3067,20 @@ fn str_to_device_name(name: &str) -> [u16; 32] {
     result
 }
 
+fn new_display_mode() -> DEVMODEW {
+    // No driver-private bytes follow the structure, so dmDriverExtra stays zero.
+    let mut dm: DEVMODEW = unsafe { mem::zeroed() };
+    dm.dmSize = mem::size_of::<DEVMODEW>() as _;
+    dm
+}
+
 pub fn resolutions(name: &str) -> Vec<Resolution> {
     unsafe {
-        let mut dm: DEVMODEW = std::mem::zeroed();
         let mut v = vec![];
         let mut num = 0;
         let device_name = str_to_device_name(name);
         loop {
+            let mut dm = new_display_mode();
             if EnumDisplaySettingsW(device_name.as_ptr(), num, &mut dm) == 0 {
                 break;
             }
@@ -3093,13 +3101,9 @@ pub fn resolutions(name: &str) -> Vec<Resolution> {
 pub fn current_resolution(name: &str) -> ResultType<Resolution> {
     let device_name = str_to_device_name(name);
     unsafe {
-        let mut dm: DEVMODEW = std::mem::zeroed();
-        dm.dmSize = std::mem::size_of::<DEVMODEW>() as _;
+        let mut dm = new_display_mode();
         if EnumDisplaySettingsW(device_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
-            bail!(
-                "failed to get current resolution, error {}",
-                io::Error::last_os_error()
-            );
+            bail!("EnumDisplaySettingsW failed to read the current resolution");
         }
         let r = Resolution {
             width: dm.dmPelsWidth as _,
@@ -3110,34 +3114,36 @@ pub fn current_resolution(name: &str) -> ResultType<Resolution> {
     }
 }
 
+fn resolution_change(width: usize, height: usize, virtual_display: bool) -> (DEVMODEW, DWORD) {
+    let mut dm = new_display_mode();
+    dm.dmPelsWidth = width as _;
+    dm.dmPelsHeight = height as _;
+    dm.dmFields = DM_PELSHEIGHT | DM_PELSWIDTH;
+    // Virtual display setup also uses this path to persist its initial mode.
+    // Physical displays are restored by the display service after the last viewer leaves.
+    let flags = if virtual_display {
+        CDS_UPDATEREGISTRY | CDS_GLOBAL | CDS_RESET
+    } else {
+        0
+    };
+    (dm, flags)
+}
+
 pub(super) fn change_resolution_directly(
     name: &str,
     width: usize,
     height: usize,
 ) -> ResultType<()> {
     let device_name = str_to_device_name(name);
-    unsafe {
-        let mut dm: DEVMODEW = std::mem::zeroed();
-        dm.dmSize = std::mem::size_of::<DEVMODEW>() as _;
-        dm.dmPelsWidth = width as _;
-        dm.dmPelsHeight = height as _;
-        dm.dmFields = DM_PELSHEIGHT | DM_PELSWIDTH;
-        let res = ChangeDisplaySettingsExW(
-            device_name.as_ptr(),
-            &mut dm,
-            NULL as _,
-            CDS_UPDATEREGISTRY | CDS_GLOBAL | CDS_RESET,
-            NULL,
-        );
-        if res != DISP_CHANGE_SUCCESSFUL {
-            bail!(
-                "ChangeDisplaySettingsExW failed, res={}, error {}",
-                res,
-                io::Error::last_os_error()
-            );
-        }
-        Ok(())
+    let virtual_display = virtual_display_manager::amyuni_idd::is_my_display(name)
+        || virtual_display_manager::rustdesk_idd::is_virtual_display(name);
+    let (mut dm, flags) = resolution_change(width, height, virtual_display);
+    let res =
+        unsafe { ChangeDisplaySettingsExW(device_name.as_ptr(), &mut dm, NULL as _, flags, NULL) };
+    if res != DISP_CHANGE_SUCCESSFUL {
+        bail!("ChangeDisplaySettingsExW returned {res}");
     }
+    Ok(())
 }
 
 pub fn user_accessible_folder() -> ResultType<PathBuf> {
@@ -4633,6 +4639,20 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_resolution_change_only_persists_virtual_display_modes() {
+        let (dm, flags) = resolution_change(1600, 900, false);
+        assert_eq!(flags, 0);
+        assert_eq!(dm.dmSize as usize, mem::size_of::<DEVMODEW>());
+        assert_eq!(
+            (dm.dmDriverExtra, dm.dmFields),
+            (0, DM_PELSHEIGHT | DM_PELSWIDTH)
+        );
+        assert_eq!((dm.dmPelsWidth, dm.dmPelsHeight), (1600, 900));
+        let (_, flags) = resolution_change(1920, 1080, true);
+        assert_eq!(flags, CDS_UPDATEREGISTRY | CDS_GLOBAL | CDS_RESET);
+    }
 
     #[test]
     fn logon_name_preserves_explicit_domains_and_uses_null_for_upn() {

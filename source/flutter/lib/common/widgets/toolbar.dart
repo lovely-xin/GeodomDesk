@@ -852,32 +852,49 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
   ], ownedActionIds: _kToolbarViewStyleActionIds);
 }
 
-Future<void> applyTextClarity(FFI ffi) async {
-  if (ffi.closed) return;
-  final epoch = ffi.sessionEpoch;
-  final id = ffi.sessionId;
-  await bind.sessionSetViewStyle(sessionId: id, value: kRemoteViewStyleOriginal);
-  if (ffi.closed || ffi.sessionEpoch != epoch) return;
-  await bind.sessionSetImageQuality(sessionId: id, value: kRemoteImageQualityBest);
-  if (!ffi.closed && ffi.sessionEpoch == epoch) {
-    await ffi.canvasModel.updateViewStyle(userInitiated: true);
-  }
+List<Widget> mobileImageQualityChoices(List<TRadioMenu<String>> choices) {
+  if (choices.isEmpty) return const [];
+  final selected = choices.first.groupValue.obs;
+  return [
+    for (final choice in choices)
+      Obx(() => getRadio<String>(
+            choice.child,
+            choice.value,
+            selected.value,
+            choice.onChanged == null
+                ? null
+                : (value) {
+                    if (value == null) return;
+                    selected.value = value;
+                    choice.onChanged!(value);
+                  },
+            reselect: choice.value == kRemoteImageQualityCustom,
+          )),
+  ];
 }
 
 Future<List<TRadioMenu<String>>> toolbarImageQuality(
     BuildContext context, String id, FFI ffi) async {
   final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
-  final groupValue =
-      await bind.sessionGetImageQuality(sessionId: ffi.sessionId) ?? '';
+  final groupValue = await ffi.readImageQuality();
   if (!active()) return [];
-  onChanged(String? value) async {
+  Future<void> onChanged(String? value) async {
     if (value == null || !active()) return;
-    await bind.sessionSetImageQuality(sessionId: ffi.sessionId, value: value);
+    final current = ffi.beginImageQualityChange();
+    if (value == kRemoteImageQualityCustom) {
+      await customImageQualityDialog(ffi, current);
+    } else {
+      await ffi.writeImageQuality(
+          current,
+          () => bind.sessionSetImageQuality(
+              sessionId: ffi.sessionId, value: value));
+    }
   }
 
   return _registerRadioMenuShortcuts(ffi, [
     TRadioMenu<String>(
-        child: Text(translate('Good image quality')),
+        child: Text(
+            '${translate('Good image quality')} · ${translate('Text clarity')}'),
         value: kRemoteImageQualityBest,
         groupValue: groupValue,
         onChanged: onChanged,
@@ -898,11 +915,7 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
       child: Text(translate('Custom')),
       value: kRemoteImageQualityCustom,
       groupValue: groupValue,
-      onChanged: (value) {
-        if (!active()) return;
-        onChanged(value);
-        customImageQualityDialog(ffi.sessionId, id, ffi);
-      },
+      onChanged: onChanged,
     ),
   ], ownedActionIds: _kToolbarImageQualityActionIds);
 }

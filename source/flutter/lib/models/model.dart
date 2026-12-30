@@ -1609,7 +1609,6 @@ class FfiModel with ChangeNotifier {
     }
 
     _pi.isSet.value = true;
-    stateGlobal.resetLastResolutionGroupValues(peerId);
 
     // Video events can run at the first await. Install the display geometry
     // and arm the first-image wait before a static peer sends its only frame.
@@ -4446,6 +4445,43 @@ class FFI {
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager(this);
+
+  // A preset shortcut can supersede a pending custom settings read.
+  static const customImageQualityTag = 'custom-image-quality';
+  int _qualityChoice = 0;
+  bool Function() beginImageQualityChange() {
+    final choice = ++_qualityChoice;
+    final active = dialogManager.sessionGuard(sameAttempt: true);
+    dialogManager.dismissByTag(customImageQualityTag);
+    return () => choice == _qualityChoice && active();
+  }
+
+  // Presets and sliders write the same native preference. An older write
+  // may already be inside the bridge when the next choice is made.
+  Future<void>? _qualityWrite;
+
+  Future<String> readImageQuality() async {
+    final active = dialogManager.sessionGuard(sameAttempt: true);
+    if (_qualityWrite != null) await _qualityWrite;
+    if (!active()) return '';
+    return await bind.sessionGetImageQuality(sessionId: sessionId) ?? '';
+  }
+
+  Future<void> writeImageQuality(
+      bool Function() current, Future<void> Function() save) async {
+    if (!current()) return;
+    final active = dialogManager.sessionGuard(sameAttempt: true);
+    final previous = _qualityWrite;
+    final done = Completer<void>();
+    _qualityWrite = done.future;
+    try {
+      if (previous != null) await previous;
+      if (active()) await save();
+    } finally {
+      if (_qualityWrite == done.future) _qualityWrite = null;
+      done.complete();
+    }
+  }
 
   late final SessionID sessionId;
   late final ImageModel imageModel; // session

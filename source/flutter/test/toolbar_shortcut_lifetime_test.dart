@@ -1,4 +1,8 @@
-import 'package:flutter/widgets.dart';
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
@@ -11,6 +15,32 @@ import 'fixtures/client_binding.dart';
 
 class _Binding extends ClientBinding {
   final writes = <String>[];
+  String imageQuality = kRemoteImageQualityBalanced;
+  Completer<Int32List?>? pendingCustom;
+  Completer<void>? customWrite;
+  int customValue = 65;
+
+  @override
+  Future<Int32List?> sessionGetCustomImageQuality(
+      {required SessionID sessionId, dynamic hint}) async {
+    if (pendingCustom != null) return pendingCustom!.future;
+    return Int32List.fromList([customValue]);
+  }
+
+  @override
+  Future<void> sessionSetCustomImageQuality(
+      {required SessionID sessionId, required int value, dynamic hint}) async {
+    await customWrite?.future;
+    customValue = value;
+    imageQuality = kRemoteImageQualityCustom;
+    writes.add('quality=$value');
+  }
+
+  @override
+  Future<void> sessionSetCustomFps(
+      {required SessionID sessionId, required int fps, dynamic hint}) async {
+    writes.add('fps=$fps');
+  }
 
   @override
   Future<String?> sessionGetViewStyle(
@@ -20,7 +50,7 @@ class _Binding extends ClientBinding {
   @override
   Future<String?> sessionGetImageQuality(
           {required SessionID sessionId, dynamic hint}) async =>
-      kRemoteImageQualityBalanced;
+      imageQuality;
 
   @override
   Future<String> sessionAlternativeCodecs(
@@ -63,6 +93,7 @@ class _Binding extends ClientBinding {
       {required SessionID sessionId,
       required String value,
       dynamic hint}) async {
+    imageQuality = value;
     writes.add(value);
   }
 
@@ -99,6 +130,10 @@ void main() {
   setUp(() {
     gFFI.id = id;
     initSharedStates(id);
+    binding.pendingCustom = null;
+    binding.customWrite = null;
+    binding.customValue = 65;
+    binding.imageQuality = kRemoteImageQualityBalanced;
     binding.writes.clear();
   });
   tearDown(() {
@@ -113,6 +148,113 @@ void main() {
     kShortcutActionToggleShowRemoteCursor,
     kShortcutActionToggleMute,
   ];
+
+  Future<BuildContext> showSettings(WidgetTester tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: MyTheme.lightTheme,
+      navigatorKey: globalKey,
+      home: const Scaffold(body: SizedBox()),
+    ));
+    return tester.element(find.byType(Scaffold));
+  }
+
+  testWidgets('a preset supersedes loading a custom setting',
+      (tester) async {
+    final context = await showSettings(tester);
+    binding.pendingCustom = Completer<Int32List?>();
+    final menu = await toolbarImageQuality(context, id, gFFI);
+    menu.last.onChanged!(kRemoteImageQualityCustom);
+    await tester.pump();
+    menu.first.onChanged!(kRemoteImageQualityBest);
+    binding.pendingCustom!.complete(Int32List.fromList([65]));
+    await tester.pumpAndSettle();
+    expect(binding.writes, [kRemoteImageQualityBest]);
+    expect(gFFI.dialogManager.hasAny, isFalse);
+  });
+
+  testWidgets('a preset wins over an unfinished custom quality write',
+      (tester) async {
+    final context = await showSettings(tester);
+    final menu = await toolbarImageQuality(context, id, gFFI);
+    binding.customWrite = Completer<void>();
+    menu.last.onChanged!(kRemoteImageQualityCustom);
+    await tester.pump();
+    menu.first.onChanged!(kRemoteImageQualityBest);
+    await tester.pump();
+    expect(binding.writes, isEmpty);
+    binding.customWrite!.complete();
+    await tester.pumpAndSettle();
+    expect(binding.writes, ['quality=65', kRemoteImageQualityBest]);
+    expect(gFFI.dialogManager.hasAny, isFalse);
+  });
+
+  testWidgets('the selected custom radio opens its editor again',
+      (tester) async {
+    final chosen = <String?>[];
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Column(
+          children: mobileImageQualityChoices([
+            TRadioMenu<String>(
+              child: const Text('Custom'),
+              value: kRemoteImageQualityCustom,
+              groupValue: kRemoteImageQualityCustom,
+              onChanged: chosen.add,
+            ),
+          ]),
+        ),
+      ),
+    ));
+    await tester.tap(find.text('Custom'));
+    expect(chosen, [kRemoteImageQualityCustom]);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('custom quality is sent on selection and on slider release',
+      (tester) async {
+    final context = await showSettings(tester);
+    final menu = await toolbarImageQuality(context, id, gFFI);
+    menu.last.onChanged!(kRemoteImageQualityCustom);
+    await tester.pumpAndSettle();
+    expect(binding.writes, ['quality=65', 'fps=30']);
+    final slider = tester.widget<Slider>(find.byType(Slider).first);
+    binding.customWrite = Completer<void>();
+    slider.onChanged!(75);
+    slider.onChangeEnd!(75);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    expect(gFFI.dialogManager.hasAny, isFalse);
+    menu.last.onChanged!(kRemoteImageQualityCustom);
+    await tester.pump();
+    binding.customWrite!.complete();
+    await tester.pumpAndSettle();
+    expect(binding.writes.last, 'quality=75');
+    expect(tester.widget<Slider>(find.byType(Slider).first).value, 75);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(gFFI.dialogManager.hasAny, isFalse);
+    menu.first.onChanged!(kRemoteImageQualityBest);
+    await tester.pump(const Duration(seconds: 2));
+    expect(binding.writes,
+        ['quality=65', 'fps=30', 'quality=75', kRemoteImageQualityBest]);
+  });
+
+  testWidgets('text clarity is the best preset and keeps the current scale',
+      (tester) async {
+    await tester.pumpWidget(const SizedBox());
+    final context = tester.element(find.byType(SizedBox));
+    final options = await toolbarImageQuality(context, id, gFFI);
+    final clarity = options.singleWhere((option) =>
+        (option.child as Text).data!.contains(translate('Text clarity')));
+    expect(clarity.value, kRemoteImageQualityBest);
+    expect(clarity.groupValue, kRemoteImageQualityBalanced);
+    clarity.onChanged!(clarity.value);
+    await tester.pump();
+    expect(binding.writes, [kRemoteImageQualityBest]);
+    final reopened = await toolbarImageQuality(context, id, gFFI);
+    final selected = reopened.singleWhere((e) => e.value == e.groupValue);
+    expect(selected.value, kRemoteImageQualityBest);
+  });
 
   testWidgets('old display reads cannot overwrite the new shortcut handlers',
       (tester) async {
