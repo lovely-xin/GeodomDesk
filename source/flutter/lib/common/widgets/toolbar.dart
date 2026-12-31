@@ -1534,8 +1534,7 @@ bool showVirtualDisplayMenu(FFI ffi) {
   final pi = model.pi;
   return pi.platform == kPeerPlatformWindows &&
       pi.isInstalled &&
-      model.keyboard &&
-      !model.viewOnly &&
+      model.canChangeDisplay &&
       (pi.isRustDeskIdd || pi.isAmyuniIdd);
 }
 
@@ -1546,85 +1545,72 @@ List<Widget> getVirtualDisplayMenuChildren(
   }
   final pi = ffi.ffiModel.pi;
   final privacyModeState = PrivacyModeState.find(id);
-  if (pi.isRustDeskIdd) {
-    final virtualDisplays = ffi.ffiModel.pi.RustDeskVirtualDisplays;
-    final children = <Widget>[];
-    for (var i = 0; i < kMaxVirtualDisplayCount; i++) {
-      children.add(Obx(() => CkbMenuButton(
-            value: virtualDisplays.contains(i + 1),
-            onChanged: privacyModeState.isNotEmpty
-                ? null
-                : (bool? value) async {
-                    if (value != null) {
-                      bind.sessionToggleVirtualDisplay(
-                          sessionId: ffi.sessionId, index: i + 1, on: value);
-                      clickCallBack?.call();
+  final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
+  final numbered = pi.isRustDeskIdd;
+  bool canChange() =>
+      privacyModeState.value.isEmpty &&
+      active() &&
+      identical(pi, ffi.ffiModel.pi) &&
+      pi.isRustDeskIdd == numbered &&
+      showVirtualDisplayMenu(ffi);
+
+  void toggle(int index, bool on) {
+    if (!canChange()) return;
+    bind.sessionToggleVirtualDisplay(
+        sessionId: ffi.sessionId, index: index, on: on);
+    clickCallBack?.call();
+  }
+
+  // The shared display list can change while this menu is still open.
+  Widget entry(Widget Function(bool) build) => ListenableBuilder(
+        listenable: pi,
+        builder: (_, __) => Obx(() => build(canChange())),
+      );
+
+  return [
+    if (numbered)
+      for (var index = 1; index <= kMaxVirtualDisplayCount; index++)
+        entry((enabled) => CkbMenuButton(
+              value: pi.RustDeskVirtualDisplays.contains(index),
+              onChanged: enabled
+                  ? (value) {
+                      if (value != null) toggle(index, value);
                     }
-                  },
-            child: Text('${translate('Virtual display')} ${i + 1}'),
-            ffi: ffi,
-          )));
-    }
-    children.add(Divider());
-    children.add(Obx(() => MenuButton(
-          onPressed: privacyModeState.isNotEmpty || virtualDisplays.isEmpty
-              ? null
-              : () {
-                  bind.sessionToggleVirtualDisplay(
-                      sessionId: ffi.sessionId,
-                      index: kAllVirtualDisplay,
-                      on: false);
-                  clickCallBack?.call();
-                },
-          ffi: ffi,
-          child: Text(translate('Plug out all')),
-        )));
-    return children;
-  }
-  if (pi.isAmyuniIdd) {
-    final count = ffi.ffiModel.pi.amyuniVirtualDisplayCount;
-    final children = <Widget>[
-      Obx(() => Row(
-            children: [
-              TextButton(
-                onPressed: privacyModeState.isNotEmpty || count == 0
-                    ? null
-                    : () {
-                        bind.sessionToggleVirtualDisplay(
-                            sessionId: ffi.sessionId, index: 0, on: false);
-                        clickCallBack?.call();
-                      },
-                child: Icon(Icons.remove),
-              ),
-              Text(count.toString()),
-              TextButton(
-                onPressed: privacyModeState.isNotEmpty || count == 4
-                    ? null
-                    : () {
-                        bind.sessionToggleVirtualDisplay(
-                            sessionId: ffi.sessionId, index: 0, on: true);
-                        clickCallBack?.call();
-                      },
-                child: Icon(Icons.add),
-              ),
-            ],
-          )),
-      Divider(),
-      Obx(() => MenuButton(
-            onPressed: privacyModeState.isNotEmpty || count == 0
-                ? null
-                : () {
-                    bind.sessionToggleVirtualDisplay(
-                        sessionId: ffi.sessionId,
-                        index: kAllVirtualDisplay,
-                        on: false);
-                    clickCallBack?.call();
-                  },
-            ffi: ffi,
-            child: Text(translate('Plug out all')),
-          )),
-    ];
-    return children;
-  }
-  return [];
+                  : null,
+              child: Text('${translate('Virtual display')} $index'),
+              ffi: ffi,
+            ))
+    else
+      entry((enabled) {
+        final count = pi.amyuniVirtualDisplayCount;
+        return Row(
+          children: [
+            TextButton(
+              onPressed: enabled && count > 0 ? () => toggle(0, false) : null,
+              child: const Icon(Icons.remove),
+            ),
+            Text(count.toString()),
+            TextButton(
+              onPressed: enabled && count < kMaxVirtualDisplayCount
+                  ? () => toggle(0, true)
+                  : null,
+              child: const Icon(Icons.add),
+            ),
+          ],
+        );
+      }),
+    const Divider(),
+    entry((enabled) {
+      final hasDisplays = numbered
+          ? pi.RustDeskVirtualDisplays.isNotEmpty
+          : pi.amyuniVirtualDisplayCount > 0;
+      return MenuButton(
+        onPressed: enabled && hasDisplays
+            ? () => toggle(kAllVirtualDisplay, false)
+            : null,
+        ffi: ffi,
+        child: Text(translate('Plug out all')),
+      );
+    }),
+  ];
 }

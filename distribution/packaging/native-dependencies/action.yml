@@ -1,0 +1,54 @@
+name: Install GeodomDesk native dependencies
+description: Verify the vcpkg ABI on every build and share matching main caches
+inputs:
+  triplet:
+    description: Target vcpkg triplet
+    required: true
+outputs:
+  key:
+    description: Native toolchain and vcpkg inputs
+    value: ${{ steps.inputs.outputs.key }}
+runs:
+  using: composite
+  steps:
+    - name: Identify native dependencies
+      id: inputs
+      shell: bash
+      working-directory: distribution
+      env:
+        TARGET_TRIPLET: ${{ inputs.triplet }}
+      run: |
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          python -B -m release.native_cache
+        else
+          python3 -B -m release.native_cache
+        fi
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: steps.inputs.outputs.key != ''
+      id: binaries
+      with:
+        path: ${{ runner.temp }}/vcpkg-binary-cache
+        key: ${{ steps.inputs.outputs.key }}
+    - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+      with:
+        vcpkgDirectory: ${{ runner.os == 'Windows' && 'C:\vcpkg' || '/opt/artifacts/vcpkg' }}
+        vcpkgGitCommitId: ${{ env.VCPKG_COMMIT }}
+        doNotCache: false
+    - name: Install libraries for the selected triplet
+      shell: bash
+      working-directory: source
+      env:
+        VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite
+        TARGET_TRIPLET: ${{ inputs.triplet }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/vcpkg-binary-cache"
+        if [[ "$TARGET_TRIPLET" == arm64-android ]]; then
+          ./flutter/build_android_deps.sh arm64-v8a
+        else
+          "$VCPKG_ROOT/vcpkg" install --triplet "$TARGET_TRIPLET" --x-install-root="$VCPKG_ROOT/installed"
+        fi
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.binaries.outputs.cache-primary-key != '' && steps.binaries.outputs.cache-hit != 'true'
+      with:
+        path: ${{ runner.temp }}/vcpkg-binary-cache
+        key: ${{ steps.binaries.outputs.cache-primary-key }}

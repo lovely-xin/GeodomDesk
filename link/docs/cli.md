@@ -37,4 +37,5 @@
 
 - `wait_timeout`、`wait_busy` 时先查原会话。等待结束不会取消连接。`response_unknown` 表示结果未知，先查状态再决定下一步。
 - `port_unavailable` 时若允许换端口，可重新指定 0。`stale_session`、`stale_mapping`、`mapping_id_required` 时停止原操作，勿用新标识替旧任务清理。
-- `next=open_app` 时由现场打开程序，`open_matching_app` 时改用同包 CLI，`ask_peer` 时请对方发起。`review_locally` 或 `retry_revocation` 需要现场人员处理。拒绝、撤销、主动断开或 `next=stop` 时停止重试。
+- `next=open_app` 时由现场打开程序，`open_matching_app` 时改用同包 CLI，`ask_peer` 时请对方发起。`review_locally` 需要现场人员审批。拒绝、撤销、主动断开或 `next=stop` 时停止重连。
+- 看到 `revocation_pending=true` 或 `next=retry_revocation` 时，即使会话已结束（`phase=revoked`），撤销也只在本次运行中生效。保存前请勿退出或重新配对。由现场人员检查配置目录权限和可用空间，在“互信设备”点“重试撤销”，或在[现场交互控制台](usage.md#无桌面的现场操作)执行 `revoke <完整设备标识>`。用 `status` 确认 `peers` 中已无该设备。

@@ -288,11 +288,52 @@ impl VRamEncoder {
     }
 }
 
+// hwcodec polls a D3D11 query with Sleep(1). At the default timer
+// resolution that wait can consume most of a frame at 60 Hz. Limit the
+// request to the decode call so a paused or idle session holds no timer.
+#[cfg(windows)]
+struct DecodeTimer;
+
+#[cfg(windows)]
+impl DecodeTimer {
+    fn acquire() -> Option<Self> {
+        // SAFETY: The API takes a period by value. Only successful requests
+        // create a guard and each guard releases the same period once.
+        (unsafe { winapi::um::timeapi::timeBeginPeriod(1) } == 0).then(|| Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DecodeTimer {
+    fn drop(&mut self) {
+        // SAFETY: This guard owns one successful 1 ms request.
+        unsafe { winapi::um::timeapi::timeEndPeriod(1) };
+    }
+}
+
 pub struct VRamDecoder {
     decoder: Decoder,
 }
 
 impl VRamDecoder {
+    // A delayed capability report may upgrade a working RAM decoder once.
+    // Devices that failed initialization or texture sharing never enter this path.
+    pub(crate) fn take_ready_adapter(
+        format: CodecFormat,
+        pending: &mut Option<i64>,
+    ) -> Option<i64> {
+        if pending.is_none() || !HwCodecConfig::already_set() {
+            return None;
+        }
+        let luid = pending.take()?;
+        if enable_vram_option(false) && Self::try_get(format, Some(luid)).is_some() {
+            Some(luid)
+        } else {
+            log::debug!("No matching live VRAM decoder for {format:?} on adapter {luid}");
+            None
+        }
+    }
+
     pub fn try_get(format: CodecFormat, luid: Option<i64>) -> Option<DecodeContext> {
         Self::available(format, luid).into_iter().next()
     }
@@ -362,17 +403,28 @@ impl VRamDecoder {
         }
     }
 
+    fn decode_frames(&mut self, data: &[u8]) -> ResultType<&[DecodeFrame]> {
+        #[cfg(windows)]
+        let _timer = DecodeTimer::acquire();
+        Ok(self
+            .decoder
+            .decode(data)
+            .map_err(|e| anyhow!(e))?
+            .as_slice())
+    }
+
     // The backend owns the vector until the next packet. Avoid building a
     // second vector of wrappers when only the last picture will be displayed.
     pub(super) fn decode_last(&mut self, data: &[u8]) -> ResultType<Option<&DecodeFrame>> {
-        Ok(self.decoder.decode(data).map_err(|e| anyhow!(e))?.last())
+        Ok(self.decode_frames(data)?.last())
     }
 
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<VRamDecoderImage<'a>>> {
-        match self.decoder.decode(data) {
-            Ok(v) => Ok(v.iter().map(|f| VRamDecoderImage { frame: f }).collect()),
-            Err(e) => Err(anyhow!(e)),
-        }
+        Ok(self
+            .decode_frames(data)?
+            .iter()
+            .map(|frame| VRamDecoderImage { frame })
+            .collect())
     }
 }
 

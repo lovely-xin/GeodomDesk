@@ -27,6 +27,16 @@ class _Binding extends Fake implements RustdeskImpl {
   int favoriteLoads = 0;
   final writes = <String>[];
   final deviceActions = <String>[];
+  final favoriteIds = <String>[];
+  final localIds = <String>[];
+
+  @override
+  Future<List<String>> mainGetFav({dynamic hint}) async => [...favoriteIds];
+
+  @override
+  Future<bool> mainPeerExists({required String id, dynamic hint}) async =>
+      localIds.contains(id);
+
   String? failNextCommonWrite;
   final options = <String, String>{};
   final requests = <Completer<String>>[];
@@ -158,6 +168,12 @@ class _Binding extends Fake implements RustdeskImpl {
       final data = jsonDecode(value);
       if (data['expected'] != token) throw StateError('Session changed');
       deviceActions.add(data['action']);
+      if (data['action'].toString().startsWith('follow-')) {
+        for (final ids in [favoriteIds, localIds]) {
+          final pos = ids.indexOf(data['ids'][0]);
+          if (pos >= 0) ids[pos] = data['ids'][1];
+        }
+      }
       return;
     }
     if (key == 'geodom-account-session' || key == 'geodom-recent-option') {
@@ -253,6 +269,8 @@ void main() {
     binding.writes.clear();
     binding.options.clear();
     binding.deviceActions.clear();
+    binding.favoriteIds.clear();
+    binding.localIds.clear();
     binding.failNextCommonWrite = null;
     binding.cachedGroup = null;
   });
@@ -1720,6 +1738,80 @@ void main() {
     await tester.pump();
     return sent;
   }
+
+  testWidgets('edit a cloud-only favorite after an account snapshot, then verify the move',
+      (tester) async {
+    final recent = await startRecent();
+    const from = 'Cloud_A';
+    const to = 'Cloud_B';
+    binding.favoriteIds.add(from);
+    final old = localRow(from, 100, hash: base64Encode(List.filled(32, 4)));
+    // A server without the feature must not receive a destructive fallback.
+    expect(await recent.replaceDeviceId(from, to, favorite: true), RecentIdMove.unavailable);
+    expect(binding.deviceActions, isEmpty);
+    expect(binding.requests, isEmpty);
+    await recent.setSupport(true, binding.token, edits: true, revisions: true, moves: true);
+    recent.schedule(force: true);
+    await tester.pump();
+    final edited = recent.replaceDeviceId(from, to, favorite: true);
+    await snapshot(tester, [old]);
+    if (binding.requestPaths.last == '/api/recent/peers') {
+      // A legacy snapshot without a version is never reused.
+      await snapshot(tester, [old]);
+    }
+    await snapshot(tester, [old]);
+    expect(binding.deviceActions, ['check-favorite-cloud']);
+    final request = await acknowledge(tester);
+    expect(request.keys, unorderedEquals(['move_from', 'move_to', 'move_id', 'base_revision']));
+    expect(request['move_from'], from);
+    expect(request['move_to'], to);
+    expect(request['base_revision'], 100);
+    expect(binding.deviceActions, ['check-favorite-cloud']);
+    final rows = [
+      {
+        'id': from,
+        'geodom_recent': jsonEncode({
+          'removed': true, 'timestamp': 120, 'moved_to': to,
+          'move_id': request['move_id'], 'move_base': 100,
+        }),
+      },
+      localRow(to, 120),
+    ];
+    await snapshot(tester, rows);
+    expect(await edited, isNull);
+    expect(binding.deviceActions, ['check-favorite-cloud', 'follow-recent-cloud']);
+    expect(binding.favoriteIds, [to]);
+    expect(binding.favoriteLoads, greaterThan(0));
+    await snapshot(tester, rows);
+    expect(binding.requestPaths.where((p) => p == '/api/recent/peer'), hasLength(1));
+    expect(binding.deviceActions, hasLength(2));
+    expect(binding.options['geodom-recent-sync-removals'] ?? '', isEmpty);
+    expect(recent.syncing.value, isFalse);
+  });
+
+  testWidgets('a second signed-in client follows a confirmed move without a write',
+      (tester) async {
+    final recent = await startRecent();
+    await recent.setSupport(true, binding.token, edits: true, revisions: true, moves: true);
+    binding.favoriteIds.add('Remote_A');
+    binding.localIds.add('Remote_A');
+    recent.schedule(force: true);
+    await snapshot(tester, [
+      {
+        'id': 'Remote_A',
+        'geodom_recent': jsonEncode({
+          'removed': true, 'timestamp': 140, 'moved_to': 'Remote_B',
+          'move_id': '00000000-0000-4000-8000-000000000004', 'move_base': 130,
+        }),
+      },
+      localRow('Remote_B', 140),
+    ]);
+    expect(binding.deviceActions, ['follow-recent']);
+    expect(binding.favoriteIds, ['Remote_B']);
+    expect(binding.localIds, ['Remote_B']);
+    expect(binding.requestPaths, ['/api/recent/peers']);
+    expect(recent.syncing.value, isFalse);
+  });
 
   testWidgets('verified recent sync runs while the book list is incomplete',
       (tester) async {

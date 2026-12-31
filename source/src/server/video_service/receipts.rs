@@ -69,22 +69,31 @@ impl Window {
         self.packets.len() >= self.limit as usize || self.bytes >= self.byte_budget
     }
 
-    // A large scroll can become the sole outstanding frame either when it is
-    // queued or when the preceding deltas drain. Both paths share one permit.
-    fn allow_tail_if_alone(&self, now: Instant) {
+    // Track a large write even with older packets in flight. Only the sole
+    // outstanding packet can permit sampling another change.
+    fn update_tail_window(&self, now: Instant) {
         let Some(receipt) = &self.held else {
             return;
         };
-        if self.packets.len() != 1 {
+        let Some(packet) = self.packets.back().filter(|p| p.tail_eligible) else {
             return;
-        }
-        let packet = &self.packets[0];
-        if !packet.tail_eligible || now.saturating_duration_since(packet.sent) >= ACK_TIMEOUT {
-            return;
-        }
+        };
         let mut pending = receipt.owner.pending.lock().unwrap();
         if pending.isolate_slow && pending.generation == receipt.batch.generation {
-            pending.allow_tail = true;
+            let deadline = packet.sent + ACK_TIMEOUT;
+            // A late ACK must not replace or extend the wait set at flush.
+            if now >= deadline && pending.last_write.is_some() {
+                return;
+            }
+            pending.tail_window = Some(if self.packets.len() == 1 {
+                super::TailWindow::SampleUntil(deadline)
+            } else {
+                super::TailWindow::AwaitEarlier(deadline)
+            });
+            // A previous packet can drain after this one has already been written.
+            if pending.last_write.is_some() {
+                receipt.owner.ready.notify_one();
+            }
         }
     }
 
@@ -152,7 +161,7 @@ impl Window {
             }
         }
         if self.full() {
-            self.allow_tail_if_alone(now);
+            self.update_tail_window(now);
         } else {
             self.held = None;
         }
@@ -280,7 +289,7 @@ impl VideoReceipts {
             window.bytes += bytes;
             if window.full() {
                 window.held = Some(receipt);
-                window.allow_tail_if_alone(now);
+                window.update_tail_window(now);
             }
         }
         msg
@@ -308,6 +317,13 @@ impl VideoReceipts {
                 // Native receipts gate capture on a reliable stream. A delayed
                 // packet does not break the reference chain. Forcing a keyframe
                 // here can keep a narrow link permanently behind.
+                if window.held.as_ref().is_some_and(|receipt| {
+                    let pending = receipt.owner.pending.lock().unwrap();
+                    pending.generation == receipt.batch.generation
+                        && pending.drain_deadline().is_some_and(|until| now < until)
+                }) {
+                    return true;
+                }
                 let paused = window
                     .held
                     .as_ref()
@@ -335,7 +351,7 @@ impl VideoReceipts {
 
 #[cfg(test)]
 mod tests {
-    use super::super::VideoFrameController;
+    use super::super::{CaptureWait, VideoFrameController};
     use super::*;
     use base::message_proto::VideoFrame;
 
@@ -600,7 +616,7 @@ mod tests {
             }
             let mut v = VideoReceipts::negotiate(false, 2);
             let now = Instant::now();
-            let enqueue = |v: &mut VideoReceipts, at: Instant, key: bool| {
+            let start_write = |v: &mut VideoReceipts, at: Instant, key: bool| {
                 let mut msg = Message::new();
                 msg.mut_video_frame().set_av1s(EncodedVideoFrames {
                     frames: vec![EncodedVideoFrame {
@@ -615,8 +631,12 @@ mod tests {
                 let msg = v.prepare(Arc::new(msg), &mut Some(r), at);
                 write.blocked(None);
                 assert!(!c.can_sample_tail());
+                (write, msg.video_frame().receipt.as_ref().unwrap().clone())
+            };
+            let enqueue = |v: &mut VideoReceipts, at, key| {
+                let (write, receipt) = start_write(v, at, key);
                 write.complete();
-                msg.video_frame().receipt.as_ref().unwrap().clone()
+                receipt
             };
             for (legacy, capacity, key) in [(true, 2, false), (false, 1, false), (false, 2, true)] {
                 let mut other = VideoReceipts::negotiate(legacy, capacity);
@@ -641,6 +661,57 @@ mod tests {
             assert!(!c.can_sample_tail());
             v.ack(recorded, now);
             c.set_isolation(true);
+            // An overdue write has just flushed. A maintenance tick must not
+            // release it before the viewer can return the actual receipt.
+            let started = now - ACK_TIMEOUT;
+            let late = if reversed {
+                v.windows.get_mut(&0).unwrap().limit = 2;
+                let small = send(&mut v, &c, 0, started).unwrap();
+                let (write, large) = start_write(&mut v, started, false);
+                v.ack(small, now);
+                write.complete();
+                large
+            } else {
+                enqueue(&mut v, started, false)
+            };
+            assert!(v.expire(now).is_empty());
+            assert!(c.wait_remaining(ACK_TIMEOUT) <= ACK_TIMEOUT);
+            assert_eq!(
+                c.wait_for_delivery(Duration::ZERO, true),
+                CaptureWait::Pending
+            );
+            assert!(!c.wait_remaining(Duration::from_secs(4)).is_zero());
+            v.ack(late, now);
+            assert!(c.wait(Duration::ZERO));
+
+            // A preceding receipt and the expiry tick may both race the flush.
+            v.windows.get_mut(&0).unwrap().limit = 2;
+            let small = send(&mut v, &c, 0, started).unwrap();
+            let (write, large) = start_write(&mut v, started, false);
+            write.complete();
+            if reversed {
+                v.ack(small.clone(), now);
+            }
+            assert!(v.expire(now).is_empty());
+            assert!(!c.wait(Duration::ZERO));
+            assert!(!c.can_sample_tail());
+            v.ack(small, now);
+            assert!(!c.wait_remaining(Duration::from_secs(4)).is_zero());
+            v.ack(large, now);
+            assert!(c.wait(Duration::ZERO));
+
+            let lost = enqueue(&mut v, now - ACK_TIMEOUT, false);
+            let deadline = c.pending.lock().unwrap().drain_deadline().unwrap();
+            assert!(v.expire(deadline).is_empty());
+            assert!(c.wait(Duration::ZERO));
+            let restart = enqueue(&mut v, now, false);
+            assert_ne!(restart.epoch, lost.epoch);
+            assert!(!c.can_sample_tail());
+            v.ack(lost, now);
+            assert!(!c.wait(Duration::ZERO));
+            v.ack(restart, now);
+            assert!(c.wait(Duration::ZERO));
+
             let scroll = enqueue(&mut v, now, false);
             assert!(c.can_sample_tail());
             assert!(!c.wait(Duration::ZERO));

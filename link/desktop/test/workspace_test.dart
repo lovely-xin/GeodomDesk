@@ -132,7 +132,7 @@ class Fake {
 }
 
 Future<void> start(WidgetTester t, Fake fake, Size size,
-    {double scale = 1}) async {
+    {double scale = 1, Future<void> Function()? stop}) async {
   t.view.devicePixelRatio = 1;
   t.view.physicalSize = size;
   t.platformDispatcher.textScaleFactorTestValue = scale;
@@ -141,7 +141,7 @@ Future<void> start(WidgetTester t, Fake fake, Size size,
     t.view.resetDevicePixelRatio();
     t.platformDispatcher.clearTextScaleFactorTestValue();
   });
-  await t.pumpWidget(GeodomLink(dispatch: fake.call));
+  await t.pumpWidget(GeodomLink(dispatch: fake.call, stop: stop));
   await t.pumpAndSettle();
 }
 
@@ -628,7 +628,10 @@ void main() {
       'online': null,
       'revocation_pending': true
     });
+    f.links.add({...f.row('out', 'revoked'), 'next': 'retry_revocation'});
     await start(t, f, const Size(1050, 760));
+    expect(find.text('撤销待保存'), findsOneWidget);
+    expect(find.text('已撤销'), findsNothing);
     expect(find.byKey(ValueKey('quick-${f.id}')), findsNothing);
     expect(find.byKey(const ValueKey('allow_trusted')), findsNothing);
     await click(t, find.text('互信设备').first);
@@ -659,6 +662,43 @@ void main() {
     await t.pumpAndSettle();
     expect(await t.binding.handleRequestAppExit(), AppExitResponse.exit);
     expect(find.byType(AlertDialog), findsNothing);
+    await finish(t);
+  });
+  testWidgets('cancel keeps engine running and explicit exit awaits one stop',
+      (t) async {
+    final f = Fake()..hasPeers = false;
+    f.extraPeers.add(
+        {'name': '已阻止', 'id': f.id, 'os': 'linux', 'revocation_pending': true});
+    final stopped = Completer<void>();
+    var calls = 0;
+    await start(t, f, const Size(1040, 710), stop: () {
+      calls++;
+      return stopped.future;
+    });
+
+    final cancelled = handleWindowRequest('close');
+    await t.pumpAndSettle();
+    await click(t, find.text('取消'));
+    expect(await cancelled, 'cancel');
+    expect(calls, 0);
+
+    var replied = false;
+    final closing = handleWindowRequest('close').then((value) {
+      replied = true;
+      return value;
+    });
+    final duplicate = t.binding.handleRequestAppExit();
+    await t.pumpAndSettle();
+    expect(find.text('撤销尚未保存'), findsOneWidget);
+    expect(calls, 0);
+    await click(t, find.widgetWithText(FilledButton, '仍然退出'));
+    expect(calls, 1);
+    expect(replied, isFalse);
+    stopped.complete();
+    await t.pumpAndSettle();
+    expect(await closing, 'exit');
+    expect(await duplicate, AppExitResponse.exit);
+    expect(calls, 1);
     await finish(t);
   });
   testWidgets('main window close waits for revocation and asks only once',

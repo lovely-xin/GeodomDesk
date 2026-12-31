@@ -425,12 +425,16 @@ pub struct TransferJob {
 
     #[serde(skip)]
     resume_error: Option<String>,
+    // Keep the handle's full timestamp locally. The wire digest rounds it to seconds.
+    #[serde(skip)]
+    offered_source: Option<(u64, SystemTime)>,
     #[serde(skip)]
     pending_eof: Option<i32>,
     #[serde(skip_serializing)]
     data_stream: Option<DataStream>,
     pub total_size: u64,
     finished_size: u64,
+    // Speed samples count block payloads after compression, excluding resumed bytes.
     transferred: u64,
     enable_overwrite_detection: bool,
     file_confirmed: bool,
@@ -446,6 +450,8 @@ pub struct TransferJob {
     download: Option<download::DownloadState>,
     #[serde(skip)]
     receiver: Option<receive::Target>,
+    #[serde(skip)]
+    expected_entry: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -464,6 +470,8 @@ pub struct TransferJobMeta {
     pub is_remote: bool,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_name: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -519,6 +527,25 @@ pub fn validate_file_name_no_traversal(name: &str) -> ResultType<()> {
         bail!("absolute path detected in file name");
     }
     Ok(())
+}
+
+pub const TRANSFER_LIST_CHANGED: &str = "Transfer file list changed. Restart the transfer.";
+
+// Opening a saved cursor at the end of a shorter listing would report
+// success without sending the interrupted file. Fresh empty batches start at 0.
+fn validate_transfer_start(file_num: i32, files: &[FileEntry]) -> ResultType<()> {
+    if file_num != 0 && files.get(file_num as usize).is_none() {
+        bail!("{}", TRANSFER_LIST_CHANGED);
+    }
+    Ok(())
+}
+
+// Only the checkpoint's relative path matters here. Changes to the same
+// file still go through the existing size and modification-time checks.
+fn entry_name(files: &[FileEntry], index: i32) -> Option<[u8; 32]> {
+    use hbb_common::sha2::{Digest, Sha256};
+    let name = &files.get(index as usize)?.name;
+    (!name.is_empty()).then(|| Sha256::digest(name.as_bytes()).into())
 }
 
 fn validate_transfer_file_names(files: &[FileEntry]) -> ResultType<()> {
@@ -668,6 +695,9 @@ impl TransferJob {
             DataSource::FilePath(p) => {
                 let p = p.to_str().ok_or(anyhow!("Invalid path"))?;
                 let files = get_recursive_files(p, show_hidden)?;
+                if r#type == JobType::Generic {
+                    validate_transfer_start(file_num, &files)?;
+                }
                 let total_size = files.iter().map(|x| x.size).sum();
                 (files, total_size)
             }
@@ -703,6 +733,16 @@ impl TransferJob {
         &self.files
     }
 
+    pub fn restore_entry(&mut self, expected: Option<[u8; 32]>) -> ResultType<()> {
+        if self.is_remote {
+            // The download listing arrives later, possibly after another reconnect.
+            self.expected_entry = expected;
+        } else if expected.is_some() && expected != entry_name(&self.files, self.file_num) {
+            bail!("{}", TRANSFER_LIST_CHANGED);
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn set_files(&mut self, files: Vec<FileEntry>) -> ResultType<()> {
         if self.is_download() && !self.files.is_empty() {
@@ -718,10 +758,19 @@ impl TransferJob {
         }
         validate_transfer_file_names(&files)?;
         if let DataSource::FilePath(base) = &self.data_source {
+            if self.r#type == JobType::Generic {
+                validate_transfer_start(self.file_num, &files)?;
+                if self.expected_entry.is_some()
+                    && self.expected_entry != entry_name(&files, self.file_num)
+                {
+                    bail!("{}", TRANSFER_LIST_CHANGED);
+                }
+            }
             for file in &files {
                 validate_no_symlink_components(base, &file.name)?;
             }
         }
+        self.expected_entry = None;
         self.total_size = files.iter().map(|x| x.size).sum();
         self.files = files;
         Ok(())
@@ -803,6 +852,9 @@ impl TransferJob {
     }
 
     pub async fn write(&mut self, block: FileTransferBlock) -> ResultType<()> {
+        if let Some(error) = &self.resume_error {
+            bail!("{}", error);
+        }
         if block.id != self.id {
             bail!("Wrong id");
         }
@@ -825,11 +877,20 @@ impl TransferJob {
         } else {
             self.open_output_stream(block.file_num).await?;
         }
-        self.data_stream
+        let stream = self
+            .data_stream
             .as_mut()
-            .ok_or_else(|| anyhow!("data stream is None"))?
-            .write_all(&data)
-            .await?;
+            .ok_or_else(|| anyhow!("data stream is None"))?;
+        if let Err(error) = stream.write_all(&data).await {
+            if self.is_download() && self.receiver.is_some() {
+                self.resume_error = Some(error.to_string());
+                self.preserve_download().await?;
+            }
+            return Err(error);
+        }
+        if let Some(target) = &mut self.receiver {
+            target.confirmed += data.len() as u64;
+        }
         self.finished_size += data.len() as u64;
         self.transferred += block.data.len() as u64;
         // Commit at EOF. A disconnect before the next digest must not leave
@@ -904,6 +965,7 @@ impl TransferJob {
                     };
                     let file = File::open(path).await?;
                     self.data_stream = Some(DataStream::FileStream(file));
+                    self.offered_source = None;
                     self.file_confirmed = false;
                     self.file_is_waiting = false;
                 }
@@ -920,7 +982,7 @@ impl TransferJob {
     }
 
     /// Get current file's digest (last_modified, file_size) for overwrite detection.
-    async fn get_current_digest(&self) -> ResultType<(u64, u64)> {
+    async fn get_current_digest(&mut self) -> ResultType<(u64, u64)> {
         #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() {
             let entry = self
@@ -933,10 +995,9 @@ impl TransferJob {
             DataStream::FileStream(file) => file.metadata().await?,
             DataStream::BufStream(_) => bail!("No digest for buf stream"),
         };
-        let last_modified = meta
-            .modified()?
-            .duration_since(SystemTime::UNIX_EPOCH)?
-            .as_secs();
+        let modified = meta.modified()?;
+        let last_modified = modified.duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+        self.offered_source = Some((meta.len(), modified));
         Ok((last_modified, meta.len()))
     }
 
@@ -1144,11 +1205,16 @@ impl TransferJob {
         let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() else {
             bail!("Missing transfer source for resume");
         };
-        if offset > file.metadata().await?.len() {
+        let meta = file.metadata().await?;
+        if offset > meta.len() {
             bail!("Resume offset exceeds the source file size");
         }
+        if let Some(offered) = self.offered_source {
+            if offered != (meta.len(), meta.modified()?) {
+                bail!("Transfer source changed. Restart the transfer.");
+            }
+        }
         file.seek(std::io::SeekFrom::Start(offset)).await?;
-        self.transferred += offset;
         self.finished_size += offset;
         Ok(())
     }
@@ -1217,11 +1283,15 @@ impl TransferJob {
         let pending = self
             .pending_eof
             .or_else(|| awaiting_done.then(|| self.file_num - 1));
+        let file_num = pending.unwrap_or(self.file_num);
         TransferJobMeta {
             id: self.id,
             remote: self.remote.clone(),
             to: self.data_source.to_meta(),
-            file_num: pending.unwrap_or(self.file_num),
+            file_num,
+            entry_name: self
+                .expected_entry
+                .or_else(|| entry_name(&self.files, file_num)),
             show_hidden: self.show_hidden,
             is_remote: self.is_remote,
             paused: self.is_last_job || pending.is_some(),

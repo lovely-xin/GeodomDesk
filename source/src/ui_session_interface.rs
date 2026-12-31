@@ -19,17 +19,11 @@ use hbb_common::{
     config::{Config, LocalConfig, PeerConfig},
     get_version_number, log,
     rendezvous_proto::ConnType,
-    tokio::{
-        self,
-        sync::mpsc,
-        time::{Duration as TokioDuration, Instant},
-    },
+    tokio::{self, sync::mpsc, time::Instant},
     tokio_util::sync::CancellationToken,
     whoami, SessionID, Stream,
 };
 use rdev::{Event, EventType::*, KeyCode};
-#[cfg(all(feature = "vram", feature = "flutter"))]
-use std::ffi::c_void;
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
@@ -69,7 +63,6 @@ pub struct Session<T: InvokeUiSession> {
     pub server_keyboard_enabled: Arc<RwLock<bool>>,
     pub server_file_transfer_enabled: Arc<RwLock<bool>>,
     pub server_clipboard_enabled: Arc<RwLock<bool>>,
-    pub last_change_display: Arc<Mutex<ChangeDisplayRecord>>,
     pub connection_round_state: Arc<Mutex<ConnectionRoundState>>,
     // Indicate whether the session is reconnected.
     // Used to auto start file transfer after reconnection.
@@ -90,7 +83,7 @@ pub struct SessionPermissionConfig {
     pub server_clipboard_enabled: Arc<RwLock<bool>>,
 }
 
-pub struct ChangeDisplayRecord {
+struct ChangeDisplayRecord {
     time: Instant,
     display: i32,
     width: i32,
@@ -108,6 +101,9 @@ enum ConnectionState {
 pub struct ConnectionRoundState {
     round: u32,
     last_login: Option<u32>,
+    pending_resolutions: Vec<ChangeDisplayRecord>,
+    // A complete view-only cycle can precede the IO loop's next display report.
+    pub(crate) cancel_virtual_display_adds: bool,
     state: ConnectionState,
     cancel: CancellationToken,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -125,6 +121,7 @@ impl ConnectionRoundState {
             return None;
         }
         self.cancel_round();
+        self.cancel_virtual_display_adds = false;
         self.cancel = CancellationToken::new();
         self.round = self.round.wrapping_add(1);
         self.state = ConnectionState::Connecting;
@@ -132,6 +129,7 @@ impl ConnectionRoundState {
     }
 
     fn cancel_round(&mut self) {
+        self.pending_resolutions.clear();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.clipboard_writes.revoke();
         self.cancel.cancel();
@@ -152,6 +150,7 @@ impl ConnectionRoundState {
         if self.round != round {
             false
         } else {
+            self.pending_resolutions.clear();
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             self.clipboard_writes.revoke();
             self.state = ConnectionState::Disconnected;
@@ -184,6 +183,27 @@ impl ConnectionRoundState {
     pub(crate) fn is_current_connected(&self, round: u32) -> bool {
         self.round == round && self.is_connected()
     }
+
+    pub(crate) fn revoke_resolutions(&mut self, round: u32) {
+        if self.round == round {
+            self.pending_resolutions.clear();
+        }
+    }
+
+    fn confirm_resolution(&mut self, round: u32, reply: &SwitchDisplay) -> bool {
+        if !self.is_current_connected(round) {
+            return false;
+        }
+        let Some(i) = self
+            .pending_resolutions
+            .iter()
+            .position(|r| r.matches(reply))
+        else {
+            return false;
+        };
+        self.pending_resolutions.swap_remove(i);
+        true
+    }
 }
 
 impl Default for ConnectionRoundState {
@@ -191,6 +211,8 @@ impl Default for ConnectionRoundState {
         Self {
             round: 0,
             last_login: None,
+            pending_resolutions: Vec::new(),
+            cancel_virtual_display_adds: false,
             state: ConnectionState::Idle,
             cancel: CancellationToken::new(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -202,6 +224,129 @@ impl Default for ConnectionRoundState {
 #[cfg(test)]
 mod round_tests {
     use super::*;
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn read_only_switches_do_not_apply_saved_modes_or_forget_them() {
+        let session = Session::<crate::flutter::FlutterHandler>::default();
+        let state = &session.connection_round_state;
+        let (round, _) = state.lock().unwrap().begin(true).unwrap();
+        assert!(state.lock().unwrap().set_connected(round));
+        assert!(state.lock().unwrap().set_logged_in(round));
+        session
+            .lc
+            .write()
+            .unwrap()
+            .get_config()
+            .custom_resolutions
+            .insert(
+                "0".into(),
+                hbb_common::config::Resolution { w: 1600, h: 900 },
+            );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        session.sender.write().unwrap().replace(tx);
+        for (keyboard, read_only) in [(false, false), (true, true)] {
+            *session.server_keyboard_enabled.write().unwrap() = keyboard;
+            session.lc.write().unwrap().get_config().view_only.v = read_only;
+            session.try_change_init_resolution(0);
+            session.change_resolution(0, 1280, 720);
+            assert!(rx.try_recv().is_err());
+            session.switch_display(0);
+            let Ok(Data::Message(msg)) = rx.try_recv() else {
+                panic!("expected a display switch");
+            };
+            assert!(msg.misc().has_switch_display());
+            let switch = msg.misc().switch_display();
+            assert_eq!((switch.width, switch.height), (0, 0));
+            if !use_texture_render() {
+                let Ok(Data::Message(capture)) = rx.try_recv() else {
+                    panic!("expected a capture selection");
+                };
+                assert_eq!(capture.misc().capture_displays().set, [0]);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+        session.lc.write().unwrap().get_config().view_only.v = false;
+        let saved = || session.lc.read().unwrap().get_custom_resolution(0);
+        assert_eq!(saved(), Some((1600, 900)));
+        session.try_change_init_resolution(0);
+        let Ok(Data::Message(initial)) = rx.try_recv() else {
+            panic!("expected the saved mode");
+        };
+        assert_eq!(initial.misc().change_resolution().width, 1600);
+        assert!(state.lock().unwrap().pending_resolutions.is_empty());
+        session.change_resolution(0, 1280, 720);
+        let Ok(Data::Message(change)) = rx.try_recv() else {
+            panic!("expected a mode request");
+        };
+        assert!(change.misc().has_change_resolution());
+        session.switch_display(0);
+        let Ok(Data::Message(msg)) = rx.try_recv() else {
+            panic!("expected a display switch");
+        };
+        assert!(msg.misc().has_switch_display());
+        let switch = msg.misc().switch_display();
+        assert_eq!((switch.display, switch.width, switch.height), (0, 0, 0));
+
+        let mut reply = SwitchDisplay {
+            display: 1,
+            width: 1280,
+            height: 720,
+            ..Default::default()
+        };
+        session.set_custom_resolution(round, &reply);
+        reply.display = 0;
+        reply.width = 1920;
+        session.set_custom_resolution(round, &reply);
+        assert_eq!(saved(), Some((1600, 900)));
+        reply.width = 1280;
+        assert!(state.lock().unwrap().pending_resolutions[0].matches(&reply));
+        state.lock().unwrap().revoke_resolutions(round);
+        session.set_custom_resolution(round, &reply);
+        assert_eq!(saved(), Some((1600, 900)));
+    }
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn resolution_replies_belong_to_the_display_and_connection_that_requested_them() {
+        let session = Session::<crate::flutter::FlutterHandler>::default();
+        *session.server_keyboard_enabled.write().unwrap() = true;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        session.sender.write().unwrap().replace(tx);
+        let state = &session.connection_round_state;
+        let (first, _) = state.lock().unwrap().begin(true).unwrap();
+        assert!(state.lock().unwrap().set_connected(first));
+        assert!(state.lock().unwrap().set_logged_in(first));
+        session.lc.write().unwrap().version = get_version_number("1.5.5");
+        let reply = |display| SwitchDisplay {
+            display,
+            width: 1280,
+            height: 720,
+            ..Default::default()
+        };
+        for display in [0, 1] {
+            session.change_resolution(display, 1280, 720);
+            let Ok(Data::Message(msg)) = rx.try_recv() else {
+                panic!("expected a display-specific request");
+            };
+            assert_eq!(msg.misc().change_display_resolution().display, display);
+        }
+        let mut current = state.lock().unwrap();
+        assert!(current.confirm_resolution(first, &reply(1)));
+        assert!(!current.confirm_resolution(first, &reply(1)));
+        assert!(current.confirm_resolution(first, &reply(0)));
+        let (next, _) = current.begin(false).unwrap();
+        assert!(current.set_connected(next) && current.set_logged_in(next));
+        drop(current);
+
+        session.change_resolution(0, 1600, 900);
+        session.change_resolution(0, 1280, 720);
+        let mut current = state.lock().unwrap();
+        assert!(!current.confirm_resolution(first, &reply(0)));
+        current.revoke_resolutions(first);
+        assert!(current.confirm_resolution(next, &reply(0)));
+        assert!(current.pending_resolutions.is_empty());
+    }
 
     #[cfg(feature = "flutter")]
     #[test]
@@ -360,18 +505,6 @@ mod round_tests {
     }
 }
 
-impl Default for ChangeDisplayRecord {
-    fn default() -> Self {
-        Self {
-            time: Instant::now()
-                - TokioDuration::from_secs(CHANGE_RESOLUTION_VALID_TIMEOUT_SECS + 1),
-            display: 0,
-            width: 0,
-            height: 0,
-        }
-    }
-}
-
 impl ChangeDisplayRecord {
     fn new(display: i32, width: i32, height: i32) -> Self {
         Self {
@@ -382,11 +515,15 @@ impl ChangeDisplayRecord {
         }
     }
 
-    pub fn is_the_same_record(&self, display: i32, width: i32, height: i32) -> bool {
+    fn valid(&self) -> bool {
         self.time.elapsed().as_secs() < CHANGE_RESOLUTION_VALID_TIMEOUT_SECS
-            && self.display == display
-            && self.width == width
-            && self.height == height
+    }
+
+    fn matches(&self, reply: &SwitchDisplay) -> bool {
+        self.valid()
+            && self.display == reply.display
+            && self.width == reply.width
+            && self.height == reply.height
     }
 }
 
@@ -608,7 +745,16 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn toggle_option(&self, name: String) {
-        let msg = self.lc.write().unwrap().toggle_option(name.clone());
+        let msg = {
+            let mut login = self.lc.write().unwrap();
+            let msg = login.toggle_option(name.clone());
+            if name == "view-only" {
+                let mut state = self.connection_round_state.lock().unwrap();
+                state.pending_resolutions.clear();
+                state.cancel_virtual_display_adds = true;
+            }
+            msg
+        };
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if matches!(name.as_str(), "disable-clipboard" | "view-only") {
             self.connection_round_state.lock().unwrap().clipboard_writes.revoke();
@@ -773,9 +919,13 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn use_texture_render_changed(&self) {
+        #[cfg(all(feature = "vram", feature = "flutter"))]
+        {
+            let adapter = crate::flutter::get_adapter_luid();
+            self.lc.write().unwrap().adapter_luid = adapter;
+        }
         self.send(Data::ResetDecoder(None));
         self.update_supported_decodings();
-        self.send(Data::Message(LoginConfigHandler::refresh()));
     }
 
     pub fn restart_remote_device(&self) {
@@ -1124,21 +1274,31 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn switch_display(&self, display: i32) {
-        let (w, h) = match self.lc.read().unwrap().get_custom_resolution(display) {
-            Some((w, h)) => (w, h),
-            None => (0, 0),
+        let keyboard = *self.server_keyboard_enabled.read().unwrap();
+        let login = self.lc.read().unwrap();
+        let state = self.connection_round_state.lock().unwrap();
+        // Until the peer confirms a new mode, a switch must not reapply the old one.
+        let pending = state
+            .pending_resolutions
+            .iter()
+            .any(|r| r.display == display && r.valid());
+        let (width, height) = if keyboard && !login.view_only.v && !pending {
+            Self::saved_resolution(&login, display).unwrap_or_default()
+        } else {
+            (0, 0)
         };
-
         let mut misc = Misc::new();
         misc.set_switch_display(SwitchDisplay {
             display,
-            width: w,
-            height: h,
+            width,
+            height,
             ..Default::default()
         });
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
         self.send(Data::Message(msg_out));
+        drop(state);
+        drop(login);
 
         if !use_texture_render() {
             self.capture_displays(vec![], vec![], vec![display]);
@@ -1820,64 +1980,66 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
-    fn set_custom_resolution(&self, display: &SwitchDisplay) {
-        if display.width == display.original_resolution.width
-            && display.height == display.original_resolution.height
-        {
-            self.lc
-                .write()
-                .unwrap()
-                .set_custom_resolution(display.display, None);
-        } else {
-            let last_change_display = self.last_change_display.lock().unwrap();
-            if last_change_display.display == display.display {
-                let wh = if last_change_display.is_the_same_record(
-                    display.display,
-                    display.width,
-                    display.height,
-                ) {
-                    Some((display.width, display.height))
-                } else {
-                    // display origin is changed, or some other events.
-                    None
-                };
-                self.lc
-                    .write()
-                    .unwrap()
-                    .set_custom_resolution(display.display, wh);
-            }
+    fn saved_resolution(login: &LoginConfigHandler, display: i32) -> Option<(i32, i32)> {
+        login
+            .get_custom_resolution(display)
+            .filter(|&(w, h)| w > 0 && h > 0)
+    }
+
+    fn set_custom_resolution(&self, round: u32, display: &SwitchDisplay) {
+        // Hotplug, reconnect and other viewers can all send display updates.
+        // Only a reply to our explicit request may change the saved preference.
+        let keyboard = *self.server_keyboard_enabled.read().unwrap();
+        let mut login = self.lc.write().unwrap();
+        let mut state = self.connection_round_state.lock().unwrap();
+        if !state.confirm_resolution(round, display) || !keyboard || login.view_only.v {
+            return;
+        }
+        drop(state);
+        let mode = (display.width, display.height);
+        let original = &display.original_resolution;
+        let saved = (mode != (original.width, original.height)).then_some(mode);
+        if login.uses_current_profile() {
+            login.set_custom_resolution(display.display, saved);
         }
     }
 
     #[inline]
-    pub fn handle_peer_switch_display(&self, display: &SwitchDisplay) {
+    pub fn handle_peer_switch_display(&self, round: u32, display: &SwitchDisplay) {
         self.ui_handler.switch_display(display);
-        self.set_custom_resolution(display);
+        self.set_custom_resolution(round, display);
     }
 
     #[inline]
     pub fn change_resolution(&self, display: i32, width: i32, height: i32) {
-        *self.last_change_display.lock().unwrap() =
-            ChangeDisplayRecord::new(display, width, height);
-        self.do_change_resolution(display, width, height);
+        if display < 0 || width <= 0 || height <= 0 {
+            return;
+        }
+        self.do_change_resolution(display, width, height, true);
     }
 
     #[inline]
     fn try_change_init_resolution(&self, display: i32) {
-        let Some((w, h)) = self.lc.read().unwrap().get_custom_resolution(display) else {
-            return;
-        };
-        self.change_resolution(display, w, h);
+        let saved = Self::saved_resolution(&self.lc.read().unwrap(), display);
+        if let Some((w, h)) = saved {
+            self.do_change_resolution(display, w, h, false);
+        }
     }
 
-    fn do_change_resolution(&self, display: i32, width: i32, height: i32) {
+    fn do_change_resolution(&self, display: i32, width: i32, height: i32, remember: bool) {
+        let keyboard = *self.server_keyboard_enabled.read().unwrap();
+        let login = self.lc.read().unwrap();
+        if !keyboard || login.view_only.v {
+            return;
+        }
+        let multi = crate::common::is_support_multi_ui_session_num(login.version);
         let mut misc = Misc::new();
         let resolution = Resolution {
             width,
             height,
             ..Default::default()
         };
-        if crate::common::is_support_multi_ui_session_num(self.lc.read().unwrap().version) {
+        if multi {
             misc.set_change_display_resolution(DisplayResolution {
                 display,
                 resolution: Some(resolution).into(),
@@ -1888,7 +2050,27 @@ impl<T: InvokeUiSession> Session<T> {
         }
         let mut msg = Message::new();
         msg.set_misc(misc);
-        self.send(Data::Message(msg));
+        if !remember {
+            return self.send(Data::Message(msg));
+        }
+        // Multiple windows share one connection. Only older peers omit the
+        // display index and therefore have just one outstanding choice.
+        let mut state = self.connection_round_state.lock().unwrap();
+        if !state.is_logged_in() {
+            return;
+        }
+        let sender = self.sender.read().unwrap();
+        if sender
+            .as_ref()
+            .is_some_and(|s| s.send(Data::Message(msg)).is_ok())
+        {
+            state
+                .pending_resolutions
+                .retain(|r| multi && r.display != display && r.valid());
+            state
+                .pending_resolutions
+                .push(ChangeDisplayRecord::new(display, width, height));
+        }
     }
 
     #[inline]
@@ -2040,11 +2222,14 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn get_rgba(&self, display: usize) -> *const u8;
     fn next_rgba(&self, display: usize);
     #[cfg(all(feature = "vram", feature = "flutter"))]
-    fn on_texture(&self, display: usize, texture: *mut c_void) -> Result<(), &'static str>;
+    fn on_texture(&self, display: usize, frame: &scrap::ImageTexture) -> Result<(), &'static str>;
     fn set_multiple_windows_session(&self, sessions: Vec<WindowsSession>);
     fn set_current_display(&self, disp_idx: i32);
     #[cfg(feature = "flutter")]
     fn is_multi_ui_session(&self) -> bool;
+    fn display_refresh_rate(&self) -> usize {
+        0
+    }
     fn update_record_status(&self, start: bool);
     fn update_empty_dirs(&self, _res: ReadEmptyDirsResponse) {}
     fn printer_request(&self, id: i32, path: String);

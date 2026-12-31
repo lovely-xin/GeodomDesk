@@ -236,7 +236,6 @@ impl TransferJob {
         }
         file.seek(std::io::SeekFrom::Start(offset)).await?;
         self.finished_size += offset;
-        self.transferred += offset;
         Ok(())
     }
 }

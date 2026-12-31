@@ -7,7 +7,12 @@ use anyhow::Context;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use tokio::{select, sync::Notify, task::JoinSet, time::timeout};
+use tokio::{
+    select,
+    sync::{oneshot, Notify},
+    task::JoinSet,
+    time::timeout,
+};
 
 use crate::{
     error::Error,
@@ -82,6 +87,7 @@ struct KcpConnection {
     recv_tail: Option<tokio::sync::mpsc::OwnedPermit<BytesMut>>,
 
     send_close_notifier: Arc<Notify>,
+    send_drained: Option<oneshot::Receiver<()>>,
     recv_closed: Arc<AtomicBool>,
 
     tasks: JoinSet<()>,
@@ -121,6 +127,7 @@ impl KcpConnection {
             recv_tail: Some(recv_tail),
 
             send_close_notifier: Arc::new(Notify::new()),
+            send_drained: None,
             recv_closed: Arc::new(AtomicBool::new(false)),
 
             tasks: JoinSet::new(),
@@ -195,6 +202,8 @@ impl KcpConnection {
             return;
         };
         let send_close_notifier = self.send_close_notifier.clone();
+        let (drained, wait_for_drain) = oneshot::channel();
+        self.send_drained = Some(wait_for_drain);
         self.tasks.spawn(async move {
             let mut send_failed = false;
             while let Some(first) = send_receiver.recv().await {
@@ -275,14 +284,25 @@ impl KcpConnection {
                 conn_id
             );
 
-            // waiting for waitsnd to be 0
-            while kcp.lock().waitsnd() > 0 {
-                inner
-                    .waiting_new_send_window
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            loop {
+                {
+                    // Arm the wakeup before an incoming ACK can drain the queue.
+                    let kcp = kcp.lock();
+                    if kcp.waitsnd() == 0 {
+                        break;
+                    }
+                    inner
+                        .waiting_new_send_window
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 inner.send_notifier.notified().await;
             }
 
+            // The FIN watcher also runs on abort. Only a fully ACKed send queue
+            // can complete an explicit stream shutdown successfully.
+            if !send_failed {
+                let _ = drained.send(());
+            }
             send_close_notifier.notify_one();
             log::debug!("connection packet send task done, conn: {:?}", conn_id);
         });
@@ -1137,6 +1157,14 @@ impl KcpEndpoint {
         &self,
         conn_id: ConnId,
     ) -> Option<(KcpStreamSender, KcpStreamReceiver)> {
+        self.take_stream_channels(conn_id)
+            .map(|(tx, rx, _)| (tx, rx))
+    }
+
+    pub(crate) fn take_stream_channels(
+        &self,
+        conn_id: ConnId,
+    ) -> Option<(KcpStreamSender, KcpStreamReceiver, oneshot::Receiver<()>)> {
         let mut conn = self.data.conn_map.get_mut(&conn_id)?;
         let Some(send_sender) = conn.send_sender() else {
             log::error!("send sender is not set");
@@ -1146,7 +1174,7 @@ impl KcpEndpoint {
             log::error!("recv receiver is not set");
             return None;
         };
-        Some((send_sender, recv_receiver))
+        Some((send_sender, recv_receiver, conn.send_drained.take()?))
     }
 
     /// How long since a valid packet was last received from the peer on this connection, or
@@ -1911,6 +1939,52 @@ mod tests {
         }
         assert_eq!(received.len(), payload.len());
         assert!(received == payload);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_the_last_ack_and_reports_aborted_writes() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        for abort in [false, true] {
+            let (client, server, _wire) = prepare_test().await;
+            let limit = Duration::from_secs(3);
+            let (id, accepted) = tokio::join!(
+                client.connect(limit, 1, 3, Bytes::new()),
+                timeout(limit, server.accept())
+            );
+            let id = id.unwrap();
+            assert_eq!(accepted.unwrap().unwrap(), id);
+            let mut stream = crate::stream::KcpStream::new(&client, id).unwrap();
+            let (_tx, mut rx) = server.conn_sender_receiver(id).unwrap();
+            stream.write_all(b"final").await.unwrap();
+
+            // No transport task has run since write_all queued these bytes.
+            // Cancelling the first poll must not lose the completion signal.
+            tokio::select! {
+                biased;
+                result = stream.shutdown() => panic!("premature shutdown: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            if abort {
+                client.data.conn_map.remove(&id);
+                for _ in 0..2 {
+                    let err = timeout(limit, stream.shutdown())
+                        .await
+                        .unwrap()
+                        .unwrap_err();
+                    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+                }
+            } else {
+                timeout(limit, stream.shutdown()).await.unwrap().unwrap();
+                assert_eq!(
+                    &timeout(limit, rx.recv()).await.unwrap().unwrap()[..],
+                    b"final"
+                );
+                stream.shutdown().await.unwrap();
+                assert!(stream.write_all(b"after shutdown").await.is_err());
+            }
+        }
     }
 
     #[tokio::test]

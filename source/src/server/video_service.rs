@@ -218,6 +218,21 @@ enum Delivery {
     PartialWrite,
 }
 
+#[derive(Clone, Copy)]
+enum TailWindow {
+    AwaitEarlier(Instant),
+    SampleUntil(Instant),
+    DrainUntil(Instant),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureWait {
+    Pending,
+    Delivered,
+    SampleTail,
+    Expired,
+}
+
 #[derive(Default)]
 struct PendingFrame {
     generation: u64,
@@ -231,10 +246,33 @@ struct PendingFrame {
     // A receipt window may admit the next frame before the current write
     // stalls. Track blocked transports across capture generations.
     blocked_writes: usize,
-    allow_tail: bool,
+    tail_window: Option<TailWindow>,
     progressed: bool,
     paused: HashMap<i32, PausedViewer>,
     next_repair: Option<Instant>,
+}
+
+impl PendingFrame {
+    fn drain_deadline(&self) -> Option<Instant> {
+        match self.tail_window {
+            Some(TailWindow::DrainUntil(until)) if !self.remaining.is_empty() => Some(until),
+            _ => None,
+        }
+    }
+
+    fn written_tail_deadline(&self) -> Option<Instant> {
+        let TailWindow::SampleUntil(until) = self.tail_window? else {
+            return None;
+        };
+        self.sole_write_complete().then_some(until)
+    }
+
+    fn sole_write_complete(&self) -> bool {
+        self.remaining.len() == 1
+            && self.last_write.is_some()
+            && self.blocked_writes == 0
+            && self.paused.is_empty()
+    }
 }
 
 // Collapse a burst into one early capture. Keep the edge if dispatch races
@@ -369,11 +407,29 @@ impl FrameWrite {
         }
     }
 
-    pub(super) fn complete(self) {
-        if self.bytes != 0 {
-            let mut pending = self.owner.pending.lock().unwrap();
-            if pending.generation == self.generation {
-                pending.last_write = Some((self.bytes, self.enqueued.elapsed()));
+    pub(super) fn complete(mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let mut pending = self.owner.pending.lock().unwrap();
+        let blocked = self.blocked;
+        if blocked {
+            pending.blocked_writes -= 1;
+            self.blocked = false;
+        }
+        if pending.generation == self.generation {
+            let now = Instant::now();
+            pending.last_write = Some((self.bytes, now.duration_since(self.enqueued)));
+            if let Some(TailWindow::SampleUntil(end) | TailWindow::AwaitEarlier(end)) =
+                pending.tail_window
+            {
+                // A large AV1 delta can spend the entire receipt window in write().
+                // Give the sole viewer one ACK interval to drain the socket before
+                // capturing another position that would already be stale on arrival.
+                if blocked && now >= end && pending.sole_write_complete() {
+                    pending.tail_window = Some(TailWindow::DrainUntil(now + receipts::ACK_TIMEOUT));
+                }
+                self.owner.ready.notify_one();
             }
         }
     }
@@ -423,7 +479,8 @@ impl VideoFrameController {
         msg: &Message,
     ) -> (FrameBatch, Vec<i32>) {
         let mut pending = self.pending.lock().unwrap();
-        let tail = std::mem::take(&mut pending.allow_tail) && !pending.remaining.is_empty();
+        let tail = matches!(pending.tail_window.take(), Some(TailWindow::SampleUntil(until))
+            if !pending.remaining.is_empty() && Instant::now() < until);
         pending.generation = pending.generation.wrapping_add(1);
         pending.last_write = None;
         pending.delivery = None;
@@ -620,7 +677,7 @@ impl VideoFrameController {
     pub(super) fn set_isolation(&self, enabled: bool) {
         let mut p = self.pending.lock().unwrap();
         p.isolate_slow = enabled;
-        p.allow_tail = false;
+        p.tail_window = None;
     }
 
     fn can_pace_shared(&self) -> bool {
@@ -628,38 +685,58 @@ impl VideoFrameController {
         p.isolate_slow && p.progressed && p.remaining.is_empty() && p.blocked_writes == 0
     }
 
-    fn ready_for_refinement(&self) -> bool {
+    pub(super) fn page_recording(&self) -> bool {
+        self.qos.try_lock().map(|qos| qos.record()).unwrap_or(true)
+    }
+
+    pub(super) fn ready_for_refinement(&self) -> bool {
         let p = self.pending.lock().unwrap();
         p.remaining.is_empty() && p.blocked_writes == 0 && p.paused.is_empty()
     }
 
+    #[cfg(test)]
     fn can_sample_tail(&self) -> bool {
-        let p = self.pending.lock().unwrap();
-        p.allow_tail
-            && p.remaining.len() == 1
-            && p.last_write.is_some()
-            && p.blocked_writes == 0
-            && p.paused.is_empty()
+        self.wait_for_delivery(Duration::ZERO, true) == CaptureWait::SampleTail
     }
 
     pub(super) fn wait_remaining(&self, elapsed: Duration) -> Duration {
-        let limit =
-            if elapsed >= FRAME_WAIT_LIMIT && self.pending.lock().unwrap().blocked_writes > 0 {
-                Duration::from_millis(connection::SEND_TIMEOUT_VIDEO)
-            } else {
-                FRAME_WAIT_LIMIT
-            };
-        limit.saturating_sub(elapsed)
+        if elapsed < receipts::ACK_TIMEOUT {
+            return FRAME_WAIT_LIMIT - elapsed;
+        }
+        let pending = self.pending.lock().unwrap();
+        let remaining =
+            Duration::from_millis(connection::SEND_TIMEOUT_VIDEO).saturating_sub(elapsed);
+        if let Some(until) = pending.drain_deadline() {
+            return remaining.min(until.saturating_duration_since(Instant::now()));
+        }
+        if pending.blocked_writes > 0 {
+            remaining
+        } else {
+            FRAME_WAIT_LIMIT.saturating_sub(elapsed)
+        }
     }
 
     pub(super) fn wait(&self, timeout: Duration) -> bool {
+        self.wait_for_delivery(timeout, false) == CaptureWait::Delivered
+    }
+
+    // Only an ACK or cancellation releases the ticket. A written delta can
+    // separately wake capture after the first check, without faking an ACK.
+    fn wait_for_delivery(&self, timeout: Duration, wake_on_tail: bool) -> CaptureWait {
         let (pending, _) = self
             .ready
             .wait_timeout_while(self.pending.lock().unwrap(), timeout, |p| {
-                !p.remaining.is_empty()
+                !p.remaining.is_empty() && (!wake_on_tail || p.written_tail_deadline().is_none())
             })
             .unwrap();
-        pending.remaining.is_empty()
+        if pending.remaining.is_empty() {
+            return CaptureWait::Delivered;
+        }
+        match pending.written_tail_deadline() {
+            None => CaptureWait::Pending,
+            Some(until) if Instant::now() < until => CaptureWait::SampleTail,
+            Some(_) => CaptureWait::Expired,
+        }
     }
 }
 
@@ -1165,6 +1242,12 @@ fn run(vs: VideoService) -> ResultType<()> {
         );
     frame_controller.set_isolation(isolate_slow);
     let mut had_slow_viewer = false;
+    let mut page_sender = crate::av1_page::Sender::default();
+    let allow_page = isolate_slow
+        && !use_i444
+        && codec_format == CodecFormat::AV1
+        && (capture_width, capture_height) == (3840, 2160)
+        && crate::av1_page::enabled();
     let mut sampling_tail = false;
     let mut previous_sent = false;
     let mut timing = trace_enabled().then(CaptureTiming::default);
@@ -1283,6 +1366,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         let mut changed = false;
         let repair = had_slow_viewer && frame_controller.reserve_repair(now);
         if repair {
+            page_sender.retire();
             encoder.request_keyframe();
         }
 
@@ -1346,26 +1430,73 @@ fn run(vs: VideoService) -> ResultType<()> {
                         codec_format == CodecFormat::AV1 && quality < scrap::codec::BR_SPEED;
                     let before_conversion =
                         (adaptive || measure_recovery || timing.is_some()).then(Instant::now);
+                    // Start an ordinary AV1 stream first. A joining viewer must
+                    // always receive its regular snapshot and keyframe.
+                    let page = if allow_page
+                        && !first_frame
+                        && encoder_warmed_up
+                        && !repair
+                        && frame_controller.ready_for_refinement()
+                    {
+                        match &frame {
+                            scrap::Frame::PixelBuffer(pixels) => sp.page_viewer().and_then(|permit| {
+                                page_sender.prepare(pixels).map(|data| (permit, data))
+                            }),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     if let (Some(sample), Some(start)) = (timing.as_mut(), before_conversion) {
                         sample.conversion.push(start.elapsed());
                     }
                     static_refresh.on_frame(&frame);
                     let starting = first_frame;
-                    let result = handle_one_frame(
-                        display_idx,
-                        &sp,
-                        frame,
-                        ms,
-                        &mut encoder,
-                        &recorder,
-                        timing.as_mut(),
-                        &mut encode_fail_counter,
-                        &mut first_frame,
-                        &mut encoder_warmed_up,
-                        capture_width,
-                        capture_height,
-                    )?;
+                    let installed = if let Some((permit, data)) = page {
+                        match crate::av1_page::package(data, display_idx, ms, &mut encoder, &frame) {
+                            Ok(None) => false,
+                            Ok(Some(vf)) => {
+                                let mut msg = Message::new();
+                                msg.set_video_frame(vf);
+                                if !sp.send_checked(msg.into(), Some(permit.clone())) {
+                                    // The encoder now references a page that was never delivered.
+                                    // Restart even if a replacement keyframe would fail to encode.
+                                    permit.retire();
+                                    return Ok(());
+                                }
+                                true
+                            }
+                            Err(()) => {
+                                permit.retire();
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    let result = if installed {
+                        encode_fail_counter = 0;
+                        static_refresh::FrameEncodeResult {
+                            sent: true,
+                            vpx_no_output: false,
+                        }
+                    } else {
+                        handle_one_frame(
+                            display_idx,
+                            &sp,
+                            frame,
+                            ms,
+                            &mut encoder,
+                            &recorder,
+                            timing.as_mut(),
+                            &mut encode_fail_counter,
+                            &mut first_frame,
+                            &mut encoder_warmed_up,
+                            capture_width,
+                            capture_height,
+                        )?
+                    };
                     let mut spare = false;
                     if (adaptive || measure_recovery) && result.sent {
                         if let Some(started) = before_conversion {
@@ -1545,8 +1676,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                     return Ok(());
                 }
                 let now = Instant::now();
-                let remaining =
-                    frame_controller.wait_remaining(now.saturating_duration_since(wait_started));
+                let elapsed = now.saturating_duration_since(wait_started);
+                let remaining = frame_controller.wait_remaining(elapsed);
                 let mut interval = remaining.min(WRITE_CHECK_INTERVAL);
                 if isolate_slow {
                     let grace =
@@ -1555,20 +1686,23 @@ fn run(vs: VideoService) -> ResultType<()> {
                         interval = interval.min(grace);
                     }
                 }
-                if remaining.is_zero()
-                    || frame_controller.wait(interval)
-                    || !sp.can_capture_video(false)
-                {
+                if remaining.is_zero() {
                     break;
                 }
-                // Reuse the capture wait's first 300 ms tick. Leave the original
-                // receipt pending and stop again as soon as the desktop changes.
-                if isolate_slow && frame_controller.can_sample_tail() {
-                    sampling_tail = true;
-                    if let Some(sample) = timing.as_mut() {
-                        sample.tail_probes += 1;
+                match frame_controller
+                    .wait_for_delivery(interval, isolate_slow && elapsed >= WRITE_CHECK_INTERVAL)
+                {
+                    // Resume capture once the viewer is ready or its permit expires.
+                    CaptureWait::Delivered | CaptureWait::Expired => break,
+                    _ if !sp.can_capture_video(false) => break,
+                    CaptureWait::SampleTail => {
+                        sampling_tail = true;
+                        if let Some(sample) = timing.as_mut() {
+                            sample.tail_probes += 1;
+                        }
+                        break;
                     }
-                    break;
+                    CaptureWait::Pending => {}
                 }
                 if isolate_slow && frame_controller.pause_late(wait_started, Instant::now()) {
                     had_slow_viewer = true;

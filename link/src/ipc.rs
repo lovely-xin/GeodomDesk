@@ -841,7 +841,11 @@ fn interactive(args: &[&str], node: &Node) -> Result<Action> {
 }
 
 fn check_console_exit(node: &Node) -> Result<()> {
-    if !node.state().pending_revocations.is_empty() {
+    let mut state = node.state();
+    if !state.closing {
+        let _ = state.retry_pending_revocations();
+    }
+    if !state.pending_revocations.is_empty() {
         return Err(problem(
             "revocation_pending",
             "retry_revocation",
@@ -863,6 +867,7 @@ fn console() -> Result<String> {
         print!("GeodomLink > ");
         std::io::stdout().flush()?;
         let Some(line) = lines.next() else {
+            host.node.shutdown();
             check_console_exit(&host.node)?;
             break;
         };
@@ -908,6 +913,56 @@ fn console() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exit_retries_only_unsaved_revocations_after_storage_recovers() -> Result<()> {
+        for console in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let node = Node::load(dir.path())?;
+            let mut ids = Vec::new();
+            for _ in 0..3 {
+                let other = tempfile::tempdir()?;
+                let peer = identity::Identity::load(other.path())?;
+                let record = identity::Peer {
+                    name: "测试设备".into(),
+                    cert: peer.certificate().into(),
+                    os: "linux".into(),
+                    addr: None,
+                };
+                node.state().me.trust(&peer.id, record)?;
+                ids.push(peer.id.clone());
+            }
+            let path = dir.path().join("identity.bin");
+            let backup = dir.path().join("saved.bin");
+            std::fs::rename(&path, &backup)?;
+            std::fs::create_dir(&path)?;
+            for id in &ids[..2] {
+                assert_eq!(
+                    error(node.state().revoke(id).unwrap_err())["code"],
+                    "revocation_pending"
+                );
+            }
+            assert!(check_console_exit(&node).is_err());
+            assert_eq!(node.state().pending_revocations.len(), 2);
+            std::fs::remove_dir(&path)?;
+            std::fs::rename(&backup, &path)?;
+            let mut changed = identity::Identity::load(dir.path())?;
+            let original = changed.name().to_owned();
+            changed.rename("外部修改")?;
+            assert!(check_console_exit(&node).is_err());
+            assert_eq!(identity::Identity::load(dir.path())?.name(), "外部修改");
+            changed.rename(&original)?;
+            if console {
+                check_console_exit(&node)?;
+            }
+            node.shutdown();
+            let reopened = identity::Identity::load(dir.path())?;
+            assert_eq!(reopened.id, node.state().me.id);
+            assert_eq!(reopened.peers().len(), 1);
+            assert!(reopened.peers().contains_key(&ids[2]));
+        }
+        Ok(())
+    }
+
     #[test]
     fn console_help_matches_desktop_controls_and_remains_local() -> Result<()> {
         let dir = tempfile::tempdir()?;

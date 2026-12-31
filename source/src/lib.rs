@@ -13,6 +13,7 @@ pub use platform::{
 mod server;
 #[cfg(not(any(target_os = "ios")))]
 pub use self::server::*;
+mod av1_page;
 mod client;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod terminal_exec;

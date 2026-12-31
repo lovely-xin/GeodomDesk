@@ -12,6 +12,7 @@ import 'package:get/get.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../common.dart';
+import '../formatter/id_formatter.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import 'address_book.dart';
@@ -1918,6 +1919,76 @@ void editAbPeerNoteDialog(String id) {
       ],
       onSubmit: submit,
       onCancel: close,
+    );
+  }).whenComplete(() {
+    closed = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
+  });
+}
+
+void editPeerIdDialog(String id, bool Function() current,
+    Future<String?> Function(String) save) {
+  final controller = IDTextEditingController(text: id);
+  var closed = false;
+  var busy = false;
+  String? error;
+
+  gFFI.dialogManager.show((setState, close, context) {
+    void cancel() {
+      if (!busy) close();
+    }
+
+    submit() async {
+      if (closed || busy) return;
+      final next = idForEditing(controller.text.trim());
+      if (!current() || next == id) return close();
+      setState(() {
+        busy = true;
+        error = null;
+      });
+      final failure = await save(next);
+      if (closed) return;
+      if (!current()) return close();
+      if (failure == null) {
+        close();
+        showToast(translate('Successful'));
+        return;
+      }
+      setState(() {
+        busy = false;
+        error = translate(failure);
+      });
+    }
+
+    return CustomAlertDialog(
+      title: Text(translate('Edit ID')),
+      content: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(translate(
+              'Edit the ID in this record. Device details and preferences are kept. Passwords and trust are not transferred.')),
+          const SizedBox(height: 12),
+          TextField(
+            controller: controller,
+            readOnly: busy,
+            autofocus: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: InputDecoration(
+              labelText: translate('Remote ID'),
+              errorText: error,
+              errorMaxLines: 4,
+            ),
+          ).workaroundFreezeLinuxMint(),
+          if (busy) const LinearProgressIndicator(),
+        ],
+      ),
+      actions: [
+        dialogButton('Cancel', onPressed: busy ? null : cancel, isOutline: true),
+        dialogButton('Save', onPressed: busy ? null : submit),
+      ],
+      onSubmit: submit,
+      onCancel: cancel,
     );
   }).whenComplete(() {
     closed = true;

@@ -51,6 +51,31 @@ fn add_backend(config: &mut HwCodecConfig, driver: Driver, vendor: Driver, forma
 }
 
 #[test]
+fn ipc_update_wins_while_the_gpu_cache_is_being_read() {
+    for stale in [
+        None,
+        Some(HwCodecConfig {
+            signature: 1,
+            ..Default::default()
+        }),
+    ] {
+        let cache = std::sync::Mutex::new(None);
+        let current = HwCodecConfig::cached_or_load(&cache, || {
+            *cache.lock().unwrap() = Some(HwCodecConfig {
+                signature: 2,
+                ..Default::default()
+            });
+            stale
+        });
+        assert_eq!(current.signature, 2);
+        assert_eq!(
+            HwCodecConfig::cached_or_load(&cache, || panic!("cache hit")).signature,
+            2
+        );
+    }
+}
+
+#[test]
 fn cached_sdk_entries_are_ignored_before_check_completes() {
     let _restore = RestoreConfig {
         config: CONFIG.lock().unwrap().take(),
@@ -127,4 +152,21 @@ fn cached_sdk_entries_are_ignored_before_check_completes() {
         HwCodecConfig::get().vram_encode.len(),
         cached.vram_encode.len()
     );
+
+    let format = CodecFormat::H265;
+    let mut pending = Some(2);
+    assert_eq!(VRamDecoder::take_ready_adapter(format, &mut pending), None);
+    assert_eq!(pending, Some(2));
+    *CONFIG_SET_BY_IPC.lock().unwrap() = true;
+    assert_eq!(
+        VRamDecoder::take_ready_adapter(format, &mut pending),
+        Some(2)
+    );
+    assert_eq!(VRamDecoder::take_ready_adapter(format, &mut pending), None);
+    let mut wrong_adapter = Some(99);
+    assert_eq!(
+        VRamDecoder::take_ready_adapter(format, &mut wrong_adapter),
+        None
+    );
+    assert!(wrong_adapter.is_none());
 }

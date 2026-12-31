@@ -4,7 +4,6 @@ use crate::{
     custom_server::*,
     ipc,
     privacy_mode::win_topmost_window::{self, WIN_TOPMOST_INJECTED_PROCESS_EXE},
-    virtual_display_manager,
 };
 use base::message_proto::{DisplayInfo, Resolution, WindowsSession};
 use hbb_common::{
@@ -3133,11 +3132,10 @@ pub(super) fn change_resolution_directly(
     name: &str,
     width: usize,
     height: usize,
+    persist: bool,
 ) -> ResultType<()> {
     let device_name = str_to_device_name(name);
-    let virtual_display = virtual_display_manager::is_session_display(name)
-        || virtual_display_manager::rustdesk_idd::is_virtual_display(name);
-    let (mut dm, flags) = resolution_change(width, height, virtual_display);
+    let (mut dm, flags) = resolution_change(width, height, persist);
     let res =
         unsafe { ChangeDisplaySettingsExW(device_name.as_ptr(), &mut dm, NULL as _, flags, NULL) };
     if res != DISP_CHANGE_SUCCESSFUL {

@@ -17,6 +17,7 @@ import 'package:provider/provider.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
 import 'fixtures/client_binding.dart';
+import 'fixtures/peer_menu.dart';
 
 class _Binding extends ClientBinding {
   String account = 'first';
@@ -406,8 +407,7 @@ void main() {
     await show(tester, AddressBookPeerCard(peer: book.peers.single));
     await tester.tap(find.byIcon(Icons.more_vert));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Edit note'));
-    await tester.pumpAndSettle();
+    await tapPeerMenuItem(tester, 'Edit note');
     await tester.enterText(find.byType(TextField), '');
     await tester.tap(find.text('OK'));
     await tester.pumpAndSettle();

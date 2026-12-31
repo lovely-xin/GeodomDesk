@@ -1416,7 +1416,9 @@ class ScreenAdjustor {
       {bool Function()? target}) async {
     final display = ffi.ffiModel.pi.currentDisplay;
     final current = target ?? _windowTarget();
-    if (display == kAllDisplayValue || !current() || !ffi.ffiModel.keyboard) {
+    if (display == kAllDisplayValue ||
+        !current() ||
+        !ffi.ffiModel.canChangeDisplay) {
       return;
     }
     final requested = (width: width, height: height);
@@ -1426,7 +1428,8 @@ class ScreenAdjustor {
     }
     if (_currentResolution == requested) return;
     final request = ++_resolutionSerial;
-    bool pending() => current() && request == _resolutionSerial;
+    bool pending() =>
+        current() && ffi.ffiModel.canChangeDisplay && request == _resolutionSerial;
     await bind.sessionChangeResolution(
       sessionId: ffi.sessionId,
       display: display,
@@ -1435,9 +1438,25 @@ class ScreenAdjustor {
     );
     if (!pending()) return;
 
-    // Wait for the peer's display update. Dispatch alone does not confirm a
-    // mode change, and a late reply must not resize a different tab.
-    await Future<void>.delayed(const Duration(seconds: 3));
+    // A peer can confirm before the native call returns. Wait only when
+    // the requested mode has not arrived yet.
+    if (_currentResolution != requested) {
+      final model = ffi.ffiModel;
+      final changed = Completer<void>();
+      void checkMode() {
+        if (!changed.isCompleted &&
+            (!pending() || _currentResolution == requested)) {
+          changed.complete();
+        }
+      }
+
+      model.addListener(checkMode);
+      try {
+        await changed.future.timeout(const Duration(seconds: 3), onTimeout: () {});
+      } finally {
+        model.removeListener(checkMode);
+      }
+    }
     if (!pending()) return;
     final actual = _currentResolution;
     if (actual != requested) {
@@ -1458,7 +1477,7 @@ class ScreenAdjustor {
     try {
       return await WindowController.fromWindowId(windowId).isMaximized();
     } catch (_) {
-      // The delayed resolution callback may run after the window is disposed.
+      // The window may close while the mode change is pending.
       return null;
     }
   }
@@ -1703,9 +1722,8 @@ class ScreenAdjustor {
       {bool automatic = false}) async {
     bool current() => target() && RemoteCountState.find().value == 1;
     if (!current() || (context != null && !context.mounted)) return;
-    // A resolution change is adjusted after a delay, when the menu context may
-    // already be disposed. Each desktop_multi_window window has its own engine,
-    // so that engine's first view is the current window.
+    // The menu can close before the resolution is confirmed. Each desktop
+    // window has its own engine, so its first view belongs to that window.
     final views = WidgetsBinding.instance.platformDispatcher.views;
     if (context == null && views.isEmpty) {
       return;
@@ -1747,8 +1765,10 @@ class ScreenAdjustor {
       final mediaSize = MediaQueryData.fromView(view).size;
       final frame = await _getAdjustedWindowFrame(mediaSize);
       if (frame == null || !current() || isFullscreen) return;
-      if (automatic && (await isWindowMaximized() != false || !current())) {
-        return;
+      if (automatic) {
+        if (await isWindowMaximized() != false || !current()) return;
+        // A user can select Fit or a custom scale during the native queries.
+        if (!await _usesOriginalSize() || !current()) return;
       }
       try {
         await wc.setFrame(frame);
@@ -1772,6 +1792,10 @@ class ScreenAdjustor {
     }
   }
 
+  Future<bool> _usesOriginalSize() async =>
+      await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ==
+      kRemoteViewStyleOriginal;
+
   Future<bool> isWindowCanBeAdjusted([BuildContext? context]) async {
     if (isWeb || (context != null && !context.mounted)) {
       return false;
@@ -1785,9 +1809,7 @@ class ScreenAdjustor {
     }
     final view = context != null ? View.of(context) : views.first;
     final mediaSize = MediaQueryData.fromView(view).size;
-    final viewStyle =
-        await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '';
-    if (!current() || viewStyle != kRemoteViewStyleOriginal) {
+    if (!await _usesOriginalSize() || !current()) {
       return false;
     }
     final remoteCount = RemoteCountState.find().value;
@@ -2288,7 +2310,9 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     final ffi = adjustor.ffi;
     final model = ffi.ffiModel;
     final display = model.pi.tryGetDisplayIfNotAllDisplay();
-    if (display == null || !model.keyboard) return const SizedBox.shrink();
+    if (display == null || !model.canChangeDisplay) {
+      return const SizedBox.shrink();
+    }
     final virtual = model.isVirtualDisplayResolution;
     final modes = {
       for (final mode in model.pi.resolutions)

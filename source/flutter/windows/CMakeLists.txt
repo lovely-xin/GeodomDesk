@@ -51,7 +51,7 @@ add_definitions(-DUNICODE -D_UNICODE)
 # of modifying this function.
 function(APPLY_STANDARD_SETTINGS TARGET)
   target_compile_features(${TARGET} PUBLIC cxx_std_17)
-  target_compile_options(${TARGET} PRIVATE /W4 /WX /wd"4100")
+  target_compile_options(${TARGET} PRIVATE /W4 /WX /wd4100)
   target_compile_options(${TARGET} PRIVATE /EHsc)
   # Disable VC140_1
   target_compile_options(${TARGET} PRIVATE /d2FH4-)
@@ -70,13 +70,24 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
-# Build the checked entry point in the plugin that owns D3D11Output. The
-# upstream C API discards the result of SetTexture.
+# Keep the pinned plugin's channel and ABI. Our output holds the surface
+# through the raster read and waits for Flutter's asynchronous unregister.
 if(TARGET flutter_gpu_texture_renderer_plugin)
   get_target_property(GPU_PLUGIN_DIR flutter_gpu_texture_renderer_plugin SOURCE_DIR)
-  target_sources(flutter_gpu_texture_renderer_plugin PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/gpu_texture.cpp")
+  get_target_property(GPU_SOURCES flutter_gpu_texture_renderer_plugin SOURCES)
+  list(FILTER GPU_SOURCES EXCLUDE REGEX "(^|/)d3d11_output[.]cpp$")
+  set_property(TARGET flutter_gpu_texture_renderer_plugin PROPERTY SOURCES
+    ${GPU_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/gpu_texture.cpp")
   target_include_directories(flutter_gpu_texture_renderer_plugin PRIVATE "${GPU_PLUGIN_DIR}")
+
+  if(BUILD_TESTING)
+    enable_testing()
+    add_executable(gpu_texture_test gpu_texture_test.cpp gpu_texture.cpp)
+    apply_standard_settings(gpu_texture_test)
+    target_include_directories(gpu_texture_test PRIVATE "${GPU_PLUGIN_DIR}")
+    target_link_libraries(gpu_texture_test PRIVATE flutter_wrapper_plugin d3d11)
+    add_test(NAME gpu_texture COMMAND gpu_texture_test)
+  endif()
 endif()
 
 # === Installation ===

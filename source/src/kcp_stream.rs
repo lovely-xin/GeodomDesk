@@ -75,21 +75,33 @@ static KCP_RECV_ERR_LOG: hbb_common::log_throttle::LogThrottle =
     hbb_common::log_throttle::LogThrottle::new(KCP_IO_ERR_LOG_INTERVAL);
 
 impl KcpStream {
-    // Dropping the handle stops the UDP pump before its queued FIN can leave.
-    // Keep it alive for one flush interval, but never stall on a full send window.
-    const CLOSE_FLUSH: std::time::Duration = std::time::Duration::from_millis(30);
-    pub(crate) const CLOSE_BUDGET: std::time::Duration = Self::CLOSE_FLUSH.saturating_mul(2);
+    // Keep the UDP pump alive until KCP acknowledges the last frame. A lost
+    // packet or a stalled send window must still fit in the login deadline.
+    pub(crate) const CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_millis(150);
 
     /// For framed sessions only. After a raw forward opens, bytes go to the target service.
     pub(crate) async fn send_close_reason(stream: &mut Stream) {
-        let mut msg = base::message_proto::Message::new();
-        msg.mut_misc().set_close_reason("kcp".to_owned());
-        match tokio::time::timeout(Self::CLOSE_FLUSH, stream.send(&msg)).await {
+        use tokio::io::AsyncWriteExt;
+
+        let close = async {
+            let mut msg = base::message_proto::Message::new();
+            msg.mut_misc().set_close_reason("kcp".to_owned());
+            stream.send(&msg).await?;
+            match stream {
+                Stream::Tcp(framed) => framed.0.get_mut().shutdown().await?,
+                // The mux owns its write half in a separate task.
+                Stream::Detached(_, _) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await
+                }
+                _ => {}
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        match tokio::time::timeout(Self::CLOSE_BUDGET, close).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => log::debug!("KCP close reason not sent: {}", e),
-            Err(_) => log::debug!("KCP close reason not sent: send timed out"),
+            Ok(Err(e)) => log::debug!("KCP close failed: {}", e),
+            Err(_) => log::debug!("KCP close acknowledgement timed out"),
         }
-        tokio::time::sleep(Self::CLOSE_FLUSH).await;
     }
 
     // Check the connected route before KCP queues any segments.

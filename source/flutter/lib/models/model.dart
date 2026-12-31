@@ -310,6 +310,7 @@ class FfiModel with ChangeNotifier {
   }
 
   bool get keyboard => _permissions['keyboard'] != false;
+  bool get canChangeDisplay => keyboard && !viewOnly;
 
   clear() {
     _pi = PeerInfo();
@@ -1875,26 +1876,12 @@ class FfiModel with ChangeNotifier {
       return;
     }
 
-    if (updateData.isEmpty) {
-      _pi.platformAdditions.remove(kPlatformAdditionsRustDeskVirtualDisplays);
-      _pi.platformAdditions.remove(kPlatformAdditionsAmyuniVirtualDisplays);
-    } else {
-      try {
-        final updateJson = json.decode(updateData) as Map<String, dynamic>;
-        for (final key in updateJson.keys) {
-          _pi.platformAdditions[key] = updateJson[key];
-        }
-        if (!updateJson
-            .containsKey(kPlatformAdditionsRustDeskVirtualDisplays)) {
-          _pi.platformAdditions
-              .remove(kPlatformAdditionsRustDeskVirtualDisplays);
-        }
-        if (!updateJson.containsKey(kPlatformAdditionsAmyuniVirtualDisplays)) {
-          _pi.platformAdditions.remove(kPlatformAdditionsAmyuniVirtualDisplays);
-        }
-      } catch (e) {
-        debugPrint('Failed to decode platformAdditions $e');
-      }
+    try {
+      _pi._updatePlatformAdditions(updateData.isEmpty
+          ? const <String, dynamic>{}
+          : json.decode(updateData) as Map<String, dynamic>);
+    } catch (e) {
+      debugPrint('Failed to decode platformAdditions $e');
     }
 
     cachedPeerData.peerInfo['platform_additions'] =
@@ -5109,6 +5096,18 @@ class PeerInfo with ChangeNotifier {
 
   RxInt displaysCount = 0.obs;
   RxBool isSet = false.obs;
+
+  void _updatePlatformAdditions(Map<String, dynamic> update) {
+    platformAdditions.addAll(update);
+    // A driver omits its list or count when the last display is removed.
+    for (final key in const [
+      kPlatformAdditionsRustDeskVirtualDisplays,
+      kPlatformAdditionsAmyuniVirtualDisplays,
+    ]) {
+      if (!update.containsKey(key)) platformAdditions.remove(key);
+    }
+    notifyListeners();
+  }
 
   bool get isWayland => platformAdditions[kPlatformAdditionsIsWayland] == true;
   bool get isInstalled =>

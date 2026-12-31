@@ -10,6 +10,7 @@ import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
+import 'package:uuid/uuid.dart';
 import 'package:bot_toast/bot_toast.dart';
 
 import '../utils/http_service.dart' as http;
@@ -341,7 +342,8 @@ class AbModel {
                 settings?['geodom_recent_sync'] == 2) &&
                 Uri.parse(await bind.mainGetApiServer()).scheme == 'https',
             session.token, edits: settings?['geodom_recent_edits'] == 1,
-                revisions: settings?['geodom_recent_revisions'] == 1);
+                revisions: settings?['geodom_recent_revisions'] == 1,
+                moves: settings?['geodom_recent_move'] == 1);
         session.check();
         _maxPeerOneAb = settings?['max_peer_one_ab'] ?? 0;
       }

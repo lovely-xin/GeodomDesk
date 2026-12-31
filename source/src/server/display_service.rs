@@ -614,20 +614,26 @@ impl ChangedResolution {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub(super) fn set_remote_resolution(name: &str, mode: &Resolution) -> ResultType<()> {
+pub(super) fn set_remote_resolution(name: &str, mode: &Resolution, conn_id: i32) -> ResultType<()> {
     hbb_common::anyhow::ensure!(mode.width > 0 && mode.height > 0, "Invalid resolution");
     // Serialize OS mode switches with last-viewer cleanup. Capture can still
     // read the last successful mode while the display driver is busy.
     let _change = MODE_CHANGE.lock().unwrap();
-    #[cfg(windows)]
-    if virtual_display_manager::is_session_display(name) {
-        return crate::platform::change_resolution(name, mode.width as _, mode.height as _);
+    // A replacement connection may have arrived while the driver was busy.
+    if !super::connection::current_resolution_viewer(&AUTHED_CONNS.lock().unwrap(), conn_id) {
+        return Ok(());
     }
     let target = (mode.width, mode.height);
-    let previous =
-        crate::platform::switch_resolution(name, mode.width as _, mode.height as _, None)?;
+    let Some(current) = crate::platform::switch_resolution(
+        name,
+        mode.width as _,
+        mode.height as _,
+        crate::platform::ModeChange::Request,
+    )?
+    else {
+        return Ok(());
+    };
     let mut modes = CHANGED_RESOLUTIONS.write().unwrap();
-    let current = previous.unwrap_or(target);
     let original = modes.get(name).map_or(current, |last| last.original_at(current));
     if original == target {
         modes.remove(name);
@@ -640,15 +646,40 @@ pub(super) fn set_remote_resolution(name: &str, mode: &Resolution) -> ResultType
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(super) fn restore_resolutions() {
     let _change = MODE_CHANGE.lock().unwrap();
-    if AUTHED_CONNS.lock().unwrap().iter().any(|c| c.conn_type == AuthConnType::Remote) {
-        return;
-    }
-    let modes = std::mem::take(&mut *CHANGED_RESOLUTIONS.write().unwrap());
-    for (name, mode) in modes {
-        let (w, h) = mode.original;
-        if let Err(e) = crate::platform::switch_resolution(&name, w as _, h as _, Some(mode.changed)) {
-            log::error!("Failed to restore display '{name}' to {w}x{h}: {e}");
+    restore_while_idle(
+        &CHANGED_RESOLUTIONS,
+        || super::connection::has_desktop_viewer(&AUTHED_CONNS.lock().unwrap()),
+        |name, mode| {
+            let (w, h) = mode.original;
+            if let Err(e) = crate::platform::switch_resolution(
+                name,
+                w as _,
+                h as _,
+                crate::platform::ModeChange::Restore(mode.changed),
+            ) {
+                log::error!("Failed to restore display '{name}' to {w}x{h}: {e}");
+            }
+        },
+    );
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn restore_while_idle(
+    pending: &RwLock<HashMap<String, ChangedResolution>>,
+    has_viewer: impl Fn() -> bool,
+    mut restore: impl FnMut(&str, ChangedResolution),
+) {
+    // MODE_CHANGE serializes writers, but a viewer can join during a driver call.
+    // Leave untouched displays visible to that viewer and restore them on last exit.
+    let names: Vec<_> = pending.read().unwrap().keys().cloned().collect();
+    for name in names {
+        if has_viewer() {
+            break;
         }
+        let Some(mode) = pending.write().unwrap().remove(&name) else {
+            continue;
+        };
+        restore(&name, mode);
     }
 }
 
@@ -1059,6 +1090,38 @@ async fn login_displays() -> ResultType<Vec<Display>> {
         Err(e) => log::warn!("Headless display task failed: {e}"),
     }
     try_get_displays()
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+#[test]
+fn resolution_restore_pauses_if_a_viewer_joins_between_displays() {
+    let pending = RwLock::new(HashMap::new());
+    for name in ["A", "B"] {
+        pending.write().unwrap().insert(
+            name.to_owned(),
+            ChangedResolution {
+                original: (3840, 2160),
+                changed: (1920, 1080),
+            },
+        );
+    }
+    let joined = std::cell::Cell::new(false);
+    let mut restored = Vec::new();
+    restore_while_idle(
+        &pending,
+        || joined.get(),
+        |name, _| {
+            assert!(pending.try_read().is_ok());
+            restored.push(name.to_owned());
+            joined.set(true);
+        },
+    );
+    assert_eq!(restored.len(), 1);
+    assert_eq!(pending.read().unwrap().len(), 1);
+    restore_while_idle(&pending, || false, |name, _| restored.push(name.to_owned()));
+    restored.sort();
+    assert_eq!(restored, ["A", "B"]);
+    assert!(pending.read().unwrap().is_empty());
 }
 
 #[cfg(test)]

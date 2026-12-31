@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    io::Write,
     net::SocketAddrV4,
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
@@ -18,6 +19,8 @@ pub const WAIT: Duration = Duration::from_secs(90);
 pub const GRACE: Duration = Duration::from_secs(35);
 pub const INVITE_LIFE: Duration = Duration::from_secs(300);
 pub const LIMIT: usize = 24;
+const UNSAVED_REVOCATION: &str =
+    "撤销尚未保存，本次运行已阻止此设备。请检查配置目录和可用空间，退出前重试撤销。";
 
 #[derive(Clone)]
 pub struct Node {
@@ -331,6 +334,16 @@ impl State {
             &self.status
         }
     }
+    // A session can end before the revocation is saved, or leave the history
+    // while the operator is still fixing the storage error.
+    pub(crate) fn apply_revocation_notice(&self, id: &str, row: &mut Value) -> bool {
+        let pending = self.pending_revocations.contains(id);
+        if pending {
+            row["next"] = json!("retry_revocation");
+            row["message"] = json!(UNSAVED_REVOCATION);
+        }
+        pending
+    }
     pub(crate) fn render_snapshot(&self, ui: bool) -> Value {
         let host = self.host.as_ref().map(|h| {
             let mut v = json!({"addr":h.addr,"offering":h.offer.is_some()});
@@ -361,7 +374,11 @@ impl State {
         let links = self
             .links
             .iter()
-            .map(|(id, l)| l.view(id, ui))
+            .map(|(id, l)| {
+                let mut row = l.view(id, ui);
+                self.apply_revocation_notice(id, &mut row);
+                row
+            })
             .collect::<Vec<_>>();
         let mut value = json!({
             "ok": true, "version": crate::VERSION, "id": self.me.id,
@@ -459,10 +476,17 @@ impl State {
                 Err(problem(
                     "revocation_pending",
                     "retry_revocation",
-                    "已在本次运行中阻止此设备，请修复存储问题后在退出前重试撤销",
+                    UNSAVED_REVOCATION,
                 ))
             }
         }
+    }
+    pub(crate) fn retry_pending_revocations(&mut self) -> Result<()> {
+        if !self.pending_revocations.is_empty() {
+            self.me.retry_revocations(&self.pending_revocations)?;
+            self.pending_revocations.clear();
+        }
+        Ok(())
     }
     pub fn pause(&mut self) {
         self.generation = self.generation.wrapping_add(1);
@@ -518,10 +542,21 @@ impl Node {
     }
     pub fn shutdown(&self) {
         let mut s = self.state();
+        if s.closing {
+            return;
+        }
         s.closing = true;
         s.pause();
         for l in s.links.values_mut().filter(|l| l.phase.active()) {
             l.end(Phase::Closed, "程序已退出")
+        }
+        // A late revocation can arrive after the last window update.
+        if s.retry_pending_revocations().is_err() {
+            drop(s);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "GeodomLink 退出时未能保存撤销。下次打开时原互信可能再次生效，请核对互信设备。"
+            );
         }
     }
 }

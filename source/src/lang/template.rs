@@ -938,6 +938,18 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Please change codec and try again.", ""),
         ("Failed to take screenshot, please try again later.", ""),
         ("No cached screenshot", ""),
+        ("Transfer file list changed. Restart the transfer.", ""),
+        ("Transfer source changed. Restart the transfer.", ""),
         ("Waiting for receiver confirmation", ""),
+        ("Copy ID", ""),
+        ("Edit ID", ""),
+        ("Only saved IDs in Recent or Favorites can be edited.", ""),
+        ("Use 6 to 64 letters, digits, hyphens or underscores.", ""),
+        ("Edit the ID in this record. Device details and preferences are kept. Passwords and trust are not transferred.", ""),
+        ("This entry cannot be changed. Check that the device is idle and the new ID is available.", ""),
+        ("Connect to a server that supports editing synced device IDs and try again.", ""),
+        ("Device record changed. Sync the list and try again.", ""),
+        ("Could not confirm the change. Sync the device list before trying again.", ""),
+        ("The ID was updated in the cloud. Close active connections and sync this device again.", ""),
     ].iter().cloned().collect();
 }

@@ -96,18 +96,19 @@ try {
   if($info.ProductName -cne 'GeodomDesk' -or $info.ProductVersion -cne $expectedVersion){throw 'Installed application identity or version mismatch'}
   function Read-Option([string]$Name) {return Invoke-Client -ClientArgs @('--option',$Name)}
   $appRoot=Split-Path -Parent $installed
-  # Compare the installed payload with the catalog-verified files from this build.
-  $displaySource=Join-Path $PSScriptRoot '..\..\..\source\flutter\build\windows\x64\runner\Release\virtual_display'
-  $displayInstall=Join-Path $appRoot 'virtual_display'
-  foreach($name in 'MttVDD.inf','MttVDD.dll','MttVDD.cat','LICENSE.txt'){
-    $stagedHash=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $displaySource $name)).Hash
-    $installedHash=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $displayInstall $name)).Hash
-    if(-not $stagedHash -or $installedHash -cne $stagedHash){throw "Installed virtual display file differs from the verified bundle: $name"}
-  }
-  Write-Output 'Virtual display package and license verified without installing the driver.'
+  $compareBundle=Join-Path $PSScriptRoot 'compare-windows-bundle.ps1'
+  $staged=Join-Path $PSScriptRoot '..\..\..\source\flutter\build\windows\x64\runner\Release'
+  & $compareBundle -Staged $staged -Installed $appRoot
   $cli=Join-Path $appRoot 'geodomdesk-cli.exe'
+  # The runner's --version omits the revision used by the update channel.
+  $expectedRelease="GeodomDesk $($config.version)-r$env:BUILD_NUMBER"
+  $coreVersion=Invoke-Client -ClientArgs @('--terminal-cli','--version')
+  if($coreVersion -cne $expectedRelease){throw "Installed core version mismatch: $coreVersion, expected $expectedRelease"}
+  $cliVersion=(& $cli --version | Out-String).Trim()
+  if($LASTEXITCODE -ne 0 -or $cliVersion -cne $expectedRelease){throw "Installed terminal CLI version mismatch: $cliVersion, expected $expectedRelease"}
   $helpText=(& $cli --help | Out-String)
   if($LASTEXITCODE -ne 0 -or $helpText -notmatch 'geodomdesk-cli exec' -or $helpText -notmatch '--admin-user' -or $helpText -notmatch '--prelogin-user'){throw 'Installed terminal CLI did not return the expected help'}
+  if($helpText -cnotmatch '(?m)^Bundled CLI:\r?$'){throw 'Installed terminal CLI is not the bundled launcher'}
   $remoteConfigOption='allow-remote-config-modification'
   if((Read-Option $remoteConfigOption) -cne 'Y'){throw 'Remote configuration permission is not enabled by default'}
   $null=Invoke-Client -ClientArgs @('--option',$remoteConfigOption,'N')
@@ -283,6 +284,8 @@ try {
   }
   Write-Output 'Native installation and fixed connection settings verified; external configuration ignored and no password provisioned.'
   & (Join-Path $PSScriptRoot 'test-windows-import.ps1') -Client $installed -BuildConfig $BuildConfig
+  # Recheck after the repair, rollback and update scenarios.
+  & $compareBundle -Staged $staged -Installed $appRoot
   $engine = Join-Path (Split-Path -Parent $installed) 'flutter_windows.dll'
   if ((Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash -ne $env:ENGINE_SHA256) {
     throw 'Installed Windows engine differs from the validated build'

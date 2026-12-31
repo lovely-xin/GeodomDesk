@@ -48,7 +48,7 @@ impl VideoOutput {
     ) -> Arc<Message> {
         self.write = receipt.as_ref().map(|r| {
             let bytes = match &msg.video_frame().union {
-                Some(video_frame::Union::Av1s(frames)) => {
+                Some(video_frame::Union::Av1s(frames) | video_frame::Union::Av1Page(frames)) => {
                     frames.frames.iter().map(|f| f.data.len()).sum()
                 }
                 _ => 0,

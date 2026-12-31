@@ -75,6 +75,7 @@ pub(super) enum Event {
     Restore,
     Toggle(i32, bool),
     Report(Vec<i32>),
+    Accepted,
     AddFailed { temporary: bool },
 }
 
@@ -83,11 +84,20 @@ pub(super) enum Action {
     None,
     Send(i32),
     HideRestoreError,
+    ShowAddError,
 }
 
 struct Add {
     index: i32,
     restore: bool,
+}
+
+// The connection-specific reply and the shared display list can arrive in either order.
+#[derive(Default)]
+struct Receipt {
+    id: u64,
+    accepted: bool,
+    visible: bool,
 }
 
 pub(super) struct Displays {
@@ -96,6 +106,7 @@ pub(super) struct Displays {
     // Legacy errors have no request ID. Only the first addition is on the wire.
     pending: Vec<Add>,
     sent: Instant,
+    receipt: Option<Receipt>,
 }
 
 fn remove(slots: &mut Vec<i32>, index: i32) {
@@ -115,12 +126,28 @@ impl Displays {
             attached: driver.attached(additions)?,
             pending: Vec::new(),
             sent: Instant::now(),
+            receipt: (additions
+                .get("virtual_display_receipts")
+                .and_then(Value::as_bool)
+                == Some(true))
+            .then(Receipt::default),
         })
     }
 
     pub(super) fn report(&self, additions: &str) -> Option<Event> {
         let values = serde_json::from_str(additions).ok()?;
         self.driver.attached(&values).map(Event::Report)
+    }
+
+    pub(super) fn request_id(&self) -> u64 {
+        self.receipt.as_ref().map_or(0, |r| r.id)
+    }
+
+    pub(super) fn expects(&self, id: u64, index: i32) -> bool {
+        self.receipt
+            .as_ref()
+            .is_some_and(|r| id != 0 && r.id == id && !r.accepted)
+            && self.pending.first().is_some_and(|add| add.index == index)
     }
 
     pub(super) fn has_pending(&self) -> bool {
@@ -135,11 +162,37 @@ impl Displays {
         let Some(add) = self.pending.first() else {
             return Action::None;
         };
+        if let Some(r) = &mut self.receipt {
+            r.id = r.id.wrapping_add(1).max(1);
+            r.accepted = false;
+            r.visible = false;
+        }
         self.sent = Instant::now();
         Action::Send(add.index)
     }
 
+    fn confirm(&mut self, saved: &mut Vec<i32>) -> Action {
+        if self
+            .receipt
+            .as_ref()
+            .is_some_and(|r| !r.visible || !r.accepted)
+        {
+            return Action::None;
+        }
+        let add = self.pending.remove(0);
+        if !add.restore {
+            saved.push(add.index);
+        }
+        self.next()
+    }
+
     pub(super) fn apply(&mut self, event: Event, preference: &str) -> (Action, Option<String>) {
+        if self.pending.is_empty() {
+            if let Event::Report(indices) = event {
+                self.attached = indices;
+                return (Action::None, None);
+            }
+        }
         // Some legacy drivers return neither an error nor a display update. Allow a
         // later explicit attempt without resending an unconfirmed request on a timer.
         if matches!(event, Event::Toggle(..)) && self.sent.elapsed() >= Duration::from_secs(30) {
@@ -164,7 +217,10 @@ impl Displays {
                 return (self.next(), None);
             }
             Event::Toggle(index, true) if self.driver.accepts(index) => {
-                if self.attached.len() + self.pending.len() >= MAX
+                // The shared list can include the first addition before its private receipt.
+                let listed = self.has_pending() && self.receipt.as_ref().is_some_and(|r| r.visible);
+                let count = self.attached.len() + self.pending.len() - usize::from(listed);
+                if count >= MAX
                     || (index != 0
                         && (self.attached.contains(&index)
                             || self.pending.iter().any(|p| p.index == index)))
@@ -208,24 +264,47 @@ impl Displays {
                 for &index in &self.attached {
                     remove(&mut added, index);
                 }
-                self.attached = indices;
-                let confirmed = self
-                    .pending
-                    .first()
-                    .is_some_and(|p| added.contains(&p.index));
-                if confirmed && !self.pending[0].restore {
-                    saved.push(self.pending[0].index);
+                let index = self.pending[0].index;
+                let mut appeared = added.contains(&index);
+                if let Some(r) = &mut self.receipt {
+                    // A count-only driver cannot identify which display disappeared.
+                    if r.visible
+                        && (!indices.contains(&index)
+                            || (index == 0 && indices.len() < self.attached.len()))
+                    {
+                        self.cancel();
+                        self.attached = indices;
+                        return (Action::None, None);
+                    }
+                    // Subsequent Amyuni count increases belong to other additions.
+                    appeared &= !r.visible;
+                    r.visible |= appeared;
                 }
+                self.attached = indices;
+                if appeared {
+                    remove(&mut added, index);
+                }
+                // An unsent addition may already have been made by another viewer.
                 for index in added {
-                    if let Some(i) = self.pending.iter().position(|p| p.index == index) {
-                        self.pending.remove(i);
+                    if let Some(i) = self.pending[1..].iter().position(|p| p.index == index) {
+                        self.pending.remove(i + 1);
                     }
                 }
-                if confirmed {
-                    self.next()
+                if appeared {
+                    self.confirm(&mut saved)
                 } else {
                     Action::None
                 }
+            }
+            Event::Accepted => {
+                let Some(r) = &mut self.receipt else {
+                    return (Action::None, None);
+                };
+                if self.pending.is_empty() {
+                    return (Action::None, None);
+                }
+                r.accepted = true;
+                self.confirm(&mut saved)
             }
             Event::AddFailed { temporary } => {
                 let Some(failed) = self.pending.first() else {
@@ -242,6 +321,8 @@ impl Displays {
                 self.cancel();
                 if restore_only {
                     Action::HideRestoreError
+                } else if self.receipt.is_some() {
+                    Action::ShowAddError
                 } else {
                     Action::None
                 }
@@ -264,10 +345,15 @@ pub(super) fn add_failure(kind: &str, title: &str, text: &str, link: &str) -> Op
     if kind != "nook-nocancel-hasclose" || title != "Virtual display" || !link.is_empty() {
         return None;
     }
+    // An unrecognized driver error ends this attempt. Only a known setup
+    // failure invalidates previously confirmed slots on the next connection.
     let temporary = text != "idd_not_support_under_win10_2004_tip"
-        && matches!(
+        && !matches!(
             text.strip_prefix("Failed to plug in virtual display: ")?,
-            "No permission" | "Privacy mode is active." | "Display change in progress"
+            "Failed to install driver."
+                | "Virtual display driver files changed. Repair the installation."
+                | "Invalid driver manifest"
+                | "Invalid virtual display index"
         );
     Some(Event::AddFailed { temporary })
 }
@@ -301,6 +387,9 @@ mod tests {
             "No permission",
             "Privacy mode is active.",
             "Display change in progress",
+            "The virtual display is managed by other processes.",
+            "Windows did not enumerate the virtual display in time",
+            "Unexpected driver error",
         ] {
             let mut d = displays("rustdesk_idd");
             assert_eq!(d.apply(Restore, "1,2"), (Send(1), None));
@@ -359,6 +448,53 @@ mod tests {
     }
 
     #[test]
+    fn shared_display_lists_do_not_acknowledge_another_viewers_addition() {
+        for (driver, index) in [("rustdesk_idd", 1), ("amyuni_idd", 0)] {
+            let data = serde_json::json!({
+                "is_installed": true, "idd_impl": driver, "virtual_display_receipts": true
+            });
+            let peer = serde_json::from_value(data).unwrap();
+            let mut d = Displays::from_peer("Windows", &peer).unwrap();
+            assert_eq!(d.apply(Toggle(index, true), ""), (Send(index), None));
+            let first = d.request_id();
+            assert!(d.expects(first, index));
+            assert!(!d.expects(0, index));
+            assert!(!d.expects(first, index + 1));
+            assert_eq!(d.apply(Report(vec![index]), ""), (Action::None, None));
+            assert_eq!(
+                d.apply(failure("Display change in progress"), ""),
+                (Action::ShowAddError, None)
+            );
+            assert!(!d.expects(first, index));
+
+            d.apply(Report(vec![]), "");
+            assert_eq!(d.apply(Toggle(index, true), ""), (Send(index), None));
+            assert!(!d.expects(first, index));
+            assert_eq!(d.apply(Accepted, ""), (Action::None, None));
+            assert!(!d.expects(d.request_id(), index));
+            assert_eq!(
+                d.apply(Report(vec![index]), ""),
+                (Action::None, Some(index.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_reverted_amyuni_count_cannot_confirm_an_earlier_addition() {
+        let data = serde_json::json!({
+            "is_installed": true, "idd_impl": "amyuni_idd", "virtual_display_receipts": true,
+            "amyuni_virtual_displays": 1
+        });
+        let mut d = Displays::from_peer("Windows", &serde_json::from_value(data).unwrap()).unwrap();
+        assert_eq!(d.apply(Toggle(0, true), "0"), (Send(0), None));
+        let id = d.request_id();
+        assert_eq!(d.apply(Report(vec![0, 0]), "0"), (Action::None, None));
+        assert_eq!(d.apply(Report(vec![0]), "0"), (Action::None, None));
+        assert!(!d.expects(id, 0));
+        assert_eq!(d.apply(Report(vec![0, 0]), "0"), (Action::None, None));
+    }
+
+    #[test]
     fn pending_additions_wait_for_confirmation_and_stop_on_cancel() {
         let mut d = displays("rustdesk_idd");
         assert_eq!(d.apply(Restore, "1,3"), (Send(1), None));
@@ -370,5 +506,36 @@ mod tests {
             (Send(-1), Some(String::new()))
         );
         assert_eq!(d.apply(Report(vec![1, 3]), ""), (Action::None, None));
+        assert_eq!(d.apply(Toggle(1, true), ""), (Action::None, None));
+        assert_eq!(d.apply(Report(vec![3]), ""), (Action::None, None));
+        assert_eq!(d.apply(Toggle(1, true), ""), (Send(1), None));
+    }
+
+    #[test]
+    fn a_listed_addition_waiting_for_its_receipt_only_uses_one_slot() {
+        for (driver, listed, third, fourth) in [
+            ("rustdesk_idd", vec![1, 2, 3], 3, 4),
+            ("amyuni_idd", vec![0; 3], 0, 0),
+        ] {
+            let mut d = displays(driver);
+            d.receipt = Some(Receipt::default());
+            d.apply(Report(listed[..2].to_vec()), "");
+            assert_eq!(d.apply(Toggle(third, true), ""), (Send(third), None));
+            assert_eq!(d.apply(Report(listed), ""), (Action::None, None));
+            assert_eq!(d.apply(Toggle(fourth, true), ""), (Action::None, None));
+            assert_eq!(d.apply(Accepted, "").0, Send(fourth));
+        }
+    }
+
+    #[test]
+    fn another_amyuni_display_can_fill_the_last_slot_before_the_receipt() {
+        let mut d = displays("amyuni_idd");
+        d.receipt = Some(Receipt::default());
+        d.apply(Report(vec![0; 2]), "");
+        d.apply(Toggle(0, true), "");
+        d.apply(Report(vec![0; 3]), "");
+        d.apply(Toggle(0, true), "");
+        assert_eq!(d.apply(Report(vec![0; 4]), ""), (Action::None, None));
+        assert_eq!(d.apply(Accepted, ""), (Action::None, Some("0".into())));
     }
 }

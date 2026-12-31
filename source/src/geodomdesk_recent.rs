@@ -87,10 +87,16 @@ fn millis(time: SystemTime) -> u64 {
 }
 
 fn device_id(id: &str) -> bool {
-    (6..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    PeerConfig::is_recent_id(id)
+}
+
+// A settings edit is not proof of a visit. Do not replace a known device
+// or resurrect a removed ID after the deletion history was compacted.
+#[cfg(feature = "flutter")]
+pub(crate) fn can_add_device_id(id: &str) -> bool {
+    cached_account_peers().map_or(true, |(_, peers, floor)| {
+        floor == 0 && !peers.iter().any(|peer| peer.id == id)
+    })
 }
 
 fn preference(value: &str) -> &str {

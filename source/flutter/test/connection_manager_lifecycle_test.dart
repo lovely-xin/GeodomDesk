@@ -20,12 +20,12 @@ import 'fixtures/ui_preview.dart';
 
 class _CloseBinding extends ClientBinding {
   int preferenceWrites = 0;
-  int inputCleanups = 0;
+  int mouseMessages = 0;
 
   @override
   void sessionEnqueueMouse(
       {required SessionID sessionId, required String msg, dynamic hint}) {
-    if (jsonDecode(msg)['relative_mouse_mode'] == '0') inputCleanups++;
+    mouseMessages++;
   }
 
   @override
@@ -103,6 +103,9 @@ void main() {
     platformFFI.setBindingForTesting(binding);
     await initGlobalFFI();
     desktopType = DesktopType.cm;
+
+    var inputCleanups = 0;
+    gFFI.inputModel.onRelativeMouseModeDisabled = () => inputCleanups++;
     final model = gFFI.serverModel;
     const channel = MethodChannel('window_manager');
     final calls = <String>[];
@@ -145,7 +148,8 @@ void main() {
     expect(await first, isFalse);
     expect(binding.disconnected, isEmpty);
     expect(binding.preferenceWrites, 0);
-    expect(binding.inputCleanups, 0);
+    expect(inputCleanups, 0);
+    expect(binding.mouseMessages, 0);
     expect(model.clients, hasLength(2));
     expect(calls, isNot(contains('hide')));
     expect(calls, isNot(contains('close')));
@@ -158,7 +162,8 @@ void main() {
     expect(await second, isFalse, reason: 'no second native close');
     expect(binding.disconnected, [1, 2]);
     expect(binding.preferenceWrites, 1);
-    expect(binding.inputCleanups, 1);
+    expect(inputCleanups, 1);
+    expect(binding.mouseMessages, 0);
     expect(calls.where((method) => method == 'close'), hasLength(1));
     await tester.pumpWidget(const SizedBox.shrink());
     model.dispose();

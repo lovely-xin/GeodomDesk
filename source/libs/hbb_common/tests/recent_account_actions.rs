@@ -296,6 +296,7 @@ fn check_account_migration(file: &std::path::Path) {
     fs::rename(&backup, file).unwrap();
     assert_eq!(LocalConfig::get_option_from_file("access_token"), "cached");
     check_batch_and_late_ack(&current, id);
+    check_edit_connection_id(&current, file);
 }
 
 fn check_batch_and_late_ack(account: &str, id: &str) {
@@ -352,4 +353,113 @@ fn check_batch_and_late_ack(account: &str, id: &str) {
     assert!(fs::read_dir(root).unwrap().all(|p| !p.unwrap().path()
         .extension().is_some_and(|e| e.to_string_lossy().starts_with("pending-"))));
     let _ = fs::remove_dir(root);
+}
+
+// Exercise the same account and directory as the bridge. Read the saved
+// profiles and the favorites from disk, not a UI-side copy.
+fn check_edit_connection_id(account: &str, file: &std::path::Path) {
+    use hbb_common::config::{load_path, store_path, RECENT_CREDENTIAL_AT, RECENT_VISITED_AT};
+
+    let (old, new, third, other) = ("555000111", "Office_2", "555000222", "555000333");
+    let edit = |token, action, from: &str, to: &str| {
+        LocalConfig::edit_devices(token, account, action, vec![from.into(), to.into()], true, 0)
+    };
+    let source = PeerConfig::path(old);
+    let target = PeerConfig::path(new);
+    let untouched = PeerConfig::path(other);
+    let mut p = PeerConfig::default();
+    p.info.platform = "Windows".into();
+    p.info.hostname = "office-host".into();
+    p.view_style = "adaptive".into();
+    p.image_quality = "best".into();
+    p.keyboard_mode = "map".into();
+    p.options.insert("alias".into(), "Office".into());
+    p.options.insert("force-always-relay".into(), "Y".into());
+    p.options.insert(RECENT_VISITED_AT.into(), "111".into());
+    p.ui_flutter.insert("wm_remote".into(), "position".into());
+    p.ui_flutter.insert("unknown-field".into(), "fixture".into());
+    p.password = vec![42; 32];
+    p.trusted_device_v2 = "fixture".into();
+    let private = ["rdp_password", "os-username", "os-password", RECENT_CREDENTIAL_AT, "geodom-recent-edit-hash"];
+    for key in private {
+        p.options.insert(key.into(), "112".into());
+    }
+    p.port_forwards.push((1, "localhost".into(), 2));
+    store_path(source.clone(), &p).unwrap();
+    store_path(untouched.clone(), &p).unwrap();
+    let before = fs::read(&source).unwrap();
+    let unaffected = fs::read(&untouched).unwrap();
+    let queued = LocalConfig::get_option(DELETE);
+    LocalConfig::set_fav(vec![other.into()]);
+    assert!(edit("cached", "replace-favorite", old, new).is_err());
+    LocalConfig::set_fav(vec![old.into(), other.into()]);
+    for invalid in ["", old, "bad!", "../bad", "12345", other] {
+        assert!(edit("cached", "replace-recent", old, invalid).is_err());
+    }
+    assert!(edit("stale", "replace-recent", old, new).is_err());
+    fs::write(&target, b"occupied").unwrap();
+    assert!(edit("cached", "replace-favorite", old, new).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"occupied");
+    fs::remove_file(&target).unwrap();
+
+    let backup = file.with_extension("id-test");
+    fs::rename(file, &backup).unwrap();
+    fs::create_dir(file).unwrap();
+    assert!(edit("cached", "replace-recent", old, new).is_err());
+    fs::remove_dir(file).unwrap();
+    fs::rename(backup, file).unwrap();
+    assert_eq!(LocalConfig::get_fav(), [old, other]);
+    assert_eq!(fs::read(&source).unwrap(), before);
+    assert!(!target.exists());
+
+    edit("cached", "check-favorite", old, new).unwrap();
+    assert_eq!(LocalConfig::get_fav(), [old, other]);
+    assert_eq!(fs::read(&source).unwrap(), before);
+    assert!(!target.exists());
+    assert!(LocalConfig::edit_devices("cached", account, "follow-recent",
+        vec![old.into(), new.into()], true, 101).is_err());
+
+    for (action, from, to) in [("replace-favorite", old, new), ("replace-recent", new, third)] {
+        edit("cached", action, from, to).unwrap();
+        assert_eq!(LocalConfig::get_fav(), [to, other]);
+        assert!(fs::read_to_string(file).unwrap().contains(to));
+        assert_eq!(LocalConfig::get_option(DELETE), queued);
+        assert_eq!(LocalConfig::get_option_from_file(DELETE), queued);
+        assert!(!PeerConfig::path(from).exists());
+        assert_eq!(fs::read(&untouched).unwrap(), unaffected);
+        // Normal peer reads strip trust fields, so check the on-disk profile first.
+        let saved: PeerConfig = load_path(PeerConfig::path(to));
+        assert_eq!(saved.info.hostname, p.info.hostname);
+        assert_eq!(saved.info.platform, p.info.platform);
+        assert_eq!(saved.view_style, p.view_style);
+        assert_eq!(saved.image_quality, p.image_quality);
+        assert_eq!(saved.keyboard_mode, p.keyboard_mode);
+        assert_eq!(saved.options["alias"], "Office");
+        assert_eq!(saved.options["force-always-relay"], "Y");
+        assert_eq!(saved.ui_flutter["wm_remote"], "position");
+        assert!(!saved.ui_flutter.contains_key("unknown-field"));
+        assert_eq!(saved.legacy_order(), Some(111));
+        assert_eq!(saved.recent_visit(), 0);
+        assert!(saved.password.is_empty() && saved.trusted_device_v2.is_empty());
+        assert!(saved.port_forwards.is_empty());
+        assert!(private.iter().all(|key| !saved.options.contains_key(*key)));
+        let rows = PeerConfig::peers(Some(vec![old.into(), new.into(), third.into()]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, to);
+        assert!(edit("cached", "replace-recent", old, third).is_err());
+    }
+    let cloud = vec!["Cloud_1".into(), "Cloud_2".into()];
+    LocalConfig::set_fav(vec![third.into(), "Cloud_1".into(), other.into()]);
+    LocalConfig::edit_devices("cached", account, "check-favorite-cloud", cloud.clone(), true, 0).unwrap();
+    assert_eq!(LocalConfig::get_fav(), [third, "Cloud_1", other]);
+    LocalConfig::edit_devices("cached", account, "follow-recent-cloud", cloud, true, 115).unwrap();
+    assert_eq!(LocalConfig::get_fav(), [third, "Cloud_2", other]);
+    assert!(!PeerConfig::path("Cloud_2").exists());
+    assert_eq!(LocalConfig::get_option_from_file(DELETE), queued);
+    LocalConfig::edit_devices("cached", account, "follow-recent",
+        vec![third.into(), old.into()], true, 120).unwrap();
+    assert_eq!(LocalConfig::get_fav(), [old, "Cloud_2", other]);
+    assert_eq!(load_path::<PeerConfig>(PeerConfig::path(old)).info.hostname, p.info.hostname);
+    fs::remove_file(PeerConfig::path(old)).unwrap();
+    fs::remove_file(untouched).unwrap();
 }

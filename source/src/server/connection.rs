@@ -69,6 +69,7 @@ type VideoSender = mpsc::UnboundedSender<(Option<video_service::FrameReceipt>, A
 
 #[cfg(any(target_os = "android", all(test, not(target_os = "ios"))))]
 mod android_input;
+mod display_control;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod held_input;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -282,6 +283,7 @@ pub struct ConnInner {
     tx_video: Option<VideoSender>,
     // Set only on a new display subscription, never on the original connection.
     pub(super) display_switch: bool,
+    pub(super) av1_page: Option<crate::av1_page::Permit>,
 }
 
 struct InputMouse {
@@ -411,6 +413,29 @@ impl Drop for OwnedWindowsToken {
         }
     }
 }
+
+#[cfg(any(windows, test))]
+fn virtual_display_reply(t: &ToggleVirtualDisplay, error: Option<String>) -> Option<Message> {
+    let mut msg = Message::new();
+    if t.on && t.request_id != 0 {
+        msg.mut_misc()
+            .set_virtual_display_result(VirtualDisplayResult {
+                request_id: t.request_id,
+                display: t.display,
+                error: error.unwrap_or_default(),
+                ..Default::default()
+            });
+    } else {
+        msg.set_message_box(MessageBox {
+            msgtype: "nook-nocancel-hasclose".into(),
+            title: "Virtual display".into(),
+            text: error?,
+            ..Default::default()
+        });
+    }
+    Some(msg)
+}
+
 pub struct Connection<'a> {
     inner: ConnInner,
     display_idx: usize,
@@ -546,6 +571,7 @@ impl ConnInner {
             voice: None,
             tx_video,
             display_switch: false,
+            av1_page: None,
         }
     }
 
@@ -2300,6 +2326,7 @@ impl Connection<'_> {
             );
             if crate::platform::is_installed() {
                 platform_additions.extend(virtual_display_manager::get_platform_additions());
+                platform_additions.insert("virtual_display_receipts".into(), json!(true));
             }
             platform_additions.insert(
                 "supported_privacy_mode_impl".into(),
@@ -2423,7 +2450,14 @@ impl Connection<'_> {
                 0
             },
         );
+        self.inner.av1_page = (self.lr.av1_page_offer
+            && !self.lr.video_ack_required
+            && self.supports_adaptive_video()
+            && self.video_receipts.capacity() > 0
+            && crate::av1_page::enabled())
+            .then(Default::default);
         pi.features = Some(Features {
+            av1_page_agreed: self.inner.av1_page.is_some(),
             video_receipt_window: self.video_receipts.capacity(),
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4214,10 +4248,7 @@ impl Connection<'_> {
                         self.handle_switch_display(s).await;
                     }
                     Some(misc::Union::CaptureDisplays(displays)) => {
-                        let add = displays.add.iter().map(|d| *d as usize).collect::<Vec<_>>();
-                        let sub = displays.sub.iter().map(|d| *d as usize).collect::<Vec<_>>();
-                        let set = displays.set.iter().map(|d| *d as usize).collect::<Vec<_>>();
-                        self.capture_displays(&add, &sub, &set).await;
+                        self.capture_displays(&displays);
                     }
                     #[cfg(windows)]
                     Some(misc::Union::ToggleVirtualDisplay(t)) => {
@@ -4920,98 +4951,6 @@ impl Connection<'_> {
         ((failure, time), res)
     }
 
-    fn refresh_video_display(&self, display: Option<usize>) {
-        video_service::refresh();
-        self.server.upgrade().map(|s| {
-            s.read().unwrap().set_video_service_opt(
-                display.map(|d| (self.video_source(), d)),
-                video_service::OPTION_REFRESH,
-                super::service::SERVICE_OPTION_VALUE_TRUE,
-            );
-        });
-    }
-
-    async fn handle_switch_display(&mut self, s: SwitchDisplay) {
-        let display_idx = s.display as usize;
-        if self.display_idx != display_idx {
-            if let Some(server) = self.server.upgrade() {
-                if !self.switch_display_to(display_idx, server.clone()) {
-                    return;
-                }
-
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if !self.view_camera && s.width != 0 && s.height != 0 {
-                    self.change_resolution(
-                        None,
-                        &Resolution {
-                            width: s.width,
-                            height: s.height,
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-
-            // Send display changed message.
-            // 1. For compatibility with old versions ( < 1.2.4 ).
-            // 2. Sciter version.
-            // 3. Update `SupportedResolutions`.
-            if let Some(msg_out) =
-                video_service::make_display_changed_msg(self.display_idx, None, self.video_source())
-            {
-                self.send(msg_out).await;
-            }
-        }
-    }
-
-    fn video_source_count(video_source: VideoSource) -> usize {
-        match video_source {
-            VideoSource::Monitor => display_service::get_sync_displays().len(),
-            VideoSource::Camera => camera::Cameras::get_sync_cameras().len(),
-        }
-    }
-
-    fn video_source(&self) -> VideoSource {
-        if self.view_camera {
-            VideoSource::Camera
-        } else {
-            VideoSource::Monitor
-        }
-    }
-
-    fn switch_display_to(&mut self, display_idx: usize, server: Arc<RwLock<Server>>) -> bool {
-        let source_count = Self::video_source_count(self.video_source());
-        if display_idx >= source_count {
-            // Do not remap an explicit switch: its resolution belongs to the requested source.
-            log::warn!(
-                "Ignore switch to invalid {:?} index {}, available source count: {}",
-                self.video_source(),
-                display_idx,
-                source_count
-            );
-            return false;
-        }
-
-        let new_service_name = video_service::get_service_name(self.video_source(), display_idx);
-        let old_service_name =
-            video_service::get_service_name(self.video_source(), self.display_idx);
-        let mut lock = server.write().unwrap();
-        if !lock.contains(&new_service_name) {
-            lock.add_service(Box::new(video_service::new(
-                self.video_source(),
-                display_idx,
-            )));
-        }
-        // For versions greater than 1.2.4, a `CaptureDisplays` message will be sent immediately.
-        // Unnecessary capturers will be removed then.
-        if !crate::common::is_support_multi_ui_session(&self.lr.version) {
-            lock.subscribe(&old_service_name, self.inner.clone(), false);
-        }
-        lock.subscribe(&new_service_name, self.inner.for_display_switch(), true);
-        self.display_idx = display_idx;
-        true
-    }
-
     #[cfg(windows)]
     async fn handle_elevation_request(&mut self, para: portable_client::StartPara) {
         let mut err;
@@ -5034,165 +4973,11 @@ impl Connection<'_> {
         self.update_auto_disconnect_timer();
     }
 
-    async fn capture_displays(&mut self, add: &[usize], sub: &[usize], set: &[usize]) {
-        let video_source = self.video_source();
-        let source_count = Self::video_source_count(video_source);
-        // Only add/set can create services; sub only narrows existing subscriptions.
-        let valid_add = add
-            .iter()
-            .copied()
-            .filter(|display| *display < source_count)
-            .collect::<Vec<_>>();
-        let valid_sub = sub
-            .iter()
-            .copied()
-            .filter(|display| *display < source_count)
-            .collect::<Vec<_>>();
-        let valid_set = set
-            .iter()
-            .copied()
-            .filter(|display| *display < source_count)
-            .collect::<Vec<_>>();
-        let invalid_count =
-            add.len() + sub.len() + set.len() - valid_add.len() - valid_sub.len() - valid_set.len();
-        if invalid_count != 0 {
-            log::warn!(
-                "Ignore {} invalid {:?} indices, available source count: {}",
-                invalid_count,
-                video_source,
-                source_count
-            );
-        }
-        // Passing an invalid sub request as an empty exclude list would unsubscribe all services.
-        if (!add.is_empty() && valid_add.is_empty())
-            || (add.is_empty() && !sub.is_empty() && valid_sub.is_empty())
-            || (add.is_empty() && sub.is_empty() && !set.is_empty() && valid_set.is_empty())
-        {
-            return;
-        }
-
-        if let Some(server) = self.server.upgrade() {
-            let mut lock = server.write().unwrap();
-            for display in valid_add.iter() {
-                let service_name = video_service::get_service_name(video_source, *display);
-                if !lock.contains(&service_name) {
-                    lock.add_service(Box::new(video_service::new(video_source, *display)));
-                }
-            }
-            for display in valid_set.iter() {
-                let service_name = video_service::get_service_name(video_source, *display);
-                if !lock.contains(&service_name) {
-                    lock.add_service(Box::new(video_service::new(video_source, *display)));
-                }
-            }
-            let selection = self.inner.for_display_switch();
-            if !add.is_empty() {
-                lock.capture_displays(selection, video_source, &valid_add, true, false);
-            } else if !sub.is_empty() {
-                lock.capture_displays(selection, video_source, &valid_sub, false, true);
-                // 'sub' is the keep-list for the server's exclude-only mode.
-                self.video_receipts
-                    .retain_displays(|d| valid_sub.contains(&d));
-            } else {
-                lock.capture_displays(selection, video_source, &valid_set, true, true);
-                self.video_receipts
-                    .retain_displays(|d| valid_set.contains(&d));
-            }
-            self.multi_ui_session = lock.get_subbed_displays_count(self.inner.id()) > 1;
-            if self.follow_remote_window {
-                lock.subscribe(
-                    NAME_WINDOW_FOCUS,
-                    self.inner.clone(),
-                    !self.multi_ui_session,
-                );
-            }
-            drop(lock);
-        }
-    }
-
-    #[cfg(windows)]
-    async fn toggle_virtual_display(&mut self, t: ToggleVirtualDisplay) {
-        let make_msg = |text: String| {
-            let mut msg_out = Message::new();
-            let res = MessageBox {
-                msgtype: "nook-nocancel-hasclose".to_owned(),
-                title: "Virtual display".to_owned(),
-                text,
-                link: "".to_owned(),
-                ..Default::default()
-            };
-            msg_out.set_message_box(res);
-            msg_out
-        };
-
-        if t.on && !virtual_display_manager::is_virtual_display_supported() {
-            self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
-                .await;
-            return;
-        }
-        let on = t.on;
-        let slot = t.display;
-        let result = if !self.is_authed_remote_conn() || !self.peer_keyboard_enabled() {
-            Err(hbb_common::anyhow::anyhow!("No permission"))
-        } else if self.privacy_preparation.is_some() || privacy_mode::is_in_privacy_mode() {
-            Err(hbb_common::anyhow::anyhow!("Privacy mode is active."))
-        } else {
-            hbb_common::tokio::task::spawn_blocking(move || {
-                virtual_display_manager::toggle_monitor(slot, on)
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.into()))
-        };
-        match result {
-            Ok(()) => display_service::request_display_sync(),
-            Err(e) => {
-                let prefix = if on {
-                    "Failed to plug in virtual display"
-                } else {
-                    "Failed to plug out virtual displays"
-                };
-                log::error!("{prefix} {slot}: {e}");
-                self.send(make_msg(format!("{prefix}: {e}"))).await;
-            }
-        }
-    }
-
     async fn toggle_privacy_mode(&mut self, t: TogglePrivacyMode) {
         if t.on {
             self.turn_on_privacy(t.impl_key).await;
         } else {
             self.turn_off_privacy(t.impl_key).await;
-        }
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn change_resolution(&mut self, d: Option<usize>, r: &Resolution) {
-        if self.keyboard {
-            if let Ok(displays) = display_service::try_get_displays() {
-                let display_idx = d.unwrap_or(self.display_idx);
-                if let Some(display) = displays.get(display_idx) {
-                    let name = display.name();
-                    #[cfg(windows)]
-                    if let Some(_ok) =
-                        virtual_display_manager::rustdesk_idd::change_resolution_if_is_virtual_display(
-                            &name,
-                            r.width as _,
-                            r.height as _,
-                        )
-                    {
-                        return;
-                    }
-                    if let Err(e) = display_service::set_remote_resolution(&name, r) {
-                        log::error!(
-                            "Failed to change resolution '{}' to ({},{}): {:?}",
-                            &name,
-                            r.width,
-                            r.height,
-                            e
-                        );
-                    }
-                }
-            }
         }
     }
 
@@ -6199,30 +5984,6 @@ impl Connection<'_> {
         };
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    async fn handle_cursor_switch_display(&mut self, pos: CursorPosition) {
-        if self.multi_ui_session {
-            return;
-        }
-        let displays = super::display_service::get_sync_displays();
-        let d_index = displays.iter().position(|d| {
-            let scale = d.scale;
-            pos.x >= d.x
-                && pos.y >= d.y
-                && (pos.x - d.x) as f64 * scale < d.width as f64
-                && (pos.y - d.y) as f64 * scale < d.height as f64
-        });
-        if let Some(d_index) = d_index {
-            if self.display_idx != d_index {
-                let mut misc = Misc::new();
-                misc.set_follow_current_display(d_index as i32);
-                let mut msg_out = Message::new();
-                msg_out.set_misc(misc);
-                self.send(msg_out).await;
-            }
-        }
-    }
-
     #[inline]
     fn session_key(&self) -> SessionKey {
         SessionKey {
@@ -6972,6 +6733,13 @@ pub(crate) fn has_desktop_viewer(active: &[AuthedConn]) -> bool {
     active.iter().any(|c| c.conn_type == AuthConnType::Remote)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(super) fn current_resolution_viewer(active: &[AuthedConn], id: i32) -> bool {
+    active
+        .iter()
+        .any(|c| c.conn_id == id && c.conn_type == AuthConnType::Remote && !c.resolution_superseded)
+}
+
 fn start_wakelock_thread() -> std_mpsc::SyncSender<()> {
     use crate::platform::{get_wakelock, WakeLock};
     let (tx, rx) = std_mpsc::sync_channel(1);
@@ -7176,6 +6944,8 @@ pub struct AuthedConn {
     pub session_key: SessionKey,
     pub sender: mpsc::UnboundedSender<Data>,
     pub printer: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    resolution_superseded: bool,
 }
 
 mod raii {
@@ -7207,6 +6977,30 @@ mod raii {
             c.conn_id > id && c.conn_type == AuthConnType::Remote && &c.session_key == key
         }
 
+        pub(super) fn register(active: &mut Vec<AuthedConn>, conn: AuthedConn) {
+            active.push(conn);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let Some((joined, others)) = active.split_last_mut() {
+                // A missing session ID cannot distinguish a reconnect from another viewer.
+                if joined.conn_type != AuthConnType::Remote || joined.session_key.session_id == 0 {
+                    return;
+                }
+                // Authorization may finish out of order. Never give the older connection
+                // back control of the display mode when its replacement disconnects.
+                let newer = Self::is_newer_session_remote;
+                for other in others {
+                    if other.conn_type != AuthConnType::Remote {
+                        continue;
+                    }
+                    if newer(joined, other.conn_id, &other.session_key) {
+                        other.resolution_superseded = true;
+                    } else if newer(other, joined.conn_id, &joined.session_key) {
+                        joined.resolution_superseded = true;
+                    }
+                }
+            }
+        }
+
         /// Whether a newer remote control connection of this session has replaced this one. A
         /// controlling peer whose link dies reconnects while the connection it left behind runs
         /// on here until its own timeout; locking for that one would lock a session that has
@@ -7228,13 +7022,16 @@ mod raii {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
                 && lr.my_platform == hbb_common::whoami::Platform::Windows.to_string();
-            AUTHED_CONNS.lock().unwrap().push(AuthedConn {
+            let conn = AuthedConn {
                 conn_id,
                 conn_type,
                 session_key,
                 sender,
                 printer,
-            });
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                resolution_superseded: false,
+            };
+            Self::register(&mut AUTHED_CONNS.lock().unwrap(), conn);
             #[cfg(target_os = "android")]
             Self::notify_capture_change(conn_type);
             Self::check_wake_lock();
@@ -7533,6 +7330,25 @@ fn ip_whitelist_entries(option: &str) -> Vec<String> {
 mod test {
     #[allow(unused)]
     use super::*;
+
+    #[test]
+    fn virtual_display_results_are_opt_in_and_refer_to_the_request() {
+        let mut add = ToggleVirtualDisplay {
+            display: 2,
+            on: true,
+            ..Default::default()
+        };
+        assert!(virtual_display_reply(&add, None).is_none());
+        let error = virtual_display_reply(&add, Some("busy".into())).unwrap();
+        assert_eq!(error.message_box().text, "busy");
+        add.request_id = 17;
+        for error in [None, Some("busy".to_owned())] {
+            let response = virtual_display_reply(&add, error.clone()).unwrap();
+            let reply = response.misc().virtual_display_result();
+            assert_eq!((reply.request_id, reply.display), (17, 2));
+            assert_eq!(reply.error, error.unwrap_or_default());
+        }
+    }
 
     // The registry is process-global and the harness runs tests in parallel threads, so every
     // test that admits connections holds this first; a poisoned lock is still a lock.
@@ -8419,7 +8235,47 @@ mod test {
             session_key,
             sender: mpsc::unbounded_channel().0,
             printer: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            resolution_superseded: false,
         }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn session_scope_resolution_requests_follow_reconnects() {
+        use AuthConnType::*;
+        let viewer = |id, kind, session_id| {
+            test_connection(
+                id,
+                kind,
+                SessionKey {
+                    peer_id: "viewer".into(),
+                    name: String::new(),
+                    session_id,
+                },
+            )
+        };
+        let mut active = vec![
+            viewer(1, Remote, 7),
+            viewer(2, FileTransfer, 7),
+            viewer(3, Remote, 8),
+        ];
+        assert!(current_resolution_viewer(&active, 1));
+        assert!(!current_resolution_viewer(&active, 2));
+        let register = raii::AuthedConnID::register;
+        register(&mut active, viewer(4, Remote, 7));
+        assert!(!current_resolution_viewer(&active, 1));
+        assert!(current_resolution_viewer(&active, 3));
+        assert!(current_resolution_viewer(&active, 4));
+        active.pop();
+        assert!(!current_resolution_viewer(&active, 1));
+        register(&mut active, viewer(5, Remote, 0));
+        register(&mut active, viewer(6, Remote, 0));
+        assert!(current_resolution_viewer(&active, 5));
+        register(&mut active, viewer(8, Remote, 9));
+        register(&mut active, viewer(7, Remote, 9));
+        assert!(current_resolution_viewer(&active, 8));
+        assert!(!current_resolution_viewer(&active, 7));
     }
 
     #[test]

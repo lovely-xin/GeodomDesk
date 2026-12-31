@@ -1439,7 +1439,7 @@ void showOptions(
     }
 
     var popupDialogMenus = List<Widget>.empty(growable: true);
-    final resolution = getResolutionMenu(gFFI, id);
+    final resolution = getResolutionMenu(gFFI);
     if (resolution != null) {
       popupDialogMenus.add(ListTile(
         contentPadding: EdgeInsets.zero,
@@ -1506,21 +1506,23 @@ TTextMenu? getVirtualDisplayMenu(FFI ffi, String id) {
   );
 }
 
-TTextMenu? getResolutionMenu(FFI ffi, String id) {
+TTextMenu? getResolutionMenu(FFI ffi) {
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
   final resolutions = pi.resolutions;
-  final display = pi.tryGetDisplayIfNotAllDisplay(display: pi.currentDisplay);
-
-  final visible =
-      ffiModel.keyboard && (resolutions.length > 1) && display != null;
-  if (!visible) return null;
+  final index = pi.currentDisplay;
+  final display = pi.tryGetDisplayIfNotAllDisplay(display: index);
+  if (!ffiModel.canChangeDisplay || resolutions.length < 2 || display == null) {
+    return null;
+  }
 
   final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
+  bool current() =>
+      active() && ffiModel.canChangeDisplay && ffiModel.pi.currentDisplay == index;
   return TTextMenu(
     child: Text(translate("Resolution")),
     onPressed: () {
-      if (!active()) return;
+      if (!current()) return;
       ffi.dialogManager.show((setState, close, context) {
         final children = resolutions
             .map((e) => getRadio<String>(
@@ -1529,10 +1531,10 @@ TTextMenu? getResolutionMenu(FFI ffi, String id) {
                   '${display.width}x${display.height}',
                   (value) {
                     close();
-                    if (!active()) return;
+                    if (!current()) return;
                     bind.sessionChangeResolution(
                       sessionId: ffi.sessionId,
-                      display: pi.currentDisplay,
+                      display: index,
                       width: e.width,
                       height: e.height,
                     );

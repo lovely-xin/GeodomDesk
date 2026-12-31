@@ -101,11 +101,34 @@ class CanvasCoords {
     coords.x = model.x;
     coords.y = model.y;
     coords.scale = model.scale;
-    coords.scrollX = model.scrollX;
-    coords.scrollY = model.scrollY;
     coords.scrollStyle = model.scrollStyle;
     coords.size = model.size;
+    if (coords.scrollStyle != ScrollStyle.scrollauto) {
+      if (model.imageOverflow.value) {
+        coords.scrollX = _scrollFraction(model.scrollHorizontal, model.scrollX);
+        coords.scrollY = _scrollFraction(model.scrollVertical, model.scrollY);
+      } else {
+        // ImagePaint uses the pixel-aligned canvas origin when the image fits.
+        coords.scrollStyle = ScrollStyle.scrollauto;
+      }
+    }
     return coords;
+  }
+
+  // Display refresh resets the cached fractions before the delayed layout
+  // check. A mounted scroll view still paints at its current offset.
+  static double _scrollFraction(ScrollController controller, double fallback) {
+    if (controller.positions.length != 1) return fallback;
+    final position = controller.position;
+    if (!position.hasPixels ||
+        !position.hasContentDimensions ||
+        !position.hasViewportDimension) {
+      return fallback;
+    }
+    final length = position.viewportDimension + position.maxScrollExtent;
+    return length > 0 && length.isFinite && position.pixels.isFinite
+        ? position.pixels / length
+        : fallback;
   }
 }
 
@@ -2517,16 +2540,34 @@ class InputModel {
       return null;
     }
 
-    final nearThr = 3;
-    var nearRight = (canvas.size.width - x) < nearThr;
-    var nearBottom = (canvas.size.height - y) < nearThr;
+    final nearRight = canvas.size.width - x < 3;
+    final nearBottom = canvas.size.height - y < 3;
     final origin = canvas.imageOrigin(rect);
     x -= origin.dx;
     y -= origin.dy;
 
     x /= canvas.scale;
     y /= canvas.scale;
-    if (canvas.scale > 0 && canvas.scale < 1) {
+    if (isDesktop) {
+      // Input arrives in logical units. Only the last physical pixel of the
+      // painted image may need to reach the end of a downscaled display.
+      final ratio = canvas.frameRatio ?? devicePixelRatio;
+      final span = 1 / (canvas.scale * ratio);
+      if (!span.isFinite || span <= 0 || !x.isFinite || !y.isFinite) return null;
+      double pixel(double value, double extent) {
+        if (value < 0 || value > extent) return value;
+        final remaining = extent - value;
+        // Keep the explicit Windows snap boundary separate from the last
+        // visible pixel, including a fractional-DPI round trip.
+        if (remaining <= precisionErrorTolerance) return extent;
+        if (remaining <= span + precisionErrorTolerance) return extent - 1;
+        // Select the pixel before adding a possibly negative monitor origin.
+        return (value + precisionErrorTolerance).floorToDouble();
+      }
+
+      x = pixel(x, rect.width);
+      y = pixel(y, rect.height);
+    } else if (canvas.scale < 1) {
       final step = 1.0 / canvas.scale - 1;
       if (nearRight) {
         x += step;

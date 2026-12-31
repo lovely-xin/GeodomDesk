@@ -231,13 +231,46 @@ impl ServiceTmpl<ConnInner> {
         switched
     }
 
+    pub(super) fn page_viewer(&self) -> Option<crate::av1_page::Permit> {
+        let lock = self.0.read().unwrap();
+        if lock.subscribes.len() != 1 || !lock.new_subscribes.is_empty() {
+            return None;
+        }
+        lock.subscribes.values().next()?.av1_page.as_ref()
+            .filter(|permit| permit.available()).cloned()
+    }
+
     pub(super) fn send_video_frame(&self, msg: impl Into<Arc<Message>>) -> bool {
+        self.send_checked(msg.into(), None)
+    }
+
+    pub(super) fn send_checked(
+        &self,
+        msg: Arc<Message>,
+        permit: Option<crate::av1_page::Permit>,
+    ) -> bool {
         let lock = self.0.read().unwrap();
         if lock.subscribes.is_empty() {
             return false;
         }
         let controller = lock.video.get_or_init(Default::default);
-        let msg: Arc<Message> = msg.into();
+        if let Some(permit) = permit {
+            // A viewer might have joined or reconnected during compression.
+            let owner = lock.subscribes.values().next().and_then(|c| c.av1_page.as_ref());
+            if !msg.video_frame().has_av1_page()
+                || !crate::av1_page::eligible(
+                    lock.subscribes.len(),
+                    !lock.new_subscribes.is_empty(),
+                    controller.page_recording(),
+                    controller.ready_for_refinement(),
+                )
+                || !permit.take(owner)
+            {
+                return false;
+            }
+        } else if msg.video_frame().has_av1_page() {
+            return false;
+        }
         let (batch, paused) = controller.begin_frame(lock.subscribes.keys().copied(), &msg);
         for (&id, subscriber) in &lock.subscribes {
             if paused.contains(&id) {

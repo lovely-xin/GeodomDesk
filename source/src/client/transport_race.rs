@@ -184,6 +184,21 @@ async fn connect<T>(
     (preferred, attempt.await)
 }
 
+/// The signaling stream belongs to this attempt. Stop it even during an in-flight send.
+pub(super) fn spawn_ice_bridge_task(
+    task: impl Future<Output = ()> + Send + 'static,
+) -> tokio::sync::oneshot::Sender<()> {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = stopped => {}
+            _ = task => {}
+        }
+    });
+    stop
+}
+
 /// Prepare a control socket in parallel. A completed decision never waits for
 /// the dial, and an idle socket is dropped when its preparation window expires.
 pub(super) async fn prepare_during<D, T>(
@@ -324,6 +339,26 @@ mod tests {
             .await
             .is_err());
         assert!(deadline.end > Instant::now());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_ice_interrupts_in_flight_work() {
+        for explicit in [false, true] {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (late, sent) = tokio::sync::oneshot::channel();
+            let stop = spawn_ice_bridge_task(async move {
+                started.send(()).unwrap();
+                sleep(Duration::from_secs(3)).await;
+                let _ = late.send(());
+            });
+            ready.await.unwrap();
+            if explicit {
+                stop.send(()).unwrap();
+            } else {
+                drop(stop);
+            }
+            assert!(sent.await.is_err());
+        }
     }
 
     #[tokio::test]

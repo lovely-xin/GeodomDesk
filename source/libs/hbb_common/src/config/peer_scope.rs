@@ -83,7 +83,70 @@ fn cached_personal_id(account: &str) -> bool {
     })
 }
 
+impl PeerConfig {
+    // Keep the connection list and the recent-device sync protocol in agreement.
+    pub fn is_recent_id(id: &str) -> bool {
+        (6..=64).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }
+}
+
+impl PeerConfig {
+    // Preserve the record, including its position in Recent. Copy only
+    // user-facing settings. Login material, forwarded ports, pending jobs
+    // and session permissions belong to the old connection.
+    fn copy_device_preferences(&mut self, old: Self, account: &str) {
+        let visited = old.recent_visit();
+        let order = if visited > 0 { Some(visited) } else { old.legacy_order() };
+        if let Some(at) = order {
+            self.options.insert(super::LEGACY_ORDER_AT.into(), at.to_string());
+        }
+        if !account.is_empty() {
+            self.options.insert("geodom-recent-owner".into(), account.into());
+        }
+        self.options.extend(old.options.into_iter().filter(|(key, _)| {
+            matches!(key.as_str(), "alias" | "force-always-relay" | "codec-preference"
+                | "zoom-cursor" | "custom-fps" | "i444" | "swap-left-right-mouse"
+                | "collapse_toolbar" | "geodom-recent-edit-alias" | "geodom-recent-edit-force_relay"
+                | "geodom-recent-edit-scroll_style" | "geodom-recent-edit-image_quality")
+        }));
+        self.ui_flutter.extend(old.ui_flutter.into_iter().filter(|(key, _)| {
+            key.starts_with("wm_") || matches!(key.as_str(),
+                "geodom-recent-edit-view_style" | "geodom-recent-edit-keyboard_mode")
+        }));
+        self.info = old.info;
+        self.size = old.size;
+        self.size_ft = old.size_ft;
+        self.size_pf = old.size_pf;
+        self.view_style = old.view_style;
+        self.scroll_style = old.scroll_style;
+        self.edge_scroll_edge_thickness = old.edge_scroll_edge_thickness;
+        self.image_quality = old.image_quality;
+        self.custom_image_quality = old.custom_image_quality;
+        self.show_remote_cursor = old.show_remote_cursor;
+        self.show_my_cursor = old.show_my_cursor;
+        self.show_quality_monitor = old.show_quality_monitor;
+        self.custom_resolutions = old.custom_resolutions;
+        self.keyboard_mode = old.keyboard_mode;
+        self.trackpad_speed = old.trackpad_speed;
+        self.displays_as_individual_windows = old.displays_as_individual_windows;
+        self.use_all_my_displays_for_the_remote_session = old.use_all_my_displays_for_the_remote_session;
+        self.follow_remote_cursor = old.follow_remote_cursor;
+        self.follow_remote_window = old.follow_remote_window;
+        self.reverse_mouse_wheel = old.reverse_mouse_wheel;
+        self.disable_audio = old.disable_audio;
+        self.disable_clipboard = old.disable_clipboard;
+        self.view_only = old.view_only;
+        self.allow_swap_key = old.allow_swap_key;
+    }
+}
+
 impl LocalConfig {
+    pub fn is_device_id_edit(action: &str) -> bool {
+        matches!(action, "replace-recent" | "replace-favorite" | "check-recent" | "check-favorite"
+            | "check-recent-cloud" | "check-favorite-cloud" | "follow-recent" | "follow-recent-cloud")
+    }
+
     /// Stable recent-list and CLI identity. Servers predating account_id
     /// continue using the canonical company-qualified login.
     pub fn account_key(user_info: &str) -> Option<String> {
@@ -174,13 +237,27 @@ impl LocalConfig {
         })
     }
 
-    fn edit_favorites(&mut self, ids: Vec<String>, add: bool) -> Result<usize> {
+    fn scoped_favorites(&self) -> Result<(Option<String>, Vec<String>)> {
         let key = scope(&self.options).map(|name| format!("favorites-{name}"));
-        let mut favorites = match &key {
+        let favorites = match &key {
             Some(k) => self.options.get(k).map(|value| serde_json::from_str(value))
                 .transpose()?.unwrap_or_default(),
             None => self.fav.clone(),
         };
+        Ok((key, favorites))
+    }
+
+    fn save_favorites(&mut self, key: Option<String>, favorites: Vec<String>) -> Result<()> {
+        if let Some(k) = key {
+            self.options.insert(k, serde_json::to_string(&favorites)?);
+        } else {
+            self.fav = favorites;
+        }
+        Ok(())
+    }
+
+    fn edit_favorites(&mut self, ids: Vec<String>, add: bool) -> Result<usize> {
+        let (key, mut favorites) = self.scoped_favorites()?;
         let before = favorites.len();
         if add {
             let mut known: std::collections::HashSet<_> = favorites.iter().cloned().collect();
@@ -191,11 +268,7 @@ impl LocalConfig {
         }
         let changed = favorites.len().abs_diff(before);
         if changed > 0 {
-            if let Some(k) = key {
-                self.options.insert(k, serde_json::to_string(&favorites)?);
-            } else {
-                self.fav = favorites;
-            }
+            self.save_favorites(key, favorites)?;
         }
         Ok(changed)
     }
@@ -210,6 +283,104 @@ impl LocalConfig {
         Ok(())
     }
 
+    // The account service commits the move atomically. A check must not
+    // mutate favorites, files or the queue while that decision is pending.
+    fn replace_device_id(
+        expected: &str,
+        account: &str,
+        action: &str,
+        ids: &[String],
+        sync: bool,
+        moved_at: u64,
+    ) -> Result<()> {
+        use std::fs;
+        let [old, new] = ids else { return Err(anyhow!("Invalid ID")); };
+        let local = Config::get_id_or(String::new());
+        ensure!(PeerConfig::is_recent_id(old) && PeerConfig::is_recent_id(new)
+            && old != new && *old != local && *new != local, "Invalid ID");
+        let check = action.starts_with("check-");
+        let cloud_only = action.ends_with("-cloud");
+        let following = action.starts_with("follow-");
+        ensure!(sync || !(check || cloud_only || following), "Account sync unavailable");
+        ensure!(!following || moved_at > 0, "Missing move revision");
+        let mut clean = PeerConfig::default();
+        let _writer = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        let mut staged = None;
+        let result = Self::commit_local_update(|config| {
+            config.check_session(expected, account)?;
+            if sync || (!account.is_empty()
+                && config.options.get(PREVIOUS).is_some_and(|v| v == account)) {
+                for key in QUEUES {
+                    let pending = config.recent_queue(account, key)?;
+                    ensure!(!pending.contains_key(old) && !pending.contains_key(new), "Pending device action");
+                }
+            }
+            if sync {
+                if let Some(raw) = config.options.get(DISABLED).filter(|s| !s.is_empty()) {
+                    let disabled: Vec<String> = serde_json::from_str(raw)?;
+                    ensure!(!disabled.iter().any(|id| id == account), "Account sync disabled");
+                }
+            }
+            let owner = scope(&config.options);
+            let source = PeerConfig::scoped_path(old, owner.as_deref());
+            let target = PeerConfig::scoped_path(new, owner.as_deref());
+            ensure!(!target.try_exists()?, "Already exists");
+            let (key, mut favorites) = config.scoped_favorites()?;
+            ensure!(!favorites.contains(new), "Already exists");
+            let favorite = favorites.iter().position(|id| id == old);
+            ensure!(!action.contains("-favorite") || favorite.is_some(), "Favorite changed");
+            if cloud_only {
+                // No local profile is needed to edit a row in the personal
+                // history. Never create one by copying cloud access data.
+                ensure!(!source.try_exists()?, "Device changed");
+            } else {
+                let meta = fs::symlink_metadata(&source)?;
+                ensure!(meta.is_file() && !meta.permissions().readonly(), "Read-only");
+                let mut previous: PeerConfig = super::load_import(&source)?;
+                ensure!(!previous.info.platform.is_empty() && previous.transfer.read_jobs.is_empty()
+                    && previous.transfer.write_jobs.is_empty(), "Device is not editable");
+                if let Some(owner) = previous.options.get("geodom-recent-owner") {
+                    ensure!(owner == account || (account.starts_with(SUBJECT)
+                        && config.options.get(&binding(account)) == Some(owner)), "Device account changed");
+                }
+                // A later connection to the old ID is a separate device.
+                ensure!(!following || previous.recent_visit() <= moved_at, "Device revisited");
+                previous.pin_legacy_order(&source);
+                clean.copy_device_preferences(previous, account);
+            }
+            if check {
+                return Ok(());
+            }
+            if let Some(slot) = favorite {
+                favorites[slot] = new.clone();
+                config.save_favorites(key, favorites)?;
+            }
+            if cloud_only {
+                return Ok(());
+            }
+            let temp = Config::staging_dir(&target)?;
+            let file = Config::stage_file(&temp, &target, &clean)?;
+            // Publishing with a hard link fails if another writer won the race.
+            fs::hard_link(file, &target)?;
+            let backup = source.with_extension(format!("pending-{}", uuid::Uuid::new_v4()));
+            if let Err(error) = fs::rename(&source, &backup) {
+                fs::remove_file(target)?;
+                return Err(error.into());
+            }
+            staged = Some((source, backup, target));
+            Ok(())
+        });
+        if let Some((source, backup, target)) = staged {
+            if result.is_err() {
+                fs::rename(backup, source)?;
+                fs::remove_file(target)?;
+            } else if fs::remove_file(backup).is_err() {
+                log::warn!("Could not clean up the previous device profile");
+            }
+        }
+        result
+    }
+
     /// Pin asynchronous bridge actions to the account that originated them.
     /// In particular, do not apply an old full favorites list to a new owner.
     pub fn edit_devices(
@@ -218,8 +389,11 @@ impl LocalConfig {
         action: &str,
         ids: Vec<String>,
         sync: bool,
-        seen_credential: u64,
+        seen_revision: u64,
     ) -> Result<()> {
+        if Self::is_device_id_edit(action) {
+            return Self::replace_device_id(expected, account, action, &ids, sync, seen_revision);
+        }
         if matches!(action, "favorite" | "unfavorite") {
             return Self::commit_local_update(|config| {
                 config.check_session(expected, account)?;
@@ -256,7 +430,7 @@ impl LocalConfig {
                 // Clearing a credential wins a tie with the revision the user saw.
                 let mut revision = pending.get(&id).map_or(now, |v| now.max(v.saturating_add(1)));
                 if forget {
-                    revision = revision.max(seen_credential);
+                    revision = revision.max(seen_revision);
                 }
                 // Keep the original ciphertext until the whole batch is durable.
                 // Locked profiles stay local and must not enter the cloud queue.

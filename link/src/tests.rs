@@ -801,6 +801,59 @@ async fn replacement_can_use_its_own_slot_at_capacity_and_exit_stops_listening()
 }
 
 #[tokio::test]
+async fn unsaved_revocation_reports_retry_until_saved() -> Result<()> {
+    use crate::{identity::Peer, state::Link};
+
+    let owner = Machine::new()?;
+    let peer = Machine::new()?;
+    let id = &peer.id;
+    let record = Peer {
+        cert: peer.node.state().me.certificate().into(),
+        name: "测试设备".into(),
+        os: "linux".into(),
+        addr: None,
+    };
+    let node = &owner.node;
+    node.state().me.trust(id, record.clone())?;
+    let link = Link::new(record, false, "s".into(), true, "127.0.0.1:41866".parse()?);
+    node.state().links.insert(id.clone(), link);
+
+    let path = owner.dir.path().join("identity.bin");
+    let backup = owner.dir.path().join("saved.bin");
+    std::fs::rename(&path, &backup)?;
+    std::fs::create_dir(&path)?;
+    let failure = crate::error(node.state().revoke(id).unwrap_err());
+    assert_eq!(failure["code"], "revocation_pending");
+    let status = node.observe(id, Some("s"), 0, false).await?;
+    let wait = node.observe(id, Some("s"), 1, false).await?;
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["message"], failure["error"]);
+    assert_eq!(wait["ok"], false);
+    assert_eq!(wait["next"], "retry_revocation");
+    assert_eq!(wait["error"], failure["error"]);
+    assert_eq!(wait["code"], "revoked");
+    for ui in [false, true] {
+        let snapshot = node.state().snapshot(ui);
+        assert_eq!(snapshot["links"][0]["next"], "retry_revocation");
+        assert_eq!(snapshot["links"][0]["message"], failure["error"]);
+    }
+    std::fs::remove_dir(&path)?;
+    std::fs::rename(&backup, &path)?;
+    // The failed save left the old grant on disk. Retry against that profile.
+    let disk = crate::identity::Identity::load(owner.dir.path())?;
+    assert!(disk.peers().contains_key(id));
+    node.state().revoke(id)?;
+    let saved = node.observe(id, Some("s"), 0, false).await?;
+    assert_eq!(saved["next"], "stop");
+    assert_eq!(saved["revocation_pending"], false);
+    assert_ne!(saved["message"], failure["error"]);
+    let restarted = Node::load(owner.dir.path())?;
+    assert_eq!(restarted.state().me.id, owner.id);
+    assert_eq!(restarted.devices(id, false, false, 1)?["total"], 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn revocation_stops_access_even_when_the_profile_cannot_be_saved() -> Result<()> {
     for host_revokes in [true, false] {
         let host = Machine::new()?;

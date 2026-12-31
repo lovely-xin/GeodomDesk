@@ -3,14 +3,18 @@ on:
   workflow_dispatch:
   workflow_call:
     outputs:
+      artifact_name:
+        value: ${{ jobs.engine.outputs.artifact_name }}
       sha256:
         value: ${{ jobs.engine.outputs.sha256 }}
 permissions:
   contents: read
+  actions: read
 jobs:
   engine:
     runs-on: windows-2022
     outputs:
+      artifact_name: ${{ steps.identity.outputs.name }}
       sha256: ${{ steps.digest.outputs.sha256 }}
     timeout-minutes: 270
     env:
@@ -25,13 +29,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Identify Windows engine inputs
+        id: identity
+        working-directory: distribution
+        run: python -B -m release.windows_engine key
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: binaries
+        if: steps.identity.outputs.key != ''
+        continue-on-error: true
         with:
           path: ${{ runner.temp }}/engine-bundle
-          key: flutter-windows-x64-${{ env.FLUTTER_ENGINE_REV }}-${{ env.DEPOT_TOOLS_REV }}-${{ env.CLANG_REV }}-${{ hashFiles('distribution/windows/engine/**') }}
+          key: ${{ steps.identity.outputs.name }}
+      - name: Verify cache or reuse a matching successful main build
+        id: engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_HIT: ${{ steps.binaries.outputs.cache-hit }}
+          ENGINE_KEY: ${{ steps.identity.outputs.key }}
+        working-directory: distribution
+        run: python -B -m release.windows_engine restore
       - name: Prepare the pinned Windows engine
-        if: steps.binaries.outputs.cache-hit != 'true'
+        if: steps.engine.outputs.source == 'build'
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'gd'
@@ -58,7 +76,7 @@ jobs:
           gclient.bat --version
           if ($LASTEXITCODE) { throw 'Could not bootstrap depot_tools' }
       - name: Resolve locked engine dependencies
-        if: steps.binaries.outputs.cache-hit != 'true'
+        if: steps.engine.outputs.source == 'build'
         working-directory: ${{ runner.temp }}/gd
         run: |
           # Bypass two unavailable mirrors, preserving the exact DEPS commits.
@@ -70,7 +88,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Engine preparation failed' }
           if ((git -C src/flutter rev-parse HEAD) -ne $env:FLUTTER_ENGINE_REV) { throw 'Engine revision changed during sync' }
       - name: Build Flutter with DirectComposition
-        if: steps.binaries.outputs.cache-hit != 'true'
+        if: steps.engine.outputs.source == 'build'
         working-directory: ${{ runner.temp }}/gd/src
         run: |
           $patch = Join-Path $env:GITHUB_WORKSPACE 'distribution/windows/engine/window-composition.patch'
@@ -94,16 +112,23 @@ jobs:
           $bundle = New-Item -Type Directory -Path (Join-Path $env:RUNNER_TEMP 'engine-bundle')
           Copy-Item out/host_release/flutter_windows.dll $bundle.FullName
           $env:FLUTTER_ENGINE_REV | Set-Content (Join-Path $bundle 'revision') -Encoding ascii
-      - name: Identify the verified DLL
+      - name: Verify the engine bundle
         id: digest
-        run: |
-          $dll = Join-Path $env:RUNNER_TEMP 'engine-bundle/flutter_windows.dll'
-          $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
-          "sha256=$hash" >> $env:GITHUB_OUTPUT
-          Write-Output "Windows engine $env:FLUTTER_ENGINE_REV SHA256 $hash"
+        env:
+          ENGINE_SOURCE: ${{ steps.engine.outputs.source }}
+          ENGINE_KEY: ${{ steps.identity.outputs.key }}
+        working-directory: distribution
+        run: python -B -m release.windows_engine verify
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: flutter-windows-engine
+          name: ${{ steps.identity.outputs.name }}
           path: ${{ runner.temp }}/engine-bundle/
           if-no-files-found: error
-          retention-days: 2
+          retention-days: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 30 || 2 }}
+      # Only seed the shared cache from an already successful main workflow.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.engine.outputs.source == 'artifact' && steps.binaries.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/engine-bundle
+          key: ${{ steps.identity.outputs.name }}

@@ -1141,6 +1141,9 @@ class FileController {
 }
 
 const _kOneWayFileTransferError = 'one-way-file-transfer-tip';
+const _kTransferListChanged = 'Transfer file list changed. Restart the transfer.';
+const _kTransferSourceChanged =
+    'Transfer source changed. Restart the transfer.';
 
 class _TransferBatch {
   final jobs = <int>{};
@@ -1354,6 +1357,7 @@ class JobController {
     if (jobIndex != -1) {
       final job = jobTable[jobIndex];
       if (job.state == JobState.done && job.err == "cancel") return;
+      if (job.needsTransferRestart) return;
       job.state = JobState.error;
       job.err = err;
       job.recvJobRes = true;
@@ -1905,6 +1909,13 @@ class JobProgress {
   var err = "";
   int lastTransferredSize = 0;
 
+  bool get needsTransferRestart =>
+      type == JobType.transfer &&
+      state == JobState.error &&
+      (err == _kTransferListChanged || err == _kTransferSourceChanged);
+
+  String get errorText => needsTransferRestart ? translate(err) : err;
+
   bool get _uploading =>
       !isWeb &&
       type == JobType.transfer &&
@@ -1959,6 +1970,7 @@ class JobProgress {
   }
 
   String getStatus() {
+    if (needsTransferRestart) return errorText;
     int handledFileCount = recvJobRes ? fileNum + 1 : fileNum;
     if (handledFileCount >= fileCount) {
       handledFileCount = fileCount;

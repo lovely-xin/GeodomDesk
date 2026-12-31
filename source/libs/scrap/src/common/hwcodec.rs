@@ -661,6 +661,23 @@ impl HwCodecConfig {
         *CONFIG_SET_BY_IPC.lock().unwrap() = true;
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    fn cached_or_load(
+        cache: &std::sync::Mutex<Option<Self>>,
+        load: impl FnOnce() -> Option<Self>,
+    ) -> Self {
+        if let Some(config) = cache.lock().unwrap().as_ref() {
+            return config.clone();
+        }
+        // Disk and adapter queries may block. IPC can publish fresher data meanwhile.
+        let loaded = load();
+        let mut slot = cache.lock().unwrap();
+        if slot.is_none() {
+            *slot = loaded;
+        }
+        slot.clone().unwrap_or_default()
+    }
+
     pub fn get() -> HwCodecConfig {
         #[cfg(target_os = "android")]
         {
@@ -729,28 +746,16 @@ impl HwCodecConfig {
         }
         #[cfg(any(windows, target_os = "macos"))]
         {
-            let config = CONFIG.lock().unwrap().clone();
-            match config {
-                Some(c) => c,
-                None => {
-                    log::info!("try load cached hwcodec config");
-                    let c = hbb_common::config::common_load::<HwCodecConfig2>("_hwcodec");
-                    let c: HwCodecConfig = serde_json::from_str(&c.config).unwrap_or_default();
-                    let new_signature = hwcodec::common::get_gpu_signature();
-                    if c.signature == new_signature {
-                        log::debug!("load cached hwcodec config: {c:?}");
-                        *CONFIG.lock().unwrap() = Some(c.clone());
-                        c
-                    } else {
-                        log::info!(
-                            "gpu signature changed, {} -> {}",
-                            c.signature,
-                            new_signature
-                        );
-                        HwCodecConfig::default()
-                    }
+            Self::cached_or_load(&CONFIG, || {
+                let file = hbb_common::config::common_load::<HwCodecConfig2>("_hwcodec");
+                let cached: Self = serde_json::from_str(&file.config).ok()?;
+                let signature = hwcodec::common::get_gpu_signature();
+                if cached.signature != signature {
+                    log::info!("gpu signature changed, {} -> {signature}", cached.signature);
+                    return None;
                 }
-            }
+                Some(cached)
+            })
         }
         #[cfg(target_os = "linux")]
         {

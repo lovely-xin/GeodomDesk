@@ -8,6 +8,8 @@ import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import 'package:flutter_hbb/mobile/pages/remote_page.dart' show getResolutionMenu;
+import 'package:flutter_hbb/models/model.dart' show Display, Resolution;
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -158,6 +160,33 @@ void main() {
     ));
     return tester.element(find.byType(Scaffold));
   }
+
+  testWidgets('resolution actions follow permission and the selected display',
+      (tester) async {
+    final model = gFFI.ffiModel;
+    addTearDown(() {
+      model.setViewOnly(id, false);
+      model.clear();
+    });
+    model.pi
+      ..version = '1.5.5'
+      ..currentDisplay = 0
+      ..displays.add(Display())
+      ..resolutions = [Resolution(1920, 1080), Resolution(1600, 900)];
+    final menu = getResolutionMenu(gFFI);
+    expect(menu, isNotNull);
+    model.updatePermission({'keyboard': 'false'}, id);
+    expect(getResolutionMenu(gFFI), isNull);
+    model.updatePermission({'keyboard': 'true'}, id);
+    model.setViewOnly(id, true);
+    expect(getResolutionMenu(gFFI), isNull);
+    model.setViewOnly(id, false);
+    expect(getResolutionMenu(gFFI), isNotNull);
+    model.pi.currentDisplay = kAllDisplayValue;
+    expect(getResolutionMenu(gFFI), isNull);
+    menu!.onPressed?.call();
+    expect(gFFI.dialogManager.hasAny, isFalse);
+  });
 
   testWidgets('a preset supersedes loading a custom setting',
       (tester) async {

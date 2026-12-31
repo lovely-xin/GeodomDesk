@@ -688,7 +688,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
           return BottomSheetBody(
             leading: const Icon(Icons.error_outline),
             title: translate("Error"),
-            text: activeJob.err.isEmpty ? activeJob.fileName : activeJob.err,
+            text: activeJob.err.isEmpty ? activeJob.fileName : activeJob.errorText,
+            maxTextLines: activeJob.needsTransferRestart ? 3 : 1,
             onCanceled: dismiss,
           );
         case JobState.none:

@@ -31,6 +31,7 @@ message VideoFrame {
     EncodedVideoFrames h265s = 11;
     EncodedVideoFrames vp8s = 12;
     EncodedVideoFrames av1s = 13;
+    EncodedVideoFrames av1_page = 1011; // negotiated 4K page followed by ordinary AV1
   }
   int32 display = 14;
   VideoReceipt receipt = 1000; // only after explicit window negotiation
@@ -87,6 +88,7 @@ message LoginRequest {
     Terminal terminal = 16;
   }
   bool video_ack_required = 9;
+  bool av1_page_offer = 1012;
   uint32 video_receipt_window = 1000; // 0: original behavior, 1..3: indexed, if accepted
   uint64 session_id = 10;
   string version = 11;
@@ -117,6 +119,7 @@ message Features {
   bool terminal_exec = 4;
   bool adaptive_video = 1000; // supports advisory frame rates and input-paced capture
   uint32 video_receipt_window = 1001;
+  bool av1_page_agreed = 1012;
 }
 
 message CodecAbility {
@@ -638,6 +641,15 @@ message CaptureDisplays {
 message ToggleVirtualDisplay {
   int32 display = 1;
   bool on = 2;
+  // Only for additions after the host advertises virtual_display_receipts.
+  uint64 request_id = 1000;
+}
+
+// Sent only on the requesting connection. Display lists are still broadcast.
+message VirtualDisplayResult {
+  uint64 request_id = 1;
+  int32 display = 2;
+  string error = 3; // empty on success
 }
 
 message TogglePrivacyMode {
@@ -856,6 +868,7 @@ message Misc {
     bool refresh_video = 10;
     bool video_received = 12;
     VideoReceipt video_receipt = 1000;
+    VirtualDisplayResult virtual_display_result = 1001;
     BackNotification back_notification = 13;
     bool restart_remote_device = 14;
     bool uac = 15;

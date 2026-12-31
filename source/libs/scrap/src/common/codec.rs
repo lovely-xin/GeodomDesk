@@ -109,6 +109,11 @@ pub trait EncoderApi {
 
     fn encode_to_message(&mut self, frame: EncodeInput, ms: i64) -> ResultType<VideoFrame>;
 
+    // Only software AV1 can establish a reference from a lossless screen page.
+    fn page_key(&mut self, _src: &EncodeInput, _ms: i64) -> ResultType<Option<VideoFrame>> {
+        Ok(None)
+    }
+
     // Only used for a stalled viewer rejoining a running software stream.
     fn request_keyframe(&mut self) {}
 
@@ -168,6 +173,8 @@ pub struct Decoder {
     ram: Option<HwRamDecoder>,
     #[cfg(feature = "vram")]
     vram: Option<VRamDecoder>,
+    #[cfg(feature = "vram")]
+    pending_adapter: Option<i64>,
     #[cfg(feature = "mediacodec")]
     media_codec: Option<MediaCodecDecoder>,
     format: CodecFormat,
@@ -464,6 +471,96 @@ mod negotiation_tests {
     use super::*;
 
     #[test]
+    fn av1_restores_the_desktop_across_a_new_viewer_keyframe() {
+        use crate::{GoogleImage, ImageFormat};
+        let (w, h) = (3840usize, 2160usize);
+        let cfg = EncoderCfg::AOM(AomEncoderConfig {
+            width: w as _,
+            height: h as _,
+            quality: BR_BALANCED,
+            keyframe_interval: None,
+        });
+        let mut encoder = AomEncoder::new(cfg, false).unwrap();
+        encoder.tune_for_screen().unwrap();
+        let mut decoder = AomDecoder::new().unwrap();
+        let mut input = vec![128; w * h * 3 / 2];
+        input[..w * h].fill(16);
+        let mut rgb = ImageRgb::new(ImageFormat::Raw, 1);
+        // Alternate a panel over the desktop. The marker changes only at
+        // the join, so an old reference must not bring the old marker back.
+        for id in 0..6 {
+            for row in input[..w * h].chunks_exact_mut(w).skip(64).take(256) {
+                row[64..960].fill(if id % 2 == 0 { 220 } else { 16 });
+                row[1000..1128].fill(if id < 3 { 16 } else { 220 });
+            }
+            if id == 3 {
+                encoder.request_keyframe();
+                decoder = AomDecoder::new().unwrap();
+            }
+            let packet = encoder
+                .encode((id * 33) as _, &input, 1)
+                .unwrap()
+                .next()
+                .unwrap();
+            if id == 3 {
+                assert!(packet.key);
+            }
+            let image = decoder.decode(packet.data).unwrap().next().unwrap();
+            image.to(&mut rgb);
+            assert_eq!((rgb.w, rgb.h), (w, h));
+            let row = &rgb.raw[175 * w * 3..];
+            for (x, light) in [(125, id % 2 == 0), (1040, id >= 3)] {
+                let pixel = row[x * 3];
+                assert!(if light { pixel > 174 } else { pixel < 82 });
+            }
+        }
+    }
+
+    #[test]
+    fn av1_preserves_small_contrast_changes_during_motion() {
+        use crate::{GoogleImage, ImageFormat};
+        let (w, h) = (2560usize, 1440usize);
+        let cfg = EncoderCfg::AOM(AomEncoderConfig {
+            width: w as _,
+            height: h as _,
+            quality: BR_BALANCED,
+            keyframe_interval: None,
+        });
+        let mut encoder = AomEncoder::new(cfg, false).unwrap();
+        let mut decoder = AomDecoder::new().unwrap();
+        let mut input = vec![128; w * h * 3 / 2];
+        input[..w * h].fill(16);
+        let mut rgb = ImageRgb::new(ImageFormat::Raw, 1);
+        // A binary counter of adjacent light/dark pairs crosses a 32-pixel
+        // boundary. In the fast screen mode, 98 could decode as 99.
+        for id in 0..=98 {
+            if id > 0 {
+                for row in input.chunks_exact_mut(w).skip(702).take(44) {
+                    for (i, tile) in row[1020..1500].chunks_exact_mut(20).enumerate() {
+                        tile.fill(if ((id >> (i / 2)) ^ i) & 1 == 1 {
+                            220
+                        } else {
+                            16
+                        });
+                    }
+                }
+            }
+            let packet = encoder
+                .encode((id * 33) as _, &input, 1)
+                .unwrap()
+                .next()
+                .unwrap();
+            let image = decoder.decode(packet.data).unwrap().next().unwrap();
+            if id == 98 {
+                image.to(&mut rgb);
+                assert_eq!((rgb.w, rgb.h), (w, h));
+                let row = &rgb.raw[723 * w * 3..];
+                assert!(row[1029 * 3] < 82 && row[1049 * 3] > 174);
+            }
+        }
+    }
+
+    #[test]
     fn hidden_tail_preserves_the_last_picture_with_odd_padded_planes() {
         use crate::{GoogleImage, ImageFormat};
         struct Picture(Chroma, [u8; 72]);
@@ -558,6 +655,13 @@ mod negotiation_tests {
 }
 
 impl Decoder {
+    pub fn load_page(&mut self, key: &[u8], yuv: &[u8]) -> ResultType<()> {
+        self.av1
+            .as_mut()
+            .ok_or_else(|| anyhow!("AV1 required"))?
+            .load_page(key, yuv)
+    }
+
     pub fn supported_decodings(
         id_for_perfer: Option<&str>,
         _use_texture_render: bool,
@@ -642,6 +746,8 @@ impl Decoder {
         let mut ram = None;
         #[cfg(feature = "vram")]
         let mut vram = None;
+        #[cfg(feature = "vram")]
+        let mut pending_adapter = None;
         #[cfg(feature = "mediacodec")]
         let mut media_codec = None;
         let mut valid = false;
@@ -674,12 +780,23 @@ impl Decoder {
             }
             CodecFormat::H264 | CodecFormat::H265 => {
                 #[cfg(feature = "vram")]
-                if !enable_vram_option(false) {
-                    log::info!("{format:?} VRAM disabled by hardware codec or D3D settings");
+                if !enable_hwcodec_option() {
+                    log::info!("{format:?} using RAM with hardware codecs disabled");
+                } else if !allow_d3d_render() {
+                    log::info!("{format:?} using RAM with D3D presentation disabled");
                 } else if let Some(luid) = _luid.filter(|id| *id != 0) {
-                    match VRamDecoder::new(format, Some(luid)) {
-                        Ok(decoder) => vram = Some(decoder),
-                        Err(e) => log::warn!("{format:?} VRAM setup failed, using RAM: {e}"),
+                    if !HwCodecConfig::already_set()
+                        && VRamDecoder::try_get(format, Some(luid)).is_none()
+                    {
+                        pending_adapter = Some(luid);
+                        log::info!(
+                            "{format:?} using RAM until adapter detection completes, luid={luid}"
+                        );
+                    } else {
+                        match VRamDecoder::new(format, Some(luid)) {
+                            Ok(decoder) => vram = Some(decoder),
+                            Err(e) => log::warn!("{format:?} VRAM setup failed, using RAM: {e}"),
+                        }
                     }
                     valid = vram.is_some();
                 } else {
@@ -716,11 +833,18 @@ impl Decoder {
             ram,
             #[cfg(feature = "vram")]
             vram,
+            #[cfg(feature = "vram")]
+            pending_adapter,
             #[cfg(feature = "mediacodec")]
             media_codec,
             format,
             valid,
         }
+    }
+
+    #[cfg(feature = "vram")]
+    pub fn take_ready_adapter(&mut self) -> Option<i64> {
+        VRamDecoder::take_ready_adapter(self.format, &mut self.pending_adapter)
     }
 
     pub fn format(&self) -> CodecFormat {
@@ -729,6 +853,13 @@ impl Decoder {
 
     pub fn valid(&self) -> bool {
         self.valid
+    }
+
+    #[cfg(feature = "vram")]
+    pub fn can_present_on(&self, luid: i64) -> bool {
+        self.vram.is_some()
+            && enable_vram_option(false)
+            && VRamDecoder::try_get(self.format, Some(luid)).is_some()
     }
 
     pub fn output_path(&self) -> Option<&'static str> {
