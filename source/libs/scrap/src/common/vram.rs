@@ -288,37 +288,81 @@ impl VRamEncoder {
     }
 }
 
+// hwcodec polls a D3D11 query with Sleep(1). At the default timer
+// resolution that wait can consume most of a frame at 60 Hz. Limit the
+// request to the decode call so a paused or idle session holds no timer.
+#[cfg(windows)]
+struct DecodeTimer;
+
+#[cfg(windows)]
+impl DecodeTimer {
+    fn acquire() -> Option<Self> {
+        // SAFETY: The API takes a period by value. Only successful requests
+        // create a guard and each guard releases the same period once.
+        (unsafe { winapi::um::timeapi::timeBeginPeriod(1) } == 0).then(|| Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DecodeTimer {
+    fn drop(&mut self) {
+        // SAFETY: This guard owns one successful 1 ms request.
+        unsafe { winapi::um::timeapi::timeEndPeriod(1) };
+    }
+}
+
 pub struct VRamDecoder {
     decoder: Decoder,
 }
 
 impl VRamDecoder {
-    pub fn try_get(format: CodecFormat, luid: Option<i64>) -> Option<DecodeContext> {
-        let v: Vec<_> = Self::available(format, luid);
-        if v.len() > 0 {
-            // prefer ffmpeg
-            if let Some(ctx) = v.iter().find(|c| c.driver == Driver::FFMPEG) {
-                return Some(ctx.clone());
-            }
-            Some(v[0].clone())
+    // A delayed capability report may upgrade a working RAM decoder once.
+    // Devices that failed initialization or texture sharing never enter this path.
+    pub(crate) fn take_ready_adapter(
+        format: CodecFormat,
+        pending: &mut Option<i64>,
+    ) -> Option<i64> {
+        if pending.is_none() || !HwCodecConfig::already_set() {
+            return None;
+        }
+        let luid = pending.take()?;
+        if enable_vram_option(false) && Self::try_get(format, Some(luid)).is_some() {
+            Some(luid)
         } else {
+            log::debug!("No matching live VRAM decoder for {format:?} on adapter {luid}");
             None
         }
     }
 
+    pub fn try_get(format: CodecFormat, luid: Option<i64>) -> Option<DecodeContext> {
+        Self::available(format, luid).into_iter().next()
+    }
+
     pub fn available(format: CodecFormat, luid: Option<i64>) -> Vec<DecodeContext> {
-        let luid = luid.unwrap_or_default();
+        Self::matching(format, luid).unwrap_or_default()
+    }
+
+    // Capability queries are frequent. Only the constructor reports a mismatch.
+    fn matching(
+        format: CodecFormat,
+        luid: Option<i64>,
+    ) -> Result<Vec<DecodeContext>, &'static str> {
+        let luid = luid.filter(|id| *id != 0).ok_or("missing renderer LUID")?;
         let data_format = match format {
             CodecFormat::H264 => DataFormat::H264,
             CodecFormat::H265 => DataFormat::H265,
-            _ => return vec![],
+            _ => return Err("unsupported codec"),
         };
-        crate::hwcodec::HwCodecConfig::get()
-            .vram_decode
-            .drain(..)
-            .filter(|c| c.driver == Driver::FFMPEG)
-            .filter(|c| c.data_format == data_format && c.luid == luid && luid != 0)
-            .collect()
+        let mut contexts = HwCodecConfig::get().vram_decode;
+        if contexts.is_empty() {
+            return Err("no VRAM decoder capabilities");
+        }
+        contexts.retain(|c| c.driver == Driver::FFMPEG && c.data_format == data_format);
+        if contexts.is_empty() {
+            return Err("no FFmpeg decoder for this codec");
+        }
+        contexts.retain(|c| c.luid == luid);
+        Ok(contexts)
     }
 
     pub fn possible_available_without_check() -> (bool, bool) {
@@ -335,24 +379,52 @@ impl VRamDecoder {
     }
 
     pub fn new(format: CodecFormat, luid: Option<i64>) -> ResultType<Self> {
-        let ctx = Self::try_get(format, luid).ok_or(anyhow!("Failed to get decode context"))?;
-        log::info!("try create vram decoder: {ctx:?}");
+        let ctx = Self::matching(format, luid)
+            .and_then(|v| v.into_iter().next().ok_or("renderer LUID mismatch"))
+            .map_err(|reason| {
+                anyhow!(
+                    "{reason}: format={format:?} luid={luid:?} ipc_ready={}",
+                    HwCodecConfig::already_set()
+                )
+            })?;
         match Decoder::new(ctx) {
-            Ok(decoder) => Ok(Self { decoder }),
+            Ok(decoder) => {
+                log::info!(
+                    "VRAM decoder ready: format={format:?} hwdevice=D3D11VA driver={:?} vendor={:?} luid={}",
+                    decoder.ctx.driver,
+                    decoder.ctx.vendor,
+                    decoder.ctx.luid
+                );
+                Ok(Self { decoder })
+            }
             Err(_) => {
-                HwCodecConfig::clear(true, false);
-                Err(anyhow!(format!(
-                    "Failed to create decoder, format: {:?}",
-                    format
-                )))
+                bail!("FFmpeg D3D11VA init failed: format={format:?} luid={luid:?}");
             }
         }
     }
+
+    fn decode_frames(&mut self, data: &[u8]) -> ResultType<&[DecodeFrame]> {
+        #[cfg(windows)]
+        let _timer = DecodeTimer::acquire();
+        Ok(self
+            .decoder
+            .decode(data)
+            .map_err(|e| anyhow!(e))?
+            .as_slice())
+    }
+
+    // The backend owns the vector until the next packet. Avoid building a
+    // second vector of wrappers when only the last picture will be displayed.
+    pub(super) fn decode_last(&mut self, data: &[u8]) -> ResultType<Option<&DecodeFrame>> {
+        Ok(self.decode_frames(data)?.last())
+    }
+
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<VRamDecoderImage<'a>>> {
-        match self.decoder.decode(data) {
-            Ok(v) => Ok(v.iter().map(|f| VRamDecoderImage { frame: f }).collect()),
-            Err(e) => Err(anyhow!(e)),
-        }
+        Ok(self
+            .decode_frames(data)?
+            .iter()
+            .map(|frame| VRamDecoderImage { frame })
+            .collect())
     }
 }
 

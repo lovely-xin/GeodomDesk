@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/widgets/toolbar.dart'
+    show getVirtualDisplayMenuChildren;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
@@ -19,10 +21,12 @@ import 'fixtures/client_binding.dart';
 
 class _Binding extends ClientBinding {
   final options = <String>[];
+  final toggles = <(int, bool)>[];
   final resolutions = <(SessionID, int, int, int)>[];
   Completer<String?>? pendingFraction;
   Completer<void>? pendingResolution;
   bool wayland = false;
+  String viewStyle = kRemoteViewStyleOriginal;
 
   @override
   Future<String?> sessionGetOption(
@@ -57,7 +61,16 @@ class _Binding extends ClientBinding {
   @override
   Future<String?> sessionGetViewStyle(
           {required SessionID sessionId, dynamic hint}) async =>
-      kRemoteViewStyleOriginal;
+      viewStyle;
+
+  @override
+  Future<void> sessionToggleVirtualDisplay(
+      {required SessionID sessionId,
+      required int index,
+      required bool on,
+      dynamic hint}) async {
+    toggles.add((index, on));
+  }
 
   @override
   Future<void> sessionChangeResolution(
@@ -79,6 +92,13 @@ class _Model extends FfiModel {
 
   @override
   Rect? get rect => pi.getDisplayRect(pi.currentDisplay);
+
+  void reportMode(int width, int height) {
+    pi.displays.first
+      ..width = width
+      ..height = height;
+    notifyListeners();
+  }
 }
 
 class _Session extends Fake implements FFI {
@@ -150,8 +170,10 @@ void main() {
     );
     writes.clear();
     binding.options.clear();
+    binding.toggles.clear();
     binding.resolutions.clear();
     binding.wayland = false;
+    binding.viewStyle = kRemoteViewStyleOriginal;
     binding.pendingFraction = null;
     binding.pendingResolution = null;
     maximized = null;
@@ -180,11 +202,138 @@ void main() {
       theme: MyTheme.lightTheme,
       home: Scaffold(body: MenuBar(children: [adjustor.resolutionsMenu()])));
 
-  void applyResolution() {
-    session.ffiModel.pi.displays.first
-      ..width = 800
-      ..height = 600;
+  void applyResolution() => session.ffiModel.reportMode(800, 600);
+
+  Future<void> openNestedMenu(WidgetTester tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: MyTheme.lightTheme,
+      home: Scaffold(
+        body: MenuBar(children: [
+          SubmenuButton(
+            menuChildren: [adjustor.resolutionsMenu()],
+            child: const Text('Display'),
+          ),
+        ]),
+      ),
+    ));
+    for (final name in ['Display', 'Resolution']) {
+      await tester.tap(find.text(name));
+      await tester.pumpAndSettle();
+    }
   }
+
+  testWidgets('a nested resolution choice survives the parent menu closing',
+      (tester) async {
+    await openNestedMenu(tester);
+    await tester.tap(find.text('800x600'));
+    await tester.pumpAndSettle();
+    expect(find.text('Resolution'), findsNothing);
+    expect(binding.resolutions, [(session.sessionId, 0, 800, 600)]);
+    session.ffiModel.reportMode(640, 480);
+    await tester.pump();
+    expect(writes, isEmpty);
+    applyResolution();
+    await tester.pump();
+    expect(writes.single.method, 'setFrame');
+  });
+
+  testWidgets('a resolution click cannot follow a reconnect to a new attempt',
+      (tester) async {
+    await openNestedMenu(tester);
+    await tester.tap(find.text('800x600'));
+    session.ffiModel.connectionAttempt++;
+    await tester.pumpAndSettle();
+    expect(binding.resolutions, isEmpty);
+  });
+
+  void reportDisplays(String data) {
+    session.ffiModel.handlePlatformAdditions(
+        {'platform_additions': data}, session.sessionId, session.id);
+  }
+
+  Widget virtualMenu(String driver, String data) {
+    PrivacyModeState.init(session.id);
+    session.ffiModel.pi
+      ..platform = kPeerPlatformWindows
+      ..platformAdditions[kPlatformAdditionsIsInstalled] = true
+      ..platformAdditions[kPlatformAdditionsIddImpl] = driver;
+    reportDisplays(data);
+    return MaterialApp(
+      theme: MyTheme.lightTheme,
+      home: Scaffold(
+        body: Column(
+          children: getVirtualDisplayMenuChildren(session, session.id, null),
+        ),
+      ),
+    );
+  }
+
+  testWidgets('an open virtual display menu follows the last Amyuni slot',
+      (tester) async {
+    const three = '{"amyuni_virtual_displays":3}';
+    await tester.pumpWidget(virtualMenu('amyuni_idd', three));
+    final add = find.widgetWithIcon(TextButton, Icons.add);
+    expect(tester.widget<TextButton>(add).onPressed, isNotNull);
+    reportDisplays('{"amyuni_virtual_displays":4}');
+    await tester.pump();
+    expect(find.text('4'), findsOneWidget);
+    expect(tester.widget<TextButton>(add).onPressed, isNull);
+    reportDisplays(three);
+    await tester.pump();
+    expect(find.text('3'), findsOneWidget);
+    await tester.tap(add);
+    expect(binding.toggles, [(0, true)]);
+  });
+
+  testWidgets('a virtual display checkbox tracks another viewer',
+      (tester) async {
+    const three = '{"rustdesk_virtual_displays":[1,2,3]}';
+    await tester.pumpWidget(virtualMenu('rustdesk_idd', three));
+    CkbMenuButton fourth() =>
+        tester.widget<CkbMenuButton>(find.byType(CkbMenuButton).last);
+    expect(fourth().value, isFalse);
+    reportDisplays('{"rustdesk_virtual_displays":[1,2,3,4]}');
+    await tester.pump();
+    expect(fourth().value, isTrue);
+    reportDisplays(three);
+    await tester.pump();
+    expect(fourth().value, isFalse);
+    fourth().onChanged!(true);
+    expect(binding.toggles, [(4, true)]);
+  });
+
+  testWidgets('virtual display actions expire when the connection changes',
+      (tester) async {
+    await tester.pumpWidget(
+        virtualMenu('amyuni_idd', '{"amyuni_virtual_displays":3}'));
+    final add =
+        tester.widget<TextButton>(find.widgetWithIcon(TextButton, Icons.add));
+    final removeAll = tester.widget<MenuButton>(find.byType(MenuButton));
+    session.ffiModel.connectionAttempt++;
+    add.onPressed!();
+    removeAll.onPressed!();
+    expect(binding.toggles, isEmpty);
+  });
+
+  testWidgets('custom size outlives virtual display menu fields',
+      (tester) async {
+    session.ffiModel.pi.displays.first
+      ..originalWidth = kVirtualDisplayResolutionValue
+      ..originalHeight = kVirtualDisplayResolutionValue;
+    await openNestedMenu(tester);
+    await tester.enterText(find.byType(TextField).first, '720');
+    await tester.enterText(find.byType(TextField).last, '540');
+    await tester.tap(find.textContaining('resolution_custom_tip'));
+    await tester.pumpAndSettle();
+    expect(binding.resolutions, [(session.sessionId, 0, 720, 540)]);
+    await tester.pump(const Duration(seconds: 3));
+    expect(writes, isEmpty);
+    await openNestedMenu(tester);
+    final selected = tester
+        .widgetList<RdoMenuButton<String>>(find.byType(RdoMenuButton<String>))
+        .singleWhere((item) => item.value == item.groupValue);
+    expect(selected.value, '640x480');
+  });
 
   testWidgets('match local appears on first open and resizes after dismissal',
       (tester) async {
@@ -196,11 +345,9 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     expect(binding.resolutions, [(session.sessionId, 0, 800, 600)]);
     applyResolution();
+    expect(writes, isEmpty);
     binding.pendingResolution!.complete();
     await tester.pump();
-    await tester.pump(const Duration(seconds: 2));
-    expect(writes, isEmpty);
-    await tester.pump(const Duration(seconds: 1));
     expect(writes.single.method, 'setFrame');
     expect(writes.single.arguments['windowId'], 7);
   });
@@ -259,20 +406,30 @@ void main() {
     });
   }
 
-  testWidgets('rechecks the target after the last window query',
-      (tester) async {
-    maximized = Completer<bool>();
-    final pending = adjustor.changeResolution(800, 600);
-    await tester.pump();
-    applyResolution();
-    await tester.pump(const Duration(seconds: 3));
-    expect(maximizeQueries, 1);
-    session.sessionEpoch++;
-    maximized!.complete(false);
-    await tester.pump();
-    await pending;
-    expect(writes, isEmpty);
-  });
+  for (final change in [
+    'session',
+    kRemoteViewStyleAdaptive,
+    kRemoteViewStyleCustom
+  ]) {
+    testWidgets('cancels a pending automatic resize on $change',
+        (tester) async {
+      maximized = Completer<bool>();
+      final pending = adjustor.changeResolution(800, 600);
+      await tester.pump();
+      applyResolution();
+      await tester.pump();
+      expect(maximizeQueries, 1);
+      if (change == 'session') {
+        session.sessionEpoch++;
+      } else {
+        binding.viewStyle = change;
+      }
+      maximized!.complete(false);
+      await tester.pump();
+      await pending;
+      expect(writes, isEmpty);
+    });
+  }
 
   testWidgets('only the last request can resize a normal window',
       (tester) async {

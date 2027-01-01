@@ -16,7 +16,7 @@ use hbb_common::{
     log, ResultType,
 };
 use base::message_proto::{Chroma, EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
-use std::{ptr, slice, time::Instant};
+use std::{ptr, slice};
 
 generate_call_macro!(call_aom, false);
 generate_call_macro!(call_aom_allow_err, true);
@@ -55,7 +55,9 @@ pub struct AomEncoder {
     i444: bool,
     yuvfmt: EncodeYuvFormat,
     force_keyframe: bool,
-    encoded_at: Option<Instant>,
+    has_encoded: bool,
+    live_4k: bool,
+    screen_ref: Option<usize>,
     speed: Option<u32>,
 }
 
@@ -229,7 +231,10 @@ impl EncoderApi for AomEncoder {
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
                     force_keyframe: false,
-                    encoded_at: None,
+                    has_encoded: false,
+                    live_4k: !i444 && config.keyframe_interval.is_none()
+                        && u64::from(config.width) * u64::from(config.height) >= 3840 * 2160,
+                    screen_ref: None,
                     speed: Some(webrtc::get_cpu_speed(config.width, config.height)),
                 })
             }
@@ -252,6 +257,32 @@ impl EncoderApi for AomEncoder {
         }
     }
 
+    fn page_key(&mut self, input: &EncodeInput, ms: i64) -> ResultType<Option<VideoFrame>> {
+        if !self.live_4k
+            || self.i444
+            || (self.width, self.height) != (3840, 2160)
+            || self.screen_ref.is_none()
+            || self.force_keyframe
+            || self.yuvfmt.stride[..3] != [3840, 1920, 1920]
+            || (self.yuvfmt.u, self.yuvfmt.v) != (SEED_AREA, SEED_AREA * 5 / 4)
+        {
+            return Ok(None);
+        }
+        let src = input
+            .yuv()?
+            .get(..SEED_AREA * 3 / 2)
+            .ok_or_else(|| anyhow!("invalid seed length"))?;
+        self.request_keyframe();
+        let picture =
+            self.encode_to_message(EncodeInput::YUV(&vec![128; SEED_AREA * 3 / 2]), ms)?;
+        let packets = &picture.av1s().frames;
+        if packets.len() != 1 || !packets[0].key || self.screen_ref.is_none() {
+            return Err(anyhow!("independent key required"));
+        }
+        install_page(&mut self.ctx, src)?;
+        Ok(Some(picture))
+    }
+
     fn request_keyframe(&mut self) {
         self.force_keyframe = true;
     }
@@ -263,6 +294,13 @@ impl EncoderApi for AomEncoder {
     #[cfg(feature = "vram")]
     fn input_texture(&self) -> bool {
         false
+    }
+
+    fn tune_for_screen(&mut self) -> ResultType<()> {
+        if self.live_4k && !self.has_encoded {
+            self.screen_ref = Some(0);
+        }
+        Ok(())
     }
 
     fn set_cyclic_refresh(&mut self, enabled: bool) -> ResultType<()> {
@@ -306,6 +344,27 @@ impl EncoderApi for AomEncoder {
 }
 
 impl AomEncoder {
+    // Keep the previous two desktop pictures available to libaom. When a
+    // window briefly covers the screen, GOLDEN can still match its contents.
+    fn select_screen_refs(&mut self, frame: usize) -> Result<()> {
+        let slot = frame & 1;
+        let mut refs = aom_svc_ref_frame_config_t {
+            reference: [0; 7],
+            ref_idx: [(1 - slot) as i32; 7],
+            refresh: [0; 8],
+        };
+        refs.reference[0] = (frame > 0) as i32; // LAST
+        refs.reference[3] = (frame > 1) as i32; // GOLDEN
+        refs.ref_idx[3] = slot as i32;
+        refs.refresh[slot] = 1;
+        call_aom!(aom_codec_control(
+            &mut self.ctx,
+            aome_enc_control_id::AV1E_SET_SVC_REF_FRAME_CONFIG as i32,
+            &mut refs as *mut _,
+        ));
+        Ok(())
+    }
+
     pub fn encode<'a>(&'a mut self, ms: i64, data: &[u8], stride_align: usize) -> Result<EncodeFrames<'a>> {
         let bpp = if self.i444 { 24 } else { 12 };
         if data.len() < self.width * self.height * bpp / 8 {
@@ -326,15 +385,18 @@ impl AomEncoder {
             stride_align as _,
             data.as_ptr() as _,
         ));
-        // Speed 10 can skip small high-contrast changes on an otherwise
-        // static screen. Spend more work only after an idle gap. Measure from
-        // encode completion so a busy CPU doesn't trigger the slower mode.
+        if let Some(frame) = self.screen_ref {
+            if let Err(err) = self.select_screen_refs(frame) {
+                log::warn!("AV1 screen references unavailable: {err}");
+                // Resume automatic references at a clean boundary.
+                self.screen_ref = None;
+                self.force_keyframe |= self.has_encoded;
+            }
+        }
+        // At speed 10, libaom can leave a stale 32x32 block even during
+        // continuous motion. Keep the faster setting for startup and repairs.
         let base = webrtc::get_cpu_speed(self.width as _, self.height as _);
-        let speed = if !self.force_keyframe
-            && self
-                .encoded_at
-                .is_some_and(|t| t.elapsed().as_millis() >= 70)
-        {
+        let speed = if self.has_encoded && !self.force_keyframe {
             base.min(9)
         } else {
             base
@@ -364,7 +426,10 @@ impl AomEncoder {
             flags as _,
         ));
 
-        self.encoded_at = Some(Instant::now());
+        if let Some(frame) = &mut self.screen_ref {
+            *frame = frame.wrapping_add(1);
+        }
+        self.has_encoded = true;
         Ok(EncodeFrames {
             ctx: &mut self.ctx,
             iter: ptr::null(),
@@ -606,3 +671,108 @@ impl GoogleImage for Image<'_> {
 }
 
 unsafe impl Send for aom_codec_ctx_t {}
+
+const SEED_AREA: usize = 3840 * 2160;
+fn install_page(ctx: &mut aom_codec_ctx_t, yuv: &[u8]) -> ResultType<()> {
+    if yuv.len() != SEED_AREA * 3 / 2 {
+        return Err(anyhow!("unexpected planar length"));
+    }
+    let mut frame = av1_ref_frame_t {
+        idx: 0,
+        use_external_ref: 0,
+        img: Default::default(),
+    };
+    let fmt = aom_img_fmt::AOM_IMG_FMT_I420;
+    call_aom_ptr!(aom_img_wrap(
+        &mut frame.img,
+        fmt,
+        3840,
+        2160,
+        64,
+        yuv.as_ptr() as _
+    ));
+    if frame.img.stride[..3] != [3840, 1920, 1920] {
+        return Err(anyhow!("unexpected strides"));
+    }
+    // A new AV1 key refreshes every reference. libaom owns and copies this image.
+    call_aom!(aom_codec_control(
+        ctx,
+        aom_com_control_id::AV1_SET_REFERENCE as i32,
+        &mut frame as *mut _
+    ));
+    for idx in 0..2 {
+        let mut installed = av1_ref_frame_t {
+            idx,
+            use_external_ref: 0,
+            img: Default::default(),
+        };
+        call_aom!(aom_codec_control(
+            ctx,
+            aom_com_control_id::AV1_GET_REFERENCE as i32,
+            &mut installed as *mut _
+        ));
+        let img = installed.img;
+        if img.fmt != fmt || (img.d_w, img.d_h) != (3840, 2160) {
+            return Err(anyhow!("unexpected seed geometry"));
+        }
+        let mut pos = 0;
+        for (i, dim) in [(0, 1usize), (1, 2), (2, 2)] {
+            let pitch = img.stride[i];
+            let width = 3840 / dim;
+            if img.planes[i].is_null() || pitch < width as i32 || pitch > 8192 {
+                return Err(anyhow!("invalid AV1 pitch"));
+            }
+            for row in 0..2160 / dim {
+                // SAFETY: The current libaom context retains a valid plane until next control/encode.
+                let line = unsafe {
+                    slice::from_raw_parts(img.planes[i].add(row * (pitch as usize)), width)
+                };
+                if line != &yuv[pos..pos + width] {
+                    return Err(anyhow!("AV1 seed readback mismatch"));
+                }
+                pos += width;
+            }
+        }
+    }
+    Ok(())
+}
+impl AomDecoder {
+    pub(crate) fn load_page(&mut self, key: &[u8], yuv: &[u8]) -> ResultType<()> {
+        if key.is_empty() || key.len() > 8192 {
+            return Err(anyhow!("wrong picture length"));
+        }
+        let mut info = aom_codec_stream_info_t {
+            w: 0,
+            h: 0,
+            is_kf: 0,
+            number_spatial_layers: 0,
+            number_temporal_layers: 0,
+            is_annexb: 0,
+        };
+        let iface = call_aom_ptr!(aom_codec_av1_dx());
+        call_aom!(aom_codec_peek_stream_info(
+            iface,
+            key.as_ptr(),
+            key.len(),
+            &mut info
+        ));
+        if (info.w, info.h, info.is_kf) != (3840, 2160, 1) {
+            return Err(anyhow!("not an independent 4K picture"));
+        }
+        // Decode into a fresh context. Never expose a partially installed reference.
+        let mut fresh = Self::new()?;
+        {
+            let mut sequence = fresh.decode(key)?;
+            let one = sequence.next().ok_or_else(|| anyhow!("missing keyframe"))?;
+            if (one.inner().d_w, one.inner().d_h, one.format())
+                != (3840, 2160, aom_img_fmt::AOM_IMG_FMT_I420)
+                || sequence.next().is_some()
+            {
+                return Err(anyhow!("wrong AV1 page geometry"));
+            }
+        }
+        install_page(&mut fresh.ctx, yuv)?;
+        *self = fresh;
+        Ok(())
+    }
+}

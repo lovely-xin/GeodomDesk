@@ -117,12 +117,9 @@ fn inspect(s: &State, id: &str, expected: Option<&str>, require_ready: bool) -> 
         ));
     };
     v["ok"] = json!(true);
-    let blocked = s.pending_revocations.contains(id);
+    let blocked = s.apply_revocation_notice(id, &mut v);
     v["trusted"] = json!(peer.is_some() && !blocked);
     v["revocation_pending"] = json!(blocked);
-    if blocked {
-        v["next"] = json!("retry_revocation");
-    }
     v["addr"] = json!(peer.and_then(|p| p.addr));
     v["online"] = json!(s.online(id));
     if require_ready && v["ready"] != true {

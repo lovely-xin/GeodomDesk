@@ -257,9 +257,25 @@ void main() {
     final temporary =
         await Directory.systemTemp.createTemp('rustdesk_download_');
     addTearDown(() => temporary.delete(recursive: true));
-    final outside = await Directory('${temporary.path}/outside').create();
-    final downloads = await Directory('${temporary.path}/downloads').create();
-    await Link('${downloads.path}/docs').create(outside.path);
+    final outside = await Directory(p.join(temporary.path, 'outside')).create();
+    final downloads =
+        await Directory(p.join(temporary.path, 'downloads')).create();
+    final link = Link(p.join(downloads.path, 'docs'));
+    try {
+      await link.create(outside.path);
+    } on FileSystemException catch (error) {
+      if (!Platform.isWindows || error.osError?.errorCode != 1314) rethrow;
+      // Standard Windows accounts can create a junction without symlink rights.
+      final result = await Process.run(
+        'cmd.exe',
+        ['/d', '/c', 'mklink', '/J', r'downloads\docs', 'outside'],
+        workingDirectory: temporary.path,
+      );
+      expect(result.exitCode, 0, reason: result.stderr.toString());
+    }
+    expect(await FileSystemEntity.type(link.path, followLinks: false),
+        FileSystemEntityType.link);
+    expect(await Directory(link.path).exists(), isTrue);
     destination.directory.path = downloads.path;
     destination.options.isWindows = Platform.isWindows;
     fetcher.emptyDirectories = ['/remote/docs/empty'];

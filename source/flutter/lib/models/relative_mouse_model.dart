@@ -986,15 +986,14 @@ class RelativeMouseModel {
   /// Core cleanup logic shared by [_disableWithCleanup] and [dispose].
   /// Sends disable message to Rust, releases platform resources, and resets state.
   void _performCleanupCore() {
-    // Best-effort marker for Rust rdev grab loop (ESC behavior).
-    // Bypass keyboardPerm check to ensure Rust state is always synced.
-    _sendMouseMessageToSession(
-      {
-        'relative_mouse_mode': '0',
-      },
-      disableRelativeOnError: false,
-      bypassKeyboardPerm: true,
-    );
+    // A pending activation can own native resources without having notified Rust.
+    if (enabled.value) {
+      _sendMouseMessageToSession(
+        {'relative_mouse_mode': '0'},
+        disableRelativeOnError: false,
+        bypassKeyboardPerm: true,
+      );
+    }
 
     // macOS: Disable native relative mouse mode
     // This already calls CGAssociateMouseAndMouseCursorPosition(1) to re-associate mouse

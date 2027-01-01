@@ -20,6 +20,8 @@ class _ViewerBinding extends ClientBinding {
   final remoteReads = <String>[];
   final created = <String>[];
   bool viewOnly = false;
+  String? viewStyle;
+  String? scrollStyle;
 
   @override
   String mainGetCommonSync({required String key, dynamic hint}) =>
@@ -66,7 +68,7 @@ class _ViewerBinding extends ClientBinding {
   @override
   Future<String?> sessionGetViewStyle(
           {required SessionID sessionId, dynamic hint}) async =>
-      null;
+      viewStyle;
   @override
   bool isSupportMultiUiSession({required String version, dynamic hint}) => true;
   @override
@@ -82,7 +84,7 @@ class _ViewerBinding extends ClientBinding {
   @override
   Future<String?> sessionGetScrollStyle(
           {required SessionID sessionId, dynamic hint}) async =>
-      null;
+      scrollStyle;
   @override
   Future<int?> sessionGetEdgeScrollEdgeThickness(
           {required SessionID sessionId, dynamic hint}) async =>
@@ -334,6 +336,99 @@ void main() {
     await pumpScrollFrames();
     expect(canvas.scrollVertical.offset, stoppedAt);
   });
+
+  void syncSecondary(FFI view) {
+    view.ffiModel.pi
+      ..currentDisplay = 1
+      ..isSupportMultiUiSession = true;
+    view.ffiModel.handleSyncPeerInfo({
+      'displays': '[{"width":1920,"height":1080},'
+          '{"x":-1920,"y":-1080,"width":1920,"height":1080}]',
+    }, view.sessionId, 'screen');
+  }
+
+  Offset? hit(FFI view, Offset local) {
+    final point = view.inputModel.handlePointerDevicePos(
+        kPointerEventKindMouse,
+        local.dx + CanvasModel.leftToEdge,
+        local.dy + CanvasModel.topToEdge,
+        false,
+        kMouseEventTypeDown);
+    return point == null ? null : Offset(point.x.toDouble(), point.y.toDouble());
+  }
+
+  for (final dpr in [1.25, 1.5]) {
+    for (final custom in [false, true]) {
+      testWidgets('desktop layout first hit after display refresh $dpr $custom',
+          (tester) async {
+        final view = FFI(null);
+        syncSecondary(view);
+        await tester.pump();
+        addTearDown(() {
+          binding.viewStyle = null;
+          binding.scrollStyle = null;
+        });
+        final style = custom ? kRemoteViewStyleCustom : kRemoteViewStyleOriginal;
+        final canvas = view.canvasModel
+          ..setDesktopViewport(const Size(800, 600), dpr)
+          ..applyViewStyle(style,
+              customScale: custom ? 1.5 : null, refreshMousePos: false);
+        binding.viewStyle = style;
+        binding.scrollStyle = custom ? kRemoteScrollStyleEdge : kRemoteScrollStyleBar;
+        await canvas.updateScrollStyle();
+        const image = ValueKey('secondary-image');
+        await tester.pumpWidget(Directionality(
+          textDirection: TextDirection.ltr,
+          child: SingleChildScrollView(
+            controller: canvas.scrollVertical,
+            child: SingleChildScrollView(
+              controller: canvas.scrollHorizontal,
+              scrollDirection: Axis.horizontal,
+              child: SizedBox(
+                key: image,
+                width: 1920 * canvas.scale,
+                height: 1080 * canvas.scale,
+              ),
+            ),
+          ),
+        ));
+        canvas.pushScrollPositionToUI(120, 60);
+        await tester.pump();
+        canvas.updateScrollPercent();
+        const pointer = Offset(120, 60);
+        final expected = const Offset(-1920, -1080) +
+            const Offset(240, 120) * dpr / (custom ? 1.5 : 1.0);
+        expect(hit(view, pointer), expected);
+        syncSecondary(view);
+        await tester.pump();
+        final origin = tester.getTopLeft(find.byKey(image));
+        final first = hit(view, pointer);
+        await tester.pump(const Duration(milliseconds: 301));
+        await tester.pump();
+        expect(origin, const Offset(-120, -60));
+        expect(hit(view, pointer), expected);
+        expect(first, expected);
+      });
+    }
+
+    testWidgets('desktop layout fits with odd pixel padding at $dpr',
+        (tester) async {
+      final view = FFI(null);
+      syncSecondary(view);
+      await tester.pump();
+      binding.scrollStyle = kRemoteScrollStyleBar;
+      addTearDown(() => binding.scrollStyle = null);
+      final width = dpr == 1.25 ? 1927 : 1925;
+      final canvas = view.canvasModel
+        ..setDesktopViewport(Size(width / dpr, 1120 / dpr), dpr)
+        ..applyViewStyle(kRemoteViewStyleOriginal, refreshMousePos: false);
+      await canvas.updateScrollStyle();
+      expect(canvas.imageOverflow.value, isFalse);
+      final origin = Offset(canvas.x, canvas.y);
+      expect(hit(view, origin + const Offset(100, 80) / dpr),
+          const Offset(-1820, -1000));
+    });
+  }
 
   testWidgets('viewer updates a resized monitor inside the same desktop bounds',
       (tester) async {

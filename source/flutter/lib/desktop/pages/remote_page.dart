@@ -15,6 +15,7 @@ import '../../common/widgets/remote_input.dart';
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/toolbar.dart';
+import '../../models/input_model.dart' show CanvasCoords;
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
@@ -802,15 +803,6 @@ class _RemotePageState extends State<RemotePage>
     }
   }
 
-  Widget emptyOverlay() => BlockableOverlay(
-        /// the Overlay key will be set with _blockableOverlayState in BlockableOverlay
-        /// see override build() in [BlockableOverlay]
-        state: _blockableOverlayState,
-        underlying: Container(
-          color: Colors.transparent,
-        ),
-      );
-
   Widget buildBody(BuildContext context) {
     remoteToolbar(BuildContext context) => RemoteToolbar(
           id: widget.id,
@@ -862,9 +854,11 @@ class _RemotePageState extends State<RemotePage>
                   child: getBodyForDesktop(context))),
           Stack(
             children: [
+              // A reconnect can leave the previous texture visible. Keep the
+              // toolbar usable, but do not send pointer events to a stale image.
               _ffi.ffiModel.pi.isSet.isTrue &&
                       _ffi.ffiModel.waitForFirstImage.isTrue
-                  ? emptyOverlay()
+                  ? const AbsorbPointer(child: SizedBox.expand())
                   : () {
                       if (!_ffi.ffiModel.isPeerAndroid) {
                         return Offstage();
@@ -892,13 +886,17 @@ class _RemotePageState extends State<RemotePage>
                           OverlayEntry(builder: remoteToolbar)
                         ])
                       : remoteToolbar(context)),
-              _ffi.ffiModel.pi.isSet.isFalse ? emptyOverlay() : Offstage(),
+              if (_ffi.ffiModel.pi.isSet.isFalse)
+                const AbsorbPointer(child: SizedBox.expand()),
             ],
           ),
         ],
       );
     }
 
+    // Display notifications rebuild the image and cursor. Keep them out of
+    // the ready-state observer, which replaces the overlay and scroll views.
+    final content = Obx(() => bodyWidget());
     return Scaffold(
       backgroundColor: Theme.of(context).colorScheme.background,
       body: Obx(() {
@@ -921,16 +919,14 @@ class _RemotePageState extends State<RemotePage>
               });
             }
           }
-          // Block the whole `bodyWidget()` when dialog shows.
-          return BlockableOverlay(
-            underlying: bodyWidget(),
-            state: _blockableOverlayState,
-          );
-        } else {
-          // `_blockableOverlayState` is not recreated here.
-          // The toolbar's block state won't work properly when reconnecting, but that's okay.
-          return bodyWidget();
         }
+        // Keep the same overlay above the page while waiting for a frame.
+        // Moving its GlobalKey between a placeholder and the live page would
+        // reuse the previous initialEntries on a reconnect or privacy switch.
+        return BlockableOverlay(
+          underlying: content,
+          state: _blockableOverlayState,
+        );
       }),
     );
   }
@@ -1398,6 +1394,8 @@ class _ImagePaintState extends State<ImagePaint> {
         child: SingleChildScrollView(
           controller: horizontal,
           scrollDirection: Axis.horizontal,
+          // The peer desktop and edge scrolling always measure from the left.
+          reverse: Directionality.of(context) == TextDirection.rtl,
           physics: cursorOverImage.isTrue
               ? const NeverScrollableScrollPhysics()
               : null,
@@ -1498,44 +1496,34 @@ class CursorPaint extends StatelessWidget {
       }
     }
 
-    double cx = c.x;
-    double cy = c.y;
-    if (c.viewStyle.style == kRemoteViewStyleOriginal &&
-        c.scrollStyle == ScrollStyle.scrollbar) {
-      final rect = c.parent.target!.ffiModel.rect;
-      if (rect == null) {
-        // unreachable!
-        debugPrint('unreachable! The displays rect is null.');
-        return Container();
-      }
-      if (cx < 0) {
-        final imageWidth = rect.width * c.scale;
-        cx = -imageWidth * c.scrollX;
-      }
-      if (cy < 0) {
-        final imageHeight = rect.height * c.scale;
-        cy = -imageHeight * c.scrollY;
-      }
-    }
+    final isOriginal = c.viewStyle.style == kRemoteViewStyleOriginal;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    Widget paint(Offset origin, double scale) => CustomPaint(
+          painter: ImagePainter(
+            image: m.image ?? preDefaultCursor.image,
+            // The position is in display pixels, the hotspot in cursor pixels.
+            x: (m.x * c.scale + origin.dx) / scale - hotx,
+            y: (m.y * c.scale + origin.dy) / scale - hoty,
+            scale: scale,
+            devicePixelRatio: dpr,
+          ),
+        );
 
-    double x = (m.x - hotx) * c.scale + cx;
-    double y = (m.y - hoty) * c.scale + cy;
-    double scale = 1.0;
-    final isViewOriginal = c.viewStyle.style == kRemoteViewStyleOriginal;
-    if (zoomCursor.value || isViewOriginal) {
-      x = m.x - hotx + cx / c.scale;
-      y = m.y - hoty + cy / c.scale;
-      scale = c.scale;
-    }
-
-    return CustomPaint(
-      painter: ImagePainter(
-        image: m.image ?? preDefaultCursor.image,
-        x: x,
-        y: y,
-        scale: scale,
-        devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
-      ),
-    );
+    return Obx(() {
+      final scale = zoomCursor.value || isOriginal ? c.scale : 1.0;
+      if (c.scrollStyle == ScrollStyle.scrollauto || !c.imageOverflow.value) {
+        return paint(Offset(c.x, c.y), scale);
+      }
+      // The overlay is a sibling of the scrolled image. A stationary peer
+      // cursor must follow a local scroll even without another pointer event.
+      return AnimatedBuilder(
+        animation: Listenable.merge([c.scrollHorizontal, c.scrollVertical]),
+        builder: (context, _) {
+          final rect = c.parent.target?.ffiModel.rect;
+          if (rect == null) return const SizedBox.shrink();
+          return paint(CanvasCoords.fromCanvasModel(c).imageOrigin(rect), scale);
+        },
+      );
+    }, key: ObjectKey(c));
   }
 }

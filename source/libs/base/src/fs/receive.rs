@@ -181,6 +181,8 @@ pub(super) struct Target {
     data_id: FileId,
     digest_id: FileStamp,
     expected_size: Option<u64>,
+    // Per file, including the resume offset, advanced only after a full block flush.
+    pub(super) confirmed: u64,
     original: Option<FileStamp>,
 }
 
@@ -277,8 +279,27 @@ impl Target {
             parts,
             original,
             expected_size: digest.expected_size(),
+            confirmed: offset,
         };
         Ok((target, file))
+    }
+
+    fn preserve_prefix(&self, file: &File) -> io::Result<bool> {
+        // A partial write may have extended the file beyond the last reported block.
+        // Never extend a shortened file with zeroes or modify a replacement.
+        if self.confirmed == 0
+            || self.confirmed > u64::from(u32::MAX)
+            || !self.expected_size.is_some_and(|size| self.confirmed < size)
+            || self.original.is_some()
+            || !self.data_id.matches(&self.parts.data)
+            || !self.digest_id.matches(&self.parts.digest)
+            || file.metadata()?.len() < self.confirmed
+        {
+            return Ok(false);
+        }
+        file.set_len(self.confirmed)?;
+        file.sync_all()?;
+        Ok(true)
     }
 
     pub(super) fn cancel(&self) {
@@ -580,7 +601,6 @@ impl TransferJob {
             tokio::task::spawn_blocking(move || Target::open(path, &digest, offset, mode))
                 .await??;
         self.finished_size += offset;
-        self.transferred += offset;
         self.digest = None;
         self.write_mode = None;
         self.file_num = index;
@@ -605,7 +625,30 @@ impl TransferJob {
         self.begin_receive(index, offset).await
     }
 
+    // The controller also cancels a job after a local write error. Detach the
+    // recovered prefix first, so that cleanup still applies to explicit cancels.
+    pub(super) async fn preserve_download(&mut self) -> ResultType<()> {
+        let Some(DataStream::FileStream(file)) = self.data_stream.take() else {
+            return Ok(());
+        };
+        let Some(target) = self.receiver.take() else {
+            return Ok(());
+        };
+        let file = file.into_std().await;
+        tokio::task::spawn_blocking(move || {
+            if !matches!(target.preserve_prefix(&file), Ok(true)) {
+                drop(file);
+                target.cancel();
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
     pub async fn finish_receive(&mut self) -> ResultType<()> {
+        if let Some(error) = &self.resume_error {
+            bail!("{}", error);
+        }
         #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() {
             return self.finish_document().await;
@@ -613,6 +656,15 @@ impl TransferJob {
         let Some(target) = self.receiver.take() else {
             return Ok(());
         };
+        let result = self.publish_received(target).await;
+        if let Err(error) = &result {
+            // A late EOF must not reopen this file as a fresh, empty transfer.
+            self.resume_error = Some(error.to_string());
+        }
+        result
+    }
+
+    async fn publish_received(&mut self, target: Target) -> ResultType<()> {
         let Some(DataStream::FileStream(file)) = self.data_stream.take() else {
             bail!("Transfer file stream is missing");
         };

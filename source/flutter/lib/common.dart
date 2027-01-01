@@ -1614,14 +1614,17 @@ class AndroidPermissionPrompts {
 
 RadioListTile<T> getRadio<T>(
     Widget title, T toValue, T curValue, ValueChanged<T?>? onChange,
-    {bool? dense}) {
+    {bool? dense, bool reselect = false}) {
   return RadioListTile<T>(
     visualDensity: VisualDensity.compact,
     controlAffinity: ListTileControlAffinity.trailing,
     title: title,
     value: toValue,
     groupValue: curValue,
-    onChanged: onChange,
+    toggleable: reselect,
+    onChanged: reselect && onChange != null
+        ? (value) => onChange(value ?? toValue)
+        : onChange,
     dense: dense,
   );
 }

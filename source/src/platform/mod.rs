@@ -94,25 +94,51 @@ pub fn breakdown_callback() {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn change_resolution(name: &str, width: usize, height: usize) -> ResultType<()> {
-    switch_resolution(name, width, height, None).map(|_| ())
+    switch_resolution(name, width, height, ModeChange::Request).map(|_| ())
 }
 
-/// Return the previous mode only when the system accepted a real change.
-/// A restore must not replace a newer mode chosen at the local console.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) enum ModeChange {
+    Request,
+    Restore((i32, i32)),
+    // Called while the driver manager holds its ownership lock.
+    #[cfg(windows)]
+    InitializeVirtual((i32, i32)),
+}
+
+/// Return the current mode for temporary requests, including a no-op so the
+/// caller can forget an older restore target after a local mode change.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn switch_resolution(
     name: &str,
     width: usize,
     height: usize,
-    expected: Option<(i32, i32)>,
+    change: ModeChange,
 ) -> ResultType<Option<(i32, i32)>> {
     let mode = current_resolution(name)?;
     let current = (mode.width, mode.height);
-    if expected.is_some_and(|last| last != current)
-        || (mode.width as usize, mode.height as usize) == (width, height)
-    {
-        return Ok(None);
+    if current == (width as i32, height as i32) {
+        return Ok(matches!(change, ModeChange::Request).then_some(current));
     }
+    match change {
+        ModeChange::Restore(expected) if expected != current => return Ok(None),
+        #[cfg(windows)]
+        ModeChange::InitializeVirtual(expected) => {
+            if current == expected {
+                change_resolution_directly(name, width, height, true)?;
+            }
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        ModeChange::Request if crate::virtual_display_manager::is_session_display(name) => {
+            change_resolution_directly(name, width, height, true)?;
+            return Ok(None);
+        }
+        _ => {}
+    }
+    #[cfg(windows)]
+    change_resolution_directly(name, width, height, false)?;
+    #[cfg(not(windows))]
     change_resolution_directly(name, width, height)?;
     Ok(Some(current))
 }

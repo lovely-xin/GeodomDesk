@@ -275,6 +275,12 @@ struct SessionHandler {
     event_stream: Option<StreamSink<EventToUI>>,
     screenshot: Arc<std::sync::Mutex<screenshot::Screenshot>>,
     screenshot_pending: bool,
+    // None until the view reports. Zero means minimized; visible views with
+    // unknown timing already send the 30 Hz fallback from Flutter.
+    display_hz: Option<usize>,
+    // Views of the same peer can lock their pointers independently.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    relative_mouse_mode: bool,
     // displays of current session.
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
@@ -362,8 +368,7 @@ pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
 );
 
 #[cfg(feature = "vram")]
-pub type FlutterGpuTextureRendererPluginCApiSetTexture =
-    unsafe extern "C" fn(output: *mut c_void, texture: *mut c_void);
+type SubmitGpuTexture = unsafe extern "C" fn(output: *mut c_void, texture: *mut c_void) -> c_int;
 
 #[cfg(feature = "vram")]
 pub type FlutterGpuTextureRendererPluginCApiGetAdapterLuid = unsafe extern "C" fn() -> i64;
@@ -377,6 +382,9 @@ struct DisplaySessionInfo {
     size: (usize, usize),
     #[cfg(feature = "vram")]
     gpu_output_ptr: usize,
+    // A RAM picture may fill the view while the plugin registers the GPU target.
+    #[cfg(feature = "vram")]
+    waiting_for_gpu: bool,
     notify_render_type: Option<RenderType>,
     // A static desktop may send just one frame while Flutter creates the
     // texture. Remember the missing output, never a decoder buffer or GPU ptr.
@@ -393,12 +401,13 @@ impl DisplaySessionInfo {
     }
 
     fn ready(&self, kind: RenderType, size: (usize, usize)) -> bool {
+        // Layout can arrive after the first frame. Once known, it must
+        // match either output path for pointer coordinates to be correct.
+        if self.size != (0, 0) && self.size != size {
+            return false;
+        }
         match kind {
-            // Peer metadata can lag the first frame. After it arrives,
-            // reject a mismatched size to keep pointer coordinates correct.
-            RenderType::PixelBuffer => {
-                self.texture_rgba_ptr != 0 && (self.size == (0, 0) || self.size == size)
-            }
+            RenderType::PixelBuffer => self.texture_rgba_ptr != 0,
             #[cfg(feature = "vram")]
             RenderType::Texture => self.gpu_output_ptr != 0,
         }
@@ -431,7 +440,7 @@ struct VideoRenderer {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     on_rgba_func: Option<Symbol<'static, FlutterRgbaRendererPluginOnRgba>>,
     #[cfg(feature = "vram")]
-    on_texture_func: Option<Symbol<'static, FlutterGpuTextureRendererPluginCApiSetTexture>>,
+    on_texture_func: Option<Symbol<'static, SubmitGpuTexture>>,
 }
 
 impl Default for VideoRenderer {
@@ -458,15 +467,12 @@ impl Default for VideoRenderer {
         #[cfg(feature = "vram")]
         let on_texture_func = match &*TEXTURE_GPU_RENDERER_PLUGIN {
             Ok(lib) => {
-                let find_sym_res = unsafe {
-                    lib.symbol::<FlutterGpuTextureRendererPluginCApiSetTexture>(
-                        "FlutterGpuTextureRendererPluginCApiSetTexture",
-                    )
-                };
+                let find_sym_res =
+                    unsafe { lib.symbol::<SubmitGpuTexture>("GeodomDeskSetGpuTexture") };
                 match find_sym_res {
                     Ok(sym) => Some(sym),
                     Err(e) => {
-                        log::error!("Failed to find symbol FlutterGpuTextureRendererPluginCApiSetTexture, {e}");
+                        log::warn!("Checked GPU submission unavailable: {e}");
                         None
                     }
                 }
@@ -496,13 +502,15 @@ impl VideoRenderer {
             *info = DisplaySessionInfo {
                 size: info.size,
                 missed: info.missed,
+                #[cfg(feature = "vram")]
+                waiting_for_gpu: info.waiting_for_gpu,
                 ..Default::default()
             };
         }
     }
 
-    // Legacy peers share one output even when the current display changes.
-    fn output_id(&self, display: usize) -> usize {
+    // Legacy peers share a decoder, but Flutter owns one texture per display.
+    fn decoder_id(&self, display: usize) -> usize {
         if self.is_support_multi_ui_session {
             display
         } else {
@@ -513,11 +521,6 @@ impl VideoRenderer {
     // Reserve the slot before asking the peer to switch. An immediate
     // keyframe can precede both the size notification and texture registration.
     fn select_displays(&self, selected: &[usize]) {
-        let selected = if self.is_support_multi_ui_session {
-            selected
-        } else {
-            &[0]
-        };
         let mut slots = self.map_display_sessions.write().unwrap();
         slots.retain(|display, info| {
             if selected.contains(display) {
@@ -536,14 +539,13 @@ impl VideoRenderer {
 
     fn set_size(&self, display: usize, width: usize, height: usize) -> bool {
         let mut slots = self.map_display_sessions.write().unwrap();
-        let info = slots.entry(self.output_id(display)).or_default();
+        let info = slots.entry(display).or_default();
         info.size = (width, height);
         info.notify_render_type = None;
         info.take_refresh()
     }
 
     fn register_output(&self, display: usize, kind: RenderType, ptr: usize) -> bool {
-        let display = self.output_id(display);
         let mut slots = self.map_display_sessions.write().unwrap();
         if ptr == 0 && !slots.contains_key(&display) {
             return false;
@@ -570,13 +572,18 @@ impl VideoRenderer {
             return false;
         }
         info.notify_render_type = None;
-        info.take_refresh()
+        let refresh = info.take_refresh();
+        #[cfg(feature = "vram")]
+        if kind == RenderType::Texture && std::mem::take(&mut info.waiting_for_gpu) {
+            return true;
+        }
+        refresh
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn on_rgba(&self, display: usize, rgba: &scrap::ImageRgb) -> bool {
         let mut write_lock = self.map_display_sessions.write().unwrap();
-        let Some(info) = write_lock.get_mut(&self.output_id(display)) else {
+        let Some(info) = write_lock.get_mut(&display) else {
             return false;
         };
         if !info.accept(RenderType::PixelBuffer, (rgba.w, rgba.h)) {
@@ -604,24 +611,33 @@ impl VideoRenderer {
     }
 
     #[cfg(feature = "vram")]
-    pub fn on_texture(&self, display: usize, texture: *mut c_void) -> bool {
-        let mut write_lock = self.map_display_sessions.write().unwrap();
-        let Some(info) = write_lock.get_mut(&self.output_id(display)) else {
-            return false;
+    fn on_texture(
+        &self,
+        display: usize,
+        frame: &scrap::ImageTexture,
+    ) -> Result<bool, &'static str> {
+        let mut slots = self.map_display_sessions.write().unwrap();
+        let Some(info) = slots.get_mut(&display) else {
+            return Ok(false);
         };
-        if !info.accept(RenderType::Texture, (0, 0)) {
-            return false;
+        if !info.accept(RenderType::Texture, (frame.w, frame.h)) {
+            // A resize in flight needs a refresh on layout, not a RAM fallback.
+            if info.gpu_output_ptr != 0 {
+                return Ok(false);
+            }
+            info.waiting_for_gpu = true;
+            return Err("GPU texture not attached");
         }
-        let Some(func) = &self.on_texture_func else {
-            return false;
-        };
-        unsafe { func(info.gpu_output_ptr as _, texture) };
-        if info.notify_render_type != Some(RenderType::Texture) {
-            info.notify_render_type = Some(RenderType::Texture);
-            true
-        } else {
-            false
+        let submit = self
+            .on_texture_func
+            .as_ref()
+            .ok_or("GPU plugin unavailable")?;
+        // The slot cannot be detached until the lock is released. The decode
+        // thread owns the input texture through this call.
+        if unsafe { submit(info.gpu_output_ptr as _, frame.texture) } == 0 {
+            return Err("D3D shared texture submission failed");
         }
+        Ok(info.notify_render_type.replace(RenderType::Texture) != Some(RenderType::Texture))
     }
 
     pub fn reset_all_display_render_type(&self) {
@@ -654,7 +670,8 @@ mod display_target_tests {
             let mut r = test_renderer();
             r.is_support_multi_ui_session = multi;
             r.select_displays(&[2]);
-            let display = if multi { 2 } else { 0 };
+            let display = 2;
+            assert_eq!(r.decoder_id(display), if multi { 2 } else { 0 });
             let mut slots = r.map_display_sessions.write().unwrap();
             let info = slots.get_mut(&display).unwrap();
             assert!(!info.accept(RenderType::PixelBuffer, (1280, 720)));
@@ -701,6 +718,64 @@ mod display_target_tests {
         assert!(moving.register_output(1, rgba, 21));
         assert!(!moving.register_output(1, rgba, 21));
         assert!(sibling.map_display_sessions.read().unwrap()[&1].ready(rgba, (3840, 2160)));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn legacy_switch_keeps_a_static_frame_when_the_old_texture_detaches() {
+        let ui = FlutterHandler::default();
+        let id = SessionID::new_v4();
+        let mut r = test_renderer();
+        r.is_support_multi_ui_session = false;
+        ui.session_handlers.write().unwrap().insert(
+            id,
+            SessionHandler {
+                renderer: r.clone(),
+                ..Default::default()
+            },
+        );
+        ui.set_peer_info(&PeerInfo {
+            version: "1.0.0".into(),
+            displays: vec![DisplayInfo::default(); 2],
+            ..Default::default()
+        });
+        let rgba = RenderType::PixelBuffer;
+        r.register_output(0, rgba, 19);
+        ui.switch_display(&SwitchDisplay {
+            display: 1,
+            ..Default::default()
+        });
+        let mut frame = scrap::ImageRgb::new(scrap::ImageFormat::ABGR, 1);
+        (frame.w, frame.h) = (1920, 1080);
+        ui.on_rgba_flutter_texture_render(true, 0, &mut frame);
+        assert!(!r.register_output(0, rgba, 0));
+        assert!(r.register_output(1, rgba, 21));
+        assert!(!r.register_output(1, rgba, 21));
+    }
+
+    #[cfg(feature = "vram")]
+    #[test]
+    fn legacy_switch_retries_gpu_on_the_new_monitor_only() {
+        let ui = FlutterHandler::default();
+        ui.use_texture_render.store(true, Ordering::Release);
+        let mut r = test_renderer();
+        r.is_support_multi_ui_session = false;
+        r.select_displays(&[1]);
+        ui.session_handlers.write().unwrap().insert(
+            SessionID::new_v4(),
+            SessionHandler {
+                renderer: r.clone(),
+                displays: vec![1],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            ui.on_texture(0, &Default::default()),
+            Err("GPU texture not attached")
+        );
+        assert!(!r.register_output(0, RenderType::Texture, 19));
+        assert!(r.register_output(1, RenderType::Texture, 21));
+        assert!(!r.register_output(1, RenderType::Texture, 21));
     }
 
     #[test]
@@ -758,6 +833,35 @@ mod display_target_tests {
         assert!(!r.set_size(0, 1280, 720));
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn late_rgba_skips_the_view_that_already_left_the_display() {
+        let ui = FlutterHandler::default();
+        let switched = test_renderer();
+        switched.register_output(0, RenderType::PixelBuffer, 19);
+        switched.set_size(0, 1920, 1080);
+        switched.select_displays(&[1]);
+        let watching = test_renderer();
+        watching.select_displays(&[0]);
+        for (renderer, display) in [(switched.clone(), 1), (watching.clone(), 0)] {
+            ui.session_handlers.write().unwrap().insert(
+                SessionID::new_v4(),
+                SessionHandler {
+                    renderer,
+                    displays: vec![display],
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut frame = scrap::ImageRgb::new(scrap::ImageFormat::ABGR, 1);
+        (frame.w, frame.h) = (1280, 720);
+        ui.on_rgba_flutter_texture_render(true, 0, &mut frame);
+        // Only the view still waiting for display 0 may need a refresh.
+        assert!(watching.register_output(0, RenderType::PixelBuffer, 20));
+        assert!(!switched.set_size(0, 1280, 720));
+    }
+
     #[test]
     fn rapid_switch_discards_unbound_outputs_and_keeps_other_views() {
         let r = test_renderer();
@@ -786,6 +890,84 @@ mod display_target_tests {
 
     #[cfg(feature = "vram")]
     #[test]
+    fn each_view_can_retry_after_a_shared_gpu_fallback() {
+        let ui = FlutterHandler::default();
+        ui.use_texture_render.store(true, Ordering::Release);
+        for _ in 0..2 {
+            let renderer = test_renderer();
+            renderer.select_displays(&[0]);
+            ui.session_handlers.write().unwrap().insert(
+                SessionID::new_v4(),
+                SessionHandler {
+                    renderer,
+                    displays: vec![0],
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            ui.on_texture(0, &Default::default()),
+            Err("GPU texture not attached")
+        );
+        // Either window can close before the other finishes attaching.
+        for view in ui.session_handlers.read().unwrap().values() {
+            assert!(view.renderer.register_output(0, RenderType::Texture, 43));
+        }
+    }
+
+    #[cfg(feature = "vram")]
+    #[test]
+    fn late_gpu_registration_retries_once_after_a_ram_picture() {
+        let r = test_renderer();
+        r.select_displays(&[0]);
+        assert!(r.on_texture(0, &Default::default()).is_err());
+        let mut slots = r.map_display_sessions.write().unwrap();
+        let info = slots.get_mut(&0).unwrap();
+        info.texture_rgba_ptr = 42;
+        assert!(info.accept(RenderType::PixelBuffer, (1024, 768)));
+        info.notify_render_type = Some(RenderType::PixelBuffer);
+        drop(slots);
+        r.detach_outputs();
+        assert!(!r.register_output(0, RenderType::PixelBuffer, 44));
+        assert!(r.register_output(0, RenderType::Texture, 43));
+        assert!(!r.register_output(0, RenderType::Texture, 43));
+        assert_eq!(
+            r.on_texture(0, &Default::default()),
+            Err("GPU plugin unavailable")
+        );
+        assert_ne!(
+            r.map_display_sessions.read().unwrap()[&0].notify_render_type,
+            Some(RenderType::Texture)
+        );
+    }
+
+    #[cfg(feature = "vram")]
+    #[test]
+    fn gpu_resize_waits_for_matching_layout_without_resetting_the_decoder() {
+        let r = test_renderer();
+        r.select_displays(&[0]);
+        r.register_output(0, RenderType::Texture, 43);
+        r.set_size(0, 1920, 1080);
+        let frame = scrap::ImageTexture {
+            w: 1600,
+            h: 900,
+            ..Default::default()
+        };
+        // The first frame at the new size beats the layout notification.
+        assert_eq!(r.on_texture(0, &frame), Ok(false));
+        assert!(!r.register_output(0, RenderType::Texture, 43));
+        assert!(r.set_size(0, 1600, 900));
+        assert!(!r.set_size(0, 1600, 900));
+        // Matching frames still reach the plugin, which is absent in this test.
+        assert_eq!(r.on_texture(0, &frame), Err("GPU plugin unavailable"));
+
+        r.set_size(0, 1920, 1080);
+        assert_eq!(r.on_texture(0, &frame), Ok(false));
+        assert!(!r.set_size(0, 1920, 1080));
+    }
+
+    #[cfg(feature = "vram")]
+    #[test]
     fn gpu_frame_waits_for_gpu_target_not_pixelbuffer() {
         let r = test_renderer();
         r.select_displays(&[0]);
@@ -804,6 +986,38 @@ mod display_target_tests {
 }
 
 impl SessionHandler {
+    // A texture can outlive the selection until Flutter detaches it. Legacy
+    // peers share output 0, and the initial view may not have a layout yet.
+    fn selected_displays(&self) -> Option<&[usize]> {
+        (self.renderer.is_support_multi_ui_session && !self.displays.is_empty())
+            .then_some(self.displays.as_slice())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn accepts_display(&self, display: usize) -> bool {
+        self.selected_displays()
+            .map_or(true, |displays| displays.contains(&display))
+    }
+
+    // Older peers label frames as display 0 even after switching monitors.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn texture_display(&self, stream: usize) -> usize {
+        match self.displays.as_slice() {
+            [display] if !self.renderer.is_support_multi_ui_session => *display,
+            _ => stream,
+        }
+    }
+
+    fn set_display_size(&mut self, display: usize, width: usize, height: usize) -> bool {
+        // A size callback can arrive on either side of a switch. Keep the
+        // layout for the next frame without selecting a second monitor.
+        // All-monitor views still learn newly attached displays from layout.
+        if self.displays.len() != 1 && !self.displays.contains(&display) {
+            self.displays.push(display);
+        }
+        self.renderer.set_size(display, width, height)
+    }
+
     pub fn on_waiting_for_image_dialog_show(&self) {
         self.renderer.reset_all_display_render_type();
         // rgba array render will notify every frame
@@ -811,6 +1025,38 @@ impl SessionHandler {
 }
 
 impl FlutterHandler {
+    pub(crate) fn set_view_refresh_rate(&self, id: &SessionID, hz: i32) {
+        if let Some(view) = self.session_handlers.write().unwrap().get_mut(id) {
+            view.display_hz = Some(match hz {
+                10..=1000 => hz as usize,
+                _ => 0,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_view_refresh_rate(&self, hz: i32) {
+        let id = SessionID::default();
+        self.session_handlers.write().unwrap().entry(id).or_default();
+        self.set_view_refresh_rate(&id, hz);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) fn set_relative_mouse_mode(&self, id: &SessionID, active: bool) {
+        if let Some(view) = self.session_handlers.write().unwrap().get_mut(id) {
+            view.relative_mouse_mode = active;
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) fn relative_mouse_mode(&self, id: &SessionID) -> bool {
+        self.session_handlers
+            .read()
+            .unwrap()
+            .get(id)
+            .is_some_and(|view| view.relative_mouse_mode)
+    }
+
     pub(crate) fn begin_screenshot(&self, id: SessionID) -> bool {
         let mut handlers = self.session_handlers.write().unwrap();
         let Some(view) = handlers.get_mut(&id) else {
@@ -1219,17 +1465,33 @@ impl InvokeUiSession for FlutterHandler {
 
     #[inline]
     #[cfg(feature = "vram")]
-    fn on_texture(&self, display: usize, texture: *mut c_void) {
+    fn on_texture(&self, display: usize, frame: &scrap::ImageTexture) -> Result<(), &'static str> {
         if !self.use_texture_render.load(Ordering::Acquire) || !supports_external_textures() {
-            return;
+            return Err("GPU rendering disabled");
         }
-        for (_, session) in self.session_handlers.read().unwrap().iter() {
-            if session.renderer.on_texture(display, texture) {
-                if let Some(stream) = &session.event_stream {
-                    stream.add(EventToUI::Texture(display, true));
+        // A decoder is shared by all views of this display. Let every view
+        // submit or remember its missed frame before requesting RAM fallback.
+        let mut failure = None;
+        for session in self.session_handlers.read().unwrap().values() {
+            if !session.accepts_display(display) {
+                continue;
+            }
+            match session
+                .renderer
+                .on_texture(session.texture_display(display), frame)
+            {
+                Ok(true) => {
+                    if let Some(stream) = &session.event_stream {
+                        stream.add(EventToUI::Texture(display, true));
+                    }
+                }
+                Ok(false) => {}
+                Err(reason) => {
+                    failure.get_or_insert(reason);
                 }
             }
         }
+        failure.map_or(Ok(()), Err)
     }
 
     fn set_peer_info(&self, pi: &PeerInfo) {
@@ -1249,18 +1511,24 @@ impl InvokeUiSession for FlutterHandler {
         let is_support_multi_ui_session = crate::common::is_support_multi_ui_session(&pi.version);
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let is_support_multi_ui_session = false;
-        self.session_handlers
-            .write()
-            .unwrap()
-            .values_mut()
-            .for_each(|h| {
+        {
+            let mut handlers = self.session_handlers.write().unwrap();
+            let current = pi.current_display as usize;
+            let single = handlers.len() == 1;
+            for h in handlers.values_mut() {
                 h.renderer.is_support_multi_ui_session = is_support_multi_ui_session;
+                // On reconnect a single view starts on the peer's screen.
+                // Dart restores the user's previous selection after the first image.
+                if single && current < pi.displays.len() {
+                    h.displays = vec![current];
+                }
                 if !h.displays.is_empty() {
                     h.renderer.select_displays(&h.displays);
-                } else if (pi.current_display as usize) < pi.displays.len() {
-                    h.renderer.select_displays(&[pi.current_display as usize]);
+                } else if current < pi.displays.len() {
+                    h.renderer.select_displays(&[current]);
                 }
-            });
+            }
+        }
         self.push_event(
             "peer_info",
             &[
@@ -1313,6 +1581,18 @@ impl InvokeUiSession for FlutterHandler {
             )],
             &[],
         );
+    }
+
+    fn display_refresh_rate(&self) -> usize {
+        // The decoder is shared. Closing or minimizing one window must not
+        // suspend another, and moving a tab retains its existing handler.
+        self.session_handlers
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|view| view.display_hz)
+            .max()
+            .unwrap_or(0)
     }
 
     fn is_multi_ui_session(&self) -> bool {
@@ -1369,7 +1649,10 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn switch_display(&self, display: &SwitchDisplay) {
-        self.cancel_pending_frames(Some(display.display as usize));
+        let index = display.display as usize;
+        self.cancel_pending_frames(Some(index));
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.follow_legacy_display(index);
         let resolutions = serialize_resolutions(&display.resolutions.resolutions);
         self.push_event(
             "switch_display",
@@ -1667,18 +1950,44 @@ impl FlutterHandler {
 
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn follow_legacy_display(&self, display: usize) {
+        // Legacy peers can initiate the switch. Reserve the new screen before
+        // the following frame, even if Dart has not detached the old one.
+        let peer = self.peer_info.read().unwrap();
+        if display >= peer.displays.len()
+            || crate::common::is_support_multi_ui_session(&peer.version)
+        {
+            return;
+        }
+        drop(peer);
+        let mut views = self.session_handlers.write().unwrap();
+        if views.len() != 1 {
+            return;
+        }
+        if let Some(view) = views.values_mut().next() {
+            if view.displays != [display] {
+                view.displays = vec![display];
+                view.renderer.select_displays(&view.displays);
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn on_rgba_flutter_texture_render(
         &self,
         use_texture_render: bool,
         display: usize,
         rgba: &mut scrap::ImageRgb,
     ) {
-        for (_, session) in self.session_handlers.read().unwrap().iter() {
-            if use_texture_render || session.displays.len() > 1 {
-                if session.renderer.on_rgba(display, rgba) {
-                    if let Some(stream) = &session.event_stream {
-                        stream.add(EventToUI::Texture(display, false));
-                    }
+        for session in self.session_handlers.read().unwrap().values() {
+            if (use_texture_render || session.displays.len() > 1)
+                && session.accepts_display(display)
+                && session
+                    .renderer
+                    .on_rgba(session.texture_display(display), rgba)
+            {
+                if let Some(stream) = &session.event_stream {
+                    stream.add(EventToUI::Texture(display, false));
                 }
             }
         }
@@ -1807,6 +2116,10 @@ pub fn session_start_(
         handler.software.0.get_mut().unwrap().clear();
         let previous = handler.event_stream.replace(event_stream);
         if previous.is_some() {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                handler.relative_mouse_mode = false;
+            }
             handler.renderer.detach_outputs();
         }
         previous
@@ -2169,20 +2482,26 @@ pub fn session_next_rgba(session_id: SessionID, display: usize) {
 fn update_display_target(
     session_id: SessionID,
     display: usize,
+    reset_decoder: bool,
     update: impl FnOnce(&mut SessionHandler) -> bool,
 ) {
     for s in sessions::get_sessions() {
-        let refresh = {
+        let (refresh, decoder) = {
             let mut handlers = s.ui_handler.session_handlers.write().unwrap();
             let Some(h) = handlers.get_mut(&session_id) else {
                 continue;
             };
-            update(h) && (h.displays.is_empty() || h.displays.contains(&display))
+            let refresh = update(h) && (h.displays.is_empty() || h.displays.contains(&display));
+            (refresh, h.renderer.decoder_id(display))
         };
         // Never call the session while either render/handler lock is held.
         if refresh && supports_external_textures() {
             log::debug!("Display {display} ready after missed frame, requesting refresh");
-            s.refresh_video(display as i32);
+            if reset_decoder {
+                s.send(Data::ResetDecoder(Some(decoder)));
+            } else {
+                s.refresh_video(display as i32);
+            }
         }
         break;
     }
@@ -2190,18 +2509,14 @@ fn update_display_target(
 
 #[inline]
 pub fn session_set_size(session_id: SessionID, display: usize, width: usize, height: usize) {
-    update_display_target(session_id, display, |h| {
-        // The initial connection has no selection until the first size event.
-        if !h.displays.contains(&display) {
-            h.displays.push(display);
-        }
-        h.renderer.set_size(display, width, height)
+    update_display_target(session_id, display, false, |h| {
+        h.set_display_size(display, width, height)
     });
 }
 
 #[inline]
 pub fn session_register_pixelbuffer_texture(session_id: SessionID, display: usize, ptr: usize) {
-    update_display_target(session_id, display, |h| {
+    update_display_target(session_id, display, false, |h| {
         h.renderer
             .register_output(display, RenderType::PixelBuffer, ptr)
     });
@@ -2210,7 +2525,7 @@ pub fn session_register_pixelbuffer_texture(session_id: SessionID, display: usiz
 #[inline]
 pub fn session_register_gpu_texture(_session_id: SessionID, _display: usize, _output_ptr: usize) {
     #[cfg(feature = "vram")]
-    update_display_target(_session_id, _display, |h| {
+    update_display_target(_session_id, _display, true, |h| {
         h.renderer
             .register_output(_display, RenderType::Texture, _output_ptr)
     });
@@ -2416,54 +2731,6 @@ pub fn try_sync_peer_option(
     }
     if !event.is_empty() {
         session.push_event("sync_peer_option", &event, &[cur_id]);
-    }
-}
-
-pub(super) fn session_update_virtual_display(session: &FlutterSession, index: i32, on: bool) {
-    let virtual_display_key = "virtual-display";
-    let displays = session.get_option(virtual_display_key.to_owned());
-    if !on {
-        if index == -1 {
-            if !displays.is_empty() {
-                session.set_option(virtual_display_key.to_owned(), "".to_owned());
-            }
-        } else {
-            let mut vdisplays = displays.split(',').collect::<Vec<_>>();
-            let len = vdisplays.len();
-            if index == 0 {
-                // 0 means we can't toggle the virtual display by index.
-                vdisplays.remove(vdisplays.len() - 1);
-            } else {
-                if let Some(i) = vdisplays.iter().position(|&x| x == index.to_string()) {
-                    vdisplays.remove(i);
-                }
-            }
-            if vdisplays.len() != len {
-                session.set_option(
-                    virtual_display_key.to_owned(),
-                    vdisplays.join(",").to_owned(),
-                );
-            }
-        }
-    } else {
-        let mut vdisplays = displays
-            .split(',')
-            .map(|x| x.to_string())
-            .collect::<Vec<_>>();
-        let len = vdisplays.len();
-        if index == 0 {
-            vdisplays.push(index.to_string());
-        } else {
-            if !vdisplays.iter().any(|x| *x == index.to_string()) {
-                vdisplays.push(index.to_string());
-            }
-        }
-        if vdisplays.len() != len {
-            session.set_option(
-                virtual_display_key.to_owned(),
-                vdisplays.join(",").to_owned(),
-            );
-        }
     }
 }
 
@@ -2673,6 +2940,10 @@ pub mod sessions {
             #[cfg(windows)]
             if !supports_external_textures() {
                 remains_displays.extend(h.displays.iter().copied());
+                continue;
+            }
+            if let Some(selected) = h.selected_displays() {
+                remains_displays.extend(selected.iter().copied());
                 continue;
             }
             remains_displays.extend(
@@ -2948,6 +3219,74 @@ pub mod sessions {
             tokio::join!(worker, changes);
         }
 
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[test]
+        fn a_reconnected_view_starts_on_the_peers_display_until_restored() {
+            let ui = FlutterHandler::default();
+            let id = SessionID::new_v4();
+            let view = SessionHandler {
+                displays: vec![1],
+                ..Default::default()
+            };
+            ui.session_handlers.write().unwrap().insert(id, view);
+            ui.set_peer_info(&PeerInfo {
+                version: "1.5.5".into(),
+                current_display: 0,
+                displays: vec![DisplayInfo::default(); 2],
+                ..Default::default()
+            });
+            let mut views = ui.session_handlers.write().unwrap();
+            let view = views.get_mut(&id).unwrap();
+            view.set_display_size(1, 1920, 1080);
+            assert_eq!(view.displays, [0]);
+            // The next switch can reuse a layout that already arrived.
+            let slots = view.renderer.map_display_sessions.read().unwrap();
+            assert_eq!(slots[&1].size, (1920, 1080));
+        }
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[test]
+        fn remaining_capture_follows_the_selection_while_textures_detach() {
+            let session = FlutterSession::default();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            *session.sender.write().unwrap() = Some(tx);
+            let mut view = SessionHandler {
+                displays: vec![1],
+                ..Default::default()
+            };
+            view.renderer.is_support_multi_ui_session = true;
+            view.renderer
+                .register_output(0, RenderType::PixelBuffer, 19);
+            view.renderer.select_displays(&view.displays);
+            view.set_display_size(0, 1920, 1080);
+            let handlers = HashMap::from([(SessionID::new_v4(), view)]);
+            check_remove_unused_displays(None, &SessionID::new_v4(), &session, &handlers);
+            let Data::Message(msg) = rx.try_recv().unwrap() else {
+                panic!("expected a capture request")
+            };
+            assert_eq!(msg.misc().capture_displays().set, [1]);
+        }
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[test]
+        fn relative_mouse_exit_belongs_to_each_live_view() {
+            let session = FlutterSession::default();
+            let (first, second) = (SessionID::new_v4(), SessionID::new_v4());
+            {
+                let mut views = session.session_handlers.write().unwrap();
+                views.insert(first, Default::default());
+                views.insert(second, Default::default());
+            }
+            session.set_relative_mouse_mode(&first, true);
+            assert!(!session.relative_mouse_mode(&second));
+            session.set_relative_mouse_mode(&second, true);
+            session.set_relative_mouse_mode(&second, false);
+            assert!(session.relative_mouse_mode(&first));
+            session.session_handlers.write().unwrap().remove(&first);
+            session.set_relative_mouse_mode(&first, true);
+            assert!(!session.relative_mouse_mode(&first));
+        }
+
         #[cfg(windows)]
         fn test_frame(color: u8) -> EventToUI {
             EventToUI::SoftwareFrame {
@@ -3094,6 +3433,66 @@ pub mod sessions {
             }
             assert!(rx.try_recv().is_err());
             SESSIONS.write().unwrap().remove(&key);
+        }
+
+        #[test]
+        fn refresh_rate_follows_the_remaining_view_after_minimize_and_close() {
+            use crate::flutter_ffi::session_set_display_refresh_rate as report;
+            let peer = "refresh-remaining-view";
+            let kind = ConnType::DEFAULT_CONN;
+            let session = FlutterSession::default();
+            session.lc.write().unwrap().initialize(
+                peer.into(), kind, None, false, None, None, None, "",
+            );
+            let first = SessionID::new_v4();
+            let second = SessionID::new_v4();
+            insert_session(first, kind, session.clone()).unwrap();
+            let rate = || session.ui_handler.display_refresh_rate();
+            report(first, 60);
+            session_add_existed(peer.into(), second, vec![1], false).unwrap();
+            assert_eq!(rate(), 60);
+            report(second, 144);
+            assert_eq!(rate(), 144);
+            report(second, 0);
+            // The first window still has 60 cached and will not report it again.
+            assert!(remove_session_by_session_id(&second).is_none());
+            assert_eq!(rate(), 60);
+            report(second, 120);
+            assert_eq!(rate(), 60);
+            assert!(remove_session_by_session_id(&first).is_some());
+            assert_eq!(rate(), 0);
+        }
+
+        #[test]
+        fn refresh_rate_distinguishes_unreported_minimized_and_visible_views() {
+            use crate::flutter_ffi::session_set_display_refresh_rate as report;
+            let peer = "refresh-independent-views";
+            let kind = ConnType::DEFAULT_CONN;
+            let session = FlutterSession::default();
+            session.lc.write().unwrap().initialize(
+                peer.into(), kind, None, false, None, None, None, "",
+            );
+            let a = SessionID::new_v4();
+            let b = SessionID::new_v4();
+            insert_session(a, kind, session.clone()).unwrap();
+            let rate = || session.ui_handler.display_refresh_rate();
+            assert_eq!(rate(), 0);
+            report(a, 0);
+            session_add_existed(peer.into(), b, vec![1], false).unwrap();
+            assert_eq!(rate(), 0);
+            report(b, 30); // Visible window without monitor timing.
+            report(a, 60);
+            report(b, 30);
+            assert_eq!(rate(), 60);
+            report(a, 0);
+            assert_eq!(rate(), 30);
+            report(b, 0);
+            assert_eq!(rate(), 0);
+            report(b, 120);
+            assert_eq!(rate(), 120);
+            assert!(remove_session_by_session_id(&b).is_none());
+            assert_eq!(rate(), 0);
+            assert!(remove_session_by_session_id(&a).is_some());
         }
 
         #[test]

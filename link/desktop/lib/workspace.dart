@@ -488,6 +488,8 @@ extension Home on _WorkspaceState {
   Widget sessionPanel(Data l, {bool quick = false}) {
     final live = l['phase'] == 'ready';
     final phase = l['phase'] as String;
+    final label =
+        l['next'] == 'retry_revocation' ? '撤销待保存' : _phases[phase] ?? phase;
     final active = _active(l);
     final stats = [
       l['direction'] == 'in' ? '对方加入' : '我发起连接',
@@ -501,9 +503,7 @@ extension Home on _WorkspaceState {
     ].join('  ·  ');
     return Panel(
         Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          identity(l,
-              tail: BadgeText(_phases[phase] ?? phase,
-                  color: _phaseColor(phase))),
+          identity(l, tail: BadgeText(label, color: _phaseColor(phase))),
           gap,
           Text(stats, style: tiny),
           if ((l['message'] ?? '') != '')

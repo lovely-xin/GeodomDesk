@@ -98,23 +98,12 @@ jobs:
         with:
           workspaces: source
           prefix-key: geodomdesk-standalone-cli-thin
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           cache-targets: false
           cache-bin: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: ./distribution/packaging/native-dependencies
         with:
-          path: ${{ runner.temp }}/vcpkg-binary-cache
-          key: geodomdesk-vcpkg-${{ matrix.platform == 'windows-x64' && 'windows-x64' || 'ubuntu-x64' }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('source/vcpkg.json', 'source/res/vcpkg/**') }}
-      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
-        with:
-          vcpkgDirectory: ${{ matrix.platform == 'windows-x64' && 'C:\vcpkg' || '/opt/artifacts/vcpkg' }}
-          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT }}
-          doNotCache: false
-      - name: Build native libraries
-        env:
-          VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite
-        run: |
-          mkdir -p "$RUNNER_TEMP/vcpkg-binary-cache"
-          "$VCPKG_ROOT/vcpkg" install --triplet "$VCPKG_DEFAULT_TRIPLET" --x-install-root="$VCPKG_ROOT/installed"
+          triplet: ${{ env.VCPKG_DEFAULT_TRIPLET }}
       - name: Check authentication, SSH and terminal behavior
         run: |
           checks=(terminal_exec:: port_forward:: port_forward_mux::tests::tunnel::a_tunnel_over_kcp_carries_frames_and_reports_its_close)
@@ -162,6 +151,11 @@ jobs:
             test -f skills/INSTALL.md
             test -f skills/geodomdesk-cli/SKILL.md
             test -f skills/geodomdesk-cli/agents/openai.yaml
+            actual=$("./$EXECUTABLE" --version)
+            if [[ "${actual%$'\r'}" != "GeodomDesk $version" ]]; then
+              printf 'Expected GeodomDesk %s, packaged CLI returned %q\n' "$version" "$actual" >&2
+              exit 1
+            fi
             "./$EXECUTABLE" --help > "$RUNNER_TEMP/standalone-help.txt"
             grep -F 'embedded SSH over TCP' "$RUNNER_TEMP/standalone-help.txt"
             grep -F -- 'account login' "$RUNNER_TEMP/standalone-help.txt"

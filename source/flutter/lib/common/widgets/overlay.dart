@@ -600,7 +600,7 @@ class QualityMonitor extends StatelessWidget {
             child: Text(
               info,
               style: _labelStyle,
-              maxLines: 1,
+              maxLines: 2,
               overflow: TextOverflow.ellipsis,
             ),
           ),
@@ -710,7 +710,8 @@ class QualityMonitor extends StatelessWidget {
             ),
             _row(
               translate("Codec"),
-              qualityMonitorModel.data.codecFormat ?? '-',
+              qualityMonitorModel.codecLabel,
+              maxLines: 2,
             ),
             if (qualityMonitorModel.videoResolution case final resolution?)
               _row(

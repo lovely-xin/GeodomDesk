@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -56,6 +57,8 @@ class _Peer extends Fake implements FfiModel {
   @override
   final pi = PeerInfo();
   @override
+  Rect get rect => const Rect.fromLTWH(-400, -320, 400, 320);
+  @override
   bool get isPeerLinux => pi.platform == kPeerPlatformLinux;
   @override
   bool get isPeerWindows => pi.platform == kPeerPlatformWindows;
@@ -81,6 +84,72 @@ class _Cursor extends CursorModel {
   final CursorData cache;
 }
 
+class _Scroll extends ScrollController {
+  void changed() => notifyListeners();
+  bool get listening => hasListeners;
+}
+
+class _OverlayCanvas extends _Canvas {
+  _OverlayCanvas(String style, this.scrollStyle) : super(style);
+
+  @override
+  late WeakReference<FFI> parent;
+  @override
+  final ScrollStyle scrollStyle;
+  @override
+  final _Scroll scrollHorizontal = _Scroll();
+  @override
+  final _Scroll scrollVertical = _Scroll();
+  @override
+  double scrollX = .125;
+  @override
+  double scrollY = .0625;
+  @override
+  double get x => (size.width - 400 * scale) / 2;
+  @override
+  double get y => (size.height - 320 * scale) / 2;
+
+  @override
+  void dispose() {
+    scrollHorizontal.dispose();
+    scrollVertical.dispose();
+    super.dispose();
+  }
+}
+
+class _ScrolledImageCanvas extends _OverlayCanvas {
+  _ScrolledImageCanvas() : super(kRemoteViewStyleCustom, ScrollStyle.scrollbar) {
+    scale = 1;
+    scrollX = scrollY = 0;
+    imageOverflow.value = true;
+  }
+
+  @override
+  int getDisplayWidth() => 400;
+  @override
+  int getDisplayHeight() => 320;
+  @override
+  void updateScrollPercent() {
+    scrollX = scrollHorizontal.offset / getDisplayWidth();
+    scrollY = scrollVertical.offset / getDisplayHeight();
+  }
+}
+
+class _OverlayCursor extends CursorModel {
+  _OverlayCursor(FFI ffi, this.image) : super(WeakReference(ffi));
+
+  @override
+  final ui.Image image;
+  @override
+  double get hotx => 8;
+  @override
+  double get hoty => 12;
+  @override
+  double get x => 160;
+  @override
+  double get y => 120;
+}
+
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   final channel = Platform.isWindows
@@ -99,6 +168,136 @@ void main() {
   });
   tearDown(() =>
       binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null));
+  for (final direction in [TextDirection.ltr, TextDirection.rtl]) {
+    testWidgets('desktop horizontal scroll uses the peer origin in $direction',
+        (tester) async {
+      final canvas = _ScrolledImageCanvas();
+      final ffi = _FFI(canvas);
+      canvas.parent = WeakReference<FFI>(ffi);
+      addTearDown(canvas.dispose);
+      const image = ValueKey('peer-image');
+      await tester.pumpWidget(Directionality(
+        textDirection: direction,
+        child: MediaQuery(
+          data: const MediaQueryData(devicePixelRatio: 1.5),
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: MultiProvider(
+              providers: [
+                ChangeNotifierProvider<ImageModel>(
+                    create: (_) => ImageModel(WeakReference<FFI>(ffi))),
+                ChangeNotifierProvider<CanvasModel>.value(value: canvas),
+              ],
+              child: ImagePaint(
+                ffi: ffi,
+                id: 'horizontal',
+                zoomCursor: false.obs,
+                cursorOverImage: false.obs,
+                keyboardEnabled: true.obs,
+                remoteCursorMoved: false.obs,
+                listenerBuilder: (child) => KeyedSubtree(key: image, child: child),
+              ),
+            ),
+          ),
+        ),
+      ));
+      final painted = <Offset>[];
+      final mapped = <Offset>[];
+      for (final x in [0.0, 32.0, 200.0]) {
+        canvas.scrollHorizontal.jumpTo(x);
+        await tester.pump();
+        painted.add(tester.getTopLeft(find.byKey(image)));
+        mapped.add(
+            CanvasCoords.fromCanvasModel(canvas).imageOrigin(ffi.ffiModel.rect!));
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(mapped, const [Offset.zero, Offset(-32, 0), Offset(-200, 0)]);
+      expect(painted, mapped);
+    });
+  }
+
+  for (final (style, scroll, zoom) in [
+    (kRemoteViewStyleAdaptive, ScrollStyle.scrollauto, false),
+    (kRemoteViewStyleAdaptive, ScrollStyle.scrollauto, true),
+    (kRemoteViewStyleCustom, ScrollStyle.scrollbar, false),
+    (kRemoteViewStyleOriginal, ScrollStyle.scrolledge, true),
+    (kRemoteViewStyleOriginal, ScrollStyle.scrollbar, false),
+  ]) {
+    testWidgets('remote cursor hotspot $style $scroll zoom=$zoom', (tester) async {
+      final overflow = scroll != ScrollStyle.scrollauto;
+      final canvas = _OverlayCanvas(style, scroll)..scale = overflow ? 1 : .5;
+      canvas.imageOverflow.value = overflow;
+      final ffi = _FFI(canvas);
+      canvas.parent = WeakReference<FFI>(ffi);
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder).drawCircle(const Offset(8, 12), 2, ui.Paint());
+      final picture = recorder.endRecording();
+      final image = picture.toImageSync(24, 24);
+      picture.dispose();
+      final cursor = _OverlayCursor(ffi, image);
+      addTearDown(canvas.dispose);
+      addTearDown(image.dispose);
+      addTearDown(cursor.dispose);
+
+      final zoomState = zoom.obs;
+      Widget view(_OverlayCanvas current) => MediaQuery(
+            data: const MediaQueryData(devicePixelRatio: 1.5),
+            child: MultiProvider(
+              providers: [
+                ChangeNotifierProvider<CanvasModel>.value(value: current),
+                ChangeNotifierProvider<CursorModel>.value(value: cursor),
+              ],
+              child: CursorPaint(id: 'overlay', zoomCursor: zoomState),
+            ),
+          );
+      await tester.pumpWidget(view(canvas));
+
+      Offset hotspot() {
+        final painter = tester.widget<CustomPaint>(find.byType(CustomPaint))
+            .painter as ImagePainter;
+        final scaled = zoomState.value || style == kRemoteViewStyleOriginal;
+        expect(painter.scale, scaled ? canvas.scale : 1.0);
+        return Offset(painter.x + 8, painter.y + 12) * painter.scale;
+      }
+
+      if (overflow) {
+        // The 400 x 320 image is scrolled by (50, 20), then (100, 20).
+        expect(hotspot(), const Offset(110, 100));
+        canvas.scrollX = .25;
+        canvas.scrollHorizontal.changed();
+        await tester.pump();
+        expect(hotspot(), const Offset(60, 100));
+        canvas.scrollY = .125;
+        canvas.scrollVertical.changed();
+        await tester.pump();
+        expect(hotspot(), const Offset(60, 80));
+
+        final next = _OverlayCanvas(style, scroll)
+          ..parent = WeakReference<FFI>(ffi)
+          ..scale = 1;
+        next.imageOverflow.value = true;
+        addTearDown(next.dispose);
+        await tester.pumpWidget(view(next));
+        expect(hotspot(), const Offset(110, 100));
+        expect(canvas.scrollHorizontal.listening, isFalse);
+        expect(canvas.scrollVertical.listening, isFalse);
+        expect(next.scrollHorizontal.listening, isTrue);
+        expect(next.scrollVertical.listening, isTrue);
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(next.scrollHorizontal.listening, isFalse);
+        expect(next.scrollVertical.listening, isFalse);
+      } else {
+        expect(hotspot(), const Offset(80, 60));
+        zoomState.value = !zoom;
+        await tester.pump();
+        await tester.pump();
+        expect(hotspot(), const Offset(80, 60));
+        expect(canvas.scrollHorizontal.listening, isFalse);
+        expect(canvas.scrollVertical.listening, isFalse);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    });
+  }
   for (final scenario in [
     ((4, 64), 0.5, (2, 32)),
     ((8, 8), 0.5, (12, 12)),

@@ -22,6 +22,95 @@ bool _isRemoved(String profile) {
   }
 }
 
+// A move is a single account write. No "id" or profile is sent, so a
+// pre-move server cannot interpret this as a normal update or a deletion.
+class RecentIdMove {
+  final String from;
+  final String to;
+  final String operation;
+  final int base;
+
+  const RecentIdMove(this.from, this.to, this.operation, this.base);
+
+  Map<String, dynamic> get request => {
+    'move_from': from,
+    'move_to': to,
+    'move_id': operation,
+    'base_revision': base,
+  };
+
+  static const unavailable =
+      'Connect to a server that supports editing synced device IDs and try again.';
+  static const conflict = 'Device record changed. Sync the list and try again.';
+  static const uncertain =
+      'Could not confirm the change. Sync the device list before trying again.';
+  static const pending =
+      'The ID was updated in the cloud. Close active connections and sync this device again.';
+
+  static final _operation = RegExp(
+      r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
+  static bool valid(String id) => RegExp(r'^[a-zA-Z0-9_-]{6,64}$').hasMatch(id);
+
+  static RecentIdMove? receipt(RecentPeerSnapshot snapshot, String from) {
+    final revision = snapshot.removals[from];
+    if (revision == null || !valid(from)) return null;
+    final row = jsonDecode(snapshot.peers[from]!.geodomRecent) as Map;
+    final to = row['moved_to'];
+    final operation = row['move_id'];
+    final base = row['move_base'];
+    if (to is! String || !valid(to) || to == from ||
+        operation is! String || !_operation.hasMatch(operation) ||
+        base is! int || base <= 0 || base >= revision ||
+        (snapshot.revisions[to] ?? 0) < revision) return null;
+    return RecentIdMove(from, to, operation, base);
+  }
+
+  bool confirmed(RecentPeerSnapshot snapshot) {
+    final moved = receipt(snapshot, from);
+    return moved?.operation == operation && moved?.to == to &&
+        moved?.base == base && !snapshot.removals.containsKey(to);
+  }
+
+  // A timeout can mean a lost response. Read the complete snapshot once
+  // before deciding, and never replay an uncertain write as a new request.
+  Future<String?> submit({
+    required RecentPeerSnapshot before,
+    required bool Function() current,
+    required Future<int> Function(Map<String, dynamic>) write,
+    required Future<RecentPeerSnapshot?> Function() read,
+    required Future<void> Function(RecentPeerSnapshot) apply,
+  }) async {
+    if (!current() || !valid(from) || !valid(to) || from == to ||
+        !_operation.hasMatch(operation) || base <= 0 ||
+        before.revisions[from] != base || before.removals.containsKey(from)) {
+      return conflict;
+    }
+    if (before.peers.containsKey(to)) return 'Already exists';
+    var status = 0;
+    try {
+      status = await write(request);
+    } catch (_) {
+      // A verified receipt, never the transport alone, establishes success.
+    }
+    if (!current()) return uncertain;
+    if (status == 409) return conflict;
+    if (status >= 400 && status < 500 && status != 408) return unavailable;
+    RecentPeerSnapshot? after;
+    try {
+      after = await read();
+    } catch (_) {
+      return uncertain;
+    }
+    if (after == null || !current() || !confirmed(after)) return uncertain;
+    try {
+      await apply(after);
+      return current() ? null : pending;
+    } catch (_) {
+      return pending;
+    }
+  }
+}
+
 class RecentPeerSnapshot {
   final Map<String, Peer> peers;
   late final revisions = peers.map(
@@ -34,6 +123,36 @@ class RecentPeerSnapshot {
   final String? version;
 
   RecentPeerSnapshot._(this.peers, this.historyFloor, this.version);
+
+  String cache(String token) => jsonEncode({
+    'access_token': token,
+    'history_floor': historyFloor,
+    'peers': peers.values.map((e) => {
+      ...e.toCustomJson(includingHash: true),
+      'geodom_recent_hash_present': e.geodomRecentHashPresent,
+    }).toList(),
+  });
+
+  // Resolve consecutive changes while another device was offline. Only
+  // follow increasing, complete receipts ending at a live record.
+  late final Map<String, String> moves = _moves();
+
+  Map<String, String> _moves() {
+    final result = <String, String>{};
+    final ids = removals.keys.toList()
+      ..sort((a, b) => removals[b]!.compareTo(removals[a]!));
+    for (final id in ids) {
+      final receipt = RecentIdMove.receipt(this, id);
+      if (receipt == null) continue;
+      final next = receipt.to;
+      if (!removals.containsKey(next)) {
+        result[id] = next;
+      } else if (removals[next]! > removals[id]! && result.containsKey(next)) {
+        result[id] = result[next]!;
+      }
+    }
+    return result;
+  }
 
   // A rename, preference change or credential clear advances the row, not
   // the visit. Legacy writers may leave a marker from a previous revision.
@@ -150,6 +269,9 @@ class GeodomRecentSync with WidgetsBindingObserver {
   final _writes = RecentLocalWrites();
   final supported = false.obs;
   final syncing = false.obs;
+  bool _supportsMoves = false;
+  bool _retryMoves = false;
+  Future<void>? _activeSync;
   bool _supportsEdits = false;
   bool _supportsRevisions = false;
   // File timestamps only. A new session checks older files for offline edits,
@@ -169,6 +291,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
   ({String account, String token, Uri base})? _savedFor;
 
   void _forgetSnapshot() {
+    _retryMoves = false;
     _savedFor = null;
     _rejected.clear();
     _reviewed.clear();
@@ -239,7 +362,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
       _supportToken == _token;
 
   Future<void> setSupport(bool available, String token,
-      {bool edits = false, bool revisions = false}) async {
+      {bool edits = false, bool revisions = false, bool moves = false}) async {
     final account = _account;
     bool current() => token.isNotEmpty && _token == token && _account == account;
     if (!current()) return;
@@ -253,16 +376,19 @@ class GeodomRecentSync with WidgetsBindingObserver {
       _consecutiveFailures = 0;
       _next = DateTime.fromMillisecondsSinceEpoch(0);
     }
-    if (!available || _supportToken != token || _supportsRevisions != (edits && revisions)) {
+    if (!available || _supportToken != token || _supportsRevisions != (edits && revisions) ||
+        _supportsMoves != (edits && revisions && moves)) {
       _forgetSnapshot();
     }
     _supportsEdits = available && edits;
     _supportsRevisions = _supportsEdits && revisions;
+    _supportsMoves = _supportsRevisions && moves;
     _supportToken = available ? token : null;
     supported.value = available;
   }
 
   void resetSupport() {
+    _supportsMoves = false;
     _supportsEdits = false;
     _supportsRevisions = false;
     _supportToken = null;
@@ -346,7 +472,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
 
   Future<void> _deviceAction(
       String token, String account, String action, List<String> ids,
-        {bool sync = false}) =>
+        {bool sync = false, int? movedAt}) =>
       bind.mainSetCommon(
           key: 'geodom-account-devices',
           value: jsonEncode({
@@ -355,6 +481,7 @@ class GeodomRecentSync with WidgetsBindingObserver {
             'action': action,
             'ids': ids,
             'sync': sync,
+            if (movedAt != null) 'moved_at': movedAt,
           }));
 
   Future<bool> editFavorites(Iterable<String> ids, {required bool add}) async {
@@ -379,6 +506,152 @@ class GeodomRecentSync with WidgetsBindingObserver {
     } catch (_) {
       return false;
     }
+  }
+
+  // Matches PeerConfig::is_recent_id. Host strings, connection parameters
+  // and local registration IDs have separate validation and storage.
+  bool isDeviceId(String id) => RecentIdMove.valid(id);
+
+  bool get canEditCloudId => enabled && _supportsMoves;
+
+  Future<String?> _moveOnServer(String from, String to, bool favorite,
+      String token, String account) async {
+    bool current() => canEditCloudId && _token == token && _account == account;
+    if (!current()) return RecentIdMove.unavailable;
+    // Drain an earlier snapshot (including its queued cache write). Do not
+    // let an HTTP result from before this move restore the old device.
+    await _activeSync;
+    if (!current() || _running) return RecentIdMove.conflict;
+    _running = true;
+    syncing.value = true;
+    final service = http.HttpService(reuseConnection: true);
+    try {
+      if (_confirmed?.peers.containsKey(from) != true) await _sync();
+      if (!current()) return RecentIdMove.unavailable;
+      return await _writes.run(() async {
+        if (!current()) return RecentIdMove.unavailable;
+        final base = Uri.parse(await bind.mainGetApiServer());
+        if (base.scheme != 'https' || !current()) return RecentIdMove.unavailable;
+        final headers = getHttpHeaders()..['Content-Type'] = 'application/json';
+        Future<RecentPeerSnapshot?> read() =>
+            _fetchRecentPeers(service, base, headers, current);
+        final before = await read();
+        if (before == null || !current()) return RecentIdMove.unavailable;
+        if (before.peers.containsKey(to)) return 'Already exists';
+        final revision = before.revisions[from] ?? 0;
+        if (revision <= 0 || before.removals.containsKey(from)) {
+          return RecentIdMove.conflict;
+        }
+        final local = await bind.mainPeerExists(id: from);
+        final kind = favorite ? 'favorite' : 'recent';
+        final suffix = local ? '' : '-cloud';
+        if (!current()) return RecentIdMove.unavailable;
+        await _deviceAction(token, account, 'check-$kind$suffix', [from, to], sync: true);
+        final prefix = base.path.replaceFirst(RegExp(r'/$'), '');
+        final uri = base.replace(path: '$prefix/api/recent/peer');
+        final move = RecentIdMove(from, to, const Uuid().v4(), revision);
+        return move.submit(
+          before: before,
+          current: current,
+          write: (body) async {
+            final response = await service.sendRequest(uri, http.HttpMethod.put,
+                headers: headers, body: jsonEncode(body));
+            return response.statusCode;
+          },
+          read: read,
+          apply: (after) async {
+            await bind.mainSetCommon(key: _recentCacheKey, value: after.cache(token));
+            if (!current()) throw StateError('Account changed');
+            await _deviceAction(token, account, 'follow-recent$suffix', [from, to],
+                sync: true, movedAt: after.removals[from]);
+          },
+        );
+      });
+    } finally {
+      service.close();
+      _running = false;
+      syncing.value = false;
+      if (current()) {
+        _forgetSnapshot();
+        schedule(force: true);
+      }
+    }
+  }
+
+  // Reconcile a confirmed account move on another computer or after an
+  // interrupted save. Only change an existing favorite/profile. The native
+  // guard rejects occupied targets, active sessions and later visits.
+  Future<bool> _followMoves(RecentPeerSnapshot snapshot, String token,
+      String account, bool Function() current) async {
+    var changed = false;
+    final moves = snapshot.moves;
+    if (moves.isEmpty) return false;
+    final favorites = (await bind.mainGetFav()).toSet();
+    for (final entry in moves.entries) {
+      if (!current()) break;
+      final from = entry.key;
+      final to = entry.value;
+      if (from == gFFI.recentPeersModel.localDeviceId ||
+          to == gFFI.recentPeersModel.localDeviceId) continue;
+      try {
+        final local = await bind.mainPeerExists(id: from);
+        if (!local && !favorites.contains(from)) continue;
+        if (!current()) break;
+        await _deviceAction(token, account,
+            local ? 'follow-recent' : 'follow-recent-cloud', [from, to],
+            sync: true, movedAt: snapshot.removals[from]);
+        changed = true;
+      } catch (_) {
+        // A busy or read-only profile must not block unrelated records.
+        _retryMoves = true;
+      }
+    }
+    return changed;
+  }
+
+  Future<String?> replaceDeviceId(String id, String next,
+      {required bool favorite}) async {
+    if (kIsWeb || !isDeviceId(id) || !isDeviceId(next)) {
+      return 'Use 6 to 64 letters, digits, hyphens or underscores.';
+    }
+    final token = _token;
+    final account = _account;
+    bool current() => _token == token && _account == account;
+    final recent = gFFI.recentPeersModel;
+    final favorites = gFFI.favoritePeersModel;
+    const failed =
+        'This entry cannot be changed. Check that the device is idle and the new ID is available.';
+    try {
+      if (next == recent.localDeviceId) return 'Invalid ID';
+      if (recent.peers.any((p) => p.id == next) ||
+          recent.restPeerIds.contains(next) ||
+          favorites.peers.any((p) => p.id == next) ||
+          (await bind.mainGetFav()).contains(next) ||
+          await bind.mainPeerExists(id: next)) {
+        return 'Already exists';
+      }
+      if (!current()) return failed;
+      if (_canQueue) {
+        final error = await _moveOnServer(id, next, favorite, token, account);
+        if (error != null) return error;
+      } else {
+        final ok = await _changeDevices(
+            favorite ? 'replace-favorite' : 'replace-recent', [id, next],
+            sync: false);
+        if (!ok) return failed;
+      }
+    } catch (_) {
+      return failed;
+    }
+    // The native commit is durable. A refresh error cannot undo that write.
+    if (current()) {
+      try {
+        await _reloadDeviceLists();
+      } catch (_) {
+        showToast(translate('Failed'));
+      }
+    }
+    return null;
   }
 
   Future<bool> deleteDevices(Iterable<String> ids) =>
@@ -461,7 +734,8 @@ class GeodomRecentSync with WidgetsBindingObserver {
               decoded['geodom_recent_sync'] == 2;
           await setSupport(available, token,
               edits: decoded['geodom_recent_edits'] == 1,
-              revisions: decoded['geodom_recent_revisions'] == 1);
+              revisions: decoded['geodom_recent_revisions'] == 1,
+              moves: decoded['geodom_recent_move'] == 1);
           if (enabled) schedule(force: true);
         }
       }
@@ -491,12 +765,13 @@ class GeodomRecentSync with WidgetsBindingObserver {
     _running = true;
     syncing.value = true;
     _next = DateTime.now().add(const Duration(seconds: 30));
-    unawaited(_sync().whenComplete(() {
+    _activeSync = _sync().whenComplete(() {
       _running = false;
       syncing.value = false;
       // Coalesce changes made while the snapshot or confirmation was in flight.
       if (_next.millisecondsSinceEpoch == 0 && enabled) schedule();
-    }));
+    });
+    unawaited(_activeSync);
   }
 
   List<String> _newerFields(
@@ -962,19 +1237,9 @@ class GeodomRecentSync with WidgetsBindingObserver {
       cleared.removeWhere(
           (id, _) => verifyCleared.contains(id) && latest[id]?.hash.isNotEmpty == true);
       final newSnapshot = !identical(latestList, _confirmed);
-      if (acknowledged.isNotEmpty || cleared.isNotEmpty || newSnapshot) {
-        final cacheJson = newSnapshot
-            ? jsonEncode({
-                'access_token': token,
-                'history_floor': latestList.historyFloor,
-                'peers': latest.values
-                    .map((e) => {
-                          ...e.toCustomJson(includingHash: true),
-                          'geodom_recent_hash_present': e.geodomRecentHashPresent,
-                        })
-                    .toList(),
-              })
-            : null;
+      final follow = _supportsMoves && (newSnapshot || _retryMoves);
+      if (acknowledged.isNotEmpty || cleared.isNotEmpty || newSnapshot || follow) {
+        final cacheJson = newSnapshot ? latestList.cache(token) : null;
         final reload = await _writes.run(() async {
           if (!current()) return false;
           // Persist the new snapshot before releasing local removal markers.
@@ -984,6 +1249,11 @@ class GeodomRecentSync with WidgetsBindingObserver {
             await bind.mainSetCommon(key: _recentCacheKey, value: cacheJson);
             if (!current()) return false;
             changed = true;
+          }
+          if (follow) {
+            _retryMoves = false;
+            if (await _followMoves(latestList, token, account, current)) changed = true;
+            if (!current()) return false;
           }
           if (acknowledged.isNotEmpty || cleared.isNotEmpty) {
             await bind.mainSetCommon(

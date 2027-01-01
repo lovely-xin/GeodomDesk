@@ -1355,9 +1355,6 @@ void showOptions(
   dialogManager.show((setState, close, context) {
     var viewStyle =
         (viewStyleRadios.isNotEmpty ? viewStyleRadios[0].groupValue : '').obs;
-    var imageQuality =
-        (imageQualityRadios.isNotEmpty ? imageQualityRadios[0].groupValue : '')
-            .obs;
     var codec = (codecRadios.isNotEmpty ? codecRadios[0].groupValue : '').obs;
     final radios = [
       for (var e in viewStyleRadios)
@@ -1376,29 +1373,7 @@ void showOptions(
           ? MobileCustomScaleControls(ffi: gFFI)
           : const SizedBox.shrink()),
       const Divider(color: MyTheme.border),
-      for (var e in imageQualityRadios)
-        Obx(() => getRadio<String>(
-            e.child,
-            e.value,
-            imageQuality.value,
-            e.onChanged != null
-                ? (v) {
-                    e.onChanged?.call(v);
-                    if (v != null) imageQuality.value = v;
-                  }
-                : null)),
-      ListTile(
-        contentPadding: EdgeInsets.zero,
-        visualDensity: isAndroid ? VisualDensity.compact : null,
-        leading: isAndroid ? null : const Icon(Icons.text_fields),
-        trailing: isAndroid ? const Icon(Icons.text_fields) : null,
-        title: Text(translate('Text clarity')),
-        onTap: () async {
-          final session = gFFI;
-          close();
-          await applyTextClarity(session);
-        },
-      ),
+      ...mobileImageQualityChoices(imageQualityRadios),
       const Divider(color: MyTheme.border),
       for (var e in codecRadios)
         Obx(() => getRadio<String>(
@@ -1464,7 +1439,7 @@ void showOptions(
     }
 
     var popupDialogMenus = List<Widget>.empty(growable: true);
-    final resolution = getResolutionMenu(gFFI, id);
+    final resolution = getResolutionMenu(gFFI);
     if (resolution != null) {
       popupDialogMenus.add(ListTile(
         contentPadding: EdgeInsets.zero,
@@ -1531,21 +1506,23 @@ TTextMenu? getVirtualDisplayMenu(FFI ffi, String id) {
   );
 }
 
-TTextMenu? getResolutionMenu(FFI ffi, String id) {
+TTextMenu? getResolutionMenu(FFI ffi) {
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
   final resolutions = pi.resolutions;
-  final display = pi.tryGetDisplayIfNotAllDisplay(display: pi.currentDisplay);
-
-  final visible =
-      ffiModel.keyboard && (resolutions.length > 1) && display != null;
-  if (!visible) return null;
+  final index = pi.currentDisplay;
+  final display = pi.tryGetDisplayIfNotAllDisplay(display: index);
+  if (!ffiModel.canChangeDisplay || resolutions.length < 2 || display == null) {
+    return null;
+  }
 
   final active = ffi.dialogManager.sessionGuard(sameAttempt: true);
+  bool current() =>
+      active() && ffiModel.canChangeDisplay && ffiModel.pi.currentDisplay == index;
   return TTextMenu(
     child: Text(translate("Resolution")),
     onPressed: () {
-      if (!active()) return;
+      if (!current()) return;
       ffi.dialogManager.show((setState, close, context) {
         final children = resolutions
             .map((e) => getRadio<String>(
@@ -1554,10 +1531,10 @@ TTextMenu? getResolutionMenu(FFI ffi, String id) {
                   '${display.width}x${display.height}',
                   (value) {
                     close();
-                    if (!active()) return;
+                    if (!current()) return;
                     bind.sessionChangeResolution(
                       sessionId: ffi.sessionId,
-                      display: pi.currentDisplay,
+                      display: index,
                       width: e.width,
                       height: e.height,
                     );

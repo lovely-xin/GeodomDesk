@@ -84,11 +84,8 @@ pub trait PrivacyMode: Sync + Send {
         Ok(false)
     }
 
-    /// `INVALID_PRIVACY_MODE_CONN_ID` deliberately bypasses the ownership check, meaning
-    /// "turn it off whoever owns it": shutdown (`ipc::Data::Close`), `reset_all`, and
-    /// `TurnOnGuard`, which undoes a half-finished turn-on however far it got. A caller
-    /// acting for one connection must pass that connection's own id, or it can turn off
-    /// privacy mode belonging to another.
+    /// Shutdown and rollback of a partial turn-on may pass the invalid ID.
+    /// Disconnect cleanup rechecks the owner under the privacy lock.
     #[inline]
     fn check_off_conn_id(&self, conn_id: i32) -> ResultType<()> {
         let pre_conn_id = self.pre_conn_id();
@@ -247,6 +244,13 @@ pub async fn turn_on_privacy(
     conn_id: i32,
     #[cfg(windows)] prepared_display: Option<u32>,
 ) -> Option<ResultType<bool>> {
+    #[cfg(windows)]
+    if impl_key == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+        && crate::virtual_display_manager::uses_session_driver()
+    {
+        return Some(Err(anyhow!("Virtual display privacy mode is unavailable.")));
+    }
+
     // Resolve once before dispatch. A monitor already created by preparation
     // belongs to the virtual display implementation even if the default changed.
     #[cfg(windows)]
@@ -391,6 +395,20 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn release_if_idle(when_idle: impl FnOnce() -> bool) {
+    let mut guard = PRIVACY_MODE.lock().unwrap();
+    let Some(mode) = guard.as_mut() else {
+        return;
+    };
+    let owner = mode.pre_conn_id();
+    if owner != INVALID_PRIVACY_MODE_CONN_ID && when_idle() {
+        if let Err(err) = mode.turn_off_privacy(owner, None) {
+            hbb_common::log::warn!("Failed to restore the display on disconnect: {err}");
+        }
+    }
+}
+
 #[inline]
 pub fn turn_off_privacy(conn_id: i32, state: Option<PrivacyModeState>) -> Option<ResultType<()>> {
     Some(
@@ -442,7 +460,10 @@ pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
             }
         }
 
-        if is_installed() && crate::platform::windows::is_self_service_running() {
+        if is_installed()
+            && crate::platform::windows::is_self_service_running()
+            && !crate::virtual_display_manager::uses_session_driver()
+        {
             vec_impls.push((
                 PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY,
                 "privacy_mode_impl_virtual_display_tip",

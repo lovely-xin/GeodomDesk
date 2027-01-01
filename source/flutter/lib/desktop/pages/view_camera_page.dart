@@ -244,15 +244,6 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     }
   }
 
-  Widget emptyOverlay() => BlockableOverlay(
-        /// the Overlay key will be set with _blockableOverlayState in BlockableOverlay
-        /// see override build() in [BlockableOverlay]
-        state: _blockableOverlayState,
-        underlying: Container(
-          color: Colors.transparent,
-        ),
-      );
-
   Widget buildBody(BuildContext context) {
     remoteToolbar(BuildContext context) => RemoteToolbar(
           id: widget.id,
@@ -282,9 +273,11 @@ class _ViewCameraPageState extends State<ViewCameraPage>
           ),
           Stack(
             children: [
+              // A reconnect can leave the previous texture visible. Keep the
+              // toolbar usable, but do not send pointer events to a stale image.
               _ffi.ffiModel.pi.isSet.isTrue &&
                       _ffi.ffiModel.waitForFirstImage.isTrue
-                  ? emptyOverlay()
+                  ? const AbsorbPointer(child: SizedBox.expand())
                   : () {
                       if (!_ffi.ffiModel.isPeerAndroid) {
                         return Offstage();
@@ -307,13 +300,15 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                   ? Overlay(
                       initialEntries: [OverlayEntry(builder: remoteToolbar)])
                   : remoteToolbar(context),
-              _ffi.ffiModel.pi.isSet.isFalse ? emptyOverlay() : Offstage(),
+              if (_ffi.ffiModel.pi.isSet.isFalse)
+                const AbsorbPointer(child: SizedBox.expand()),
             ],
           ),
         ],
       );
     }
 
+    final content = Obx(() => bodyWidget());
     return Scaffold(
       backgroundColor: Theme.of(context).colorScheme.background,
       body: Obx(() {
@@ -331,16 +326,14 @@ class _ViewCameraPageState extends State<ViewCameraPage>
             _blockableOverlayState = BlockableOverlayState();
             _blockableOverlayState.applyFfi(_ffi);
           }
-          // Block the whole `bodyWidget()` when dialog shows.
-          return BlockableOverlay(
-            underlying: bodyWidget(),
-            state: _blockableOverlayState,
-          );
-        } else {
-          // `_blockableOverlayState` is not recreated here.
-          // The toolbar's block state won't work properly when reconnecting, but that's okay.
-          return bodyWidget();
         }
+        // Keep the same overlay above the page while waiting for a frame.
+        // Moving its GlobalKey between a placeholder and the live page would
+        // reuse the previous initialEntries on a reconnect or privacy switch.
+        return BlockableOverlay(
+          underlying: content,
+          state: _blockableOverlayState,
+        );
       }),
     );
   }

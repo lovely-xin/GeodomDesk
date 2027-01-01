@@ -600,8 +600,7 @@ impl Client {
         peer: String,
         session_key: String,
     ) -> oneshot::Sender<()> {
-        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-        tokio::spawn(async move {
+        transport_race::spawn_ice_bridge_task(async move {
             loop {
                 let recv_local = async {
                     match local_ice_rx.as_mut() {
@@ -616,7 +615,6 @@ impl Client {
                     }
                 };
                 tokio::select! {
-                    _ = &mut stop_rx => break,
                     maybe_candidate = recv_local => {
                         match maybe_candidate {
                             Some(candidate) => {
@@ -703,8 +701,7 @@ impl Client {
                     }
                 }
             }
-        });
-        stop_tx
+        })
     }
 
     async fn _start_inner(
@@ -1590,6 +1587,8 @@ impl Client {
         };
         let switch_code = interface.get_switch_code();
         let try_direct = async {
+            // Dropping the sender stops ICE signaling even if the relay is still pending.
+            let _ice_bridge = webrtc_bridge_stop;
             if relay_server.is_empty() {
                 try_direct.await
             } else {
@@ -1691,9 +1690,6 @@ impl Client {
                 }
             }
         };
-        if let Some(stop) = webrtc_bridge_stop {
-            let _ = stop.send(());
-        }
         log::info!(
             "{:?} used to establish {typ} connection with {} punch",
             start.elapsed(), punch_type
@@ -2628,6 +2624,20 @@ impl VideoHandler {
         if format != self.decoder.format() {
             self.reset(Some(format));
         }
+        if vf.has_av1_page() {
+            *pixelbuffer = true;
+            if self.recorder.is_some()
+                || crate::av1_page::render(vf.av1_page(), &mut self.rgb, &mut self.decoder).is_none()
+            {
+                // The queue discards dependent frames and requests a normal key.
+                self.first_frame = true;
+                return Err(anyhow!("AV1 page requires a regular keyframe"));
+            }
+            self.first_frame = false;
+            self.fail_counter = 0;
+            *chroma = Some(Chroma::I444);
+            return Ok(true);
+        }
         match &vf.union {
             Some(frame) => {
                 let res = self.decoder.handle_video_frame(
@@ -2662,19 +2672,28 @@ impl VideoHandler {
         }
     }
 
-    /// Reset the decoder, change format if it is Some
     pub fn reset(&mut self, format: Option<CodecFormat>) {
+        self.replace_decoder(
+            format.unwrap_or(self.decoder.format()),
+            Self::get_adapter_luid(),
+        );
+    }
+
+    fn replace_decoder(&mut self, format: CodecFormat, luid: Option<i64>) {
         log::info!(
             "reset video handler for display #{}, format: {format:?}",
             self._display
         );
         #[cfg(target_os = "macos")]
         self.rgb.set_align(crate::get_dst_align_rgba());
-        let luid = Self::get_adapter_luid();
-        let format = format.unwrap_or(self.decoder.format());
-        self.decoder = Decoder::new(format, luid);
+        self.install_decoder(Decoder::new(format, luid));
+    }
+
+    fn install_decoder(&mut self, decoder: Decoder) -> Decoder {
+        self.texture = Default::default();
         self.fail_counter = 0;
         self.first_frame = true;
+        std::mem::replace(&mut self.decoder, decoder)
     }
 
     /// Start or stop screen record.
@@ -2805,8 +2824,6 @@ pub struct LoginConfigHandler {
     pub save_ab_password_to_recent: bool, // true: connected with ab password
     pub other_server: Option<(String, String, String)>,
     pub custom_fps: Arc<Mutex<Option<usize>>>,
-    // Current local display only. Never persist a probe as a peer preference.
-    pub(crate) display_hz: usize,
     pub adapter_luid: Option<i64>,
     pub mark_unsupported: Vec<CodecFormat>,
     pub selected_windows_session_id: Option<u32>,
@@ -3860,6 +3877,7 @@ impl LoginConfigHandler {
             version: crate::VERSION.to_string(),
             // Old hosts only understand the boolean. Leave it clear so they
             // continue to release frames on local write completion.
+            av1_page_offer: self.video_receipt_window() != 0 && crate::av1_page::enabled(),
             video_receipt_window: self.video_receipt_window(),
             os_login,
             hwid,
@@ -4003,12 +4021,11 @@ fn start_video_thread<F, T>(
     F: 'static
         + FnMut(
             usize,
-            &mut scrap::ImageRgb,
-            &scrap::ImageTexture,
+            &mut VideoHandler,
             bool,
             std::time::Instant,
             std::time::Instant,
-        )
+        ) -> Result<(), &'static str>
         + Send,
     T: InvokeUiSession,
 {
@@ -4017,13 +4034,12 @@ fn start_video_thread<F, T>(
     let is_view_camera = session.is_view_camera();
 
     std::thread::spawn(move || {
-        #[cfg(windows)]
-        sync_cpu_usage();
         get_hwcodec_config();
         let mut video_handler: Option<VideoHandler> = None;
-        let mut count = 0;
-        let mut duration = std::time::Duration::ZERO;
-        let mut skip_beginning = 0;
+        let mut ram_on_key = false;
+        #[cfg(feature = "vram")]
+        let mut prepared: Option<(video_queue::FrameStamp, i64, Decoder)> = None;
+        let mut rate = DecodeRate::default();
         // The old transport can still be flushing its close reason after a
         // retry has taken over the same views. Its queue may not be closed yet.
         let active = || {
@@ -4037,8 +4053,14 @@ fn start_video_thread<F, T>(
             // The UI and the peer expose one recording state for this session.
             session.send(Data::RecordScreen(false));
         };
-        while let Some((data, drained)) =
+        'video: while let Some((data, drained)) =
             video_queue.recv(video_handler.as_ref().and_then(|handler| {
+                #[cfg(feature = "vram")]
+                if let Some((source, _, _)) = &prepared {
+                    if !video_queue.wait_for_next(source) {
+                        prepared = None;
+                    }
+                }
                 if handler.recorder.is_some() || handler.first_frame || handler.fail_counter != 0 {
                     None
                 } else {
@@ -4054,7 +4076,42 @@ fn start_video_thread<F, T>(
                     let display = vf.display as usize;
                     let start = std::time::Instant::now();
                     let format = CodecFormat::from(&vf);
-                    if video_handler.is_none() {
+                    #[cfg(feature = "vram")]
+                    let mut prepare = None;
+                    // Keep the old RAM decoder on this worker until the first
+                    // new picture has been submitted. Its destructor can block.
+                    let mut retired: Option<Decoder> = None;
+                    if let Some(handler) = video_handler.as_mut() {
+                        if stamp.reset_decoder {
+                            ram_on_key = false;
+                            #[cfg(feature = "vram")]
+                            if let Some((source, luid, next)) = prepared.take() {
+                                if video_queue.is_current(&source)
+                                    && handler.decoder.format() == format
+                                    && next.format() == format
+                                {
+                                    let target = VideoHandler::get_adapter_luid();
+                                    if target == Some(luid) && next.can_present_on(luid) {
+                                        retired = Some(handler.install_decoder(next));
+                                    } else if (target.is_none()
+                                        || !scrap::codec::enable_vram_option(false))
+                                        && scrap::codec::enable_hwcodec_option()
+                                        && handler.decoder.valid()
+                                        && handler.fail_counter == 0
+                                    {
+                                        // The renderer was disabled during preparation.
+                                        // Keep the working RAM decoder and retire the unused GPU.
+                                        retired = Some(next);
+                                    }
+                                }
+                            }
+                            if retired.is_none() {
+                                handler.reset(Some(format));
+                            }
+                            *fps.write().unwrap() = None;
+                            rate = DecodeRate::default();
+                        }
+                    } else {
                         let mut handler = VideoHandler::new(format, display);
                         let recording_id = {
                             let lc = session.lc.read().unwrap();
@@ -4070,19 +4127,89 @@ fn start_video_thread<F, T>(
                         video_handler = Some(handler);
                     }
                     if let Some(handler) = video_handler.as_mut() {
-                        let mut pixelbuffer = true;
-                        let mut tmp_chroma = None;
                         if handler.decoder.format() != format {
-                            *fps.write().unwrap() = None;
-                            skip_beginning = 0;
-                            count = 0;
-                            duration = Duration::ZERO;
+                            ram_on_key = false;
                         }
-                        let result = handler.handle_frame(&vf, &mut pixelbuffer, &mut tmp_chroma);
-                        if !active() {
-                            break;
+                        #[cfg(feature = "vram")]
+                        if !ram_on_key
+                            && handler.decoder.format() == format
+                            && video_queue.is_current(&stamp)
+                        {
+                            if let Some(luid) = handler
+                                .decoder
+                                .take_ready_adapter()
+                                .filter(|&id| VideoHandler::get_adapter_luid() == Some(id))
+                            {
+                                log::info!("Live {format:?} GPU decoder ready for display {display}, adapter {luid}");
+                                if stamp.key {
+                                    handler.reset(None);
+                                    *fps.write().unwrap() = None;
+                                    rate = DecodeRate::default();
+                                } else if video_queue.reset_decoder_on_key() {
+                                    session.send(Data::RecoverVideo(display));
+                                    prepare = Some(luid);
+                                }
+                            }
                         }
-                        let current = video_queue.is_current(&stamp);
+                        let mut use_ram = ram_on_key && stamp.key;
+                        let (result, pixelbuffer, tmp_chroma, current) = loop {
+                            if use_ram || handler.decoder.format() != format {
+                                *fps.write().unwrap() = None;
+                                rate = DecodeRate::default();
+                            }
+                            if use_ram {
+                                handler.replace_decoder(format, None);
+                                ram_on_key = false;
+                            }
+                            let mut pixelbuffer = true;
+                            let mut chroma = None;
+                            let mut result =
+                                handler.handle_frame(&vf, &mut pixelbuffer, &mut chroma);
+                            if !active() {
+                                break 'video;
+                            }
+                            let current = video_queue.is_current(&stamp);
+                            if !current || ram_on_key {
+                                break (Ok(false), pixelbuffer, chroma, current);
+                            }
+                            if matches!(result, Ok(true)) {
+                                if let Err(reason) = video_callback(
+                                    display,
+                                    handler,
+                                    pixelbuffer,
+                                    stamp.arrived,
+                                    start,
+                                ) {
+                                    result = Err(anyhow!(reason));
+                                }
+                            }
+                            drop(retired.take());
+                            if pixelbuffer
+                                || use_ram
+                                || (result.is_ok()
+                                    && handler.fail_counter < MAX_DECODE_FAIL_COUNTER)
+                            {
+                                break (result, pixelbuffer, chroma, current);
+                            }
+
+                            // A failed texture does not invalidate the codec. Reuse a key
+                            // immediately or keep recording deltas until the requested key.
+                            log::warn!(
+                                "Display {display} {format:?} GPU output failed ({result:?}), switching to RAM"
+                            );
+                            if stamp.key {
+                                use_ram = true;
+                                continue;
+                            }
+                            if video_queue.request_render_key(&stamp) {
+                                session.send(Data::RecoverVideo(display));
+                            }
+                            // Privacy can invalidate the picture during submission.
+                            // Never wait on a request rejected for a previous generation.
+                            let current = video_queue.is_current(&stamp);
+                            ram_on_key = current;
+                            break (Ok(false), pixelbuffer, chroma, current);
+                        };
                         let size = if pixelbuffer {
                             (handler.rgb.w, handler.rgb.h)
                         } else {
@@ -4090,30 +4217,15 @@ fn start_video_thread<F, T>(
                         };
                         match result {
                             Ok(true) if current => {
-                                video_callback(
-                                    display,
-                                    &mut handler.rgb,
-                                    &handler.texture,
-                                    pixelbuffer,
-                                    stamp.arrived,
-                                    start,
-                                );
-
                                 // chroma
                                 if tmp_chroma.is_some() && last_chroma != tmp_chroma {
                                     last_chroma = tmp_chroma;
                                     *chroma.write().unwrap() = tmp_chroma;
                                 }
 
-                                // fps calculation
-                                fps_calculate(
-                                    &mut skip_beginning,
-                                    &fps,
-                                    start.elapsed(),
-                                    drained,
-                                    &mut count,
-                                    &mut duration,
-                                );
+                                if let Some(value) = rate.observe(start.elapsed(), drained) {
+                                    *fps.write().unwrap() = Some(value);
+                                }
                             }
                             Err(e) if current => {
                                 hbb_common::throttled_log!(
@@ -4129,7 +4241,11 @@ fn start_video_thread<F, T>(
                         }
                         // Submit first. Keep muxing in decode order and do not
                         // treat storage failures as decode errors.
-                        if let (Some(recorder), Some(frame)) = (&mut handler.recorder, &vf.union) {
+                        if vf.has_av1_page() {
+                            if let Some(recorder) = &mut handler.recorder {
+                                recorder.require_key_frame();
+                            }
+                        } else if let (Some(recorder), Some(frame)) = (&mut handler.recorder, &vf.union) {
                             if !active() {
                                 break;
                             }
@@ -4149,6 +4265,9 @@ fn start_video_thread<F, T>(
                             if video_queue.request_hidden_frame_replacement() {
                                 session.send(Data::RecoverVideo(display));
                             }
+                            continue;
+                        }
+                        if ram_on_key {
                             continue;
                         }
                     }
@@ -4171,6 +4290,20 @@ fn start_video_thread<F, T>(
                             }
                         }
                     }
+                    #[cfg(feature = "vram")]
+                    if let Some(luid) = prepare {
+                        // Do not interrupt the current picture or delay a queued key.
+                        if !should_update_supported
+                            && video_handler.as_ref().is_some_and(|h| h.fail_counter == 0)
+                            && video_queue.is_current(&stamp)
+                            && video_queue.is_idle()
+                        {
+                            let next = Decoder::new(format, Some(luid));
+                            if next.can_present_on(luid) {
+                                prepared = Some((stamp, luid, next));
+                            }
+                        }
+                    }
                     if should_update_supported {
                         session.send(Data::Message(
                             session.lc.read().unwrap().update_supported_decodings(),
@@ -4178,12 +4311,15 @@ fn start_video_thread<F, T>(
                     }
                 }
                 VideoData::Reset => {
+                    ram_on_key = false;
+                    #[cfg(feature = "vram")]
+                    {
+                        prepared = None;
+                    }
                     if let Some(handler) = video_handler.as_mut() {
                         handler.reset(None);
                         *fps.write().unwrap() = None;
-                        skip_beginning = 0;
-                        count = 0;
-                        duration = Duration::ZERO;
+                        rate = DecodeRate::default();
                     }
                 }
                 VideoData::RecordScreen(start) => {
@@ -4230,32 +4366,35 @@ pub(crate) fn start_audio_thread() -> MediaSender {
     audio_sender
 }
 
-#[inline]
-fn fps_calculate(
-    skip_beginning: &mut usize,
-    fps: &Arc<RwLock<Option<usize>>>,
-    elapsed: std::time::Duration,
-    drained: usize,
-    count: &mut usize,
-    duration: &mut std::time::Duration,
-) {
-    // Exclude decoder warm-up from the throughput estimate.
-    if *skip_beginning < 3 {
-        *skip_beginning += 1;
-        return;
-    }
-    *duration += elapsed;
-    let previous = *count;
-    *count += drained;
-    let micros = duration.as_micros();
-    if *count / 10 != previous / 10 && micros > 0 {
-        let rate = *count as u128 * 1_000_000 / micros;
-        *fps.write().unwrap() = Some(rate.max(1) as usize);
-    }
-    // Clear to get real-time fps
-    if *count >= 30 {
-        *count = 0;
-        *duration = Duration::ZERO;
+#[derive(Default)]
+struct DecodeRate {
+    warmup: u8,
+    frames: usize,
+    elapsed: Duration,
+    recovering: bool,
+}
+
+impl DecodeRate {
+    fn observe(&mut self, elapsed: Duration, drained: usize) -> Option<usize> {
+        if self.warmup < 3 {
+            self.warmup += 1;
+            return None;
+        }
+        self.frames += drained;
+        self.elapsed += elapsed;
+        // A stall must affect only one sample. Below 10 fps the normal
+        // ten-frame window can take seconds, delaying recovery after a stall.
+        // The controller still requires three clean, active status intervals.
+        let window = if self.recovering { 3 } else { 10 };
+        let micros = self.elapsed.as_micros();
+        if self.frames < window || micros == 0 {
+            return None;
+        }
+        let rate = (self.frames as u128 * 1_000_000 / micros).max(1) as usize;
+        self.frames = 0;
+        self.elapsed = Duration::ZERO;
+        self.recovering = rate < 10;
+        Some(rate)
     }
 }
 
@@ -4267,26 +4406,46 @@ fn get_hwcodec_config() {
         use std::sync::Once;
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            let start = std::time::Instant::now();
-            if let Err(e) = crate::ipc::get_hwcodec_config_from_server() {
-                log::error!(
-                    "Failed to get hwcodec config: {e:?}, elapsed: {:?}",
-                    start.elapsed()
-                );
-            } else {
-                log::info!("{:?} used to get hwcodec config", start.elapsed());
+            // If the first frame overlaps preparation, share that request, even on timeout.
+            // A lookup that finished before the frame may have found the service still cold.
+            #[cfg(windows)]
+            if !EARLY_HWCODEC.is_completed() {
+                EARLY_HWCODEC.call_once(query_hwcodec_config);
+                return;
             }
+            query_hwcodec_config();
         });
     }
 }
 
+#[cfg(all(feature = "hwcodec", any(windows, target_os = "linux")))]
+fn query_hwcodec_config() {
+    let start = std::time::Instant::now();
+    if let Err(e) = crate::ipc::get_hwcodec_config_from_server() {
+        log::error!(
+            "Failed to get hwcodec config: {e:?}, elapsed: {:?}",
+            start.elapsed()
+        );
+    } else {
+        log::info!("{:?} used to get hwcodec config", start.elapsed());
+    }
+}
+
+#[cfg(all(windows, feature = "hwcodec"))]
+static EARLY_HWCODEC: std::sync::Once = std::sync::Once::new();
+
 #[cfg(windows)]
-fn sync_cpu_usage() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let t = std::thread::spawn(do_sync_cpu_usage);
-        t.join().ok();
+fn prepare_video_info() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let task = std::thread::Builder::new().spawn(|| {
+            #[cfg(feature = "hwcodec")]
+            EARLY_HWCODEC.call_once(query_hwcodec_config);
+            do_sync_cpu_usage();
+        });
+        if let Err(err) = task {
+            log::warn!("Failed to start video preparation: {err}");
+        }
     });
 }
 
@@ -5114,6 +5273,8 @@ pub enum Data {
     CloseVoiceCall,
     ContinueInsecureConnection,
     ResetDecoder(Option<usize>),
+    #[cfg(feature = "vram")]
+    D3dRenderChanged,
     RecoverVideo(usize),
     RenameFile((i32, String, String, bool)),
     TakeScreenshot((i32, String)),

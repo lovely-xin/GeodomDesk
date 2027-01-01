@@ -593,10 +593,7 @@ pub fn session_set_custom_image_quality(session_id: SessionID, value: i32) {
 
 pub fn session_set_display_refresh_rate(session_id: SessionID, hz: i32) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.lc.write().unwrap().display_hz = match hz {
-            10..=1000 => hz as usize,
-            _ => 0,
-        };
+        session.ui_handler.set_view_refresh_rate(&session_id, hz);
     }
 }
 
@@ -1369,19 +1366,21 @@ pub fn main_set_env(key: String, value: Option<String>) -> SyncReturn<()> {
 
 pub fn main_set_local_option(key: String, value: String) {
     let is_texture_render_key = key.eq(keys::OPTION_TEXTURE_RENDER);
-    let is_d3d_render_key = key.eq(keys::OPTION_ALLOW_D3D_RENDER);
+    #[cfg(feature = "vram")]
+    let d3d = || use_texture_render() && scrap::codec::enable_vram_option(false);
+    #[cfg(feature = "vram")]
+    let previous = (key == keys::OPTION_ALLOW_D3D_RENDER).then(d3d);
     set_local_option(key, value);
-    let is_render_target =
-        |session: &crate::flutter::FlutterSession| session.is_default() || session.is_view_camera();
     if is_texture_render_key {
         flutter::refresh_texture_render();
     }
-    if is_d3d_render_key {
+    #[cfg(feature = "vram")]
+    if previous.is_some_and(|was_enabled| was_enabled != d3d()) {
+        use crate::client::{Data, Interface};
         for session in sessions::get_sessions() {
-            if !is_render_target(&session) {
-                continue;
+            if session.is_default() || session.is_view_camera() {
+                session.send(Data::D3dRenderChanged);
             }
-            session.update_supported_decodings();
         }
     }
 }
@@ -2021,32 +2020,8 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
 /// tasks, so a press could reach the session before the preceding move.
 /// Only prepare and enqueue here. Socket I/O stays on the session loop.
 ///
-/// # Relative Mouse Mode Message Contract
-///
-/// When the message contains a `relative_mouse_mode` field, this function validates
-/// and filters activation/deactivation markers.
-///
-/// **Mode Authority:**
-/// The Flutter InputModel is authoritative for relative mouse mode activation/deactivation.
-/// The server (via `input_service.rs`) only consumes forwarded delta movements and tracks
-/// relative movement processing state, but does NOT control mode activation/deactivation.
-///
-/// **Deactivation Markers are Local-Only:**
-/// Deactivation markers (`relative_mouse_mode: "0"`) are NEVER forwarded to the server.
-/// They are handled entirely on the client side to reset local UI state (cursor visibility,
-/// pointer lock, etc.). The server does not rely on deactivation markers and should not
-/// expect to receive them.
-///
-/// **Contract (Flutter side MUST adhere to):**
-/// 1. `relative_mouse_mode` field is ONLY present on activation/deactivation marker messages,
-///    NEVER on normal pointer events (move, button, scroll).
-/// 2. Deactivation marker: `{"relative_mouse_mode": "0"}` - local-only, never forwarded.
-/// 3. Activation marker: `{"relative_mouse_mode": "1", "type": "move_relative", "x": "0", "y": "0"}`
-///    - MUST use `type="move_relative"` with `x="0"` and `y="0"` (safe no-op).
-///    - Any other combination is dropped to prevent accidental cursor movement.
-///
-/// If these assumptions are violated (e.g., `relative_mouse_mode` is added to normal events),
-/// legitimate mouse events may be silently dropped by the early-return logic below.
+/// Relative mode belongs to the Flutter view. Only the activation marker
+/// (a zero relative move) reaches the peer. Deactivation stays local.
 pub fn session_enqueue_mouse(session_id: SessionID, msg: String) -> SyncReturn<()> {
     enqueue_mouse(session_id, &msg);
     SyncReturn(())
@@ -2054,27 +2029,19 @@ pub fn session_enqueue_mouse(session_id: SessionID, msg: String) -> SyncReturn<(
 
 fn enqueue_mouse(session_id: SessionID, msg: &str) {
     if let Ok(m) = serde_json::from_str::<HashMap<String, String>>(msg) {
-        // Relative mouse mode marker validation (Flutter-only).
-        // This only validates and filters markers; the server tracks per-connection
-        // relative-movement processing state but not mode activation/deactivation.
-        // See doc comment above for the message contract.
+        let Some(session) = sessions::get_session_by_session_id(&session_id) else {
+            return;
+        };
         if let Some(v) = m.get("relative_mouse_mode") {
             let active = matches!(v.as_str(), "1" | "Y" | "on");
 
-            // Disable marker: local-only, never forwarded to the server.
-            // The server does not track mode deactivation; it simply stops receiving
-            // relative move events when the client exits relative mouse mode.
             if !active {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                crate::keyboard::set_relative_mouse_mode_state(false);
+                session.set_relative_mouse_mode(&session_id, false);
                 return;
             }
 
-            // Enable marker: validate BEFORE setting state to avoid desync.
-            // This ensures we only mark as active if the marker will actually be forwarded.
-
-            // Enable marker is allowed to go through only if it's a safe no-op relative move.
-            // This avoids accidentally moving the remote cursor (e.g. if type/x/y are missing).
+            // An activation must not move the cursor or synthesize a click.
             let msg_type = m.get("type").map(|t| t.as_str());
             if msg_type != Some("move_relative") {
                 log::warn!(
@@ -2112,9 +2079,8 @@ fn enqueue_mouse(session_id: SessionID, msg: &str) {
                 return;
             }
 
-            // All validation passed - marker will be forwarded as a no-op relative move.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            crate::keyboard::set_relative_mouse_mode_state(true);
+            session.set_relative_mouse_mode(&session_id, true);
         }
 
         let alt = m.get("alt").is_some();
@@ -2150,9 +2116,7 @@ fn enqueue_mouse(session_id: SessionID, msg: &str) {
                 _ => 0,
             } << 3;
         }
-        if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-            session.send_mouse(mask, x, y, alt, ctrl, shift, command);
-        }
+        session.send_mouse(mask, x, y, alt, ctrl, shift, command);
     }
 }
 
@@ -2230,7 +2194,6 @@ pub fn session_on_waiting_for_image_dialog_show(session_id: SessionID) {
 pub fn session_toggle_virtual_display(session_id: SessionID, index: i32, on: bool) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.toggle_virtual_display(index, on);
-        flutter::session_update_virtual_display(&session, index, on);
     }
 }
 
@@ -3014,9 +2977,28 @@ pub fn main_set_common(_key: String, _value: String) -> hbb_common::anyhow::Resu
             ids: Vec<String>,
             #[serde(default)]
             sync: bool,
+            #[serde(default)]
+            moved_at: u64,
         }
         let devices: Devices = serde_json::from_str(&_value)?;
-        let seen_credential = match (devices.action.as_str(), devices.ids.as_slice()) {
+        if LocalConfig::is_device_id_edit(&devices.action) {
+            let [_, target] = devices.ids.as_slice() else {
+                return Err(hbb_common::anyhow::anyhow!("Invalid ID"));
+            };
+            hbb_common::anyhow::ensure!(
+                devices.sync || crate::geodomdesk_recent::can_add_device_id(target), "Already exists"
+            );
+            for id in &devices.ids {
+                for kind in [ConnType::DEFAULT_CONN, ConnType::VIEW_CAMERA, ConnType::FILE_TRANSFER,
+                    ConnType::PORT_FORWARD, ConnType::RDP, ConnType::TERMINAL] {
+                    hbb_common::anyhow::ensure!(
+                        sessions::get_session_count(id.clone(), kind) == 0, "Device in use"
+                    );
+                }
+            }
+        }
+        let seen_revision = match (devices.action.as_str(), devices.ids.as_slice()) {
+            ("follow-recent" | "follow-recent-cloud", _) => devices.moved_at,
             ("forget", [id]) if devices.sync => {
                 crate::geodomdesk_recent::cached_credential_revision(&devices.expected, id)
             }
@@ -3028,7 +3010,7 @@ pub fn main_set_common(_key: String, _value: String) -> hbb_common::anyhow::Resu
             &devices.action,
             devices.ids,
             devices.sync,
-            seen_credential,
+            seen_revision,
         );
     }
     if _key == "geodom-recent-confirm" {

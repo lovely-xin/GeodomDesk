@@ -268,7 +268,7 @@ class FileManagerPageState extends State<FileManagerPage>
                                 waitDuration: Duration(milliseconds: 500),
                                 message: item.state == JobState.error &&
                                         item.err.isNotEmpty
-                                    ? item.err
+                                    ? item.errorText
                                     : status,
                                 child: Text(status,
                                     maxLines: 2,

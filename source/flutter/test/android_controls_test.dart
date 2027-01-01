@@ -47,6 +47,9 @@ class _AndroidBinding extends ClientBinding {
   int stops = 0;
 
   @override
+  bool mainIsInstalled({dynamic hint}) => false;
+
+  @override
   Future<void> mainStopService({dynamic hint}) async {
     stops++;
   }

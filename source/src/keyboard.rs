@@ -36,19 +36,6 @@ const OS_LOWER_ANDROID: &str = "android";
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 static KEYBOARD_HOOKED: AtomicBool = AtomicBool::new(false);
 
-// Track whether relative mouse mode is currently active.
-// This is set by Flutter via set_relative_mouse_mode_state() and checked
-// by the rdev grab loop to determine if exit shortcuts should be processed.
-#[cfg(all(feature = "flutter", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-static RELATIVE_MOUSE_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// Set the relative mouse mode state from Flutter.
-/// This is called when entering or exiting relative mouse mode.
-#[cfg(all(feature = "flutter", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-pub fn set_relative_mouse_mode_state(active: bool) {
-    RELATIVE_MOUSE_MODE_ACTIVE.store(active, Ordering::SeqCst);
-}
-
 #[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 static IS_RDEV_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -714,18 +701,11 @@ fn block_exit_shortcut_key(
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[inline]
 fn can_exit_relative_mouse_mode_from_grab_loop(id: &SessionID) -> bool {
-    // Only process exit shortcuts when relative mouse mode is actually active.
-    // This prevents blocking Ctrl+Alt (or Cmd+G) when not in relative mouse mode.
-    if !RELATIVE_MOUSE_MODE_ACTIVE.load(Ordering::SeqCst) {
-        return false;
-    }
-
     let Some(session) = flutter::sessions::get_session_by_session_id(id) else {
         return false;
     };
 
-    // Only for remote desktop sessions.
-    if !session.is_default() {
+    if !session.relative_mouse_mode(id) || !session.is_default() {
         return false;
     }
 

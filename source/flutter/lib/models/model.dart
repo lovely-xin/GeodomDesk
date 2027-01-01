@@ -310,6 +310,7 @@ class FfiModel with ChangeNotifier {
   }
 
   bool get keyboard => _permissions['keyboard'] != false;
+  bool get canChangeDisplay => keyboard && !viewOnly;
 
   clear() {
     _pi = PeerInfo();
@@ -1609,7 +1610,6 @@ class FfiModel with ChangeNotifier {
     }
 
     _pi.isSet.value = true;
-    stateGlobal.resetLastResolutionGroupValues(peerId);
 
     // Video events can run at the first await. Install the display geometry
     // and arm the first-image wait before a static peer sends its only frame.
@@ -1876,26 +1876,12 @@ class FfiModel with ChangeNotifier {
       return;
     }
 
-    if (updateData.isEmpty) {
-      _pi.platformAdditions.remove(kPlatformAdditionsRustDeskVirtualDisplays);
-      _pi.platformAdditions.remove(kPlatformAdditionsAmyuniVirtualDisplays);
-    } else {
-      try {
-        final updateJson = json.decode(updateData) as Map<String, dynamic>;
-        for (final key in updateJson.keys) {
-          _pi.platformAdditions[key] = updateJson[key];
-        }
-        if (!updateJson
-            .containsKey(kPlatformAdditionsRustDeskVirtualDisplays)) {
-          _pi.platformAdditions
-              .remove(kPlatformAdditionsRustDeskVirtualDisplays);
-        }
-        if (!updateJson.containsKey(kPlatformAdditionsAmyuniVirtualDisplays)) {
-          _pi.platformAdditions.remove(kPlatformAdditionsAmyuniVirtualDisplays);
-        }
-      } catch (e) {
-        debugPrint('Failed to decode platformAdditions $e');
-      }
+    try {
+      _pi._updatePlatformAdditions(updateData.isEmpty
+          ? const <String, dynamic>{}
+          : json.decode(updateData) as Map<String, dynamic>);
+    } catch (e) {
+      debugPrint('Failed to decode platformAdditions $e');
     }
 
     cachedPeerData.peerInfo['platform_additions'] =
@@ -4218,6 +4204,7 @@ class QualityMonitorModel with ChangeNotifier {
   var _data = QualityMonitorData();
   final _frameSizes = <int, String>{};
   final _frameTimes = <int, ({int queue, int decode, int submit})>{};
+  final _decoderPaths = <int, String>{};
   int? autoFps;
   String? autoLimit;
   bool hasFrameTimes = false;
@@ -4241,6 +4228,7 @@ class QualityMonitorModel with ChangeNotifier {
     _data = QualityMonitorData();
     _frameSizes.clear();
     _frameTimes.clear();
+    _decoderPaths.clear();
     hasFrameTimes = false;
     autoFps = null;
     autoLimit = null;
@@ -4269,6 +4257,14 @@ class QualityMonitorModel with ChangeNotifier {
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+
+  String get codecLabel {
+    final codec = _data.codecFormat;
+    if (codec == null) return '-';
+    if (codec != 'H264' && codec != 'H265') return codec;
+    final path = _decoderPaths[parent.target?.ffiModel.pi.currentDisplay];
+    return path == null ? codec : '$codec · $path';
+  }
 
   String? get videoResolution {
     final pi = parent.target?.ffiModel.pi;
@@ -4337,6 +4333,7 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('codec_format') &&
           (evt['codec_format'] as String).isNotEmpty) {
+        if (_data.codecFormat != evt['codec_format']) _decoderPaths.clear();
         _data.codecFormat = evt['codec_format'];
       }
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
@@ -4360,6 +4357,12 @@ class QualityMonitorModel with ChangeNotifier {
             'submit_us': int submit,
           } when queue >= 0 && decode >= 0 && submit >= 0) {
             _frameTimes[display] = (queue: queue, decode: decode, submit: submit);
+            if (entry.value case {'decoder_path': final String path}
+                when path.isNotEmpty) {
+              _decoderPaths[display] = path;
+            } else {
+              _decoderPaths.remove(display);
+            }
           }
         }
       }
@@ -4374,6 +4377,7 @@ class QualityMonitorModel with ChangeNotifier {
             _frameSizes[display] = '$width×$height';
           }
         }
+        _decoderPaths.removeWhere((id, _) => !_frameSizes.containsKey(id));
       }
       notifyListeners();
     } catch (e) {
@@ -4446,6 +4450,43 @@ class FFI {
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager(this);
+
+  // A preset shortcut can supersede a pending custom settings read.
+  static const customImageQualityTag = 'custom-image-quality';
+  int _qualityChoice = 0;
+  bool Function() beginImageQualityChange() {
+    final choice = ++_qualityChoice;
+    final active = dialogManager.sessionGuard(sameAttempt: true);
+    dialogManager.dismissByTag(customImageQualityTag);
+    return () => choice == _qualityChoice && active();
+  }
+
+  // Presets and sliders write the same native preference. An older write
+  // may already be inside the bridge when the next choice is made.
+  Future<void>? _qualityWrite;
+
+  Future<String> readImageQuality() async {
+    final active = dialogManager.sessionGuard(sameAttempt: true);
+    if (_qualityWrite != null) await _qualityWrite;
+    if (!active()) return '';
+    return await bind.sessionGetImageQuality(sessionId: sessionId) ?? '';
+  }
+
+  Future<void> writeImageQuality(
+      bool Function() current, Future<void> Function() save) async {
+    if (!current()) return;
+    final active = dialogManager.sessionGuard(sameAttempt: true);
+    final previous = _qualityWrite;
+    final done = Completer<void>();
+    _qualityWrite = done.future;
+    try {
+      if (previous != null) await previous;
+      if (active()) await save();
+    } finally {
+      if (_qualityWrite == done.future) _qualityWrite = null;
+      done.complete();
+    }
+  }
 
   late final SessionID sessionId;
   late final ImageModel imageModel; // session
@@ -5055,6 +5096,18 @@ class PeerInfo with ChangeNotifier {
 
   RxInt displaysCount = 0.obs;
   RxBool isSet = false.obs;
+
+  void _updatePlatformAdditions(Map<String, dynamic> update) {
+    platformAdditions.addAll(update);
+    // A driver omits its list or count when the last display is removed.
+    for (final key in const [
+      kPlatformAdditionsRustDeskVirtualDisplays,
+      kPlatformAdditionsAmyuniVirtualDisplays,
+    ]) {
+      if (!update.containsKey(key)) platformAdditions.remove(key);
+    }
+    notifyListeners();
+  }
 
   bool get isWayland => platformAdditions[kPlatformAdditionsIsWayland] == true;
   bool get isInstalled =>

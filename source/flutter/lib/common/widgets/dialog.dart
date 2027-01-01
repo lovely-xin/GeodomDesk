@@ -3,15 +3,16 @@ import 'dart:convert';
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:get/get.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../common.dart';
+import '../formatter/id_formatter.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import 'address_book.dart';
@@ -1562,78 +1563,72 @@ void showConfirmSwitchSidesDialog(
   });
 }
 
-customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
-  double initQuality = kDefaultQuality;
-  double initFps = kDefaultFps;
-  bool qualitySet = false;
-  bool fpsSet = false;
-
-  bool? direct;
-  try {
-    direct =
-        ConnectionTypeState.find(id).direct.value == ConnectionType.strDirect;
-  } catch (_) {}
-  bool hideFps = (await bind.mainIsUsingPublicServer() && direct != true) ||
-      versionCmp(ffi.ffiModel.pi.version, '1.2.0') < 0;
-  bool hideMoreQuality =
-      (await bind.mainIsUsingPublicServer() && direct != true) ||
-          versionCmp(ffi.ffiModel.pi.version, '1.2.2') < 0;
-
-  setCustomValues({double? quality, double? fps}) async {
-    debugPrint("setCustomValues quality:$quality, fps:$fps");
-    if (quality != null) {
-      qualitySet = true;
-      await bind.sessionSetCustomImageQuality(
-          sessionId: sessionId, value: quality.toInt());
-    }
-    if (fps != null) {
-      fpsSet = true;
-      await bind.sessionSetCustomFps(sessionId: sessionId, fps: fps.toInt());
-    }
-    if (!qualitySet) {
-      qualitySet = true;
-      await bind.sessionSetCustomImageQuality(
-          sessionId: sessionId, value: initQuality.toInt());
-    }
-    if (!hideFps && !fpsSet) {
-      fpsSet = true;
-      await bind.sessionSetCustomFps(
-          sessionId: sessionId, fps: initFps.toInt());
-    }
-  }
-
-  final btnClose = dialogButton('Close', onPressed: () async {
-    await setCustomValues();
-    ffi.dialogManager.dismissAll();
-  });
-
-  // quality
-  final quality = await bind.sessionGetCustomImageQuality(sessionId: sessionId);
-  initQuality = quality != null && quality.isNotEmpty
-      ? quality[0].toDouble()
+Future<void> customImageQualityDialog(
+    FFI ffi, bool Function() current) async {
+  final sessionId = ffi.sessionId;
+  final limited =
+      await bind.mainIsUsingPublicServer() && ffi.ffiModel.direct != true;
+  if (!current()) return;
+  final version = ffi.ffiModel.pi.version;
+  final showFps = !limited && versionCmp(version, '1.2.0') >= 0;
+  final showMore = !limited && versionCmp(version, '1.2.2') >= 0;
+  final existing = await ffi.readImageQuality();
+  if (!current()) return;
+  final saved = await bind.sessionGetCustomImageQuality(sessionId: sessionId);
+  if (!current()) return;
+  final fps = showFps
+      ? await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps')
+      : null;
+  if (!current() || !ffi.dialogManager.hasOverlay) return;
+  final quality = saved != null && saved.isNotEmpty
+      ? saved.first.toDouble()
       : kDefaultQuality;
-  if (initQuality < kMinQuality ||
-      initQuality > (!hideMoreQuality ? kMaxMoreQuality : kMaxQuality)) {
-    initQuality = kDefaultQuality;
-  }
-  // fps
-  final fpsOption =
-      await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
-  initFps = fpsOption == null
-      ? kDefaultFps
-      : double.tryParse(fpsOption) ?? kDefaultFps;
-  if (initFps < kMinFps || initFps > kMaxFps) {
-    initFps = kDefaultFps;
-  }
+  final initialQuality = validImageQuality(quality, showMore);
+  final initialFps = validCustomFps(double.tryParse(fps ?? '') ?? kDefaultFps);
 
+  Future<void> setQuality(double value) => ffi.writeImageQuality(
+      current,
+      () => bind.sessionSetCustomImageQuality(
+          sessionId: sessionId, value: value.round()));
+
+  Future<void> setFps(double value) => ffi.writeImageQuality(
+      current,
+      () => bind.sessionSetCustomFps(sessionId: sessionId, fps: value.round()));
+
+  // The custom value, not the preset name, is sent on the wire. Apply it
+  // when selected so Close, Escape and Back all leave the same settings.
+  if (existing != kRemoteImageQualityCustom) {
+    await setQuality(initialQuality);
+    if (showFps) await setFps(initialFps);
+  }
+  if (!current() || !ffi.dialogManager.hasOverlay) return;
+  // Let the requested change finish on its own peer, but only open the
+  // keyboard-focused editor if that tab is still in front.
+  if (isDesktop && Get.isRegistered<DesktopTabController>()) {
+    final tabs = Get.find<DesktopTabController>();
+    if (tabs.length == 0 || tabs.state.value.selectedTabInfo.key != ffi.id) {
+      return;
+    }
+  }
   final content = customImageQualityWidget(
-      initQuality: initQuality,
-      initFps: initFps,
-      setQuality: (v) => setCustomValues(quality: v),
-      setFps: (v) => setCustomValues(fps: v),
-      showFps: !hideFps,
-      showMoreQuality: !hideMoreQuality);
-  msgBoxCommon(ffi.dialogManager, 'Custom Image Quality', content, [btnClose]);
+    autofocus: true,
+    initQuality: initialQuality,
+    initFps: initialFps,
+    setQuality: setQuality,
+    setFps: setFps,
+    showFps: showFps,
+    showMoreQuality: showMore,
+  );
+  await ffi.dialogManager.show(
+    (setState, close, context) => CustomAlertDialog(
+      title: Text(translate('Custom Image Quality')),
+      content: content,
+      actions: [dialogButton('Close', onPressed: close)],
+      onCancel: close,
+    ),
+    tag: FFI.customImageQualityTag,
+    backDismiss: true,
+  );
 }
 
 int? _validateTrackpadSpeed(String text) {
@@ -1924,6 +1919,76 @@ void editAbPeerNoteDialog(String id) {
       ],
       onSubmit: submit,
       onCancel: close,
+    );
+  }).whenComplete(() {
+    closed = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
+  });
+}
+
+void editPeerIdDialog(String id, bool Function() current,
+    Future<String?> Function(String) save) {
+  final controller = IDTextEditingController(text: id);
+  var closed = false;
+  var busy = false;
+  String? error;
+
+  gFFI.dialogManager.show((setState, close, context) {
+    void cancel() {
+      if (!busy) close();
+    }
+
+    submit() async {
+      if (closed || busy) return;
+      final next = idForEditing(controller.text.trim());
+      if (!current() || next == id) return close();
+      setState(() {
+        busy = true;
+        error = null;
+      });
+      final failure = await save(next);
+      if (closed) return;
+      if (!current()) return close();
+      if (failure == null) {
+        close();
+        showToast(translate('Successful'));
+        return;
+      }
+      setState(() {
+        busy = false;
+        error = translate(failure);
+      });
+    }
+
+    return CustomAlertDialog(
+      title: Text(translate('Edit ID')),
+      content: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(translate(
+              'Edit the ID in this record. Device details and preferences are kept. Passwords and trust are not transferred.')),
+          const SizedBox(height: 12),
+          TextField(
+            controller: controller,
+            readOnly: busy,
+            autofocus: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: InputDecoration(
+              labelText: translate('Remote ID'),
+              errorText: error,
+              errorMaxLines: 4,
+            ),
+          ).workaroundFreezeLinuxMint(),
+          if (busy) const LinearProgressIndicator(),
+        ],
+      ),
+      actions: [
+        dialogButton('Cancel', onPressed: busy ? null : cancel, isOutline: true),
+        dialogButton('Save', onPressed: busy ? null : submit),
+      ],
+      onSubmit: submit,
+      onCancel: cancel,
     );
   }).whenComplete(() {
     closed = true;

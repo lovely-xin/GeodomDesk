@@ -9,7 +9,7 @@ use rustls::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::Arc,
@@ -75,7 +75,7 @@ fn default_name() -> String {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Peer {
     pub name: String,
     pub cert: String,
@@ -94,7 +94,7 @@ impl Peer {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct Material {
     name: String,
     key: String,
@@ -247,6 +247,18 @@ impl Identity {
             }
             return Err(e);
         }
+        self.directory_revision = self.directory_revision.wrapping_add(1);
+        Ok(())
+    }
+    // Never publish stale state over a profile that was replaced while storage
+    // was unavailable. One atomic write covers all outstanding revocations.
+    pub(crate) fn retry_revocations(&mut self, pending: &HashSet<String>) -> Result<()> {
+        let mut next = store::read::<Material>(&self.path)?
+            .filter(|saved| saved == &self.profile)
+            .context("本机配置已变化，无法自动保存撤销")?;
+        next.peers.retain(|id, _| !pending.contains(id));
+        self.sync_pending = store::write(&self.path, &next)?.sync_pending;
+        self.profile = next;
         self.directory_revision = self.directory_revision.wrapping_add(1);
         Ok(())
     }

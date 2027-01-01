@@ -158,7 +158,7 @@ def make_parser():
     parser.add_argument(
         '--skip-cargo',
         action='store_true',
-        help='Skip cargo build process, only flutter version + Linux supported currently'
+        help='Reuse prebuilt Flutter client binaries (Windows requires the core and bundled CLI)'
     )
     if windows:
         parser.add_argument(
@@ -885,10 +885,12 @@ def build_arch_manjaro(version, features, flutter):
 
 def build_flutter_windows(version, features, skip_portable_pack):
     if not skip_cargo:
-        system2(f'cargo build --locked --features {features} --lib --release')
-        if not os.path.exists("target/release/librustdesk.dll"):
-            print("cargo build failed, please check rust source code.")
-            exit(-1)
+        system2(f'cargo build --locked --features {features} --lib --bin geodomdesk-cli --release')
+    release = Path('target/release')
+    binaries = (release / 'librustdesk.dll', release / 'geodomdesk-cli.exe')
+    for binary in binaries:
+        if not binary.is_file() or not binary.stat().st_size:
+            raise FileNotFoundError(f'Missing or empty Windows build output: {binary}')
     os.chdir('flutter')
     build_number = os.environ.get('GEODOMDESK_BUILD_NUMBER')
     system2('flutter pub get --enforce-lockfile')
@@ -899,8 +901,13 @@ def build_flutter_windows(version, features, skip_portable_pack):
         command += f' --build-number={build_number}'
     system2(command)
     os.chdir('..')
-    shutil.copy2('target/release/deps/dylib_virtual_display.dll',
-                 flutter_build_dir_2)
+    # CMake can keep a stale core when restored binaries share a timestamp.
+    for binary in binaries:
+        shutil.copy2(binary, flutter_build_dir_2)
+    shutil.copy2(release / 'deps/dylib_virtual_display.dll', flutter_build_dir_2)
+    if win_arch == 'x64':
+        subprocess.run([sys.executable, '-B', 'res/virtual_display/prepare.py',
+                        flutter_build_dir_2], check=True)
     if skip_portable_pack:
         return
     os.chdir('libs/portable')

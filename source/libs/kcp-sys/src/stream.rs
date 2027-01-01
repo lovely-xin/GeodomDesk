@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     pin::Pin,
     task::ready,
     task::{Context, Poll},
@@ -12,6 +13,7 @@ use crate::endpoint::{ConnId, KcpEndpoint, KcpStreamReceiver};
 pub struct KcpStream {
     sender: tokio_util::sync::PollSender<BytesMut>,
     receiver: KcpStreamReceiver,
+    send_drained: Option<tokio::sync::oneshot::Receiver<()>>,
     conn_id: ConnId,
     conn_data: Bytes,
 
@@ -28,11 +30,12 @@ impl std::fmt::Debug for KcpStream {
 
 impl KcpStream {
     pub fn new(endpoint: &KcpEndpoint, conn_id: ConnId) -> Option<Self> {
-        let (sender, receiver) = endpoint.conn_sender_receiver(conn_id)?;
+        let (sender, receiver, send_drained) = endpoint.take_stream_channels(conn_id)?;
         let conn_data = endpoint.conn_data(&conn_id)?;
         Some(Self {
             sender: tokio_util::sync::PollSender::new(sender),
             receiver,
+            send_drained: Some(send_drained),
             conn_id,
             conn_data,
 
@@ -140,8 +143,18 @@ impl AsyncWrite for KcpStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
         self.sender.close();
+        if let Some(drained) = self.send_drained.as_mut() {
+            // Keep an aborted shutdown failed even if a caller retries it.
+            if drained.is_terminated() || ready!(Pin::new(drained).poll(cx)).is_err() {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "KCP stopped before acknowledging the final write",
+                )));
+            }
+            self.send_drained = None;
+        }
         Poll::Ready(Ok(()))
     }
 }

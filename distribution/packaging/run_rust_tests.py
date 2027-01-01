@@ -43,6 +43,7 @@ LIB_FILTERS = [
     "port_forward_mux::",
     "server::connection::test::tcp_pending_manual_disconnect_has_a_one_second_grace_period",
     "server::connection::test::display_snapshot_only_refreshes_new_or_unknown_layouts",
+    "server::connection::test::virtual_display_results_are_opt_in_and_refer_to_the_request",
     "server::connection::test::cm_startup_",
     "server::connection::test::file_transfer_detects_lost_manager",
     "receives_manual_disconnect_reason",
@@ -57,6 +58,7 @@ LIB_FILTERS = [
     "platform::gtk_sudo::tests::",
     "platform::linux::terminal::tests::",
     "platform::linux::xrandr_tests::",
+    "virtual_display_manager::",
     "platform::windows::update::",
     "platform::windows::tests::service_",
     "platform::windows::tests::logon_name_",
@@ -66,6 +68,7 @@ LIB_FILTERS = [
     "server::connection::held_input::tests::",
     "server::connection::input_queue::tests::",
     "server::connection::android_input::tests::",
+    "server::connection::display_control::tests::",
     "server::connection::video_output::tests::",
     "client::auto_login_tests::",
     "geodomdesk_update::tests::",
@@ -95,6 +98,7 @@ LIB_FILTERS = [
     "server::input_service::cursor_sampler_tests::",
     "whiteboard::client::whiteboard_lifecycle_tests::",
     "server::video_service::",
+    "av1_page::tests::",
     "server::video_qos::",
     "client::adaptive_video::",
     "client::io_loop::",
@@ -192,8 +196,12 @@ def main(argv=None):
                 media_filters.extend(["drmtap_dl::tests::", "wayland::pipewire::"])
         if "hwcodec" in features:
             media_filters.append("hwcodec::rgb_tests::")
-        media_features = sorted(features & {"drm", "hwcodec", "linux-pkg-config"})
-        run_step([*base_flags, "-p", "scrap", "--features", ",".join(media_features),
+        media_features = features & {"drm", "hwcodec", "linux-pkg-config"}
+        if sys.platform == "win32" and {"hwcodec", "vram"} <= features:
+            media_features.add("vram")
+            media_filters.append("hwcodec::tests::")
+        media_features.add("hbb_common/isolated-test-config")
+        run_step([*base_flags, "-p", "scrap", "--features", ",".join(sorted(media_features)),
                   "--lib", "--", *media_filters], source)
         if sys.platform == "win32":
             run_step([*base_flags, "-p", "clipboard", "--lib"], source)

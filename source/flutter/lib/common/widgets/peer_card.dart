@@ -78,6 +78,11 @@ class _PeerCardState extends State<_PeerCard> {
       onDoubleTap: isMobile || selecting ? null : _openSession,
       onTap: isMobile && !selecting ? _openSession : select,
       onLongPress: select,
+      behavior: HitTestBehavior.opaque,
+      onSecondaryTapUp: (isDesktop || isWebDesktop) && !selecting
+          ? (details) => _showPeerMenu(context, widget.peer.id,
+              pointer: details.globalPosition)
+          : null,
       child: child,
     );
   }
@@ -376,7 +381,8 @@ class _PeerCardState extends State<_PeerCard> {
     return peer.password.isNotEmpty;
   }
 
-  Future<void> _showPeerMenu(BuildContext button, String id) async {
+  Future<void> _showPeerMenu(BuildContext button, String id,
+      {Offset? pointer}) async {
     if (_openingMenu) return;
     _openingMenu = true;
     try {
@@ -387,7 +393,9 @@ class _PeerCardState extends State<_PeerCard> {
       final box = button.findRenderObject() as RenderBox;
       final overlay = Navigator.of(button).overlay!.context.findRenderObject()
           as RenderBox;
-      final center = box.localToGlobal(box.size.center(Offset.zero), ancestor: overlay);
+      final center = pointer == null
+          ? box.localToGlobal(box.size.center(Offset.zero), ancestor: overlay)
+          : overlay.globalToLocal(pointer);
       final position = RelativeRect.fromRect(center & Size.zero, Offset.zero & overlay.size);
       await mod_menu.showMenu(
         context: context,
@@ -413,6 +421,7 @@ abstract class BasePeerCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return _PeerCard(
+      key: ValueKey((tab, peer.id)),
       peer: peer,
       tab: tab,
       popupMenuEntryBuilder: _buildPopupMenuEntry,
@@ -465,6 +474,10 @@ abstract class BasePeerCard extends StatelessWidget {
       BuildContext context) async {
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
+      if (isDesktop || isWebDesktop) ...[
+        _copyIdAction(peer.id),
+        _editIdAction(peer.id),
+      ],
       _transferFileAction(context),
       if (!isViewCameraMenuHidden()) _viewCameraAction(context),
       if (!isTerminalMenuHidden()) _terminalAction(context),
@@ -726,6 +739,54 @@ abstract class BasePeerCard extends StatelessWidget {
             key: kOptionForceAlwaysRelay,
             value: bool2option(kOptionForceAlwaysRelay, v));
         showToast(translate('Successful'));
+      },
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
+  }
+
+  MenuEntryBase<String> _copyIdAction(String id) {
+    return MenuEntryButton<String>(
+      childBuilder: (style) => Text(translate('Copy ID'), style: style),
+      proc: () async {
+        if (id.isEmpty) return showToast(translate('Invalid ID'));
+        try {
+          await Clipboard.setData(ClipboardData(text: id));
+          showToast(translate('Copied'));
+        } catch (_) {
+          showToast(translate('Failed'));
+        }
+      },
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
+  }
+
+  MenuEntryBase<String> _editIdAction(String id) {
+    return MenuEntryButton<String>(
+      childBuilder: (style) => Text(translate('Edit ID'), style: style),
+      proc: () async {
+        final current = _menuGuard();
+        // Discovered and managed devices have external identities. Even a
+        // writable address book has no atomic change-of-key operation.
+        final devices = gFFI.abModel.recentDevices;
+        final local = tab == PeerTabIndex.recent || tab == PeerTabIndex.fav;
+        try {
+          if (!isDesktop || !local || !devices.isDeviceId(id) ||
+              (!devices.canEditCloudId && !await bind.mainPeerExists(id: id))) {
+            if (current()) {
+              showToast(translate(
+                  'Only saved IDs in Recent or Favorites can be edited.'));
+            }
+            return;
+          }
+        } catch (_) {
+          if (current()) showToast(translate('Failed'));
+          return;
+        }
+        if (!current()) return;
+        editPeerIdDialog(id, current, (value) => devices.replaceDeviceId(
+            id, value, favorite: tab == PeerTabIndex.fav));
       },
       padding: menuPadding,
       dismissOnClicked: true,

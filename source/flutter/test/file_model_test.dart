@@ -380,6 +380,7 @@ void main() {
     expect(failed.waitingForReceiver, isFalse);
     expect(failed.state, JobState.error);
     expect(failed.err, 'Provider read failed');
+    expect(failed.needsTransferRestart, isFalse);
 
     final empty = jobs.addTransferJob(Entry()..path = '/empty', false)
       ..fileCount = 1;
@@ -390,6 +391,53 @@ void main() {
     await jobs.jobDone({'id': '${empty.id}', 'file_num': '1'});
     expect(binding.cancelled, [empty.id]);
     expect(jobs.jobTable.single, failed);
+  });
+
+  test('changed upload and download lists keep the restart instruction',
+      () async {
+    final binding = _NavigationBinding();
+    platformFFI.setBindingForTesting(binding);
+    final jobs = JobController(() => _sessionId, () => null);
+    const reason = 'Transfer file list changed. Restart the transfer.';
+    for (final download in [false, true]) {
+      final job = jobs.addTransferJob(Entry()..path = '/folder', download);
+      if (!download) job.state = JobState.paused;
+      final event = {'id': '${job.id}', 'file_num': '-1'};
+      jobs.jobError({...event, 'err': reason});
+      expect(await jobs.jobDone(event), isFalse);
+      progress(jobs, job, 2, 512);
+      jobs.jobError({...event, 'err': 'skipped'});
+      await jobs.resumeJob(job.id);
+      expect(job.state, JobState.error);
+      expect(job.err, reason);
+      expect(job.getStatus(), '[$reason]');
+      expect(job.errorText, '[$reason]');
+    }
+    expect(binding.resumed, isEmpty);
+  });
+
+  test('source changes require a new upload or download', () async {
+    final binding = _NavigationBinding();
+    platformFFI.setBindingForTesting(binding);
+    final jobs = JobController(() => _sessionId, () => null);
+    const reason = 'Transfer source changed. Restart the transfer.';
+    for (final download in [false, true]) {
+      final job = jobs.addTransferJob(Entry()..path = '/file', download)
+        ..fileCount = 1
+        ..totalSize = 8;
+      final event = {'id': '${job.id}', 'file_num': '0'};
+      jobs.jobError({...event, 'err': reason});
+      expect(job.getStatus(), '[$reason]');
+      expect(job.errorText, '[$reason]');
+      expect(await jobs.jobDone(event), isFalse);
+      progress(jobs, job, 0, 8);
+      jobs.jobError({...event, 'err': 'skipped'});
+      await jobs.resumeJob(job.id);
+      expect(job.state, JobState.error);
+      expect(job.finishedSize, 0);
+      expect(job.err, reason);
+    }
+    expect(binding.resumed, isEmpty);
   });
 
   test('an uncertain upload pauses on reconnect without duplicating a row',

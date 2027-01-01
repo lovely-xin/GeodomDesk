@@ -132,11 +132,13 @@ class _Cursor extends Fake implements CursorModel {
 
 class _Canvas extends Fake implements CanvasModel {
   @override
+  double devicePixelRatio = 1.0;
+  @override
   double x = 0;
   @override
   double y = 0;
   @override
-  double get scale => 1;
+  double scale = 1;
   @override
   double get scrollX => 0;
   @override
@@ -144,7 +146,7 @@ class _Canvas extends Fake implements CanvasModel {
   @override
   ScrollStyle get scrollStyle => ScrollStyle.scrollauto;
   @override
-  Size get size => const Size(640, 480);
+  Size size = const Size(640, 480);
   @override
   void updateLocalCursor(double x, double y) {}
   @override
@@ -164,7 +166,7 @@ class _Display extends Fake implements FfiModel {
   @override
   bool get keyboard => true;
   @override
-  Rect get rect => const Rect.fromLTWH(0, 0, 1920, 1080);
+  Rect rect = const Rect.fromLTWH(0, 0, 1920, 1080);
 }
 
 class _PhysicalInput extends InputModel {
@@ -172,7 +174,7 @@ class _PhysicalInput extends InputModel {
   @override
   bool get isViewOnly => false;
   @override
-  String get peerPlatform => 'Linux';
+  String peerPlatform = 'Linux';
 }
 
 class _Session extends Fake implements FFI {
@@ -299,7 +301,13 @@ void main() {
     expect(input.relativeMouseMode.value, isTrue);
     stale.complete();
     await tester.pump();
-    expect(binding.relative.where((event) => event == '1'), hasLength(1));
+    final transfer = _Session()..connType = ConnType.fileTransfer;
+    final idle = _Input(transfer);
+    transfer.inputModel = idle;
+    idle.setRelativeMouseMode(false);
+    idle.disposeRelativeMouseMode();
+    expect(input.relativeMouseMode.value, isTrue);
+    expect(binding.relative, ['1']);
     input.onMousePermissionChanged(false);
     expect(input.relativeMouseMode.value, isFalse);
 
@@ -308,7 +316,7 @@ void main() {
     setup.last.complete();
     await tester.pump();
     expect(input.relativeMouseMode.value, isFalse);
-    expect(binding.relative.last, '0');
+    expect(binding.relative, ['1', '0']);
   });
 
   testWidgets('slow first frames never activate the peer or send input',
@@ -334,6 +342,140 @@ void main() {
     input.enterOrLeave(true);
     expect(binding.focusCalls, 0);
     expect(binding.changes, isEmpty);
+  });
+
+  _PhysicalInput windowsViewer() {
+    final physical = _PhysicalInput(session)..peerPlatform = 'Windows';
+    addTearDown(physical.disposeRelativeMouseMode);
+    return physical;
+  }
+
+  void clickAt(_PhysicalInput physical, double x, double y) {
+    final position = Offset(CanvasModel.leftToEdge + x, CanvasModel.topToEdge + y);
+    physical.onPointDownImage(PointerDownEvent(
+        kind: mouse, buttons: kPrimaryMouseButton, position: position));
+    physical.onPointUpImage(PointerUpEvent(kind: mouse, position: position));
+  }
+
+  for (final dpr in [1.0, 1.25, 1.5, 2.0]) {
+    test('desktop edge pixels stay on their own monitor at DPR $dpr', () {
+      final physical = windowsViewer();
+      session.canvasModel
+        ..devicePixelRatio = dpr
+        ..scale = 1 / dpr
+        ..size = Size(1920 / dpr, 1080 / dpr);
+      session.ffiModel.rect = const Rect.fromLTWH(-1920, -1080, 1920, 1080);
+      clickAt(physical, 1919 / dpr, 1079 / dpr);
+      clickAt(physical, 1918 / dpr, 1078 / dpr);
+      session.ffiModel.rect = const Rect.fromLTWH(0, 0, 1920, 1080);
+      clickAt(physical, 1919 / dpr, 1079 / dpr);
+      expect(binding.order, [
+        '-1,-1', 'down left', 'up left',
+        '-2,-2', 'down left', 'up left',
+        '1919,1079', 'down left', 'up left',
+      ]);
+    });
+  }
+
+  test('desktop edge mapping follows a resized window at a new DPR', () {
+    final physical = windowsViewer();
+    session.ffiModel.rect = const Rect.fromLTWH(-1280, -720, 1280, 720);
+    session.canvasModel
+      ..devicePixelRatio = 1.5
+      ..scale = 1 / 1.5
+      ..size = const Size(680, 380)
+      ..x = -128
+      ..y = -64;
+    clickAt(physical, 638, 358);
+    session.canvasModel
+      ..devicePixelRatio = 2
+      ..scale = .5
+      ..size = const Size(640, 360)
+      ..x = 0
+      ..y = 0;
+    clickAt(physical, 638, 358);
+    expect(binding.order, [
+      '-131,-87', 'down left', 'up left',
+      '-4,-4', 'down left', 'up left',
+    ]);
+  });
+
+  test('desktop edge follows the painted image, not the viewport crop', () {
+    final physical = windowsViewer();
+    session.canvasModel
+      ..devicePixelRatio = 2
+      ..scale = .25
+      ..size = const Size(520, 330)
+      ..x = 20
+      ..y = 30;
+    clickAt(physical, 499.5, 299.5);
+    session.canvasModel
+      ..size = const Size(320, 180)
+      ..x = 0
+      ..y = 0;
+    clickAt(physical, 319.5, 179.5);
+    expect(binding.moves, [('1919', '1079'), ('1278', '718')]);
+  });
+
+  test('desktop edge still allows the Windows snap boundary outside', () {
+    final physical = windowsViewer();
+    session.canvasModel
+      ..devicePixelRatio = 2
+      ..scale = .5
+      ..size = const Size(960, 540);
+    clickAt(physical, 960, 540);
+    expect(binding.moves, [('1920', '1080')]);
+  });
+
+  test('desktop edge mapping preserves fractional points across monitors', () {
+    final physical = windowsViewer();
+    for (final dpr in [1.25, 1.5, 2.0]) {
+      session.canvasModel
+        ..devicePixelRatio = dpr
+        ..scale = 1.5 / dpr;
+      // At 150% zoom physical (151, 149) falls inside display pixel (100, 99).
+      session.ffiModel.rect = const Rect.fromLTWH(0, 0, 1920, 1080);
+      clickAt(physical, 151 / dpr, 149 / dpr);
+      session.ffiModel.rect = const Rect.fromLTWH(-1920, -1080, 1920, 1080);
+      clickAt(physical, 151 / dpr, 149 / dpr);
+      expect(binding.moves, [('100', '99'), ('-1820', '-981')]);
+      binding.moves.clear();
+    }
+  });
+
+  test('desktop edge separates a fractional DPR snap from the last pixel', () {
+    final physical = windowsViewer();
+    const dpr = 1.25;
+    session.canvasModel
+      ..devicePixelRatio = dpr
+      ..scale = 1 / dpr
+      ..size = const Size(1366 / dpr, 768 / dpr);
+    session.ffiModel.rect = const Rect.fromLTWH(0, 0, 1366, 768);
+    clickAt(physical, 1365 / dpr, 767 / dpr);
+    clickAt(physical, 1366 / dpr, 768 / dpr);
+    clickAt(physical, 1376 / dpr, 768 / dpr);
+    expect(binding.order, [
+      '1365,767', 'down left', 'up left',
+      '1366,768', 'down left', 'up left',
+    ]);
+  });
+
+  test('desktop edge rejects invalid DPR but still releases a held press', () {
+    final physical = windowsViewer();
+    session.canvasModel.scale = .5;
+    for (final dpr in [0.0, -1.0, double.nan, double.infinity]) {
+      session.canvasModel.devicePixelRatio = dpr;
+      clickAt(physical, 80, 80);
+    }
+    expect(binding.order, isEmpty);
+    session.canvasModel.devicePixelRatio = 2;
+    final position = Offset(CanvasModel.leftToEdge + 80, CanvasModel.topToEdge + 80);
+    physical.onPointDownImage(PointerDownEvent(
+        kind: mouse, buttons: kPrimaryMouseButton, position: position));
+    session.canvasModel.devicePixelRatio = 0;
+    physical.onPointUpImage(PointerUpEvent(
+        kind: mouse, position: position + const Offset(5, 10)));
+    expect(binding.order, ['160,160', 'down left', 'up left']);
   });
 
   test('the point follows the new origin, including a scroll without motion', () {
@@ -412,7 +554,7 @@ void main() {
 
     physical.refreshMousePos(); // No pointer inside the canvas yet.
     physical.onPointHoverImage(PointerHoverEvent(kind: mouse, position: pixel));
-    physical.onDisplayOriginChanged(1920, 0);
+    physical.onDisplayOriginChanged(0, 0);
     expect(binding.moves, [('172', '154')]);
     click();
     await physical.moveMouse(8, 9);
@@ -424,6 +566,13 @@ void main() {
       ('172', '154'),
     ]);
     expect(binding.changes, ['down left', 'up left', 'down left', 'up left']);
+
+    session.ffiModel.rect = const Rect.fromLTWH(1920, 0, 1920, 1080);
+    physical.onDisplayOriginChanged(1920, 0);
+    expect(binding.moves, hasLength(4));
+    click();
+    expect(binding.moves.skip(4), [('2092', '154')]);
+    expect(binding.changes.skip(4), ['down left', 'up left']);
   });
 
   test('a peer taking control invalidates the last absolute target', () {

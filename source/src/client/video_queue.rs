@@ -18,7 +18,8 @@ const MAX_DECODE_BATCH: usize = 3;
 
 pub(super) struct FrameStamp {
     bytes: usize,
-    key: bool,
+    pub(super) key: bool,
+    pub(super) reset_decoder: bool,
     pub(super) arrived: Instant,
     generation: usize,
 }
@@ -37,15 +38,24 @@ pub(super) enum VideoData {
     RecordScreen(bool),
 }
 
+// A single in-flight request can serve several consumers. Only loss of
+// a decoder reference requires dropping deltas. Stopping a recording must
+// not cancel a pending switch to the RAM renderer.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum KeyReason {
+    Recording,
+    Rendering,
+    Decoding,
+}
+
 #[derive(Default)]
 struct State {
     pending: VecDeque<VideoData>,
     bytes: usize,
     sample: QueueSample,
-    refresh: Option<Instant>,
+    refresh: Option<(KeyReason, Instant)>,
     replace_hidden_frame: bool,
-    // A recorder can need a fresh key while the decoder still has every reference.
-    decoder_needs_key: bool,
+    reset_on_key: bool,
     // Earlier generations may drain to a recorder across a display reset,
     // but never across a privacy change or a non-recording switch.
     record_from: usize,
@@ -110,19 +120,25 @@ impl State {
         }
     }
 
-    fn request_key(&mut self) -> bool {
-        self.decoder_needs_key = true;
-        self.request_refresh()
-    }
-
-    fn request_refresh(&mut self) -> bool {
-        if self
-            .refresh
-            .is_some_and(|last| last.elapsed() < REFRESH_INTERVAL)
-        {
+    fn request_render_key(&mut self, generation: usize) -> bool {
+        if self.closed || self.pending.iter().any(|item| {
+            matches!(item, VideoData::Frame(_, s) if s.key && s.generation == generation)
+        }) {
             return false;
         }
-        self.refresh = Some(Instant::now());
+        self.request_key(KeyReason::Rendering)
+    }
+
+    fn request_key(&mut self, reason: KeyReason) -> bool {
+        if let Some((pending, sent)) = &mut self.refresh {
+            *pending = (*pending).max(reason);
+            if sent.elapsed() < REFRESH_INTERVAL {
+                return false;
+            }
+            *sent = Instant::now();
+        } else {
+            self.refresh = Some((reason, Instant::now()));
+        }
         true
     }
 }
@@ -144,8 +160,8 @@ impl VideoQueue {
         self.state.lock().unwrap().pending.is_empty()
     }
 
-    // A single sample per status tick. Include stalls that cleared between
-    // ticks, but only use the live backlog to ask a peer to slow down.
+    // Only recv records peak_wait. Counting a pending frame here and again
+    // when it leaves would turn one stall into two slow intervals.
     pub(super) fn sample(&self) -> QueueSample {
         let mut state = self.state.lock().unwrap();
         let mut sample = std::mem::take(&mut state.sample);
@@ -157,7 +173,6 @@ impl VideoQueue {
                 sample.depth += 1;
             }
         }
-        sample.peak_wait = sample.peak_wait.max(sample.oldest);
         sample
     }
 
@@ -183,6 +198,7 @@ impl VideoQueue {
                 Union::Vp8s(f)
                 | Union::Vp9s(f)
                 | Union::Av1s(f)
+                | Union::Av1Page(f)
                 | Union::H264s(f)
                 | Union::H265s(f),
             ) => f.frames.iter().fold((false, 0), |(key, bytes), packet| {
@@ -200,10 +216,10 @@ impl VideoQueue {
         // Measure pressure under the queue lock. A discarded delta is still
         // congestion even while another refresh request is rate-limited.
         let slow = !state.pending.is_empty();
-        if !key && state.decoder_needs_key {
+        if !key && matches!(state.refresh, Some((KeyReason::Decoding, _))) {
             return FrameStatus {
                 slow: true,
-                refresh: state.request_key(),
+                refresh: state.request_key(KeyReason::Decoding),
             };
         }
         // Never evict just one reference frame. The latest key can start a
@@ -213,15 +229,16 @@ impl VideoQueue {
             if !key {
                 return FrameStatus {
                     slow: true,
-                    refresh: state.request_key(),
+                    refresh: state.request_key(KeyReason::Decoding),
                 };
             }
         }
         if key {
-            state.decoder_needs_key = false;
             state.refresh = None;
         }
-        let refresh = state.refresh.is_some() && state.request_refresh();
+        let refresh = state
+            .refresh
+            .is_some_and(|(reason, _)| state.request_key(reason));
         state.replace_hidden_frame = false;
         state.bytes += bytes;
         state.pending.push_back(VideoData::Frame(
@@ -229,6 +246,7 @@ impl VideoQueue {
             FrameStamp {
                 bytes,
                 key,
+                reset_decoder: false,
                 arrived: Instant::now(),
                 generation: self.generation.load(Ordering::Acquire),
             },
@@ -260,7 +278,12 @@ impl VideoQueue {
         {
             return false;
         }
-        state.request_refresh()
+        state.request_key(KeyReason::Recording)
+    }
+
+    pub(super) fn request_render_key(&self, failed: &FrameStamp) -> bool {
+        let mut state = self.state.lock().unwrap();
+        self.is_current(failed) && state.request_render_key(failed.generation)
     }
 
     // A privacy transition can reuse the codec. Decode queued references
@@ -282,6 +305,9 @@ impl VideoQueue {
             return;
         }
         state.replace_hidden_frame = false;
+        if matches!(state.refresh, Some((KeyReason::Rendering, _))) {
+            state.refresh = None;
+        }
         let previous = self.generation.fetch_add(1, Ordering::AcqRel);
         if !recording {
             state.record_from = previous.wrapping_add(1);
@@ -293,6 +319,17 @@ impl VideoQueue {
         }
         drop(state);
         self.ready.notify_one();
+    }
+
+    // A presentation setting can change while deltas from the old stream
+    // are in flight. Keep their references until a new key is actually here.
+    pub(super) fn reset_decoder_on_key(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return false;
+        }
+        state.reset_on_key = true;
+        state.request_render_key(self.generation.load(Ordering::Acquire))
     }
 
     pub(super) fn control(&self, command: VideoData) {
@@ -321,7 +358,7 @@ impl VideoQueue {
             return false;
         }
         state.discard_frames();
-        state.request_key()
+        state.request_key(KeyReason::Decoding)
     }
 
     // A decode can finish after the next display has already queued its key.
@@ -344,7 +381,7 @@ impl VideoQueue {
             true
         });
         state.bytes -= discarded;
-        !found && state.request_key()
+        !found && state.request_key(KeyReason::Decoding)
     }
 
     // A privacy transition can hide the last update on a motionless desktop.
@@ -365,6 +402,22 @@ impl VideoQueue {
         true
     }
 
+    // Only the video worker waits here. Do not keep a second decoder on
+    // an idle connection beyond the outstanding refresh interval.
+    #[cfg(any(feature = "vram", test))]
+    pub(super) fn wait_for_next(&self, source: &FrameStamp) -> bool {
+        let Some(left) = REFRESH_INTERVAL.checked_sub(source.arrived.elapsed()) else {
+            return false;
+        };
+        let (state, _) = self
+            .ready
+            .wait_timeout_while(self.state.lock().unwrap(), left, |s| {
+                !s.closed && s.pending.is_empty() && self.is_current(source)
+            })
+            .unwrap();
+        !state.closed && self.is_current(source) && !state.pending.is_empty()
+    }
+
     pub(super) fn take_refresh_request(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         let replace = std::mem::take(&mut state.replace_hidden_frame);
@@ -381,7 +434,18 @@ impl VideoQueue {
             .unwrap();
         let before = state.pending.len();
         let mut data = state.pending.pop_front()?;
-        if matches!(data, VideoData::RecordScreen(false)) && !state.decoder_needs_key {
+        // Bind a renderer change to the actual key and its format. A display
+        // reset still runs in FIFO order and supersedes the pending change.
+        match &mut data {
+            VideoData::Frame(_, stamp) if stamp.key => {
+                stamp.reset_decoder = std::mem::take(&mut state.reset_on_key);
+            }
+            VideoData::Reset => state.reset_on_key = false,
+            _ => {}
+        }
+        if matches!(data, VideoData::RecordScreen(false))
+            && matches!(state.refresh, Some((KeyReason::Recording, _)))
+        {
             state.refresh = None;
         }
         if let VideoData::Frame(frame, stamp) = &mut data {
@@ -422,6 +486,42 @@ mod tests {
             ..Default::default()
         });
         frame
+    }
+
+    #[test]
+    fn renderer_change_keeps_deltas_until_one_reset_before_the_next_key() {
+        let queue = VideoQueue::default();
+        queue.push_frame(frame(false, 0));
+        assert!(queue.reset_decoder_on_key());
+        queue.control(VideoData::RecordScreen(true));
+        assert!(!queue.reset_decoder_on_key());
+        queue.push_frame(frame(false, 0));
+        assert!(queue.take_refresh_request());
+        queue.push_frame(frame(true, 0));
+        assert!(!queue.take_refresh_request());
+        queue.push_frame(frame(false, 0));
+        assert!(matches!(queue.recv(None), Some((VideoData::Frame(_, s), 1)) if !s.key));
+        assert!(matches!(
+            queue.recv(None),
+            Some((VideoData::RecordScreen(true), 1))
+        ));
+        assert!(matches!(queue.recv(None), Some((VideoData::Frame(_, s), 1)) if !s.key));
+        assert!(matches!(
+            queue.recv(None),
+            Some((VideoData::Frame(_, s), 1)) if s.key && s.reset_decoder
+        ));
+        assert!(matches!(queue.recv(None), Some((VideoData::Frame(_, s), 1)) if !s.key));
+        queue.push_frame(frame(true, 0));
+        assert!(!queue.reset_decoder_on_key());
+        queue.switch_display(false);
+        queue.push_frame(frame(true, 0));
+        assert!(matches!(queue.recv(None), Some((VideoData::Reset, 1))));
+        assert!(matches!(
+            queue.recv(None),
+            Some((VideoData::Frame(_, _), 1))
+        ));
+        queue.close();
+        assert!(queue.recv(None).is_none());
     }
 
     #[test]
@@ -521,12 +621,86 @@ mod tests {
         assert!(!q.request_record_key());
         assert!(!q.push_frame(frame(false, 0)).refresh);
         assert_eq!(q.frame_count(), 2);
-        q.state.lock().unwrap().refresh = Some(Instant::now() - REFRESH_INTERVAL);
+        q.state.lock().unwrap().refresh.as_mut().unwrap().1 -= REFRESH_INTERVAL;
         assert!(q.push_frame(frame(false, 0)).refresh);
         assert_eq!(q.frame_count(), 3);
         assert!(!q.push_frame(frame(true, 0)).refresh);
         assert!(!q.take_refresh_request());
         assert!(!q.request_record_key());
+    }
+
+    #[test]
+    fn renderer_recovery_survives_stop_recording_and_yields_to_new_output() {
+        let q = VideoQueue::default();
+        q.push_frame(frame(false, 0));
+        let (VideoData::Frame(_, failed), _) = q.recv(None).unwrap() else {
+            unreachable!();
+        };
+        assert!(q.request_record_key());
+        assert!(!q.request_render_key(&failed));
+        q.control(VideoData::RecordScreen(false));
+        assert!(matches!(
+            q.recv(None),
+            Some((VideoData::RecordScreen(false), _))
+        ));
+        assert!(q.take_refresh_request());
+        q.push_frame(frame(false, 0));
+        assert_eq!(q.frame_count(), 1);
+        q.push_frame(frame(true, 0));
+        assert!(!q.take_refresh_request());
+        assert!(!q.request_render_key(&failed));
+        q.switch_display(false);
+        assert!(!q.request_render_key(&failed));
+        assert!(!q.take_refresh_request());
+    }
+
+    #[test]
+    fn adapter_detection_keeps_deltas_and_borrows_the_recording_refresh() {
+        let q = VideoQueue::default();
+        assert!(q.request_record_key());
+        assert!(!q.reset_decoder_on_key());
+        q.control(VideoData::RecordScreen(false));
+        assert!(matches!(
+            q.recv(None),
+            Some((VideoData::RecordScreen(false), _))
+        ));
+        assert!(q.take_refresh_request());
+        q.push_frame(frame(false, 0));
+        q.push_frame(frame(true, 0));
+        assert!(!q.take_refresh_request());
+        assert!(matches!(q.recv(None), Some((VideoData::Frame(_, s), _)) if !s.key));
+        assert!(matches!(
+            q.recv(None),
+            Some((VideoData::Frame(_, s), 1)) if s.key && s.reset_decoder
+        ));
+    }
+
+    #[test]
+    fn prepared_decoder_expires_without_losing_the_next_key_or_crossing_a_switch() {
+        let q = VideoQueue::default();
+        q.push_frame(frame(false, 0));
+        let Some((VideoData::Frame(_, mut source), _)) = q.recv(None) else {
+            panic!();
+        };
+        assert!(q.reset_decoder_on_key());
+        q.push_frame(frame(true, 0));
+        assert!(q.wait_for_next(&source));
+        source.arrived -= REFRESH_INTERVAL;
+        assert!(!q.wait_for_next(&source));
+        assert!(matches!(
+            q.recv(None),
+            Some((VideoData::Frame(_, s), 1)) if s.key && s.reset_decoder
+        ));
+        source.arrived = Instant::now();
+        assert!(q.reset_decoder_on_key());
+        q.switch_display(false);
+        q.push_frame(frame(true, 0));
+        assert!(!q.wait_for_next(&source));
+        assert!(matches!(q.recv(None), Some((VideoData::Reset, 1))));
+        assert!(matches!(
+            q.recv(None),
+            Some((VideoData::Frame(_, s), 1)) if s.key && !s.reset_decoder
+        ));
     }
 
     #[test]
@@ -638,6 +812,7 @@ mod tests {
         }
         let sample = queue.sample();
         assert_eq!(sample.depth, 3);
+        assert!(sample.peak_wait.is_zero());
         assert!(matches!(
             queue.recv(Some(CodecFormat::VP9)),
             Some((VideoData::Reset, 1))
@@ -656,22 +831,30 @@ mod tests {
 
     #[test]
     fn throughput_counts_inputs_even_when_batches_cross_a_sample_boundary() {
-        let fps = std::sync::Arc::new(std::sync::RwLock::new(None));
-        let mut warmup = 0;
-        let mut count = 0;
-        let mut duration = Duration::ZERO;
-        for _ in 0..7 {
-            super::super::fps_calculate(
-                &mut warmup,
-                &fps,
-                Duration::from_millis(30),
-                3,
-                &mut count,
-                &mut duration,
-            );
+        let mut rate = super::super::DecodeRate::default();
+        for _ in 0..6 {
+            assert_eq!(rate.observe(Duration::from_millis(30), 3), None);
         }
-        assert_eq!(count, 12);
-        assert_eq!(*fps.read().unwrap(), Some(100));
+        assert_eq!(rate.observe(Duration::from_millis(30), 3), Some(100));
+    }
+
+    #[test]
+    fn decoder_stall_ages_out_without_hiding_a_sustained_slowdown() {
+        let mut rate = super::super::DecodeRate::default();
+        for _ in 0..3 {
+            assert_eq!(rate.observe(Duration::from_secs(1), 1), None);
+        }
+        for _ in 0..9 {
+            assert_eq!(rate.observe(Duration::from_millis(5), 1), None);
+        }
+        assert_eq!(rate.observe(Duration::from_secs(3), 1), Some(3));
+        for _ in 0..2 {
+            assert_eq!(rate.observe(Duration::from_millis(250), 1), None);
+            assert_eq!(rate.observe(Duration::from_millis(500), 2), Some(4));
+        }
+        assert_eq!(rate.observe(Duration::from_millis(20), 2), None);
+        assert_eq!(rate.observe(Duration::from_millis(10), 1), Some(100));
+        assert_eq!(rate.observe(Duration::from_millis(30), 3), None);
     }
 
     #[test]

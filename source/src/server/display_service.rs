@@ -614,20 +614,26 @@ impl ChangedResolution {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub(super) fn set_remote_resolution(name: &str, mode: &Resolution) -> ResultType<()> {
+pub(super) fn set_remote_resolution(name: &str, mode: &Resolution, conn_id: i32) -> ResultType<()> {
     hbb_common::anyhow::ensure!(mode.width > 0 && mode.height > 0, "Invalid resolution");
     // Serialize OS mode switches with last-viewer cleanup. Capture can still
     // read the last successful mode while the display driver is busy.
     let _change = MODE_CHANGE.lock().unwrap();
-    #[cfg(windows)]
-    if virtual_display_manager::amyuni_idd::is_my_display(name) {
-        return crate::platform::change_resolution(name, mode.width as _, mode.height as _);
+    // A replacement connection may have arrived while the driver was busy.
+    if !super::connection::current_resolution_viewer(&AUTHED_CONNS.lock().unwrap(), conn_id) {
+        return Ok(());
     }
     let target = (mode.width, mode.height);
-    let previous =
-        crate::platform::switch_resolution(name, mode.width as _, mode.height as _, None)?;
+    let Some(current) = crate::platform::switch_resolution(
+        name,
+        mode.width as _,
+        mode.height as _,
+        crate::platform::ModeChange::Request,
+    )?
+    else {
+        return Ok(());
+    };
     let mut modes = CHANGED_RESOLUTIONS.write().unwrap();
-    let current = previous.unwrap_or(target);
     let original = modes.get(name).map_or(current, |last| last.original_at(current));
     if original == target {
         modes.remove(name);
@@ -640,15 +646,40 @@ pub(super) fn set_remote_resolution(name: &str, mode: &Resolution) -> ResultType
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(super) fn restore_resolutions() {
     let _change = MODE_CHANGE.lock().unwrap();
-    if AUTHED_CONNS.lock().unwrap().iter().any(|c| c.conn_type == AuthConnType::Remote) {
-        return;
-    }
-    let modes = std::mem::take(&mut *CHANGED_RESOLUTIONS.write().unwrap());
-    for (name, mode) in modes {
-        let (w, h) = mode.original;
-        if let Err(e) = crate::platform::switch_resolution(&name, w as _, h as _, Some(mode.changed)) {
-            log::error!("Failed to restore display '{name}' to {w}x{h}: {e}");
+    restore_while_idle(
+        &CHANGED_RESOLUTIONS,
+        || super::connection::has_desktop_viewer(&AUTHED_CONNS.lock().unwrap()),
+        |name, mode| {
+            let (w, h) = mode.original;
+            if let Err(e) = crate::platform::switch_resolution(
+                name,
+                w as _,
+                h as _,
+                crate::platform::ModeChange::Restore(mode.changed),
+            ) {
+                log::error!("Failed to restore display '{name}' to {w}x{h}: {e}");
+            }
+        },
+    );
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn restore_while_idle(
+    pending: &RwLock<HashMap<String, ChangedResolution>>,
+    has_viewer: impl Fn() -> bool,
+    mut restore: impl FnMut(&str, ChangedResolution),
+) {
+    // MODE_CHANGE serializes writers, but a viewer can join during a driver call.
+    // Leave untouched displays visible to that viewer and restore them on last exit.
+    let names: Vec<_> = pending.read().unwrap().keys().cloned().collect();
+    for name in names {
+        if has_viewer() {
+            break;
         }
+        let Some(mode) = pending.write().unwrap().remove(&name) else {
+            continue;
+        };
+        restore(&name, mode);
     }
 }
 
@@ -743,6 +774,13 @@ pub fn check_displays_changed() -> ResultType<()> {
     }
     check_update_displays(&try_get_displays()?);
     Ok(())
+}
+
+// A repeated request may have succeeded without changing the geometry.
+// Include the current slot list in the next display-service broadcast.
+#[cfg(windows)]
+pub(super) fn request_display_sync() {
+    SYNC_DISPLAYS.lock().unwrap().is_synced = false;
 }
 
 fn get_displays_msg() -> Option<Message> {
@@ -976,10 +1014,9 @@ pub async fn update_get_sync_displays_on_login() -> ResultType<(Vec<DisplayInfo>
         }
     }
     #[cfg(not(windows))]
-    let displays = display_service::try_get_displays();
+    let displays = try_get_displays()?;
     #[cfg(windows)]
-    let displays = display_service::try_get_displays_add_amyuni_headless();
-    let displays = displays?;
+    let displays = login_displays().await?;
     let primary_display_idx = get_primary_2(&displays);
     let sync_displays = update_sync_displays(&displays);
     let primary_display_idx =
@@ -1004,11 +1041,12 @@ pub fn get_primary_2(all: &Vec<Display>) -> usize {
 
 #[inline]
 #[cfg(windows)]
-fn no_displays(displays: &Vec<Display>) -> bool {
-    let display_len = displays.len();
-    if display_len == 0 {
+fn needs_headless_screen(displays: &[Display]) -> bool {
+    if displays.is_empty() {
         true
-    } else if display_len == 1 {
+    } else if displays.len() == 1 && !virtual_display_manager::uses_session_driver() {
+        // Only legacy drivers need the small placeholder heuristic. A low-resolution
+        // physical panel is still a usable display, even when mode enumeration fails.
         let display = &displays[0];
         if display.width() > DUMMY_DISPLAY_SIDE_MAX_SIZE
             || display.height() > DUMMY_DISPLAY_SIDE_MAX_SIZE
@@ -1028,73 +1066,62 @@ fn no_displays(displays: &Vec<Display>) -> bool {
 }
 
 #[inline]
-#[cfg(not(windows))]
 pub fn try_get_displays() -> ResultType<Vec<Display>> {
     Ok(Display::all()?)
 }
 
-#[inline]
 #[cfg(windows)]
-pub fn try_get_displays() -> ResultType<Vec<Display>> {
-    try_get_displays_(false)
-}
-
-// We can't get full control of the virtual display if we use amyuni idd.
-// If we add a virtual display, we cannot remove it automatically.
-// So when using amyuni idd, we only add a virtual display for headless if it is required.
-// eg. when the client is connecting.
-#[inline]
-#[cfg(windows)]
-pub fn try_get_displays_add_amyuni_headless() -> ResultType<Vec<Display>> {
-    try_get_displays_(true)
-}
-
-#[inline]
-#[cfg(windows)]
-pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> {
-    let mut displays = Display::all()?;
-
-    // Do not add virtual display if the platform is not installed or the virtual display is not supported.
-    if !crate::platform::is_installed() || !virtual_display_manager::is_virtual_display_supported()
+async fn login_displays() -> ResultType<Vec<Display>> {
     {
-        return Ok(displays);
-    }
-
-    // Enable headless virtual display when
-    // 1. `amyuni` idd is not used.
-    // 2. `amyuni` idd is used and `add_amyuni_headless` is true.
-    if virtual_display_manager::is_amyuni_idd() && !add_amyuni_headless {
-        return Ok(displays);
-    }
-
-    // The following code causes a bug.
-    // The virtual display cannot be added when there's no session(eg. when exiting from RDP).
-    // Because `crate::platform::desktop_changed()` always returns true at that time.
-    //
-    // The code only solves a rare case:
-    // 1. The control side is connecting.
-    // 2. The windows session is switching, no displays are detected, but they're there.
-    // Then the controlled side plugs in a virtual display for "headless".
-    //
-    // No need to do the following check. But the code is kept here for marking the issue.
-    // If there're someones reporting the issue, we may add a better check by waiting for a while. (switching session).
-    // But I don't think it's good to add the timeout check without any issue.
-    //
-    // If is switching session, no displays may be detected.
-    // if displays.is_empty() && crate::platform::desktop_changed() {
-    //     return Ok(displays);
-    // }
-
-    let no_displays_v = no_displays(&displays);
-    if no_displays_v {
-        log::debug!("no displays, create virtual display");
-        if let Err(e) = virtual_display_manager::plug_in_headless() {
-            log::error!("plug in headless failed {}", e);
-        } else {
-            displays = Display::all()?;
+        let displays = try_get_displays()?;
+        if !crate::platform::is_installed()
+            || !virtual_display_manager::is_virtual_display_supported()
+            || !needs_headless_screen(&displays)
+        {
+            return Ok(displays);
         }
     }
-    Ok(displays)
+
+    // Do not keep display handles alive across PnP changes. A physical panel
+    // may return while the driver starts, even if provisioning fails.
+    match tokio::task::spawn_blocking(virtual_display_manager::plug_in_headless).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::warn!("Could not create a headless display: {e}"),
+        Err(e) => log::warn!("Headless display task failed: {e}"),
+    }
+    try_get_displays()
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+#[test]
+fn resolution_restore_pauses_if_a_viewer_joins_between_displays() {
+    let pending = RwLock::new(HashMap::new());
+    for name in ["A", "B"] {
+        pending.write().unwrap().insert(
+            name.to_owned(),
+            ChangedResolution {
+                original: (3840, 2160),
+                changed: (1920, 1080),
+            },
+        );
+    }
+    let joined = std::cell::Cell::new(false);
+    let mut restored = Vec::new();
+    restore_while_idle(
+        &pending,
+        || joined.get(),
+        |name, _| {
+            assert!(pending.try_read().is_ok());
+            restored.push(name.to_owned());
+            joined.set(true);
+        },
+    );
+    assert_eq!(restored.len(), 1);
+    assert_eq!(pending.read().unwrap().len(), 1);
+    restore_while_idle(&pending, || false, |name, _| restored.push(name.to_owned()));
+    restored.sort();
+    assert_eq!(restored, ["A", "B"]);
+    assert!(pending.read().unwrap().is_empty());
 }
 
 #[cfg(test)]

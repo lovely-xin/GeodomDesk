@@ -1,8 +1,17 @@
 # GeodomDesk 独立 CLI
 
-Windows 使用 ZIP 包，Ubuntu 使用保留执行权限的 TAR.GZ 包。用随包提供的 SHA-256 清单核验压缩包。解压后在 Windows 运行 `.\geodomdesk-cli.exe --help`，在 Ubuntu 运行 `./geodomdesk-cli --help`。帮助中出现 `embedded SSH over TCP` 即为内置 SSH 版本。Ubuntu 由系统提供程序依赖的运行库。被控设备或中转设备继续使用已授权的 GeodomDesk 服务。独立的 GeodomLink 使用 `geodomlink-cli` 管理协作与本机状态映射，不执行远端命令。
+从发布页下载对应的压缩包和校验文件。先用校验文件核对压缩包的 SHA-256，再解压。包内的 `SHA256SUMS` 用于核对 CLI 程序和技能文件。
 
-Codex 用户可按包内 `skills/INSTALL.md` 安装 `skills/geodomdesk-cli`。技能和 CLI 文件一起列入包内 `SHA256SUMS`。
+| 运行环境 | 压缩包后缀 | 校验文件后缀 | 在解压目录查看帮助 |
+| --- | --- | --- | --- |
+| Windows PowerShell | `.zip` | `.zip.sha256` | `.\geodomdesk-cli.exe --help` |
+| Ubuntu | `.tar.gz` | `.tar.gz.sha256` | `./geodomdesk-cli --help` |
+
+帮助中应同时出现 `embedded SSH over TCP` 和 `account login`。下文将程序名简写为 `geodomdesk-cli`。运行示例时请沿用表中的程序路径，以免误用已安装的随包版。
+
+Ubuntu 的 TAR.GZ 包保留执行权限，运行库由系统提供。被控设备或中转设备继续使用已授权的 GeodomDesk 服务。独立的 GeodomLink 使用 `geodomlink-cli` 管理协作与本机状态映射，不执行远端命令。
+
+Codex 用户可按包内 `skills/INSTALL.md` 安装 `skills/geodomdesk-cli`。
 
 ## 账号登录
 

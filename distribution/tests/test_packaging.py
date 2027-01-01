@@ -1,6 +1,7 @@
 """Run native packaging tools against inert fixtures; never installs a client."""
 
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -15,7 +16,64 @@ from pathlib import Path
 from packaging import repack_deb
 
 
+class WindowsBundleTests(unittest.TestCase):
+    def test_windows_build_refreshes_both_binaries_and_requires_cli_without_cargo(self):
+        source = Path(__file__).resolve().parents[2] / "source/build.py"
+        spec = importlib.util.spec_from_file_location("build_client", source)
+        build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build)
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = Path.cwd()
+            try:
+                os.chdir(tmp)
+                release = Path("target/release")
+                (release / "deps").mkdir(parents=True)
+                (release / "deps/dylib_virtual_display.dll").write_bytes(b"display")
+                core = release / "librustdesk.dll"
+                core.write_bytes(b"core")
+                cli = release / "geodomdesk-cli.exe"
+                output = Path("flutter/build/windows/x64/runner/Release")
+                output.mkdir(parents=True)
+                bundled = output / cli.name
+                build.win_arch = "x64"
+                build.flutter_build_dir_2 = str(output)
+                with mock.patch.object(build, "system2") as command, mock.patch.object(subprocess, "run"):
+                    for skip in (False, True):
+                        build.skip_cargo = skip
+                        bundled.write_bytes(b"old")
+                        staged_core = output / core.name
+                        staged_core.write_bytes(b"old!")
+                        shutil.copystat(core, staged_core)
+                        cli.write_bytes(b"current")
+                        command.reset_mock()
+                        build.build_flutter_windows("1.5.5", "flutter", True)
+                        self.assertEqual(bundled.read_bytes(), b"current")
+                        self.assertEqual(staged_core.read_bytes(), b"core")
+                        self.assertEqual(any("--bin geodomdesk-cli" in c.args[0]
+                                             for c in command.call_args_list), not skip)
+                    cli.unlink()
+                    with self.assertRaisesRegex(FileNotFoundError, "geodomdesk-cli"):
+                        build.build_flutter_windows("1.5.5", "flutter", True)
+            finally:
+                os.chdir(previous)
+
+
 class RustRunnerTests(unittest.TestCase):
+    def test_windows_media_tests_follow_the_client_decoder_features(self):
+        from packaging import run_rust_tests
+
+        with mock.patch.object(run_rust_tests, "run_step") as step, mock.patch.object(
+            run_rust_tests.sys, "platform", "win32"
+        ):
+            for features in ("hwcodec", "hwcodec,vram"):
+                step.reset_mock()
+                run_rust_tests.main(["--features", features, "--skip-subcrates"])
+                (cmd,) = [args[0] for args, _ in step.call_args_list if "scrap" in args[0]]
+                actual = cmd[cmd.index("--features") + 1].split(",")
+                self.assertIn("hbb_common/isolated-test-config", actual)
+                self.assertEqual("vram" in actual, "vram" in features)
+                self.assertEqual("hwcodec::tests::" in cmd, "vram" in features)
+
     def test_conflicting_subcrate_scopes_fail_before_running_cargo(self):
         from packaging import run_rust_tests
 

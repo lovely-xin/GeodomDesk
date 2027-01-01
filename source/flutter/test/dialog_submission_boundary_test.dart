@@ -16,6 +16,7 @@ import 'package:provider/provider.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
 import 'fixtures/client_binding.dart';
+import 'fixtures/peer_menu.dart';
 
 class _Binding extends ClientBinding {
   final submitted = <String>[];
@@ -154,8 +155,7 @@ void main() {
     await tester.tap(find.byIcon(Icons.more_vert));
     await tester.pumpAndSettle();
     if (!menuOnly) {
-      await tester.tap(find.text('Edit Tag'));
-      await tester.pumpAndSettle();
+      await tapPeerMenuItem(tester, 'Edit Tag');
       await tester.tap(find.descendant(
           of: find.byType(CustomAlertDialog), matching: find.text('two')));
       await tester.pump();
@@ -175,8 +175,7 @@ void main() {
       (tester) async {
     final book = await open(tester, menuOnly: true);
     final next = select();
-    await tester.tap(find.text('Edit Tag'));
-    await tester.pumpAndSettle();
+    await tapPeerMenuItem(tester, 'Edit Tag');
     expect(find.byType(CustomAlertDialog), findsNothing);
     expect(book.writes, isEmpty);
     expect(next.writes, isEmpty);
@@ -208,12 +207,10 @@ void main() {
     await openRecent('123456789');
     binding.token = 'replacement';
     gFFI.userModel.userName.value = 'other';
-    await tester.tap(find.text('Add to Favorites'));
-    await tester.pumpAndSettle();
+    await tapPeerMenuItem(tester, 'Add to Favorites');
     expect(binding.changes, isEmpty);
     await openRecent('987654321');
-    await tester.tap(find.text('Add to Favorites'));
-    await tester.pumpAndSettle();
+    await tapPeerMenuItem(tester, 'Add to Favorites');
     expect(binding.changes, [('other', 'favorite', '987654321')]);
     await tester.pump(const Duration(seconds: 4));
   });

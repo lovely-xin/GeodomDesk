@@ -31,6 +31,7 @@ const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
 const KCP_REFUSED_GRACE: Duration = Duration::from_secs(3);
 #[path = "io_watchdog.rs"]
 mod io_watchdog;
+mod virtual_display;
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::clipboard_file::unix_file_clip;
 use base::{
@@ -83,6 +84,8 @@ pub struct Remote<T: InvokeUiSession> {
     // Each restored job makes an asynchronous round trip through the UI
     // before it has a live transfer ID. Keep its checkpoint until AddJob arrives.
     pending_restores: Vec<fs::TransferJobMeta>,
+    // One entry per refused group, only for this connection. UI IDs may be reassigned.
+    rejected_restores: Vec<fs::TransferJobMeta>,
     read_jobs: Vec<fs::TransferJob>,
     // Keep only resume metadata until the peer confirms that it published the file.
     unconfirmed_uploads: std::collections::BTreeMap<i32, fs::TransferJobMeta>,
@@ -120,16 +123,23 @@ pub struct Remote<T: InvokeUiSession> {
 
 #[derive(Default)]
 struct ParsedPeerInfo {
-    platform: String,
-    is_installed: bool,
-    idd_impl: String,
+    virtual_displays: Option<virtual_display::Displays>,
     support_view_camera: bool,
     support_terminal: bool,
     adaptive_video: bool,
     numbered_receipts: bool,
+    av1_page_agreed: bool,
 }
 
 impl ParsedPeerInfo {
+    // Topology changes can arrive after control returns. They may update the
+    // display list, but must not confirm or advance the old request queue.
+    fn cancel_virtual_display_adds(&mut self) {
+        if let Some(displays) = &mut self.virtual_displays {
+            displays.cancel();
+        }
+    }
+
     fn take_receipt(&self, frame: &mut VideoFrame) -> Option<VideoReceipt> {
         frame.receipt.take().filter(|ack| {
             self.numbered_receipts
@@ -137,12 +147,6 @@ impl ParsedPeerInfo {
                 && ack.epoch != 0
                 && ack.sequence != 0
         })
-    }
-
-    fn is_support_virtual_display(&self) -> bool {
-        self.is_installed
-            && self.platform == "Windows"
-            && (self.idd_impl == "rustdesk_idd" || self.idd_impl == "amyuni_idd")
     }
 }
 
@@ -173,6 +177,23 @@ fn automatic_confirmation(
     Some(file_confirmation(digest.id, digest.file_num, offset))
 }
 
+// The UI may allocate new IDs and return identical jobs out of order.
+fn restore_key(saved: &fs::TransferJobMeta) -> (bool, i32, bool, &str, &str) {
+    (
+        saved.is_remote,
+        saved.file_num,
+        saved.show_hidden,
+        &saved.remote,
+        &saved.to,
+    )
+}
+
+fn ambiguous_restore(saved: &fs::TransferJobMeta, pending: &[fs::TransferJobMeta]) -> bool {
+    pending.iter().any(|other| {
+        other.entry_name != saved.entry_name && restore_key(other) == restore_key(saved)
+    })
+}
+
 impl<T: InvokeUiSession> Remote<T> {
     pub fn new(
         handler: Session<T>,
@@ -187,6 +208,7 @@ impl<T: InvokeUiSession> Remote<T> {
             receiver,
             sender,
             pending_restores: Vec::new(),
+            rejected_restores: Vec::new(),
             read_jobs: Vec::new(),
             unconfirmed_uploads: Default::default(),
             write_jobs: Vec::new(),
@@ -309,6 +331,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.handle_disconnected(round);
                         return;
                     }
+                }
+                #[cfg(windows)]
+                if self.first_frame_timer.is_some() && !cancel.is_cancelled() {
+                    crate::client::prepare_video_info();
                 }
                 // Only WebRTC needs refining: its label names the transport that won the race,
                 // not the family ICE ended up nominating, and it is the one path where the two
@@ -594,7 +620,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 let mut stats = thread.frame_stats.write().unwrap();
                                 let count = std::mem::take(&mut stats.count) as u128;
                                 fps.insert(display, ((count * 1000 + elapsed / 2) / elapsed) as i32);
-                                if let Some(sample) = stats.times.take() {
+                                // A new format can reach the network thread before its first decoded frame.
+                                if let Some(sample) = stats.times.take().filter(|_| stats.codec == Some(self.video_format)) {
                                     frame_times.insert(display, sample);
                                 }
                                 let (width, height) = stats.size;
@@ -1072,6 +1099,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::Option(ref option)) => {
+                            use option_message::BoolOption::Yes;
+                            if option.disable_keyboard.enum_value() == Ok(Yes)
+                                || option.privacy_mode.enum_value() == Ok(Yes)
+                            {
+                                self.peer_info.cancel_virtual_display_adds();
+                            }
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             if option.enable_file_transfer.enum_value()
                                 == Ok(option_message::BoolOption::No)
@@ -1083,6 +1116,21 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.last_adaptive = false;
                                 self.adaptive.reset();
                             }
+                        }
+                        Some(misc::Union::ToggleVirtualDisplay(ref toggle)) => {
+                            let event = virtual_display::Event::Toggle(toggle.display, toggle.on);
+                            if toggle.on {
+                                return self.send_virtual_display_add(event, peer).await;
+                            }
+                            if !matches!(
+                                self.virtual_display_event(event),
+                                virtual_display::Action::Send(_)
+                            ) {
+                                return true;
+                            }
+                        }
+                        Some(misc::Union::TogglePrivacyMode(ref toggle)) if toggle.on => {
+                            self.peer_info.cancel_virtual_display_adds();
                         }
                         Some(misc::Union::RefreshVideo(_)) => {
                             for thread in self.video_threads.values_mut() {
@@ -1268,16 +1316,33 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::AddJob((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
+                let mut expected_entry = None;
                 if r#type == fs::JobType::Generic {
                     let (remote, local) = if is_remote { (&path, &to) } else { (&to, &path) };
-                    if let Some(index) = self.pending_restores.iter().position(|saved| {
-                        saved.is_remote == is_remote
-                            && saved.file_num == file_num
-                            && saved.show_hidden == include_hidden
-                            && &saved.remote == remote
-                            && &saved.to == local
-                    }) {
-                        self.pending_restores.remove(index);
+                    let key = (
+                        is_remote,
+                        file_num,
+                        include_hidden,
+                        remote.as_str(),
+                        local.as_str(),
+                    );
+                    let mut refused = self.rejected_restores.iter().any(|v| restore_key(v) == key);
+                    let pending = &mut self.pending_restores;
+                    if let Some(index) = pending.iter().position(|v| restore_key(v) == key) {
+                        let saved = pending.remove(index);
+                        if ambiguous_restore(&saved, pending) {
+                            // Refuse all identical requests only after a callback can report the
+                            // error. A disconnect before that must keep every checkpoint intact.
+                            pending.retain(|v| restore_key(v) != key);
+                            self.rejected_restores.push(saved);
+                            refused = true;
+                        } else {
+                            expected_entry = saved.entry_name;
+                        }
+                    }
+                    if refused {
+                        self.handle_job_status(id, -1, Some(fs::TRANSFER_LIST_CHANGED.into()));
+                        return true;
                     }
                 }
                 let od = can_enable_overwrite_detection(self.handler.lc.read().unwrap().version);
@@ -1293,6 +1358,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         is_remote,
                         od,
                     );
+                    if let Err(err) = job.restore_entry(expected_entry) {
+                        self.handle_job_status(id, -1, Some(err.to_string()));
+                        return true;
+                    }
                     job.is_last_job = true;
                     self.write_jobs.push(job);
                 } else {
@@ -1337,6 +1406,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handle_job_status(id, -1, Some(err.to_string()));
                         }
                         Ok(mut job) => {
+                            if let Err(err) = job.restore_entry(expected_entry) {
+                                self.handle_job_status(id, -1, Some(err.to_string()));
+                                return true;
+                            }
                             log::debug!("Pending upload job {id}, {} files", job.files().len());
                             self.handler.update_folder_files(
                                 job.id(),
@@ -1663,18 +1736,23 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
             }
-            Data::ResetDecoder(display) => match display {
-                Some(display) => {
-                    if let Some(v) = self.video_threads.get_mut(&display) {
-                        v.video_queue.control(VideoData::Reset);
+            #[cfg(feature = "vram")]
+            Data::D3dRenderChanged => {
+                if matches!(self.video_format, CodecFormat::H264 | CodecFormat::H265) {
+                    self.handler.use_texture_render_changed();
+                } else {
+                    self.handler.update_supported_decodings();
+                }
+            }
+            Data::ResetDecoder(display) => {
+                for (&index, thread) in &self.video_threads {
+                    if (display.is_none() || display == Some(index))
+                        && thread.video_queue.reset_decoder_on_key()
+                    {
+                        self.handler.send(Data::RecoverVideo(index));
                     }
                 }
-                None => {
-                    for (_, v) in self.video_threads.iter_mut() {
-                        v.video_queue.control(VideoData::Reset);
-                    }
-                }
-            },
+            }
             Data::TakeScreenshot((display, sid)) => {
                 let mut msg = Message::new();
                 msg.set_screenshot_request(ScreenshotRequest {
@@ -1831,32 +1909,92 @@ impl<T: InvokeUiSession> Remote<T> {
         Ok(())
     }
 
-    async fn send_toggle_virtual_display_msg(&self, peer: &mut Stream) {
-        if self.handler.is_view_camera() {
-            return;
+    fn virtual_display_event(&mut self, event: virtual_display::Event) -> virtual_display::Action {
+        use virtual_display::{Action, Event};
+        const KEY: &str = "virtual-display";
+        let Some(displays) = &mut self.peer_info.virtual_displays else {
+            return Action::None;
+        };
+        let can_control = *self.handler.server_keyboard_enabled.read().unwrap();
+        let mut login = self.handler.lc.write().unwrap();
+        let mut state = self.handler.connection_round_state.lock().unwrap();
+        if !self.is_connected
+            || !state.is_current_connected(self.round)
+            || login.conn_type != ConnType::DEFAULT_CONN
+            || !login.uses_current_profile()
+        {
+            return Action::None;
         }
-        if !self.peer_info.is_support_virtual_display() {
-            return;
+        if std::mem::take(&mut state.cancel_virtual_display_adds) {
+            displays.cancel();
         }
-        let displays = self
-            .handler
-            .lc
-            .read()
-            .unwrap()
-            .get_option("virtual-display");
-        for d in displays.split(',') {
-            if let Ok(index) = d.parse::<i32>() {
-                let mut misc = Misc::new();
-                misc.set_toggle_virtual_display(ToggleVirtualDisplay {
-                    display: index,
-                    on: true,
-                    ..Default::default()
-                });
-                let mut msg_out = Message::new();
-                msg_out.set_misc(misc);
-                allow_err!(peer.send(&msg_out).await);
+        // A privacy-mode monitor must never confirm a user's pending addition.
+        if !can_control
+            || login.privacy_mode.v
+            || self.confirmed_video_privacy == Some(true)
+            || login.view_only.v
+        {
+            displays.cancel();
+            if !matches!(event, Event::Report(_)) {
+                return Action::None;
             }
         }
+
+        let previous = login.get_option(KEY);
+        if matches!(event, Event::Restore) && previous.is_empty() {
+            return Action::None;
+        }
+        if matches!(event, Event::Report(_)) && !displays.has_pending() {
+            return displays.apply(event, &previous).0;
+        }
+
+        let mut config = login.load_config();
+        let current = config
+            .options
+            .get(KEY)
+            .map(String::as_str)
+            .unwrap_or_default();
+        if current != previous {
+            // Preserve the latest topology even if another viewer superseded our request.
+            displays.cancel();
+            if !matches!(event, Event::Toggle(..) | Event::Report(_)) {
+                return Action::None;
+            }
+            login
+                .get_config()
+                .options
+                .insert(KEY.into(), current.into());
+        }
+        let (action, update) = displays.apply(event, current);
+        if let Some(value) = update {
+            config.options.insert(KEY.into(), value);
+            login.save_config(config);
+        }
+        action
+    }
+
+    async fn send_virtual_display_add(
+        &mut self,
+        event: virtual_display::Event,
+        peer: &mut Stream,
+    ) -> bool {
+        let virtual_display::Action::Send(index) = self.virtual_display_event(event) else {
+            return true;
+        };
+        let mut misc = Misc::new();
+        misc.set_toggle_virtual_display(ToggleVirtualDisplay {
+            display: index,
+            on: true,
+            request_id: self
+                .peer_info
+                .virtual_displays
+                .as_ref()
+                .map_or(0, virtual_display::Displays::request_id),
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send_feedback(peer, msg).await
     }
 
     async fn send_toggle_privacy_mode_msg(&self, peer: &mut Stream) {
@@ -1873,7 +2011,7 @@ impl<T: InvokeUiSession> Remote<T> {
             lc.get_option("privacy-mode-impl-key")
         };
         if impl_key == crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
-            && !self.peer_info.is_support_virtual_display()
+            && self.peer_info.virtual_displays.is_none()
         {
             return;
         }
@@ -1896,16 +2034,23 @@ impl<T: InvokeUiSession> Remote<T> {
         real_fps_map: &HashMap<usize, i32>,
         peer: &mut Stream,
     ) {
-        let (manual, hz, balanced) = {
+        let (manual, balanced) = {
             let lc = self.handler.lc.read().unwrap();
             let manual = (*lc.custom_fps.lock().unwrap()).filter(|n| (1..=120).contains(n));
             let balanced = !lc.record_state && matches!(lc.image_quality.as_str(), "" | "balanced");
-            (manual, lc.display_hz, balanced)
+            (manual, balanced)
         };
-        if let Some(selection) = &self.display_set {
-            if !self.handler.is_recording() {
-                selection.reclaim_idle(&mut self.video_threads, real_fps_map);
-            }
+        let selected = self.display_set.as_ref().filter(|selection| {
+            self.video_threads.len() > 1
+                && !self.handler.is_recording()
+                && selection.has_fresh_frame(&self.video_threads)
+        });
+        if let Some(selection) = selected {
+            self.video_threads.retain(|&display, thread| {
+                selection.contains(display)
+                    || real_fps_map.get(&display) != Some(&0)
+                    || !thread.video_queue.is_idle()
+            });
         }
         let mode = client::adaptive_video::mode();
         let blocked = if !mode.enabled {
@@ -1918,17 +2063,43 @@ impl<T: InvokeUiSession> Remote<T> {
             Some("quality-or-recording")
         } else if !self.peer_info.adaptive_video {
             Some("peer")
-        } else if hz == 0 {
-            Some("no-active-view")
-        } else if self.video_threads.len() != 1 {
+        } else if self.video_threads.len() != 1
+            || self.display_set.as_ref().is_some_and(|selection| {
+                // The decoder for a newly selected screen may not exist yet.
+                // Only boost when the sole decoder covers the entire selection.
+                selection
+                    .displays
+                    .iter()
+                    .any(|&display| !self.video_threads.contains_key(&(display as usize)))
+            })
+        {
             Some("display-count")
         } else if self.handler.is_view_camera() {
             Some("camera")
         } else {
             None
         };
+        // At 1-4 FPS a new decoder cannot collect its first 13 frames in
+        // three ticks. Probe only a single confirmed screen on automatic FPS.
+        let probe = self.display_set.as_ref().filter(|selection| {
+            self.last_auto_fps.is_some_and(|fps| (1..=4).contains(&fps))
+                && manual.is_none()
+                && balanced
+                && self.video_threads.len() == 1
+                && selection.displays.len() == 1
+        });
+        // Sample live views only for automatic control, a low-FPS recovery
+        // probe or an explicit diagnostic trace. No lock spans an await.
+        let trace = crate::common::media_timing::trace_enabled() && !self.video_threads.is_empty();
+        let hz = if blocked.is_none() || probe.is_some() || trace {
+            self.handler.ui_handler.display_refresh_rate()
+        } else {
+            0
+        };
+        let probe = probe.filter(|_| hz > 0);
+        let blocked = blocked.or_else(|| (hz == 0).then_some("no-active-view"));
         let adaptive = blocked.is_none();
-        if crate::common::media_timing::trace_enabled() && !self.video_threads.is_empty() {
+        if trace {
             log::info!(
                 "video policy hz={hz} displays={} adaptive={} manual={manual:?}",
                 self.video_threads.len(),
@@ -1942,6 +2113,12 @@ impl<T: InvokeUiSession> Remote<T> {
         for (&display, thread) in &mut self.video_threads {
             let ctl = &mut thread.fps_control;
             let sample = thread.video_queue.sample();
+            // A retired decoder may still be draining. Its backlog must not
+            // throttle every remaining screen or trigger a refresh.
+            if selected.is_some_and(|selection| !selection.contains(display)) {
+                ctl.reset_history();
+                continue;
+            }
             let len = sample.depth;
             if sample.coalesced > 0 || sample.peak_wait >= Duration::from_millis(50) {
                 log::trace!(
@@ -1952,8 +2129,28 @@ impl<T: InvokeUiSession> Remote<T> {
                 );
             }
             let rendered = real_fps_map.get(&display).copied().unwrap_or_default();
-            let Some(decode_fps) = *thread.decode_fps.read().unwrap() else {
+            let measured = *thread.decode_fps.read().unwrap();
+            // A codec reset can clear the rate without a screen switch.
+            // Do not carry clean intervals across decoders.
+            if ctl.had_decode_rate && measured.is_none() {
                 ctl.reset_history();
+            }
+            ctl.had_decode_rate = measured.is_some();
+            let Some(decode_fps) = measured.or_else(|| {
+                let selection = probe?;
+                if !selection.contains(display) || len != 0 || sample.coalesced != 0 {
+                    return None;
+                }
+                thread
+                    .frame_stats
+                    .read()
+                    .unwrap()
+                    .initial_rate(selection.since)
+            }) else {
+                ctl.reset_history();
+                if adaptive {
+                    self.adaptive.reset();
+                }
                 continue;
             };
             if adaptive {
@@ -1971,6 +2168,9 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             feedback.current_cap = self.last_auto_fps;
             feedback.observe(ctl, direct, rendered, &sample, decode_fps);
+            if adaptive && (feedback.queued || feedback.overloaded) {
+                self.adaptive.on_backlog();
+            }
             // A paired single screen already needed two clean, active ticks to
             // lift the base cap. Don't wait a third tick after a reading pause.
             // Recovering a reduced decoder limit still needs all three.
@@ -2074,12 +2274,45 @@ impl<T: InvokeUiSession> Remote<T> {
             match msg_in.union {
                 Some(message::Union::VideoFrame(mut vf)) => {
                     let receipt = self.peer_info.take_receipt(&mut vf);
+                    if vf.has_av1_page() {
+                        let Ok(index) = usize::try_from(vf.display) else {
+                            return true;
+                        };
+                        if !self.peer_info.av1_page_agreed
+                            || !self.first_frame
+                            || !self.video_threads.contains_key(&index)
+                        {
+                            // Do not accept deltas against a rejected reference.
+                            if let Some(thread) = self.video_threads.get(&index) {
+                                if thread.video_queue.expect_key() {
+                                    self.handler.send(Data::RecoverVideo(index));
+                                }
+                            } else {
+                                let msg = self.handler.refresh_video_message(index);
+                                allow_err!(peer.send(&msg).await);
+                            }
+                            if let Some(mut ack) = receipt {
+                                ack.slow = true;
+                                let mut misc = Misc::new();
+                                misc.set_video_receipt(ack);
+                                let mut msg = Message::new();
+                                msg.set_misc(misc);
+                                return self.send_feedback(peer, msg).await;
+                            }
+                            return true;
+                        }
+                    }
                     if !self.first_frame {
                         self.first_frame = true;
                         log::info!("Received first video frame");
                         self.handler.close_success();
                         self.handler.adapt_size();
-                        self.send_toggle_virtual_display_msg(peer).await;
+                        if !self
+                            .send_virtual_display_add(virtual_display::Event::Restore, peer)
+                            .await
+                        {
+                            return false;
+                        }
                         self.send_toggle_privacy_mode_msg(peer).await;
                     }
                     self.video_format = CodecFormat::from(&vf);
@@ -2207,6 +2440,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
 
                         if !self.is_connected && self.handler.is_file_transfer() {
+                            self.rejected_restores.clear();
                             self.pending_restores = self.handler.load_last_jobs();
                         }
 
@@ -2375,8 +2609,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                     fd.id,
                                     err
                                 );
-                                self.cancel_transfer_job(fd.id, peer).await;
+                                // The peer cancel can stall or be interrupted during reconnect.
                                 self.handle_job_status(fd.id, -1, Some(err));
+                                self.cancel_transfer_job(fd.id, peer).await;
                             }
                         }
                         Some(file_response::Union::Digest(digest)) => {
@@ -2585,6 +2820,28 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Misc(misc)) => match misc.union {
+                    Some(misc::Union::VirtualDisplayResult(result)) => {
+                        use virtual_display::{Action, Event};
+                        if !self.is_active_round()
+                            || !self
+                                .peer_info
+                                .virtual_displays
+                                .as_ref()
+                                .is_some_and(|d| d.expects(result.request_id, result.display))
+                        {
+                            return true;
+                        }
+                        if result.error.is_empty() {
+                            return self.send_virtual_display_add(Event::Accepted, peer).await;
+                        }
+                        let kind = "nook-nocancel-hasclose";
+                        let title = "Virtual display";
+                        let failed = virtual_display::add_failure(kind, title, &result.error, "")
+                            .unwrap_or(Event::AddFailed { temporary: true });
+                        if self.virtual_display_event(failed) == Action::ShowAddError {
+                            self.handler.msgbox(kind, title, &result.error, "");
+                        }
+                    }
                     Some(misc::Union::AudioFormat(f)) => {
                         self.audio_sender
                             .get_or_insert_with(crate::client::start_audio_thread)
@@ -2613,6 +2870,14 @@ impl<T: InvokeUiSession> Remote<T> {
                                     p.enabled,
                                 ) {
                                     return false;
+                                }
+                                if !p.enabled {
+                                    self.peer_info.cancel_virtual_display_adds();
+                                    self.handler
+                                        .connection_round_state
+                                        .lock()
+                                        .unwrap()
+                                        .revoke_resolutions(self.round);
                                 }
                                 #[cfg(feature = "flutter")]
                                 #[cfg(not(target_os = "ios"))]
@@ -2684,6 +2949,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(misc::Union::SwitchDisplay(s)) => {
+                        if !self.is_active_round() {
+                            return false;
+                        }
                         if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {
                             thread
                                 .video_queue
@@ -2692,7 +2960,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             *thread.frame_stats.write().unwrap() = VideoFrameStats::default();
                             self.adaptive.reset();
                         }
-                        self.handler.handle_peer_switch_display(&s);
+                        self.handler.handle_peer_switch_display(self.round, &s);
 
                         let mut scale = 1.0;
                         if let Some(pi) = &self.handler.lc.read().unwrap().peer_info {
@@ -2897,6 +3165,24 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::MessageBox(msgbox)) => {
+                    if let Some(event) = virtual_display::add_failure(
+                        &msgbox.msgtype,
+                        &msgbox.title,
+                        &msgbox.text,
+                        &msgbox.link,
+                    ) {
+                        if !self.is_active_round()
+                            || self
+                                .peer_info
+                                .virtual_displays
+                                .as_ref()
+                                .is_some_and(|d| d.request_id() != 0)
+                            || self.virtual_display_event(event)
+                                == virtual_display::Action::HideRestoreError
+                        {
+                            return true;
+                        }
+                    }
                     let mut link = msgbox.link;
                     if let Some(v) = config::HELPER_URL.get(&link as &str) {
                         link = v.to_string();
@@ -2923,8 +3209,21 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::PeerInfo(pi)) => {
+                    if !self.is_active_round() {
+                        return true;
+                    }
                     self.handler.set_displays(&pi.displays);
                     self.handler.set_platform_additions(&pi.platform_additions);
+                    if let Some(event) = self
+                        .peer_info
+                        .virtual_displays
+                        .as_ref()
+                        .and_then(|displays| displays.report(&pi.platform_additions))
+                    {
+                        if !self.send_virtual_display_add(event, peer).await {
+                            return false;
+                        }
+                    }
                 }
                 Some(message::Union::ScreenshotResponse(response)) => {
                     self.handler.handle_screenshot_resp(response);
@@ -2956,23 +3255,17 @@ impl<T: InvokeUiSession> Remote<T> {
         self.peer_info.adaptive_video = features.is_some_and(|f| f.adaptive_video);
         self.peer_info.numbered_receipts =
             features.is_some_and(|f| (1..=offered).contains(&f.video_receipt_window));
+        self.peer_info.av1_page_agreed = self.peer_info.numbered_receipts
+            && crate::av1_page::enabled()
+            && features.is_some_and(|f| f.av1_page_agreed);
         self.peer_info.support_terminal = features.is_some_and(|f| f.terminal);
-        self.peer_info.platform = pi.platform.clone();
+        self.peer_info.virtual_displays = None;
 
         if let Ok(platform_additions) =
             serde_json::from_str::<HashMap<String, serde_json::Value>>(&pi.platform_additions)
         {
-            self.peer_info.is_installed = platform_additions
-                .get("is_installed")
-                .map(|v| v.as_bool())
-                .flatten()
-                .unwrap_or(false);
-            self.peer_info.idd_impl = platform_additions
-                .get("idd_impl")
-                .map(|v| v.as_str())
-                .flatten()
-                .unwrap_or_default()
-                .to_string();
+            self.peer_info.virtual_displays =
+                virtual_display::Displays::from_peer(&pi.platform, &platform_additions);
             self.peer_info.support_view_camera = platform_additions
                 .get("support_view_camera")
                 .map(|v| v.as_bool())
@@ -3124,6 +3417,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.update_privacy_mode(impl_key, false);
             }
             back_notification::PrivacyModeState::PrvOnSucceeded => {
+                self.peer_info.cancel_virtual_display_adds();
                 self.handler
                     .msgbox("custom-nocancel", "Privacy mode", "Enter privacy mode", "");
                 self.update_privacy_mode(impl_key, true);
@@ -3272,30 +3566,39 @@ impl<T: InvokeUiSession> Remote<T> {
             decode_fps,
             self.chroma.clone(),
             move |display: usize,
-                  data: &mut scrap::ImageRgb,
-                  texture: &scrap::ImageTexture,
+                  video: &mut client::VideoHandler,
                   pixelbuffer: bool,
                   arrived: std::time::Instant,
                   started: std::time::Instant| {
                 let decoded = std::time::Instant::now();
+                let rgb = video.decoder.last_rgb_time();
                 let size = if pixelbuffer {
-                    (data.w, data.h)
-                } else {
-                    (texture.w, texture.h)
-                };
-                if pixelbuffer {
-                    handler.on_rgba(display, data);
+                    let size = (video.rgb.w, video.rgb.h);
+                    handler.on_rgba(display, &mut video.rgb);
+                    size
                 } else {
                     #[cfg(all(feature = "vram", feature = "flutter"))]
-                    handler.on_texture(display, texture.texture);
-                }
+                    handler.on_texture(display, &video.texture)?;
+                    (video.texture.w, video.texture.h)
+                };
                 let submitted = std::time::Instant::now();
                 {
                     let mut stats = frame_stats.write().unwrap();
-                    stats.count += 1;
-                    stats.last_arrival = Some(arrived);
+                    stats.submitted(arrived, submitted);
                     stats.size = size;
-                    stats.times.frame(arrived, started, decoded, submitted);
+                    let codec = video.decoder.format();
+                    if stats.codec.is_some_and(|previous| previous != codec) {
+                        stats.times = Default::default();
+                    }
+                    stats.codec = Some(codec);
+                    stats.times.frame(
+                        arrived,
+                        started,
+                        decoded,
+                        submitted,
+                        rgb,
+                        video.decoder.output_path(),
+                    );
                 }
                 if let Some(elapsed_ms) = timer.complete() {
                     if connection_round
@@ -3306,6 +3609,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         handler.first_frame_time(round, elapsed_ms);
                     }
                 }
+                Ok(())
             },
         );
         self.video_threads.insert(display, video_thread);
@@ -3519,6 +3823,7 @@ struct FpsControl {
     refresh_times: usize,
     last_refresh_instant: Option<Instant>,
     idle_counter: usize,
+    had_decode_rate: bool,
     late: Option<Duration>,
 }
 
@@ -3573,20 +3878,29 @@ impl DecodeFeedback {
         decode_fps: usize,
     ) {
         let queued = sample.depth;
-        if rendered == 0 && queued == 0 {
-            ctl.reset_history();
-            return;
-        }
-        self.sampled = true;
-        let budget = decode_fps.saturating_mul(if direct { 9 } else { 8 }) / 10;
-        self.limit = self.limit.min(budget.max(1));
-        self.queued |= queued > 1;
-        // Leave decoding headroom once a quarter second is waiting. A single
-        // incoming frame (including low-FPS sessions) is not congestion.
         let pace = self
             .current_cap
             .unwrap_or(self.requested)
             .min(self.requested);
+        let budget = decode_fps.saturating_mul(if direct { 9 } else { 8 }) / 10;
+        // Idle intervals neither advance nor erase recovery. A cursor blink
+        // must not impose an old throughput estimate on a busy display.
+        let blink = rendered == 1 && pace > 1 && budget < self.requested;
+        if queued <= 1 && (rendered == 0 || blink) {
+            ctl.late = None;
+            return;
+        }
+        self.sampled = true;
+        let period = Duration::from_secs(1) / pace.clamp(1, 120) as u32;
+        self.queued |= queued > 1 && sample.oldest >= period;
+        let budget = if queued <= 1 && rendered >= pace as i32 {
+            budget.max(pace)
+        } else {
+            budget.max(1)
+        };
+        self.limit = self.limit.min(budget);
+        // Leave decoding headroom once a quarter second is waiting. A single
+        // incoming frame (including low-FPS sessions) is not congestion.
         self.overloaded |= ctl.falling_behind(sample, pace) || queued > (decode_fps / 4).max(2);
         ctl.idle_counter = if queued <= 1 {
             ctl.idle_counter.saturating_add(1)
@@ -3601,6 +3915,9 @@ impl DecodeFeedback {
             return None;
         }
         let previous = last.unwrap_or(self.requested);
+        // Match the quarter-rate cut at low FPS. A fixed three-frame step
+        // would keep a 1 FPS stream from recovering even to 2 FPS.
+        let recovery_step = previous.div_ceil(4).min(3);
         let target = if self.overloaded {
             self.limit.min(previous.saturating_mul(3) / 4).max(1)
         } else if last.is_none()
@@ -3608,7 +3925,7 @@ impl DecodeFeedback {
             || (self.queued && self.limit < previous)
             || (self.ready
                 && self.limit > previous
-                && (self.limit == self.requested || self.limit >= previous + 3))
+                && (self.limit == self.requested || self.limit - previous >= recovery_step))
         {
             self.limit
         } else {
@@ -3635,9 +3952,34 @@ fn is_video_input(msg: &Message) -> bool {
 #[derive(Default)]
 struct VideoFrameStats {
     count: usize,
+    codec: Option<CodecFormat>,
     last_arrival: Option<std::time::Instant>,
+    peak_latency: Duration,
     times: crate::common::media_timing::Receiver,
     size: (usize, usize),
+}
+
+impl VideoFrameStats {
+    fn submitted(&mut self, arrived: std::time::Instant, submitted: std::time::Instant) {
+        let latency = submitted.saturating_duration_since(arrived);
+        self.peak_latency = if self.count == 0 {
+            latency
+        } else {
+            self.peak_latency.max(latency)
+        };
+        self.count += 1;
+        self.last_arrival = Some(arrived);
+    }
+
+    fn initial_rate(&self, since: std::time::Instant) -> Option<usize> {
+        // Use a conservative floor including queueing and submission. A new
+        // frame after the interval was sampled belongs to the next decision.
+        // Normal headroom and the three clean intervals still apply.
+        (self.count == 0
+            && self.last_arrival? >= since
+            && self.peak_latency <= Duration::from_millis(100))
+        .then_some(10)
+    }
 }
 
 struct DisplaySelection {
@@ -3646,28 +3988,23 @@ struct DisplaySelection {
 }
 
 impl DisplaySelection {
-    fn reclaim_idle(&self, threads: &mut HashMap<usize, VideoThread>, fps: &HashMap<usize, i32>) {
+    fn contains(&self, display: usize) -> bool {
+        self.displays.contains(&(display as i32))
+    }
+
+    fn has_fresh_frame(&self, threads: &HashMap<usize, VideoThread>) -> bool {
         // Both screens may finish in the same tick and then stay static. Require
         // a decoded frame that arrived after this complete selection was sent.
-        if threads.len() <= self.displays.len()
-            || !self.displays.iter().any(|&display| {
-                threads.get(&(display as usize)).is_some_and(|thread| {
-                    thread
-                        .frame_stats
-                        .read()
-                        .unwrap()
-                        .last_arrival
-                        .is_some_and(|t| t >= self.since)
-                })
+        self.displays.iter().any(|&display| {
+            threads.get(&(display as usize)).is_some_and(|thread| {
+                thread
+                    .frame_stats
+                    .read()
+                    .unwrap()
+                    .last_arrival
+                    .is_some_and(|t| t >= self.since)
             })
-        {
-            return;
-        }
-        threads.retain(|&display, thread| {
-            self.displays.contains(&(display as i32))
-                || fps.get(&display) != Some(&0)
-                || !thread.video_queue.is_idle()
-        });
+        })
     }
 }
 
@@ -3905,6 +4242,59 @@ mod tests {
             _ = std::future::ready(()) => {}
         }
         assert!(remote.transfer_snapshot().unwrap().unwrap().write_jobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_restore_rejects_late_callbacks_without_losing_other_checkpoints() {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let session = Session::<FlutterHandler>::default();
+        session.lc.write().unwrap().conn_type = ConnType::FILE_TRANSFER;
+        let mut remote = Remote::new(session, receiver, sender, 1);
+        remote.is_connected = true;
+        let (stream, _other) = tokio::io::duplex(64);
+        let mut peer = Stream::Tcp(hbb_common::tcp::FramedStream::from(
+            stream,
+            "127.0.0.1:0".parse().unwrap(),
+        ));
+        let first = fs::TransferJobMeta {
+            id: 1,
+            remote: "remote".into(),
+            to: "local".into(),
+            file_num: 1,
+            is_remote: true,
+            entry_name: Some([1; 32]),
+            ..Default::default()
+        };
+        for digest in [Some([2; 32]), None] {
+            let mut other = first.clone();
+            other.id = 2;
+            other.entry_name = digest;
+            let mut valid = first.clone();
+            valid.id = 3;
+            valid.show_hidden = true;
+            remote.rejected_restores.clear();
+            remote.pending_restores = vec![first.clone(), valid, other];
+            let before = remote.transfer_snapshot().unwrap().unwrap();
+            assert_eq!(before.write_jobs.len(), 3);
+            for id in [2, 1, 4] {
+                let add = Data::AddJob((
+                    id,
+                    fs::JobType::Generic,
+                    "remote".into(),
+                    "local".into(),
+                    1,
+                    false,
+                    true,
+                ));
+                assert!(remote.handle_msg_from_ui(add, &mut peer).await);
+                assert!(remote.write_jobs.is_empty());
+                assert_eq!(remote.rejected_restores.len(), 1);
+                let saved = remote.transfer_snapshot().unwrap().unwrap();
+                assert_eq!(saved.write_jobs.len(), 1);
+                let kept: fs::TransferJobMeta = serde_json::from_str(&saved.write_jobs[0]).unwrap();
+                assert_eq!(kept.id, 3);
+            }
+        }
     }
 
     #[tokio::test]
@@ -4197,36 +4587,96 @@ mod tests {
         assert!(!arrives(&mut far).await);
     }
 
-    #[test]
-    fn static_switch_only_reclaims_after_a_fresh_decode_and_an_idle_tick() {
-        let mut threads = HashMap::new();
+    #[tokio::test]
+    async fn switch_stops_old_feedback_before_the_decoder_goes_idle() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
         for display in [0, 1] {
-            threads.insert(
+            remote.video_threads.insert(
                 display,
                 VideoThread {
                     video_queue: Default::default(),
-                    decode_fps: Default::default(),
+                    decode_fps: Arc::new(RwLock::new(Some(2))),
                     frame_stats: Default::default(),
                     fps_control: Default::default(),
                 },
             );
         }
         let now = std::time::Instant::now();
-        let selection = DisplaySelection {
+        remote.display_set = Some(DisplaySelection {
             displays: vec![1],
             since: now,
-        };
+        });
         let idle = HashMap::from([(0, 0), (1, 0)]);
-        let stats = threads[&1].frame_stats.clone();
+        let stats = remote.video_threads[&1].frame_stats.clone();
         stats.write().unwrap().last_arrival = Some(now - Duration::from_millis(1));
-        selection.reclaim_idle(&mut threads, &idle);
-        assert_eq!(threads.len(), 2);
+        remote.fps_control(true, &idle, &mut peer).await;
+        assert_eq!(remote.video_threads.len(), 2);
+
         stats.write().unwrap().last_arrival = Some(now);
-        selection.reclaim_idle(&mut threads, &HashMap::from([(0, 1), (1, 1)]));
-        assert_eq!(threads.len(), 2);
-        selection.reclaim_idle(&mut threads, &idle);
-        assert_eq!(threads.len(), 1);
-        assert!(threads.contains_key(&1));
+        let old = remote.video_threads[&0].video_queue.clone();
+        for _ in 0..3 {
+            old.push_frame(VideoFrame::default());
+        }
+        remote.last_auto_fps = Some(30);
+        remote.fps_control(true, &idle, &mut peer).await;
+        assert_eq!(remote.last_auto_fps, Some(30));
+        assert_eq!(old.frame_count(), 3);
+
+        // The same backlog still limits the session if this display is selected.
+        remote.display_set.as_mut().unwrap().displays.push(0);
+        remote.fps_control(true, &idle, &mut peer).await;
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 1);
+        assert_eq!(old.frame_count(), 0);
+
+        remote.display_set.as_mut().unwrap().displays.pop();
+        let busy = HashMap::from([(0, 1), (1, 1)]);
+        remote.fps_control(true, &busy, &mut peer).await;
+        assert_eq!(remote.video_threads.len(), 2);
+        remote.fps_control(true, &idle, &mut peer).await;
+        assert_eq!(remote.video_threads.len(), 1);
+        assert!(remote.video_threads.contains_key(&1));
+    }
+
+    #[tokio::test]
+    async fn restoring_display_control_does_not_resume_old_additions() {
+        use super::virtual_display::{Action, Event};
+        use option_message::BoolOption::{No, Yes};
+        let (mut remote, mut peer, _far) = remote_and_peer().await;
+        remote.set_peer_info(&PeerInfo {
+            platform: "Windows".into(),
+            platform_additions: r#"{"is_installed":true,"idd_impl":"rustdesk_idd"}"#.into(),
+            ..Default::default()
+        });
+        for local in [false, true] {
+            let displays = remote.peer_info.virtual_displays.as_mut().unwrap();
+            displays.apply(Event::Report(vec![]), "");
+            assert_eq!(displays.apply(Event::Restore, "1,2").0, Action::Send(1));
+            for enabled in [false, true] {
+                let mut msg = Message::new();
+                if local {
+                    let option = msg.mut_misc().mut_option();
+                    option.disable_keyboard = if enabled { No } else { Yes }.into();
+                    let action = Data::Message(msg);
+                    assert!(remote.handle_msg_from_ui(action, &mut peer).await);
+                } else {
+                    msg.mut_misc().set_permission_info(PermissionInfo {
+                        permission: Permission::Keyboard.into(),
+                        enabled,
+                        ..Default::default()
+                    });
+                    let bytes = msg.write_to_bytes().unwrap();
+                    assert!(remote.handle_msg_from_peer(&bytes, &mut peer).await);
+                }
+            }
+            let displays = remote.peer_info.virtual_displays.as_mut().unwrap();
+            let late = displays.apply(Event::Report(vec![1]), "1,2");
+            assert_eq!(late, (Action::None, None));
+            let manual = displays.apply(Event::Toggle(2, true), "1,2");
+            assert_eq!(manual.0, Action::Send(2));
+            displays.cancel();
+        }
     }
 
     #[tokio::test]
@@ -4318,7 +4768,7 @@ mod tests {
     #[tokio::test]
     async fn paired_auto_limit_travels_over_tcp_and_old_peers_stay_at_thirty() {
         let (mut remote, mut peer, mut far) = remote_and_peer().await;
-        remote.handler.lc.write().unwrap().display_hz = 60;
+        remote.handler.ui_handler.set_test_view_refresh_rate(60);
         for display in [0, 1] {
             remote.video_threads.insert(
                 display,
@@ -4377,12 +4827,47 @@ mod tests {
         remote.fps_control(true, &frames, &mut peer).await;
         assert_eq!(read(packet(&mut far).await), (60, true));
 
+        // A full selection travels before a newly selected screen starts
+        // decoding. Do not keep boosting the only (possibly old) stream.
+        for displays in [vec![0, 1], vec![0], vec![1]] {
+            let mut misc = Misc::new();
+            misc.set_capture_displays(CaptureDisplays {
+                set: displays.clone(),
+                ..Default::default()
+            });
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            assert!(
+                remote
+                    .handle_msg_from_ui(Data::Message(msg), &mut peer)
+                    .await
+            );
+            let received = Message::parse_from_bytes(&packet(&mut far).await).unwrap();
+            assert_eq!(received.misc().capture_displays().set, displays);
+
+            remote.adaptive.probe(5);
+            remote.fps_control(true, &frames, &mut peer).await;
+            assert_eq!(remote.last_auto_fps, Some(30));
+            if displays == [0, 1] {
+                assert_eq!(read(packet(&mut far).await), (30, false));
+            } else if displays == [1] {
+                assert_eq!(read(packet(&mut far).await), (30, true));
+            }
+            remote.fps_control(true, &frames, &mut peer).await;
+            if displays == [1] {
+                assert_eq!(read(packet(&mut far).await), (60, true));
+            } else {
+                assert!(!remote.last_adaptive);
+                assert_eq!(remote.last_auto_fps, Some(30));
+            }
+        }
+
         // Minimize cancels input wakes and the high ceiling. A visible view
         // with unknown timing can wake but must not probe above 30.
-        remote.handler.lc.write().unwrap().display_hz = 0;
+        remote.handler.ui_handler.set_test_view_refresh_rate(0);
         remote.fps_control(true, &frames, &mut peer).await;
         assert_eq!(read(packet(&mut far).await), (30, false));
-        remote.handler.lc.write().unwrap().display_hz = 30;
+        remote.handler.ui_handler.set_test_view_refresh_rate(30);
         remote.fps_control(true, &frames, &mut peer).await;
         assert_eq!(read(packet(&mut far).await), (30, true));
         for _ in 0..5 {
@@ -4391,6 +4876,57 @@ mod tests {
         assert_eq!(remote.last_auto_fps, Some(30));
         remote.fps_control(false, &frames, &mut peer).await;
         assert_eq!(read(packet(&mut far).await), (30, false));
+    }
+
+    #[tokio::test]
+    async fn fresh_screen_can_leave_one_fps_before_the_full_decode_sample() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        remote.handler.ui_handler.set_test_view_refresh_rate(60);
+        remote.last_auto_fps = Some(1);
+        let now = std::time::Instant::now();
+        remote.display_set = Some(DisplaySelection {
+            displays: vec![0],
+            since: now,
+        });
+        let stats = Arc::new(RwLock::new(VideoFrameStats::default()));
+        let rate = Arc::new(RwLock::new(Some(2)));
+        remote.video_threads.insert(
+            0,
+            VideoThread {
+                video_queue: Default::default(),
+                decode_fps: rate.clone(),
+                frame_stats: stats.clone(),
+                fps_control: Default::default(),
+            },
+        );
+        for _ in 0..3 {
+            remote
+                .fps_control(true, &HashMap::from([(0, 1)]), &mut peer)
+                .await;
+        }
+        *rate.write().unwrap() = None;
+
+        // Neither a slow submission followed by a fast one nor a static
+        // interval counts towards the three clean active intervals.
+        for (elapsed, expected) in [(8, 1), (200, 1), (8, 1), (0, 1), (8, 1), (8, 9)] {
+            let count = {
+                let mut sample = stats.write().unwrap();
+                if elapsed > 0 {
+                    sample.submitted(now, now + Duration::from_millis(elapsed));
+                }
+                if elapsed == 200 {
+                    sample.submitted(now, now + Duration::from_millis(5));
+                }
+                std::mem::take(&mut sample.count)
+            };
+            remote
+                .fps_control(true, &HashMap::from([(0, count as i32)]), &mut peer)
+                .await;
+            assert_eq!(remote.last_auto_fps, Some(expected));
+        }
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 9);
     }
 
     #[tokio::test]
@@ -4537,6 +5073,44 @@ mod decode_feedback_tests {
         low.observe(&mut active, true, 4, &queued(0, 0), 80);
         assert_eq!(low.target(Some(4)), Some(6));
         assert_eq!(DecodeFeedback::new(30).target(Some(4)), None);
+    }
+
+    #[test]
+    fn recovery_step_scales_with_a_low_cap() {
+        for (cap, rate, next) in [(1, 3, Some(2)), (5, 8, Some(7)), (9, 13, None)] {
+            let mut ctl = FpsControl::default();
+            for expected in [None, None, next] {
+                let mut f = DecodeFeedback::new(30);
+                f.current_cap = Some(cap);
+                f.observe(&mut ctl, true, cap as i32, &queued(0, 0), rate);
+                assert_eq!(f.target(f.current_cap), expected, "cap={cap}");
+            }
+        }
+    }
+
+    #[test]
+    fn clean_work_can_recover_across_idle_ticks_and_a_blinking_second_display() {
+        let (mut active, mut still) = (FpsControl::default(), FpsControl::default());
+        for (rendered, expected) in [(10, None), (0, None), (10, None), (0, None), (10, Some(30))] {
+            let mut f = DecodeFeedback::new(30);
+            f.current_cap = Some(10);
+            f.observe(&mut active, true, rendered, &queued(0, 0), 150);
+            f.observe(&mut still, true, 1, &queued(0, 0), 12);
+            assert_eq!(f.target(Some(10)), expected);
+        }
+    }
+
+    #[test]
+    fn meeting_the_target_or_a_brief_burst_does_not_cut_the_rate() {
+        let mut ctl = FpsControl::default();
+        let mut f = DecodeFeedback::new(30);
+        f.observe(&mut ctl, true, 30, &queued(0, 0), 30);
+        assert_eq!(f.target(None), Some(30));
+        for (ms, expected) in [(3, None), (60, Some(27))] {
+            let mut f = DecodeFeedback::new(30);
+            f.observe(&mut ctl, true, 28, &queued(2, ms), 30);
+            assert_eq!(f.target(Some(30)), expected);
+        }
     }
 
     #[test]

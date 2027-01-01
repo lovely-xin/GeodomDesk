@@ -226,7 +226,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("View camera", "View camera"),
         ("upgrade_remote_rustdesk_client_to_{}_tip", "Please upgrade the RustDesk client to version {} or newer on the remote side!"),
         ("view_camera_unsupported_tip", "The remote device does not support viewing the camera."),
-        ("d3d_render_tip", "When D3D rendering is enabled, the remote control screen may be black on some machines."),
+        ("d3d_render_tip", "Requires hardware codecs, texture rendering and a GPU that supports shared textures. Turn off D3D rendering if the remote screen goes black."),
         ("printer-requires-installed-{}-client-tip", "In order to use remote printing, {} needs to be installed on this device."),
         ("printer-os-requirement-tip", "The printer outgoing function requires Windows 10 or higher."),
         ("printer-{}-not-installed-tip", "The {} Printer is not installed."),
