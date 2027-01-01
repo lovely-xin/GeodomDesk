@@ -3,7 +3,7 @@
 use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
 use scrap::{
     codec::{Decoder, Encoder},
-    EncodeInput, ImageFormat, ImageRgb, Pixfmt, TraitPixelBuffer,
+    EncodeInput, ImageFormat, ImageRgb, TraitPixelBuffer,
 };
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -238,9 +238,15 @@ impl PageSender {
         self.attempted = true;
     }
 
+    #[cfg(not(any(target_os = "linux", windows)))]
+    pub(crate) fn prepare(&mut self, _pixels: &impl TraitPixelBuffer) -> Option<Vec<u8>> {
+        None
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn prepare(&mut self, pixels: &impl TraitPixelBuffer) -> Option<Vec<u8>> {
         if self.attempted
-            || pixels.pixfmt() != Pixfmt::BGRA
+            || pixels.pixfmt() != scrap::Pixfmt::BGRA
             || (pixels.width(), pixels.height()) != (W, H)
             || pixels.stride() != [4 * W]
             || pixels.data().len() != N * 4
