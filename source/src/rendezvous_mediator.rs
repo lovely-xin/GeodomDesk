@@ -2311,30 +2311,15 @@ mod tests {
 
     static REGISTRATION_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    async fn bind_registration_broker() -> std::io::Result<(TcpListener, UdpSocket)> {
-        // TCP's ephemeral port may be occupied or reserved separately for UDP.
-        let mut retries = 15;
-        loop {
-            let tcp = TcpListener::bind("127.0.0.1:0").await?;
-            match UdpSocket::bind(tcp.local_addr()?).await {
-                Ok(udp) => return Ok((tcp, udp)),
-                Err(e) => {
-                    let unavailable = e.kind() == std::io::ErrorKind::AddrInUse
-                        || (cfg!(windows) && e.raw_os_error() == Some(10013));
-                    if !unavailable || retries == 0 {
-                        return Err(e);
-                    }
-                    retries -= 1;
-                }
-            }
-        }
-    }
-
     #[tokio::test]
     async fn unanswered_udp_registration_uses_tcp() {
         let _guard = REGISTRATION_TEST_LOCK.lock().await;
-        let (tcp, udp) = bind_registration_broker().await.unwrap();
+        // TCP and UDP have separate excluded port ranges on Windows. Let the OS
+        // choose both ports since the fallback already accepts its own TCP future.
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
+        let udp_host = udp.local_addr().unwrap().to_string();
 
         let broker = async {
             let mut buffer = [0; 2048];
@@ -2357,9 +2342,8 @@ mod tests {
         };
 
         let server = crate::server::new();
-        let host = addr.to_string();
-        let tcp = RendezvousMediator::start_tcp(server.clone(), host.clone(), "", false);
-        let mediator = RendezvousMediator::start_udp_then_tcp(server, host, tcp);
+        let tcp = RendezvousMediator::start_tcp(server.clone(), addr.to_string(), "", false);
+        let mediator = RendezvousMediator::start_udp_then_tcp(server, udp_host, tcp);
         tokio::select! {
             result = mediator => panic!("registration stopped: {result:?}"),
             result = tokio::time::timeout(Duration::from_secs(12), broker) => {
