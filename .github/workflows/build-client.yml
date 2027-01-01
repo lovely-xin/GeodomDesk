@@ -339,21 +339,31 @@ jobs:
           if ($info.ProductName -ne 'GeodomDesk') { throw 'The runner is not GeodomDesk' }
       - name: Verify Windows terminal CLI and regression tests
         run: |
+          function Stop-RegressionCheck([string]$Reason) {
+            Write-Output "::error title=Windows regression::$Reason"
+            throw $Reason
+          }
           $features = python ./build.py --print-features --flutter --hwcodec --vram
-          if ($LASTEXITCODE -ne 0) { throw 'Could not determine native features' }
+          if ($LASTEXITCODE -ne 0) { Stop-RegressionCheck 'Could not determine native features' }
           python -m unittest discover -s ../distribution/tests -p test_terminal_cli.py -v
-          if ($LASTEXITCODE -ne 0) { throw 'Terminal CLI stream forwarding failed' }
-          python -B ../distribution/packaging/run_rust_tests.py --source . --release --features $features --include-audio-resampler
-          if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed' }
+          if ($LASTEXITCODE -ne 0) { Stop-RegressionCheck 'Terminal CLI stream forwarding failed' }
+          python -B ../distribution/packaging/run_rust_tests.py --source . --release --features $features --include-audio-resampler |
+            ForEach-Object {
+              if ($_ -cmatch '^test ([A-Za-z0-9_:]+) \.\.\. FAILED$') {
+                Write-Output "::error title=Rust regression::$($Matches[1])"
+              }
+              $_
+            }
+          if ($LASTEXITCODE -ne 0) { Stop-RegressionCheck 'Regression tests failed' }
           # Hosted Windows runners can create the links used by the filesystem tests.
           cargo test --locked --release -p base --lib -- --ignored fs::
-          if ($LASTEXITCODE -ne 0) { throw 'Windows file link tests failed' }
+          if ($LASTEXITCODE -ne 0) { Stop-RegressionCheck 'Windows file link tests failed' }
           $cli = './flutter/build/windows/x64/runner/Release/geodomdesk-cli.exe'
           $help = (& $cli --help | Out-String)
-          if ($LASTEXITCODE -ne 0 -or !$help.Contains('geodomdesk-cli exec')) { throw 'Bundled terminal CLI could not start the main client' }
+          if ($LASTEXITCODE -ne 0 -or !$help.Contains('geodomdesk-cli exec')) { Stop-RegressionCheck 'Bundled terminal CLI could not start the main client' }
           $env:GEODOMDESK_TEST_CLIENT = (Resolve-Path ./flutter/build/windows/x64/runner/Release/GeodomDesk.exe).Path
           cargo test --locked --release --features $features --lib terminal_exec::windows::tests::native_powershell_helper_round_trip -- --ignored --exact
-          if ($LASTEXITCODE -ne 0) { throw 'Native PowerShell execution failed' }
+          if ($LASTEXITCODE -ne 0) { Stop-RegressionCheck 'Native PowerShell execution failed' }
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/topmost-helper-cache

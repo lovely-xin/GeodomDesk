@@ -230,10 +230,10 @@ fn text_page(raw: &[u32]) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct Sender {
+pub(crate) struct PageSender {
     attempted: bool,
 }
-impl Sender {
+impl PageSender {
     pub(crate) fn retire(&mut self) {
         self.attempted = true;
     }

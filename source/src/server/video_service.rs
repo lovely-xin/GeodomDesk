@@ -1242,7 +1242,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         );
     frame_controller.set_isolation(isolate_slow);
     let mut had_slow_viewer = false;
-    let mut page_sender = crate::av1_page::Sender::default();
+    let mut page_sender = crate::av1_page::PageSender::default();
     let allow_page = isolate_slow
         && !use_i444
         && codec_format == CodecFormat::AV1
