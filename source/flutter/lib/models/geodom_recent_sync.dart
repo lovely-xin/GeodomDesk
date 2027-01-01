@@ -62,6 +62,11 @@ class RecentIdMove {
         operation is! String || !_operation.hasMatch(operation) ||
         base is! int || base <= 0 || base >= revision ||
         (snapshot.revisions[to] ?? 0) < revision) return null;
+    // Older servers can retain the source receipt after deleting and
+    // recreating its destination. A later visit is a different record.
+    final target = jsonDecode(snapshot.peers[to]!.geodomRecent) as Map;
+    final reset = target['reset_at'];
+    if (reset is int && reset >= revision) return null;
     return RecentIdMove(from, to, operation, base);
   }
 

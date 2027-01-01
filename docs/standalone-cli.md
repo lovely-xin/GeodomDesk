@@ -59,6 +59,8 @@ geodomdesk-cli exec --id DEVICE_ID --transport terminal --prelogin-user "DOMAIN\
 
 交互式 PowerShell 命令可在提示时输入管理员账号和密码，账号留空取消。自动化通过受控环境提供 `GEODOMDESK_ADMIN_PASSWORD` 和未保存的 `GEODOMDESK_DEVICE_PASSWORD`。长会话需要管理员时直接使用 `session --admin-user USER`。SSH 和 TCP 隧道沿用各自的认证方式。
 
+账号名、目标名和文件名以 `--` 开头或等于 `-h` 时，请使用等号传值，例如 `--script=--check.ps1`。`--command` 后一项始终作为命令原文传入。为让调用方读到参数错误，建议把 `--json --non-interactive` 放在 `exec` 之后、命令内容之前。
+
 ## 查找设备和验证 TCP 链路
 
 ```text
@@ -67,7 +69,7 @@ geodomdesk-cli doctor --id DEVICE_ID --remote-port 22 --expect-hostname HOSTNAME
 geodomdesk-cli tunnel run --id DEVICE_ID --remote-port 22 --expect-hostname HOSTNAME -- ssh -o StrictHostKeyChecking=yes -o HostKeyAlias=TRUSTED_ALIAS -p "{port}" OS_USER@127.0.0.1
 ```
 
-`device list` 优先读取当前账号的云端最近访问。仅在能确认归属的情况下使用桌面缓存，认证被拒绝时直接报错。旧服务端不支持云端列表时，不同令牌还要验证账号归属。服务故障时不同令牌不保证能复用缓存。`--query TEXT` 匹配设备 ID、别名、主机名或平台，忽略大小写，数字 ID 可带空格。`--online` 仅保留本次确认在线的设备，`--limit N` 在筛选后按最近访问顺序最多返回 N 台。连接前核对设备 ID、平台、主机名和授权。
+`device list` 优先读取当前账号的云端最近访问。仅在能确认归属的情况下使用桌面缓存，认证被拒绝时直接报错。旧服务端不支持云端列表时，不同令牌还要验证账号归属。服务故障时不同令牌不保证能复用缓存。`--query TEXT` 匹配设备 ID、别名、主机名或平台，忽略大小写，数字 ID 可带空格。以 `--` 开头的 ID 用 `--query=--desk01` 查找，数量可写为 `--limit=5`。`--online` 仅保留本次确认在线的设备，`--limit N` 在筛选后按最近访问顺序最多返回 N 台。连接前核对设备 ID、平台、主机名和授权。
 
 列表返回 `origin`（`cloud` 或 `desktop_cache`）和实际返回量 `count`。`truncated=true` 表示还有匹配项或仍有部分候选未经在线检查。需要唯一目标时取消数量限制并核对完整 ID。
 
@@ -105,6 +107,8 @@ geodomdesk-cli session --id DEVICE_ID --transport ssh --ssh-user OS_USER --ssh-s
 {"id":"identity","script":"whoami"}
 {"id":"exit","op":"exit"}
 ```
+
+每行发送一个 JSON 对象，使用唯一的 `id`。支持带 UTF-8 BOM 的输入。字段名或类型错误时，`invalid_request` 会带回可确认的 `id`。收到 `duplicate_id` 时继续等原请求的结果。语法残缺或编号不明确时，回执可能没有 `id`。
 
 健康连接优先复用。每条新命令发出前都会重新校验 GeodomDesk 账号。`connection: "fresh"` 或 `op: "reconnect"` 重新建立连接。启动时可用 Ctrl+C 退出凭据输入。收到 `ready` 后，`op: "cancel"` 或 `op: "close"` 可中断本地等待并释放连接，保留进程。无法据此确认远端进程已停。结果为 `execution_state: "unknown"`、输出断流或回执缺失时，先只读核对远端状态，禁止直接重放。`exit` 中断并退出，关闭 stdin 则等待已接受的队列处理完毕。恢复步骤见随包的 `skills/geodomdesk-cli/references/session-recovery.md`。
 

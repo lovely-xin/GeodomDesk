@@ -188,6 +188,54 @@ fn rejected(id: Option<Value>, code: &str, message: &str) -> Value {
     value
 }
 
+// Decode strictly first. On schema errors recover only an unambiguous
+// top-level label. Parsing via a Value first would collapse duplicate keys.
+fn parse_command(
+    line: &[u8],
+    pending_id: impl FnOnce(&Value) -> bool,
+) -> Result<(Option<Value>, Command), Value> {
+    #[derive(Deserialize)]
+    struct Label {
+        id: Option<Value>,
+    }
+
+    // UTF-8 JSON Lines written by Windows PowerShell can start with a BOM.
+    let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+    if line.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(rejected(None, "invalid_request", "Expected a JSON object"));
+    }
+    let (command, id) = match serde_json::from_slice::<Command>(line) {
+        Ok(mut command) => {
+            let id = command.id.take();
+            (Ok(command), id)
+        }
+        Err(error) => {
+            let id = serde_json::from_slice::<Label>(line)
+                .ok()
+                .and_then(|label| label.id);
+            (Err(error), id)
+        }
+    };
+    if id.as_ref().is_some_and(pending_id) {
+        let mut value = rejected(
+            None,
+            "duplicate_id",
+            "id labels this request; choose a unique id, or omit id on control operations",
+        );
+        value["event"] = json!("rejected");
+        value["rejected_id"] = json!(id);
+        return Err(value);
+    }
+    match command {
+        Ok(command) => Ok((id, command)),
+        Err(error) => Err(rejected(
+            id,
+            "invalid_request",
+            &format!("Invalid session command: {error}"),
+        )),
+    }
+}
+
 pub(super) async fn execute(
     connection: &mut cli::Connection,
     request: TerminalExecRequest,
@@ -366,18 +414,18 @@ pub(super) async fn run(
                     let Some(line)=line else { eof=true;continue; };
                     let line=line?;
                     if line.iter().all(u8::is_ascii_whitespace) { continue; }
-                    let mut command: Command=match serde_json::from_slice(&line) {
-                        Ok(command)=>command,
-                        Err(error)=> {had_failure=true;output::write(rejected(None,"invalid_request",&format!("Invalid session command: {error}")))?;continue;}
+                    let (id, command) = match parse_command(&line, |id| {
+                        (worker.is_some() && active_id.as_ref() == Some(id))
+                            || queue.iter().any(|(queued, _, _)| queued.as_ref() == Some(id))
+                    }) {
+                        Ok(parsed) => parsed,
+                        Err(value) => {
+                            had_failure = true;
+                            output::write(value)?;
+                            continue;
+                        }
                     };
-                    let id=command.id.take();
                     let op=command.op.as_deref().unwrap_or("exec").to_owned();
-                    if id.as_ref().is_some_and(|id| (worker.is_some() && active_id.as_ref()==Some(id)) || queue.iter().any(|(queued,_,_)|queued.as_ref()==Some(id))) {
-                        had_failure=true;
-                        let mut value=rejected(None,"duplicate_id","id labels this request; choose a unique id, or omit id on control operations");
-                        value["event"]=json!("rejected");value["rejected_id"]=json!(id);
-                        output::write(value)?;continue;
-                    }
                     if op!="exec" {
                         if let Err(error)=command.control() {had_failure=true;output::write(rejected(id,"invalid_request",&error.to_string()))?;continue;}
                         if op=="status" {
@@ -642,6 +690,40 @@ mod tests {
             let close = cli::receive(&mut peer).await.unwrap_err();
             assert!(close.is::<stage::PeerClosed>());
         }).await.unwrap();
+    }
+
+    #[test]
+    fn schema_errors_keep_only_unambiguous_request_ids() {
+        for (line, id) in [
+            (r#"{"id":"check","timeout":"15"}"#, json!("check")),
+            (r#"{"typo":true,"id":42}"#, json!(42)),
+            (r#"{"id":1,"id":2}"#, Value::Null),
+            (r#"{"id":42,"script":"unfinished"#, Value::Null),
+            (r#"[42,"exec",null,"bash","pwd",null,10]"#, Value::Null),
+        ] {
+            let receipt = parse_command(line.as_bytes(), |_| false).err().unwrap();
+            assert_eq!(receipt["code"], "invalid_request");
+            assert_eq!(receipt["execution_state"], "not_started");
+            assert_eq!(receipt["id"], id);
+            assert_eq!(receipt.get("id").is_some(), !id.is_null());
+        }
+    }
+
+    #[test]
+    fn invalid_commands_never_complete_an_in_flight_id() {
+        for line in [r#"{"id":"x","op":"status"}"#, r#"{"typo":1,"id":"x"}"#] {
+            let receipt = parse_command(line.as_bytes(), |id| id == "x").err().unwrap();
+            assert_eq!(receipt["event"], "rejected");
+            assert_eq!(receipt["code"], "duplicate_id");
+            assert_eq!(receipt["rejected_id"], "x");
+            assert!(receipt.get("id").is_none());
+        }
+        for prefix in ["", "\u{feff}"] {
+            let line = format!(r#"{prefix}{{"id":7,"op":"status"}}"#);
+            let (id, cmd) = parse_command(line.as_bytes(), |_| false).unwrap();
+            assert_eq!(id, Some(json!(7)));
+            assert_eq!(cmd.op.as_deref(), Some("status"));
+        }
     }
 
     #[test]

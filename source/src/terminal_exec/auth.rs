@@ -493,6 +493,7 @@ Usage: geodomdesk-cli account login [--user USER] [--non-interactive]
 
 Options:
   --user USER         GeodomDesk account username (prompted interactively if omitted)
+                      Use --user=VALUE for names starting with -- or equal to -h
   --non-interactive   Read password from GEODOMDESK_ACCOUNT_PASSWORD; require --user
   -h, --help          Show this help message";
 
@@ -519,10 +520,7 @@ pub(super) async fn manage_account(mut args: impl Iterator<Item = String>) -> Re
                         return Ok(0);
                     }
                     "--user" if username.is_none() => {
-                        let val = match inline {
-                            Some(v) => v,
-                            None => args.next().context("Missing --user value")?,
-                        };
+                        let val = super::input::take_value(flag, inline, &mut args)?;
                         if val.trim().is_empty() {
                             bail!("--user must not be empty");
                         }

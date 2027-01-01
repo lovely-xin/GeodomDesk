@@ -29,10 +29,12 @@ pub(super) const USAGE: &str =
        geodomdesk-cli probe --id ID [authentication options]
   device list --recent [--online] [--query TEXT] [--limit N] [--json] [--pretty]
                           List recent devices for a saved sign-in. --online checks presence
+                          Use --query=TEXT for IDs beginning with --. Also accepts --limit=N.
   doctor --id ID [--remote-host HOST --remote-port PORT] [--json] [--pretty]
                           Check terminal or TCP forwarding without sending a user command
   session                 Read JSON Lines from stdin and reuse one authenticated connection
                           {\"shell\":\"bash\",\"script\":\"pwd\",\"timeout\":120}
+                          Use a unique id per request. Match each result by id.
                           Results: JSON Lines; stdout/stderr are Base64 encoded
   tunnel open --id ID --remote-port PORT [--remote-host HOST] [--local-port PORT]
                           Own a loopback TCP mapping (default: free local port; use --relay to force relay)
@@ -59,6 +61,8 @@ pub(super) const USAGE: &str =
   --timeout SECONDS       Command timeout (1-300, default 15)
   --connect-timeout SEC    Connection and device authentication timeout (1-300, default 60)
   --json                  Machine-readable exec results, including failures
+                          Use --option=VALUE for names or paths starting with -- or equal to -h
+                          Example: --script=--check.ps1
   --pretty                Pretty-print JSON output for probe, tunnel list, or exec --json
   --expect-platform NAME  Refuse to execute if the authenticated target platform differs
   --expect-hostname NAME  Refuse to execute if the authenticated target hostname differs
@@ -1694,6 +1698,15 @@ mod tests {
             (vec!["session", "--id", "1", "--prelogin-user", "a"], "--prelogin-user requires"),
             (vec!["exec", "--id", "1", "--admin-user", r"DOMAIN\user\extra"], "Use a local Windows"),
             (vec!["exec", "--id", "--json"], "Missing value for --id"),
+            (vec!["exec", "--shell", "--json"], "Missing value for --shell"),
+            (vec!["exec", "--timeout", "--json"], "Missing value for --timeout"),
+            (vec!["exec", "--script", "--non-interactive"], "Missing value for --script"),
+            (vec!["exec", "--expect-hostname", "--json"], "Missing value for --expect-hostname"),
+            (vec!["exec", "--expect-platform", "--non-interactive"], "Missing value for --expect-platform"),
+            (vec!["exec", "--account-user", "--json"], "Missing value for --account-user"),
+            (vec!["exec", "--ssh-user", "--non-interactive"], "Missing value for --ssh-user"),
+            #[cfg(feature = "embedded-ssh")]
+            (vec!["account", "login", "--user", "--non-interactive", "--invalid"], "Missing value for --user"),
             (vec!["tunnel", "list", "--id="], "Missing --id"),
             (vec!["tunnel", "list", "--id", "--json"], "Missing value for --id"),
             (vec!["tunnel", "list", "--id", "/r@host"], "Missing --id"),
