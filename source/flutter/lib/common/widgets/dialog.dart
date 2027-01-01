@@ -1737,11 +1737,32 @@ void trackpadSpeedDialog(SessionID sessionId, FFI ffi) {
   });
 }
 
-void deleteConfirmDialog(Function onSubmit, String title) async {
+void deleteConfirmDialog(Future<void> Function() onSubmit, String title) {
+  var busy = false;
+  var closed = false;
+  var failed = false;
   gFFI.dialogManager.show(
     (setState, close, context) {
-      submit() async {
-        await onSubmit();
+      void cancel() {
+        if (busy || closed) return;
+        closed = true;
+        close();
+      }
+
+      Future<void> submit() async {
+        // Events can arrive before the disabled buttons have been rebuilt.
+        if (busy || closed) return;
+        setState(() => busy = true);
+        try {
+          await onSubmit();
+        } catch (_) {
+          if (closed) return;
+          setState(() {
+            busy = false;
+            failed = true;
+          });
+          return;
+        }
         close();
       }
 
@@ -1760,25 +1781,29 @@ void deleteConfirmDialog(Function onSubmit, String title) async {
             ),
           ],
         ),
-        content: SizedBox.shrink(),
+        content: busy
+            ? const LinearProgressIndicator()
+            : failed
+                ? Text(translate('Failed'))
+                : const SizedBox.shrink(),
         actions: [
           dialogButton(
             "Cancel",
             icon: Icon(Icons.close_rounded),
-            onPressed: close,
+            onPressed: busy ? null : cancel,
             isOutline: true,
           ),
           dialogButton(
             "OK",
             icon: Icon(Icons.done_rounded),
-            onPressed: submit,
+            onPressed: busy ? null : submit,
           ),
         ],
         onSubmit: submit,
-        onCancel: close,
+        onCancel: cancel,
       );
     },
-  );
+  ).whenComplete(() => closed = true);
 }
 
 void editAbTagDialog(

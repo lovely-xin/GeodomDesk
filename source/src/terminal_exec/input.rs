@@ -68,9 +68,12 @@ pub(super) fn takes_value(flag: &str) -> bool {
     VALUE_FLAGS.contains(&flag)
 }
 
-// An ID that looks like an option must use --id=VALUE. Command text can be any string.
+// Keep parsing and JSON error routing in sync. A missing argument must
+// not consume the next switch. Keep the command and SSH host assertions
+// verbatim, including text that looks like a flag.
 fn separate_value(flag: &str, value: &str) -> bool {
-    flag != "--id" || !(value.trim_start().starts_with("--") || value.trim() == "-h")
+    matches!(flag, "--command" | "--ssh-host" | "--ssh-host-fingerprint")
+        || !(value.trim_start().starts_with("--") || value.trim() == "-h")
 }
 
 pub(super) fn take_value(
@@ -146,6 +149,27 @@ mod tests {
 #[cfg(test)]
 mod json_flag_tests {
     use super::*;
+    #[test]
+    fn missing_typed_values_preserve_json_and_never_swallow_non_interactive() {
+        for flag in [
+            "--shell", "--script", "--transport", "--timeout", "--connect-timeout",
+            "--local-port", "--remote-port", "--ssh-port", "--tunnel-id", "--id",
+            "--expect-hostname", "--expect-platform", "--account-user", "--admin-user",
+            "--prelogin-user", "--ssh-user", "--ssh-identity", "--ssh-known-hosts",
+            "--remote-host", "--user", "--query",
+        ] {
+            assert!(wants_json(&["exec", flag, "--json"].map(str::to_owned)));
+            let inline = format!("{flag}=--json");
+            assert!(!wants_json(&["exec".to_owned(), inline]));
+            assert_eq!(take_value(flag, Some("--json".into()), &mut std::iter::empty()).unwrap(), "--json");
+            for next in ["--json", "--non-interactive", "-h"] {
+                let mut rest = std::iter::once(next.to_owned());
+                let error = take_value(flag, None, &mut rest).unwrap_err();
+                assert_eq!(error.to_string(), format!("Missing value for {flag}"));
+            }
+        }
+    }
+
     #[test]
     fn ssh_switches_preserve_json_failures_without_treating_script_text_as_flags() {
         for args in [

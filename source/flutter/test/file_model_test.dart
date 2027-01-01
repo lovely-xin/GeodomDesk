@@ -223,6 +223,7 @@ class _DeletingController extends FileController {
   OverlayDialogManager? get dialogManager => null;
 
   final confirmations = <String>[];
+  bool holdReply = false;
 
   _DeletingController()
       : super(
@@ -244,6 +245,7 @@ class _DeletingController extends FileController {
 
   @override
   Future<void> sendRemoveFile(String path, int fileNum, int actId) async {
+    if (holdReply) return;
     scheduleMicrotask(() {
       selectedItems.reconcile(
           selectedItems.items.where((entry) => entry.path != path).toList());
@@ -317,6 +319,43 @@ void main() {
     expect(jobs.jobTable.first.state, JobState.error);
     expect(jobs.jobTable.last.state, JobState.done);
   });
+
+  for (final denied in [false, true]) {
+    test('dismissed folder deletion ignores a late reply (denied $denied)',
+        () async {
+      platformFFI.setBindingForTesting(_FileBinding());
+      final jobs = JobController(() => _sessionId, () => null);
+      int start() => jobs.addDeleteDirJob(Entry()..path = '/dir', true, 2);
+      final old = start();
+      final pending = jobs.removeEntry(old, 0, () async {});
+      jobs.dismissJob(jobs.jobTable.single);
+
+      final retry = start();
+      final active = jobs.removeEntry(retry, 0, () async {});
+      final reply = {'id': '$old', 'file_num': '0'};
+      if (denied) {
+        jobs.jobError({...reply, 'err': 'Denied'});
+      } else {
+        await jobs.jobDone(reply);
+      }
+      await jobs.jobDone({'id': '$retry', 'file_num': '0'});
+      expect(await pending, isFalse);
+      expect(await active, isTrue);
+      expect(jobs.jobTable.single.err, isEmpty);
+
+      // A stale confirmation cannot dispatch another file or its parent.
+      final sent = <int>[];
+      Future<void> send(int id, int index) async {
+        sent.add(id);
+        await jobs.jobDone({'id': '$id', 'file_num': '$index'});
+      }
+
+      final parent = JobController.jobID.next();
+      await jobs.removeEntry(old, 1, () => send(old, 1));
+      await jobs.removeEntry(parent, 0, () => send(parent, 0), directoryJob: old);
+      expect(sent, isEmpty);
+    });
+  }
 
   void progress(JobController jobs, JobProgress job, int fileNum, int bytes) {
     jobs.tryUpdateJobProgress({
@@ -481,6 +520,23 @@ void main() {
     expect(jobs.jobTable.first.state, JobState.error);
     jobs.dismissJob(jobs.jobTable.first);
     expect(jobs.jobTable.single.id, running);
+  });
+
+  test('closing a deletion stops the rest of the selected items', () async {
+    platformFFI.setBindingForTesting(_FileBinding());
+    final controller = _DeletingController()..holdReply = true;
+    final jobs = controller.jobController;
+    final items = controller.selectedItems;
+    items.selectAll([Entry()..path = '/first', Entry()..path = '/next']);
+    final removal = controller.removeAction(items);
+    await Future<void>.delayed(Duration.zero);
+    final active = jobs.jobTable.single;
+    jobs.dismissJob(active);
+    controller.holdReply = false;
+    await jobs.jobDone({'id': '${active.id}', 'file_num': '0'});
+    await removal;
+    expect(controller.confirmations, ['/first']);
+    expect(jobs.jobTable, isEmpty);
   });
 
   test('deletion confirms all five files despite refreshed selection',

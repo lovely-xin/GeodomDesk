@@ -11,10 +11,11 @@ void main() {
   const op = '00000000-0000-4000-8000-000000000001';
   const move = RecentIdMove('Office_A', 'Office_B', op, 100);
   Map<String, dynamic> row(String id, int at,
-          {String? next, String receipt = op, int base = 100}) => {
+          {String? next, String receipt = op, int base = 100, int? reset}) => {
         'id': id,
         'geodom_recent': jsonEncode({
           'timestamp': at,
+          if (reset != null) 'reset_at': reset,
           if (next != null) ...{
             'removed': true, 'moved_to': next,
             'move_id': receipt, 'move_base': base,
@@ -77,6 +78,18 @@ void main() {
       expect(await attempt(old, 200, after: await snapshot(rows)), RecentIdMove.uncertain);
     }
     expect(applied, 0);
+  });
+
+  test('a recreated target cannot inherit a stale move on another device', () async {
+    final original = row(move.from, 120, next: move.to);
+    for (final reset in [120, 130]) {
+      final after = await snapshot([original, row(move.to, 140, reset: reset)]);
+      expect(after.moves, isEmpty);
+      expect(move.confirmed(after), isFalse);
+    }
+    final edited = await snapshot([original, row(move.to, 140, reset: 110)]);
+    expect(edited.moves, {move.from: move.to});
+    expect(move.confirmed(edited), isTrue);
   });
 
   test('a second device follows consecutive verified moves but not missing destinations', () async {

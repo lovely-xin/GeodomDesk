@@ -113,6 +113,70 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  Future<void> submitDeletionWithEnter(WidgetTester tester) async {
+    // A previous overlay can leave focus on the underlying route. The dialog
+    // handles Enter itself only when its scope has primary focus.
+    final scope = FocusScope.of(tester.element(find.byType(AlertDialog)));
+    scope.requestFocus();
+    await tester.pump();
+    expect(scope.hasPrimaryFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+  }
+
+  testWidgets('deletion confirmation submits once on double click and Enter',
+      (tester) async {
+    await show(tester, const SizedBox());
+    final response = Completer<void>();
+    var calls = 0;
+    deleteConfirmDialog(() async {
+      calls++;
+      await response.future;
+    }, 'Delete selected devices?');
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('OK'));
+    await tester.tap(find.text('OK'));
+    await tester.pump();
+    await submitDeletionWithEnter(tester);
+    await tester.pump();
+    expect(calls, 1);
+    await tester.tap(find.text('Cancel'));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byType(CustomAlertDialog), findsOneWidget);
+    response.complete();
+    await tester.pumpAndSettle();
+    expect(find.byType(CustomAlertDialog), findsNothing);
+    expect(calls, 1);
+  });
+
+  testWidgets('deletion confirmation allows cancellation and explicit retry',
+      (tester) async {
+    await show(tester, const SizedBox());
+    var calls = 0;
+    void confirm() => deleteConfirmDialog(() async {
+          if (++calls == 1) throw StateError('delete failed');
+        }, 'Delete selected devices?');
+
+    confirm();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(calls, 0);
+    expect(find.byType(CustomAlertDialog), findsNothing);
+
+    confirm();
+    await tester.pumpAndSettle();
+    await submitDeletionWithEnter(tester);
+    await tester.pumpAndSettle();
+    expect(calls, 1);
+    expect(find.text('Failed'), findsOneWidget);
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+    expect(calls, 2);
+    expect(find.byType(CustomAlertDialog), findsNothing);
+  });
+
   for (final key in [
     LogicalKeyboardKey.enter,
     LogicalKeyboardKey.numpadEnter

@@ -596,15 +596,15 @@ class _FileManagerPageState extends State<FileManagerPage> {
                 IconButton(
                   icon: Icon(Icons.delete_forever),
                   onPressed: selectedItems != null
-                      ? () async {
-                          if (_actions.active && selectedItems.items.isNotEmpty) {
-                            final current = model.fileFetcher.sessionGuard();
-                            await currentFileController
-                                .removeAction(selectedItems);
-                            if (!_actions.active || !current()) return;
-                            selectedItems.items.clear();
-                            selectMode.value = SelectMode.none;
-                          }
+                      ? () {
+                          if (!_actions.active ||
+                              selectedItems.items.isEmpty ||
+                              selectedItems.isLocal != showLocal) return;
+                          // removeAction snapshots the selection before waiting.
+                          // Release this toolbar now, leaving later selections alone.
+                          unawaited(currentFileController.removeAction(selectedItems));
+                          selectedItems.clear();
+                          selectMode.value = SelectMode.none;
                         }
                       : null,
                 )
@@ -643,6 +643,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
         }
       }
 
+      final removal = BottomSheetBody.removal(model.jobController);
+      if (removal != null) return removal;
       if (jobTable.isEmpty) {
         return Offstage();
       }
@@ -1033,6 +1035,17 @@ class BottomSheetBody extends StatelessWidget {
   final int maxTextLines;
   final VoidCallback? onCanceled;
   final List<IconButton>? actions;
+
+  static BottomSheetBody? removal(JobController jobs) {
+    final job = jobs.pendingRemoval;
+    if (job == null) return null;
+    return BottomSheetBody(
+      leading: const Icon(Icons.delete_outline),
+      title: translate('Delete'),
+      text: job.fileName,
+      onCanceled: () => jobs.dismissJob(job),
+    );
+  }
 
   @override
   BottomSheet build(BuildContext context) {

@@ -188,14 +188,19 @@ impl ListOptions {
     fn parse(mut args: impl Iterator<Item = String>) -> ResultType<Option<Self>> {
         let mut options = Self::default();
         while let Some(arg) = args.next() {
-            match arg.as_str() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((name @ ("--query" | "--limit"), value)) => (name, Some(value.to_owned())),
+                _ => (arg.as_str(), None),
+            };
+            match flag {
                 "--recent" | "--json" | "--non-interactive" => {}
                 "--online" => options.online = true,
                 "--pretty" => options.pretty = true,
                 "--query" if options.query.is_none() => {
-                    let value = args.next().context("--query requires text")?;
+                    let value = super::input::take_value(flag, inline, &mut args)
+                        .context("--query requires text; use --query=TEXT for a leading -- or -h")?;
                     let value = value.trim();
-                    if value.is_empty() || value.starts_with("--") {
+                    if value.is_empty() {
                         bail!("--query requires non-empty text");
                     }
                     if value.chars().all(|c| c.is_ascii_digit() || c.is_whitespace()) {
@@ -204,8 +209,8 @@ impl ListOptions {
                     options.query = Some(value.to_lowercase());
                 }
                 "--limit" if options.limit.is_none() => {
-                    let n = args
-                        .next()
+                    let n = inline
+                        .or_else(|| args.next())
                         .and_then(|v| v.parse::<usize>().ok())
                         .filter(|&n| n > 0)
                         .context("--limit requires a positive integer")?;
@@ -442,6 +447,7 @@ mod tests {
             vec!["--limit", "-1"],
             vec!["--query", " "],
             vec!["--query", "--online"],
+            vec!["--query", "-h"],
             vec!["--limit", "2", "--limit", "1"],
         ] {
             assert!(parse(&invalid).is_err());
@@ -487,6 +493,23 @@ mod tests {
             result["devices"],
             json!([{"id":"2","hostname":"DESK-office","alias":"测试","platform":null,"online":true}])
         );
+    }
+
+    #[test]
+    fn device_query_accepts_literal_option_like_ids_without_consuming_flags() {
+        let parse = |args: &[&str]| ListOptions::parse(args.iter().map(|s| s.to_string()));
+        let opts = parse(&["--query=--desk12", "--limit=1", "--online"]).unwrap().unwrap();
+        assert!(opts.online);
+        assert_eq!(opts.limit, Some(1));
+        assert!(opts.matches(&Device::from([("id", "--desk12".into())])));
+        assert_eq!(parse(&["--query=-h"]).unwrap().unwrap().query.as_deref(), Some("-h"));
+        assert!(!opts.matches(&Device::from([("id", "desk12".into())])));
+        for args in [
+            vec!["--query="], vec!["--limit=0"], vec!["--online=false"],
+            vec!["--query=a", "--query", "b"], vec!["--limit", "1", "--limit=2"],
+        ] {
+            assert!(parse(&args).is_err());
+        }
     }
 
     #[test]

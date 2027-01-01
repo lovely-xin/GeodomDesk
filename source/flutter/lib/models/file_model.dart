@@ -861,8 +861,12 @@ class FileController {
     }
     final isWindows = options.value.isWindows;
     final current = fileFetcher.sessionGuard();
+    int? previousJob;
     await Future.forEach(items.items.toList(), (Entry item) async {
-      if (!current()) return;
+      // Closing the running row stops this selection, including later folders.
+      final previous = previousJob;
+      if (!current() ||
+          (previous != null && jobController.getJob(previous) < 0)) return;
       var title = "";
       late final List<Entry> entries;
       // A folder link is a single entry, never a recursive selection.
@@ -895,7 +899,8 @@ class FileController {
         fd.format(isWindows);
         dialogManager?.dismissAll();
         if (fd.entries.isEmpty) {
-          var deleteJobId = jobController.addDeleteDirJob(item, !isLocal, 0);
+          final deleteJobId = jobController.addDeleteDirJob(item, !isLocal, 0);
+          previousJob = deleteJobId;
           final confirm = await showRemoveDialog(
               translate(
                   "Are you sure you want to delete this empty directory?"),
@@ -921,6 +926,7 @@ class FileController {
       } else {
         deleteJobId = jobController.addDeleteFileJob(item, !isLocal);
       }
+      previousJob = deleteJobId;
 
       bool? remembered;
       var allRemoved = true;
@@ -1157,7 +1163,7 @@ class JobController {
   final jobTable = List<JobProgress>.empty(growable: true).obs;
   final _fileActions = <int, Completer<void>>{};
   final _removals =
-      <int, ({int index, int? directoryJob, Completer<bool> result})>{};
+      <int, ({int index, int? directoryJob, Completer<bool> result})>{}.obs;
   final _transferBatches = <int, _TransferBatch>{};
   final _webBatches = <int, _TransferBatch>{};
   final GetSessionID getSessionID;
@@ -1170,6 +1176,18 @@ class JobController {
 
   int getJob(int id) {
     return jobTable.indexWhere((element) => element.id == id);
+  }
+
+  // Only a dispatched removal has a cancel target. Pending confirmations,
+  // finished rows and unrelated uploads must not own the mobile cancel button.
+  JobProgress? get pendingRemoval {
+    for (final entry in _removals.entries) {
+      final pending = entry.value;
+      if (pending.result.isCompleted) continue;
+      final row = getJob(pending.directoryJob ?? entry.key);
+      if (row >= 0) return jobTable[row];
+    }
+    return null;
   }
 
   void registerTransferConflictBatch(Iterable<int> jobIds, {int? batchId}) {
@@ -1263,16 +1281,23 @@ class JobController {
   // delayed reply for the previous item must not authorize the next removal.
   Future<bool> removeEntry(int id, int index, Future<void> Function() send,
       {int? directoryJob}) async {
-    if (_removals.containsKey(id)) return false;
+    // A confirmation can outlive the row, including the separate request
+    // that removes the parent directory after its last file.
+    final ownerId = directoryJob ?? id;
+    final row = getJob(ownerId);
+    if (row < 0 || _removals.containsKey(id)) return false;
+    final owner = jobTable[row];
     final result = Completer<bool>();
     _removals[id] = (index: index, directoryJob: directoryJob, result: result);
     try {
-      return await send()
+      final removed = await send()
           .then((_) => result.future)
           .timeout(const Duration(seconds: 5));
+      // The reply can win the race with dismissal before this await resumes.
+      return removed && jobTable.contains(owner);
     } catch (e) {
-      if (!result.isCompleted) {
-        updateJobStatus(directoryJob ?? id,
+      if (!result.isCompleted && jobTable.contains(owner)) {
+        updateJobStatus(ownerId,
             file_num: directoryJob == null ? index : null,
             error: e is TimeoutException ? "Timeout" : "Error");
       }
@@ -1420,6 +1445,18 @@ class JobController {
 
   void dismissJob(JobProgress job) {
     if (!jobTable.remove(job)) return;
+    if (job.type == JobType.deleteDir || job.type == JobType.deleteFile) {
+      // A submitted removal cannot be undone. Stop the sequence here
+      // without waiting for its reply or cancelling an unrelated transfer.
+      for (final entry in _removals.entries) {
+        final pending = entry.value;
+        if ((pending.directoryJob ?? entry.key) == job.id &&
+            !pending.result.isCompleted) {
+          pending.result.complete(false);
+        }
+      }
+      return;
+    }
     if (job.state == JobState.paused || job.state == JobState.inProgress) {
       unawaited(cancelJob(job.id));
     }

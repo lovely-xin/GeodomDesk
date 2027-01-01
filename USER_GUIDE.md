@@ -57,7 +57,7 @@ Windows 标准版首次安装时可选目录，覆盖安装沿用原目录。使
 
 修改后保留原记录的设备资料、别名、显示与输入偏好、访问顺序和本机收藏位置。本机和远端设备的注册 ID 都不会改变。密码、授权、信任关系和端口转发不会转给新 ID。首次连接请重新核对目标并完成验证。
 
-启用最近访问同步时，需联网并使用支持此操作的服务端。可修改本人账号仅存于云端的最近记录。同步后，同一账号的其他客户端会看到新 ID，支持此功能的客户端还会尝试更新已有的本机收藏和偏好。关闭同步或未登录时，只能修改本机已有记录。
+启用最近访问同步时，需联网并使用支持此操作的服务端。可修改本人账号仅存于云端的最近记录。同步后，同一账号的其他客户端会看到新 ID，支持此功能的客户端还会尝试更新已有的本机收藏和偏好。如果改号后又删除并重新访问目标设备，后续同步会将它视为新记录。关闭同步或未登录时，只能修改本机已有记录。
 
 如果无法确认保存结果，请先刷新列表再操作。若云端已更新、本机仍有冲突，请关闭相关会话和传输，核对目标记录的写入权限与 ID 是否被占用，解决后再同步。地址簿、自动发现和受管设备，以及带服务器或中继参数的地址在此处只支持复制 ID。
 
@@ -102,6 +102,8 @@ pnputil /add-driver ".\virtual_display\MttVDD.inf"
 从设备菜单选择“传输文件”，核对两侧目录和传输方向。上传时对方接收文件，下载时本机接收文件。建议双方都更新，旧版接收端可能把同名的 `.download` 文件当作临时文件。
 
 目标已有文件或需要重新开始中断的传输时，先核对文件名再决定是否覆盖。要保留两个版本，可跳过该项，改用其他目录。普通目录支持断点续传时，请保留未完成的文件及其配套信息。续传时，进度包含上次已传的部分，速度只统计本次传输的数据。接收到 Android 系统文档选择器选定的目录时，中断后需要重传。从这类目录发送时，若无法续传，请重新发送。
+
+在手机上点删除任务旁的关闭按钮，或在桌面端关闭该任务，可停止删除剩余文件。已经发出的删除请求仍可能完成，重试前请先刷新目录，核对剩余文件。
 
 ## 截取远端画面
 
@@ -178,7 +180,7 @@ geodomdesk-cli exec --id DEVICE_ID --expect-platform Linux --expect-hostname HOS
 geodomdesk-cli exec --id DEVICE_ID --expect-platform Windows --expect-hostname HOST --transport ssh --ssh-user OS_USER --ssh-strict-host-key --shell powershell --script check.ps1 --json
 ```
 
-`--command TEXT`、`--script FILE` 和 `--script -` 任选一项。脚本用 UTF-8，最多 64 KiB。`--timeout` 默认 15 秒，`--connect-timeout` 默认 60 秒，两者范围均为 1 到 300 秒。新协议每路输出最多 256 KiB，旧终端合并输出最多 256 KiB。大输出、文件传输和流式处理用显式映射和原生工具。
+`--command TEXT`、`--script FILE` 和 `--script -` 任选一项。脚本用 UTF-8，最多 64 KiB。以 `--` 开头的脚本文件名用等号传入，例如 `--script=--check.ps1`。`--timeout` 默认 15 秒，`--connect-timeout` 默认 60 秒，两者范围均为 1 到 300 秒。新协议每路输出最多 256 KiB，旧终端合并输出最多 256 KiB。大输出、文件传输和流式处理用显式映射和原生工具。
 
 ### 会话复用和回收
 
@@ -190,11 +192,13 @@ geodomdesk-cli exec --id DEVICE_ID --expect-platform Windows --expect-hostname H
 {"id":"done","op":"exit"}
 ```
 
+每行发送一个 JSON 对象，使用唯一的 `id`。收到 `invalid_request` 时按返回的 `id` 核对字段名和类型。`duplicate_id` 中的 `rejected_id` 只标识被拒绝的重复请求，原请求仍需等待结果。
+
 `status` 查询本地状态，`"connection":"fresh"` 为该条新请求重建连接。`cancel` 和 `close` 中断当前等待并清空队列，进程仍可接收新请求。`reconnect` 还会立即重建连接。`exit` 直接结束，关闭标准输入会等待已接受的请求处理完毕。取消只能确认本地操作。收到 `unknown`、中断或缺失回执时先只读核对远端状态，切勿重放可能已生效的操作。对 `finished` 仍要查 `ok`、`exit_code` 和 Base64 解码后的输出。
 
 需要复用显式隧道时用 `tunnel open --id DEVICE_ID --remote-port PORT`。保持输入打开，根据 `tunnel_ready` 的端口完成应用握手。退出应用后发送 `{"op":"close"}` 或用 `tunnel close --id DEVICE_ID --tunnel-id UUID` 关闭本次映射，核对 `tunnel list` 和本地端口。手工映射保持独立。
 
-`tunnel list` 省略 `--id` 时列出当前用户的全部 CLI 隧道。`tunnel close` 省略它时按隧道 UUID 关闭。传入 `--id` 时须提供非空设备号。以两个连字符开头的设备号用等号传入，如 `--id=--desk01`。
+`tunnel list` 省略 `--id` 时列出当前用户的全部 CLI 隧道。`tunnel close` 省略它时按隧道 UUID 关闭。传入 `--id` 时须提供非空设备号。以两个连字符开头的设备号用等号传入，如 `--id=--desk01`。查找同一条记录可用 `device list --query=--desk01 --json`。
 
 ### Windows 被控端
 
