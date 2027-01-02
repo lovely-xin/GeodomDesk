@@ -91,12 +91,43 @@ jobs:
         id: plan
         run: PYTHONPATH=distribution python3 -m release.build_inputs plan --source source
 
-  bridge:
+  # Neither the verification crate nor the distribution tests consume the Flutter bridge.
+  verify:
     needs: plan
-    env:
+    env: &build-version
       VERSION: ${{ needs.plan.outputs.version }}
       BUILD_NUMBER: ${{ needs.plan.outputs.build_number }}
       GEODOMDESK_BUILD_NUMBER: ${{ needs.plan.outputs.build_number }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: source
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Install verification prerequisites
+        run: python3 -m pip install -r ../distribution/requirements.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: source/target/geodomdesk-verification
+          key: ${{ runner.os }}-verify-rust-${{ env.RUST_VERSION }}-${{ hashFiles('distribution/tests/rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-verify-rust-${{ env.RUST_VERSION }}-
+      - name: Validate customized Rust components and distribution tests
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          CARGO_TARGET_DIR="$PWD/target/geodomdesk-verification" python3 -B ../distribution/packaging/verify_rust.py --source .
+          PYTHONPATH=../distribution python3 -B -m unittest discover -s ../distribution/tests -v
+
+  bridge:
+    needs: plan
+    env: *build-version
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     defaults:
@@ -114,19 +145,6 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config
-          python3 -m pip install -r ../distribution/requirements.txt
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: source/target/geodomdesk-verification
-          key: ${{ runner.os }}-verify-rust-${{ env.RUST_VERSION }}-${{ hashFiles('distribution/tests/rust/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-verify-rust-${{ env.RUST_VERSION }}-
-      - name: Validate customized Rust components and distribution tests
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: |
-          CARGO_TARGET_DIR="$PWD/target/geodomdesk-verification" python3 -B ../distribution/packaging/verify_rust.py --source .
-          PYTHONPATH=../distribution python3 -B -m unittest discover -s ../distribution/tests -v
       - name: Compute Flutter bridge cache key
         id: bridge-key
         shell: bash
@@ -234,7 +252,7 @@ jobs:
     uses: ./.github/workflows/windows-engine.yml
 
   windows:
-    needs: [plan, bridge, windows_engine]
+    needs: [plan, verify, bridge, windows_engine]
     runs-on: windows-2022
     timeout-minutes: 180
     defaults:
@@ -321,7 +339,7 @@ jobs:
           if ((Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash -ne $env:ENGINE_SHA256) { throw 'Engine digest mismatch' }
           $features = python ./build.py --print-features --flutter --hwcodec --vram
           if ($LASTEXITCODE -ne 0) { throw 'Could not determine native features' }
-          cargo build --locked --release --features $features --lib --bin geodomdesk-cli
+          cargo build --locked --release --timings --features $features --lib --bin geodomdesk-cli
           if ($LASTEXITCODE -ne 0) { throw 'Native Rust build failed' }
           if (!(Test-Path ./target/release/librustdesk.dll) -or !(Test-Path ./target/release/geodomdesk-cli.exe)) {
             throw 'Expected compiled librustdesk.dll and geodomdesk-cli.exe'
@@ -347,7 +365,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Stop-RegressionCheck 'Could not determine native features' }
           python -m unittest discover -s ../distribution/tests -p test_terminal_cli.py -v
           if ($LASTEXITCODE -ne 0) { Stop-RegressionCheck 'Terminal CLI stream forwarding failed' }
-          python -B ../distribution/packaging/run_rust_tests.py --source . --release --features $features --include-audio-resampler |
+          python -B ../distribution/packaging/run_rust_tests.py --source . --release --timings --features $features --include-audio-resampler |
             ForEach-Object {
               if ($_ -cmatch '^test ([A-Za-z0-9_:]+) \.\.\. FAILED$') {
                 Write-Output "::error title=Rust regression::$($Matches[1])"
@@ -356,14 +374,24 @@ jobs:
             }
           if ($LASTEXITCODE -ne 0) { Stop-RegressionCheck 'Regression tests failed' }
           # Hosted Windows runners can create the links used by the filesystem tests.
-          cargo test --locked --release -p base --lib -- --ignored fs::
+          cargo test --locked --release --timings -p base --lib -- --ignored fs::
           if ($LASTEXITCODE -ne 0) { Stop-RegressionCheck 'Windows file link tests failed' }
           $cli = './flutter/build/windows/x64/runner/Release/geodomdesk-cli.exe'
           $help = (& $cli --help | Out-String)
           if ($LASTEXITCODE -ne 0 -or !$help.Contains('geodomdesk-cli exec')) { Stop-RegressionCheck 'Bundled terminal CLI could not start the main client' }
           $env:GEODOMDESK_TEST_CLIENT = (Resolve-Path ./flutter/build/windows/x64/runner/Release/GeodomDesk.exe).Path
-          cargo test --locked --release --features $features --lib terminal_exec::windows::tests::native_powershell_helper_round_trip -- --ignored --exact
+          # Match the library test harness built by run_rust_tests.py. The runner itself is the release build.
+          cargo test --locked --release --timings --features "$features hbb_common/isolated-test-config" --lib terminal_exec::windows::tests::native_powershell_helper_round_trip -- --ignored --exact
           if ($LASTEXITCODE -ne 0) { Stop-RegressionCheck 'Native PowerShell execution failed' }
+      - &desktop-timings
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: '!cancelled()'
+        continue-on-error: true
+        with:
+          name: cargo-timings-desktop-${{ runner.os }}
+          path: source/target/cargo-timings/cargo-timing-*.html
+          if-no-files-found: ignore
+          retention-days: 2
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/topmost-helper-cache
@@ -433,7 +461,7 @@ jobs:
 
   ubuntu:
     if: needs.plan.outputs.ubuntu == 'true'
-    needs: [plan, bridge]
+    needs: [plan, verify, bridge]
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     defaults:
@@ -504,15 +532,15 @@ jobs:
         run: |
           export DEB_ARCH=amd64
           features=$(python3 ./build.py --print-features --flutter --hwcodec --unix-file-copy-paste)
-          cargo build --locked --release --features "$features" --lib --bin geodomdesk-cli
+          cargo build --locked --release --timings --features "$features" --lib --bin geodomdesk-cli
           python3 -c 'import build; build.ffi_bindgen_function_refactor()'
           python3 ./build.py --flutter --skip-cargo --hwcodec --unix-file-copy-paste
-          python3 -B ../distribution/packaging/run_rust_tests.py --source . --release --features "$features"
+          python3 -B ../distribution/packaging/run_rust_tests.py --source . --release --timings --features "$features"
           # Reuse the media test binary, with synthetic displays only.
-          x11_tests=(cargo test --locked --release -p scrap --features drm,hwcodec --lib -- x11::capturer::tests::)
+          x11_tests=(cargo test --locked --release --timings -p scrap --features drm,hwcodec,hbb_common/isolated-test-config --lib -- x11::capturer::tests::)
           DESK_ISOLATED_DISPLAY=1 xvfb-run -a -s "-nolisten tcp -screen 0 1920x1080x24" "${x11_tests[@]}"
           DESK_ISOLATED_DISPLAY=1 DESK_EXPECT_NO_SHM=1 xvfb-run -a -s "-nolisten tcp -screen 0 641x480x16 -extension MIT-SHM" "${x11_tests[@]}"
-          hint_tests=(cargo test --locked --release --features "$features hbb_common/isolated-test-config" --lib -- --ignored --exact server::video_service::x11_wake::tests::isolated_x11_hint)
+          hint_tests=(cargo test --locked --release --timings --features "$features hbb_common/isolated-test-config" --lib -- --ignored --exact server::video_service::x11_wake::tests::isolated_x11_hint)
           DESK_ISOLATED_DISPLAY=1 xvfb-run -a -s "-nolisten tcp -screen 0 800x600x24" "${hint_tests[@]}"
           DESK_ISOLATED_DISPLAY=1 DESK_EXPECT_NO_DAMAGE=1 xvfb-run -a -s "-nolisten tcp -screen 0 800x600x24 -extension DAMAGE" "${hint_tests[@]}"
           python3 -B -m unittest discover -s ../distribution/tests -p test_terminal_cli.py -v
@@ -528,6 +556,7 @@ jobs:
           grep -Fx 'FlutterRgbaRendererPluginOnRgba' "$RUNNER_TEMP/rgba-symbols"
           "$RUNNER_TEMP/geodomdesk-package/usr/bin/geodomdesk-cli" --help | grep -F 'geodomdesk-cli exec'
           cp geodomdesk-build-config.json ../ubuntu-artifact/
+      - *desktop-timings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: geodomdesk-ubuntu
@@ -535,7 +564,7 @@ jobs:
           path: ubuntu-artifact/*
 
   android:
-    needs: [plan, bridge]
+    needs: [plan, verify, bridge]
     if: needs.plan.outputs.android == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 180

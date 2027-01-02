@@ -55,6 +55,20 @@ python3 -B distribution/packaging/verify_rust.py --source source
 
 ## 构建复用
 
+日常开发保留同一工作树的 `source/target`。只改 Dart 界面时，在已备好原生库和桥接文件的 Flutter 调试会话中热重载。修改 Rust 后重新构建并重启应用。接口有变化时使用对应提交的 CI 桥接文件。不要混用不同修订的 DLL 和随包 CLI。
+
+若相同参数下仍反复重编，可在单次命令的环境中设置 `CARGO_LOG=cargo::core::compiler::fingerprint=info`，查看第一个失效的输入。采用离线目录源时，注意构建脚本声明却未随包提供的路径，例如 `hwcodec` 的 `deps`。可用锁定提交及其子模块的本地 Git 缓存对照。保留锁文件和校验，不要用空目录掩盖输入缺失。
+
+从客户端仓库根目录检查离线子库及编译耗时。省略 `--timings` 可关闭报告。
+
+```sh
+python3 -B distribution/packaging/run_rust_tests.py --offline --subcrates-only --timings
+```
+
+桌面端和独立 CLI 的 CI 各自保留两天 `cargo-timings-*` 诊断文件。本地报告位于 `source/target/cargo-timings/`，指定 `CARGO_TARGET_DIR` 时随目标目录移动。对照相同平台、工具链与构建参数，区分编译时间和测试执行时间。测试专用的 `isolated-test-config` 不进入交付程序。
+
+独立 CLI 使用自己的 Rust 工具链和 `embedded-ssh`。默认仅缓存 Cargo 的注册表和 Git 依赖。确认仓库缓存有余量后，可将 GitHub Actions 仓库变量 `GEODOMDESK_CLI_TARGET_CACHE` 设为 `true`，复用相同平台、工具链、原生 ABI 和依赖输入下的外部编译依赖。两种模式分开存储。删除变量即可恢复默认模式。对比时把缓存下载、保存和排队耗时计入总时间，并检查桌面端和 Android 的缓存命中情况。
+
 [原生依赖](packaging/native-dependencies/action.yml)按目标平台、主机工具链、vcpkg 提交、清单和覆盖配置匹配。Android 还核对 NDK 和依赖脚本。桌面端和独立 CLI 可共享同平台的 vcpkg 缓存。每次运行都由 vcpkg 检查 ABI。Desk 的 Rust 缓存另按工具链、依赖清单和编译选项区分，Android 包含 cargo-ndk 和 ARM64 脚本。只有 `main` 推送写入这些依赖缓存。合并后重新记录主线提交和修订号，构建并验证安装包，Android 使用正式签名。
 
 [Windows Flutter engine](../.github/workflows/windows-engine.yml) 日志中的 `Windows engine source` 有三个取值。

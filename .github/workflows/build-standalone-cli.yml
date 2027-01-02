@@ -94,16 +94,21 @@ jobs:
           python -m pip install cmake==4.3.0
           python -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> "$GITHUB_PATH"
           PYTHONPATH=../distribution python -m release.build_inputs stamp --source . --build-number "$BUILD_NUMBER"
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
-        with:
-          workspaces: source
-          prefix-key: geodomdesk-standalone-cli-thin
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          cache-targets: false
-          cache-bin: false
       - uses: ./distribution/packaging/native-dependencies
+        id: native
         with:
           triplet: ${{ env.VCPKG_DEFAULT_TRIPLET }}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        if: steps.native.outputs.key != ''
+        with:
+          workspaces: source
+          # A compiled cache for each OS can evict the larger desktop and Android caches.
+          prefix-key: geodomdesk-standalone-cli-${{ vars.GEODOMDESK_CLI_TARGET_CACHE == 'true' && 'thin-deps' || 'registry' }}
+          key: ${{ steps.native.outputs.key }}-${{ hashFiles('source/.cargo/config.toml', 'source/Cargo.lock', 'source/Cargo.toml', 'source/libs/**/Cargo.toml') }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-targets: ${{ vars.GEODOMDESK_CLI_TARGET_CACHE == 'true' }}
+          cache-workspace-crates: false
+          cache-bin: false
       - name: Check authentication, SSH and terminal behavior
         run: |
           checks=(terminal_exec:: port_forward:: port_forward_mux::tests::tunnel::a_tunnel_over_kcp_carries_frames_and_reports_its_close)
@@ -111,8 +116,17 @@ jobs:
             checks+=(audio_resampler::allocation_tests::)
           fi
           export GEODOMDESK_TEST_CONFIG="$(python -c 'import tempfile; print(tempfile.mkdtemp(prefix="cli-test-"))')"
-          cargo test --locked --release --features embedded-ssh,hbb_common/isolated-test-config --lib -- "${checks[@]}"
-          cargo build --locked --release --features embedded-ssh --bin geodomdesk-cli
+          cargo test --locked --release --timings --features embedded-ssh,hbb_common/isolated-test-config --lib -- "${checks[@]}"
+      - name: Build standalone CLI
+        run: cargo build --locked --release --timings --features embedded-ssh --bin geodomdesk-cli
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: '!cancelled()'
+        continue-on-error: true
+        with:
+          name: cargo-timings-cli-${{ matrix.platform }}
+          path: source/target/cargo-timings/cargo-timing-*.html
+          if-no-files-found: ignore
+          retention-days: 2
       - name: Package and run without a desktop installation
         env:
           EXECUTABLE: ${{ matrix.platform == 'windows-x64' && 'geodomdesk-cli.exe' || 'geodomdesk-cli' }}

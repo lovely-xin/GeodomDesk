@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Single source of truth for GeodomDesk client Rust regression tests."""
 import argparse
+import contextlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 SOURCE_DIR = Path(__file__).resolve().parents[2] / "source"
 
@@ -139,11 +141,36 @@ def resolve_cargo():
     return str(candidate) if candidate.is_file() else "cargo"
 
 
+@contextlib.contextmanager
+def preserve_timing_report(cwd):
+    # Cargo 1.85 names reports to the second. Only save a copy on an actual collision.
+    directory = cwd / os.environ.get("CARGO_TARGET_DIR", "target") / "cargo-timings"
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    report = directory / f"cargo-timing-{stamp}.html"
+    previous = None
+    try:
+        if report.is_file() and not report.is_symlink():
+            previous = report.read_bytes()
+    except OSError as error:
+        print(f"Warning: could not read Cargo timing report: {error}", file=sys.stderr)
+    try:
+        yield
+    finally:
+        if previous is not None:
+            try:
+                if report.read_bytes() != previous:
+                    with (directory / f"{report.stem}-{time.time_ns()}.html").open("xb") as backup:
+                        backup.write(previous)
+            except OSError as error:
+                print(f"Warning: could not preserve Cargo timing report: {error}", file=sys.stderr)
+
+
 def run_step(cmd, cwd):
     print("+", " ".join(cmd), flush=True)
     with tempfile.TemporaryDirectory(prefix="geodomdesk-test-") as root:
         env = dict(os.environ, GEODOMDESK_TEST_CONFIG=str(Path(root).resolve()))
-        subprocess.run(cmd, cwd=cwd, check=True, env=env)
+        with preserve_timing_report(cwd) if "--timings" in cmd else contextlib.nullcontext():
+            subprocess.run(cmd, cwd=cwd, check=True, env=env)
 
 
 def main(argv=None):
@@ -155,6 +182,8 @@ def main(argv=None):
                         help="Run tests in --release profile")
     parser.add_argument("--offline", action="store_true",
                         help="Pass --offline to cargo")
+    parser.add_argument("--timings", action="store_true",
+                        help="Write Cargo compilation reports under the target directory")
     parser.add_argument("--include-audio-resampler", action="store_true",
                         help="Include Windows audio_resampler::allocation_tests::")
     subcrates = parser.add_mutually_exclusive_group()
@@ -171,6 +200,8 @@ def main(argv=None):
         base_flags.append("--release")
     if args.offline:
         base_flags.append("--offline")
+    if args.timings:
+        base_flags.append("--timings")
 
     if not args.subcrates_only:
         filters = list(LIB_FILTERS)
